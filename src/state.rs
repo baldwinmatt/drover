@@ -113,6 +113,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn has_workstream(&self, id: &str) -> bool {
+        self.data.workstreams.iter().any(|w| w.id == id)
+    }
+
     /// Record a new run in `launching` state.
     pub fn create_run(
         &mut self,

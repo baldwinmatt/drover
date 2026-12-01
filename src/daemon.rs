@@ -79,6 +79,9 @@ impl Hub {
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
     fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str) -> Result<Run> {
+        if !self.store.lock().unwrap().has_workstream(workstream_id) {
+            anyhow::bail!("unknown workstream {workstream_id}");
+        }
         let cwd = cwd.trim();
         if !Path::new(cwd).is_absolute() {
             anyhow::bail!("working directory must be an absolute path");
@@ -94,12 +97,27 @@ impl Hub {
         )?;
         let hub = self.clone();
         let task_run = run.clone();
-        tokio::spawn(async move { hub.finish_launch(task_run).await });
+        tokio::spawn(async move {
+            // A panic must not leave the run `launching` until the next restart.
+            let id = task_run.id.clone();
+            let h = hub.clone();
+            if tokio::spawn(async move { h.finish_launch(task_run).await })
+                .await
+                .is_err()
+            {
+                hub.set(&id, |r| {
+                    r.status = RunStatus::Unknown;
+                    r.detail = "Launch outcome unknown: the launch task crashed".into();
+                });
+            }
+        });
         Ok(run)
     }
 
     fn set(&self, id: &str, f: impl FnOnce(&mut Run)) {
-        if let Err(e) = self.store.lock().unwrap().update_run(id, f) {
+        // A poisoned lock still guards consistent data: runs are updated whole.
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = store.update_run(id, f) {
             eprintln!("could not save run {id}: {e:#}");
         }
     }
@@ -124,10 +142,16 @@ impl Hub {
             // Creating the tab is the only step before the agent starts, so
             // a failure of it is a confirmed non-launch.
             Err(e) if e.kind == "timeout" => {
+                // The tab may exist. Look it up by label so the owner can find it.
+                let found = self.herdr.find_tab_pane(&label).await.ok().flatten();
                 return self.set(&run.id, |r| {
                     r.status = RunStatus::Unknown;
                     r.detail = format!("Launch outcome unknown: {}", e.message);
-                })
+                    if let Some(t) = found {
+                        r.pane_id = Some(t.pane_id);
+                        r.terminal_id = t.terminal_id;
+                    }
+                });
             }
             Err(e) => return fail(e.message),
         };

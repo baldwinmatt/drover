@@ -86,6 +86,13 @@ impl HerdrClient {
         parse_new_tab(&out)
     }
 
+    /// Find the pane of a tab by its label, for a `tab create` whose outcome
+    /// is unknown. Returns the first match.
+    pub async fn find_tab_pane(&self, label: &str) -> Result<Option<NewTab>, HerdrError> {
+        let out = self.exec(&["api", "snapshot"], self.timeout).await?;
+        Ok(find_tab_pane(&out, label))
+    }
+
     /// Start `kind` in an existing shell pane and wait for readiness. An
     /// error here is uncertain: the agent may already be running.
     pub async fn start_agent(
@@ -176,6 +183,30 @@ pub struct NewTab {
     pub pane_id: String,
     pub terminal_id: Option<String>,
     pub tab_id: Option<String>,
+}
+
+fn find_tab_pane(bytes: &[u8], label: &str) -> Option<NewTab> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let mut root = v.get("result").unwrap_or(&v);
+    if let Some(inner) = root.get("snapshot") {
+        root = inner;
+    }
+    let tab_id = root
+        .get("tabs")?
+        .as_array()?
+        .iter()
+        .find(|t| s(t, "label").as_deref() == Some(label))
+        .and_then(|t| s(t, "tab_id"))?;
+    let pane = root
+        .get("panes")?
+        .as_array()?
+        .iter()
+        .find(|p| s(p, "tab_id").as_deref() == Some(&tab_id))?;
+    Some(NewTab {
+        pane_id: s(pane, "pane_id")?,
+        terminal_id: s(pane, "terminal_id"),
+        tab_id: Some(tab_id),
+    })
 }
 
 fn parse_new_tab(bytes: &[u8]) -> Result<NewTab, HerdrError> {
@@ -296,6 +327,16 @@ mod tests {
         assert_eq!(t.pane_id, "w1:p2");
         assert_eq!(t.terminal_id.as_deref(), Some("term_x"));
         assert_eq!(parse_new_tab(b"{}").unwrap_err().kind, "bad_output");
+    }
+
+    #[test]
+    fn finds_a_tab_pane_by_label() {
+        let raw = br#"{"result":{"snapshot":{"tabs":[{"tab_id":"w1:t1","label":"1"},{"tab_id":"w1:t4","label":"claude run_x"}],
+          "panes":[{"pane_id":"w1:p1","tab_id":"w1:t1"},{"pane_id":"w1:p4","tab_id":"w1:t4","terminal_id":"term_q"}]}}}"#;
+        let t = find_tab_pane(raw, "claude run_x").unwrap();
+        assert_eq!(t.pane_id, "w1:p4");
+        assert_eq!(t.terminal_id.as_deref(), Some("term_q"));
+        assert!(find_tab_pane(raw, "claude run_y").is_none());
     }
 
     #[test]
