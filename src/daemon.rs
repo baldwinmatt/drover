@@ -105,22 +105,47 @@ impl Hub {
     }
 }
 
+/// Longest accepted request line, in bytes, including the newline.
+const MAX_LINE: u64 = 1 << 20;
+
+async fn reply(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &Response) -> Result<()> {
+    let mut out = serde_json::to_vec(resp)?;
+    out.push(b'\n');
+    w.write_all(&out).await?;
+    Ok(())
+}
+
 async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
     let (r, mut w) = stream.into_split();
-    let mut lines = BufReader::new(r.take(1 << 20)).lines();
-    while let Some(line) = lines.next_line().await? {
-        let resp = match serde_json::from_str::<Request>(&line) {
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        // The limit applies to each line, not to the connection as a whole.
+        buf.clear();
+        let n = (&mut r)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf.len() as u64 > MAX_LINE {
+            let resp = Response::Err {
+                ok: false,
+                error: format!("request line exceeds {MAX_LINE} bytes"),
+            };
+            reply(&mut w, &resp).await?;
+            return Ok(());
+        }
+        let resp = match serde_json::from_slice::<Request>(&buf) {
             Ok(req) => hub.handle(req).await,
             Err(e) => Response::Err {
                 ok: false,
                 error: format!("bad request: {e}"),
             },
         };
-        let mut out = serde_json::to_vec(&resp)?;
-        out.push(b'\n');
-        w.write_all(&out).await?;
+        reply(&mut w, &resp).await?;
     }
-    Ok(())
 }
 
 /// Serve on an already-bound listener until the task is dropped.

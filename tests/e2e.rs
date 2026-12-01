@@ -293,3 +293,27 @@ fn long_socket_path_gives_clear_error() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("too long"));
 }
+
+#[test]
+fn daemon_line_limit_is_per_line_not_per_connection() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let _h = start(dir.path(), "demo");
+    let mut s = UnixStream::connect(dir.path().join("hub.sock")).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    // Send well over 1 MiB in total across many small requests on one connection.
+    let mut line = String::new();
+    for _ in 0..70_000 {
+        s.write_all(b"{\"op\":\"overview\"}\n").unwrap();
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\":true"), "{line}");
+    }
+    // A single oversized line is rejected with an error.
+    let big = format!("{{\"op\":\"{}\"}}\n", "x".repeat(1 << 20));
+    s.write_all(big.as_bytes()).unwrap();
+    line.clear();
+    r.read_line(&mut line).unwrap();
+    assert!(line.contains("exceeds"), "{line}");
+}
