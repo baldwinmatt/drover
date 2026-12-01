@@ -30,28 +30,49 @@ fn start(dir: &std::path::Path, session: &str) -> Hub {
     start_with(dir, session, &[])
 }
 
+const FAKE_HERDR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-herdr.sh");
+
 fn start_with(dir: &std::path::Path, session: &str, env: &[(&str, &str)]) -> Hub {
-    let port = free_port();
-    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-herdr.sh");
-    let child = Command::new(env!("CARGO_BIN_EXE_drover"))
-        .envs(env.iter().copied())
-        .args(["hub", "--state-dir"])
-        .arg(dir)
-        .args(["--herdr-session", session, "--herdr-bin", fake, "--listen"])
-        .arg(format!("127.0.0.1:{port}"))
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "hub did not start");
-        std::thread::sleep(Duration::from_millis(50));
+    start_bin(dir, session, FAKE_HERDR, env)
+}
+
+/// Spawn a hub on a free port. `free_port` releases the port before the hub
+/// binds it, so another test's hub can take it first: when our child exits
+/// early, pick a new port and try again.
+fn start_bin(dir: &std::path::Path, session: &str, bin: &str, env: &[(&str, &str)]) -> Hub {
+    for _ in 0..5 {
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_drover"))
+            .envs(env.iter().copied())
+            .args(["hub", "--state-dir"])
+            .arg(dir)
+            .args(["--herdr-session", session, "--herdr-bin", bin, "--listen"])
+            .arg(format!("127.0.0.1:{port}"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let up = loop {
+            // Only our own child counts: a connect could reach someone else's hub.
+            if child.try_wait().unwrap().is_some() {
+                break false;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() && dir.join("auth-token").exists() {
+                std::thread::sleep(Duration::from_millis(50));
+                break child.try_wait().unwrap().is_none();
+            }
+            assert!(Instant::now() < deadline, "hub did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if up {
+            let token = std::fs::read_to_string(dir.join("auth-token"))
+                .unwrap()
+                .trim()
+                .to_string();
+            return Hub { child, port, token };
+        }
     }
-    let token = std::fs::read_to_string(dir.join("auth-token"))
-        .unwrap()
-        .trim()
-        .to_string();
-    Hub { child, port, token }
+    panic!("hub could not bind a port after 5 attempts");
 }
 
 /// Returns (status, headers-lowercased, body).
@@ -233,41 +254,10 @@ fn unavailable_session_shows_clear_error() {
 #[test]
 fn missing_herdr_binary_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_drover"))
-        .args(["hub", "--state-dir"])
-        .arg(dir.path())
-        .args([
-            "--herdr-session",
-            "demo",
-            "--herdr-bin",
-            "/nonexistent/herdr",
-            "--listen",
-        ])
-        .arg(format!("127.0.0.1:{port}"))
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let h = Hub {
-        child: child
-            .try_wait()
-            .ok()
-            .flatten()
-            .map_or_else(|| child, |_| unreachable!()),
-        port,
-        token: std::fs::read_to_string(dir.path().join("auth-token"))
-            .unwrap()
-            .trim()
-            .into(),
-    };
-    let host = format!("127.0.0.1:{port}");
+    let h = start_bin(dir.path(), "demo", "/nonexistent/herdr", &[]);
+    let host = format!("127.0.0.1:{}", h.port);
     let cookie = login(&h);
-    let (_, _, b) = req(port, "GET", "/api/panes", &host, Some(&cookie), None);
+    let (_, _, b) = req(h.port, "GET", "/api/panes", &host, Some(&cookie), None);
     assert_eq!(json(&b)["error"]["kind"], "not_installed");
 }
 
