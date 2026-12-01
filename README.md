@@ -1,6 +1,6 @@
 # Drover
 
-Slices 01 and 17: see local Herdr panes and launch Claude Code runs (single host).
+Slices 01, 17 and 18: see local Herdr panes, launch Claude Code runs and adopt running ones (single host).
 
 ```sh
 cargo build
@@ -14,6 +14,8 @@ Drover never falls back to another session. State lives in `<state-dir>/state.js
 Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir path is long.
 
 Launch: in the UI, enter an absolute working directory on a workstream and press **Launch Claude Code**. Needs `claude` installed.
+
+Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane Herdr reports as `claude`. Drover records the pane's terminal and agent session. A run's **Verification** column says whether the live pane still matches; only a verified run offers **Focus pane**, and the hub re-verifies before acting. A reused, replaced or vanished pane is refused.
 
 ## Tests
 

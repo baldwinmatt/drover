@@ -1,0 +1,169 @@
+//! Decides whether a run still owns the live pane Drover last saw it in.
+//! A pane ID alone locates; it never identifies. Actions on a run are allowed
+//! only when the live pane still matches what the run recorded.
+
+use crate::herdr::Pane;
+use crate::state::{Run, RunStatus};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    /// The live pane matches the run: controls are available.
+    Verified,
+    /// The pane no longer exists.
+    Gone,
+    /// The pane ID exists but holds a different terminal or agent session.
+    Reused,
+    /// Not enough evidence to tie the run to the live pane.
+    Unverified,
+    /// The Herdr session could not be read, so nothing was checked.
+    Unchecked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Verification {
+    pub state: VerificationState,
+    pub reason: String,
+    /// Actions the owner may take on this run right now.
+    pub controls: Vec<String>,
+}
+
+fn v(state: VerificationState, reason: &str) -> Verification {
+    Verification {
+        state,
+        reason: reason.into(),
+        controls: Vec::new(),
+    }
+}
+
+pub fn verify(run: &Run, panes: &[Pane]) -> Verification {
+    use VerificationState::*;
+    if run.status != RunStatus::Running {
+        return v(Unverified, "the run is not running");
+    }
+    let (Some(pane_id), Some(terminal)) = (&run.pane_id, &run.terminal_id) else {
+        return v(Unverified, "no terminal was recorded for this run");
+    };
+    let Some(live) = panes.iter().find(|p| &p.pane_id == pane_id) else {
+        return v(Gone, "the pane no longer exists");
+    };
+    match &live.terminal_id {
+        None => return v(Unverified, "Herdr did not report the pane's terminal"),
+        Some(t) if t != terminal => {
+            return v(Reused, "the pane now holds a different terminal");
+        }
+        _ => {}
+    }
+    if live.agent.as_deref() != Some(run.cli.as_str()) {
+        return v(Unverified, "the pane no longer runs this agent CLI");
+    }
+    if let Some(expected) = &run.agent_session {
+        match &live.agent_session {
+            Some(s) if s == expected => {}
+            Some(_) => return v(Reused, "the pane now holds a different agent session"),
+            None => return v(Unverified, "Herdr no longer reports the agent session"),
+        }
+    }
+    Verification {
+        state: Verified,
+        reason: "the pane matches the recorded terminal and agent".into(),
+        controls: vec!["focus".into()],
+    }
+}
+
+pub fn unchecked(why: &str) -> Verification {
+    v(VerificationState::Unchecked, why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Edit = Box<dyn Fn(&mut Pane)>;
+
+    fn run() -> Run {
+        Run {
+            id: "run_1".into(),
+            workstream_id: "ws".into(),
+            cli: "claude".into(),
+            cwd: "/".into(),
+            status: RunStatus::Running,
+            detail: String::new(),
+            herdr_session: "s".into(),
+            pane_id: Some("w1:p1".into()),
+            terminal_id: Some("term_a".into()),
+            created_ms: 0,
+            adopted: true,
+            agent_session: Some("sess".into()),
+        }
+    }
+
+    fn pane() -> Pane {
+        Pane {
+            pane_id: "w1:p1".into(),
+            workspace_id: None,
+            tab_id: None,
+            terminal_id: Some("term_a".into()),
+            focused: false,
+            agent_status: None,
+            agent: Some("claude".into()),
+            agent_session: Some("sess".into()),
+            cwd: None,
+        }
+    }
+
+    #[test]
+    fn matching_pane_is_verified_with_controls() {
+        let r = verify(&run(), &[pane()]);
+        assert_eq!(r.state, VerificationState::Verified);
+        assert_eq!(r.controls, vec!["focus"]);
+    }
+
+    #[test]
+    fn every_mismatch_withholds_controls() {
+        let cases: Vec<(Edit, VerificationState)> = vec![
+            (
+                Box::new(|p| p.terminal_id = Some("term_b".into())),
+                VerificationState::Reused,
+            ),
+            (
+                Box::new(|p| p.agent_session = Some("other".into())),
+                VerificationState::Reused,
+            ),
+            (
+                Box::new(|p| p.agent_session = None),
+                VerificationState::Unverified,
+            ),
+            (
+                Box::new(|p| p.terminal_id = None),
+                VerificationState::Unverified,
+            ),
+            (Box::new(|p| p.agent = None), VerificationState::Unverified),
+            (
+                Box::new(|p| p.agent = Some("codex".into())),
+                VerificationState::Unverified,
+            ),
+        ];
+        for (edit, want) in cases {
+            let mut p = pane();
+            edit(&mut p);
+            let r = verify(&run(), &[p]);
+            assert_eq!(r.state, want, "{}", r.reason);
+            assert!(r.controls.is_empty());
+        }
+        assert_eq!(verify(&run(), &[]).state, VerificationState::Gone);
+        let mut stopped = run();
+        stopped.status = RunStatus::Unknown;
+        assert_eq!(
+            verify(&stopped, &[pane()]).state,
+            VerificationState::Unverified
+        );
+        let mut no_term = run();
+        no_term.terminal_id = None;
+        assert_eq!(
+            verify(&no_term, &[pane()]).state,
+            VerificationState::Unverified
+        );
+    }
+}

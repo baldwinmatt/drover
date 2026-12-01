@@ -12,11 +12,13 @@ if [ "$session" != "demo" ]; then
 fi
 case "$1 $2" in
 "api snapshot")
+# $FAKE_HERDR_PANES, when set to a file, replaces the default snapshot.
+if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then cat "$FAKE_HERDR_PANES"; exit 0; fi
 cat <<'JSON'
 {"id":"req_1","result":{"type":"session_snapshot",
  "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
           {"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1","focused":false,"agent_status":"idle"}],
- "agents":[{"pane_id":"w1:p1","name":"claude"}]}}
+ "agents":[{"pane_id":"w1:p1","name":"claude","agent_session":{"kind":"id","value":"sess-1"}}]}}
 JSON
 ;;
 "tab create")
@@ -27,5 +29,6 @@ JSON
   if [ "$FAKE_HERDR_NOT_READY" = 1 ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked"}}' >&2; exit 1; fi
   echo '{"id":"cli:agent:start","result":{"type":"agent_started"}}'
 ;;
+"agent focus") echo '{"id":"cli:agent:focus","result":{"type":"agent_info"}}' ;;
 *) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;
 esac

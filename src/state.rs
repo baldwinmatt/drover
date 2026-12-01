@@ -45,6 +45,13 @@ pub struct Run {
     pub pane_id: Option<String>,
     pub terminal_id: Option<String>,
     pub created_ms: u64,
+    /// True when the owner adopted an already running pane.
+    #[serde(default)]
+    pub adopted: bool,
+    /// Agent conversation seen when the run was adopted. A different session
+    /// in the same pane is a different agent.
+    #[serde(default)]
+    pub agent_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,6 +146,8 @@ impl Store {
             pane_id: None,
             terminal_id: None,
             created_ms: now_ms(),
+            adopted: false,
+            agent_session: None,
         };
         self.data.runs.push(run.clone());
         if let Err(e) = self.save() {
@@ -146,6 +155,34 @@ impl Store {
             return Err(e);
         }
         Ok(run)
+    }
+
+    /// Record an adopted, already running agent as a `running` run.
+    pub fn adopt_run(
+        &mut self,
+        workstream_id: &str,
+        cli: &str,
+        herdr_session: &str,
+        pane: &crate::herdr::Pane,
+    ) -> Result<Run> {
+        let mut run = self.create_run(
+            workstream_id,
+            cli,
+            pane.cwd.as_deref().unwrap_or(""),
+            herdr_session,
+        )?;
+        let update = |r: &mut Run| {
+            r.status = RunStatus::Running;
+            r.detail = "Adopted a running pane".into();
+            r.adopted = true;
+            r.pane_id = Some(pane.pane_id.clone());
+            r.terminal_id = pane.terminal_id.clone();
+            r.agent_session = pane.agent_session.clone();
+        };
+        update(&mut run);
+        // Persist in one step so a crash cannot leave a half-adopted `launching` run.
+        let id = run.id.clone();
+        self.update_run(&id, update)
     }
 
     /// Mutate a run and persist. The change is kept in memory even if the

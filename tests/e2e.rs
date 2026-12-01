@@ -496,3 +496,190 @@ fn unavailable_herdr_fails_the_launch_with_the_reason() {
         .unwrap()
         .contains("no running herdr server"));
 }
+
+fn post(h: &Hub, cookie: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    let host = format!("127.0.0.1:{}", h.port);
+    let (st, _, b) = req(h.port, "POST", path, &host, Some(cookie), Some(body));
+    (st, json(&b))
+}
+
+fn run_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
+    let host = format!("127.0.0.1:{}", h.port);
+    let (_, _, b) = req(h.port, "GET", "/api/runs", &host, Some(cookie), None);
+    json(&b)["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+/// Snapshot with one Claude pane whose terminal and session are chosen by the caller.
+fn snapshot(terminal: &str, session: &str, agent: &str) -> String {
+    format!(
+        r#"{{"result":{{"panes":[{{"pane_id":"w1:p1","terminal_id":"{terminal}","workspace_id":"w1","tab_id":"w1:t1","agent_status":"idle","agent":"{agent}","agent_session":{{"value":"{session}"}},"cwd":"/work"}},{{"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1"}}]}}}}"#
+    )
+}
+
+#[test]
+fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, snapshot("term_a", "sess-1", "claude")).unwrap();
+    let mut h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let adopt = |pane: &str| {
+        post(
+            &h,
+            &cookie,
+            &format!("/api/workstreams/{ws}/adopt"),
+            &format!(r#"{{"pane_id":"{pane}"}}"#),
+        )
+    };
+
+    // Refusals create no run.
+    assert_eq!(adopt("w1:p2").0, 400); // no agent
+    assert_eq!(adopt("w1:nope").0, 400); // no such pane
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/workstreams/ws_nope/adopt",
+            r#"{"pane_id":"w1:p1"}"#
+        )
+        .0,
+        400
+    );
+
+    let (st, v) = adopt("w1:p1");
+    assert_eq!(st, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["run"]["status"], "running");
+    assert_eq!(v["run"]["adopted"], true);
+    assert_eq!(v["run"]["terminal_id"], "term_a");
+    assert_eq!(v["run"]["workstream_id"], ws.as_str());
+
+    // The same live pane cannot be adopted twice.
+    let (st, v) = adopt("w1:p1");
+    assert_eq!(st, 400);
+    assert!(
+        v["error"].as_str().unwrap().contains("already tracked"),
+        "{v}"
+    );
+
+    // Verified: controls are offered and focus reaches Herdr.
+    let rv = run_view(&h, &cookie, &id);
+    assert_eq!(rv["verification"]["state"], "verified");
+    assert_eq!(rv["verification"]["controls"], serde_json::json!(["focus"]));
+    assert_eq!(
+        post(&h, &cookie, &format!("/api/runs/{id}/focus"), "").0,
+        200
+    );
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("demo agent focus w1:p1"));
+
+    // The run and its identity survive a hub restart.
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h2 = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie2 = login(&h2);
+    let rv = run_view(&h2, &cookie2, &id);
+    assert_eq!(rv["adopted"], true);
+    assert_eq!(rv["verification"]["state"], "verified");
+
+    // Same pane ID, new terminal: reused. No controls, and focus is refused
+    // without reaching Herdr.
+    std::fs::write(&panes, snapshot("term_other", "sess-1", "claude")).unwrap();
+    let before = std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("agent focus")
+        .count();
+    let rv = run_view(&h2, &cookie2, &id);
+    assert_eq!(rv["verification"]["state"], "reused");
+    assert_eq!(rv["verification"]["controls"], serde_json::json!([]));
+    let (st, v) = post(&h2, &cookie2, &format!("/api/runs/{id}/focus"), "");
+    assert_eq!(st, 400);
+    assert!(v["error"].as_str().unwrap().contains("refused"), "{v}");
+
+    // Same terminal but a different agent conversation: also reused.
+    std::fs::write(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
+    assert_eq!(
+        run_view(&h2, &cookie2, &id)["verification"]["state"],
+        "reused"
+    );
+    assert_eq!(
+        post(&h2, &cookie2, &format!("/api/runs/{id}/focus"), "").0,
+        400
+    );
+
+    // The agent left the pane: unverified. The pane vanished: gone.
+    std::fs::write(&panes, snapshot("term_a", "sess-1", "codex")).unwrap();
+    assert_eq!(
+        run_view(&h2, &cookie2, &id)["verification"]["state"],
+        "unverified"
+    );
+    std::fs::write(&panes, r#"{"result":{"panes":[]}}"#).unwrap();
+    assert_eq!(
+        run_view(&h2, &cookie2, &id)["verification"]["state"],
+        "gone"
+    );
+    assert_eq!(
+        post(&h2, &cookie2, &format!("/api/runs/{id}/focus"), "").0,
+        400
+    );
+    let after = std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("agent focus")
+        .count();
+    assert_eq!(before, after, "a refused focus must not reach Herdr");
+
+    // Once the old pane is reused, the new occupant can be adopted as its own run.
+    std::fs::write(&panes, snapshot("term_other", "sess-9", "claude")).unwrap();
+    let ws2 = format!("/api/workstreams/{ws}/adopt");
+    let (st, v) = post(&h2, &cookie2, &ws2, r#"{"pane_id":"w1:p1"}"#);
+    assert_eq!(st, 200, "{v}");
+    assert_ne!(v["run"]["id"], id.as_str());
+}
+
+#[test]
+fn adopt_refuses_a_non_claude_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, snapshot("term_a", "s", "codex")).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (st, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/adopt"),
+        r#"{"pane_id":"w1:p1"}"#,
+    );
+    assert_eq!(st, 400);
+    assert!(
+        v["error"].as_str().unwrap().contains("only Claude Code"),
+        "{v}"
+    );
+}

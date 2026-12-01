@@ -3,6 +3,7 @@
 
 use crate::herdr::{HerdrClient, HerdrError, Pane};
 use crate::state::{Project, Run, RunStatus, Store, Workstream};
+use crate::verify::{unchecked, verify, Verification};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -28,6 +29,23 @@ pub enum Request {
         cwd: String,
     },
     Runs,
+    /// Adopt an already running Claude Code pane into a workstream.
+    AdoptPane {
+        workstream_id: String,
+        pane_id: String,
+    },
+    /// Focus a run's pane in Herdr, only while the pane is still verified.
+    FocusRun {
+        run_id: String,
+    },
+}
+
+/// A run with its live verification, as shown to the owner.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunView {
+    #[serde(flatten)]
+    pub run: Run,
+    pub verification: Verification,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,9 +65,13 @@ pub enum Response {
         ok: bool,
         run: Run,
     },
+    RunView {
+        ok: bool,
+        run: RunView,
+    },
     Runs {
         ok: bool,
-        runs: Vec<Run>,
+        runs: Vec<RunView>,
     },
     Project {
         ok: bool,
@@ -112,6 +134,93 @@ impl Hub {
             }
         });
         Ok(run)
+    }
+
+    /// Adopt the live pane `pane_id`. Only a pane that Herdr reports as a
+    /// Claude Code agent with a terminal ID can be tied to a run later.
+    async fn adopt(&self, workstream_id: &str, pane_id: &str) -> Result<Run> {
+        if !self.store.lock().unwrap().has_workstream(workstream_id) {
+            anyhow::bail!("unknown workstream {workstream_id}");
+        }
+        let panes = self
+            .herdr
+            .panes()
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let pane = panes
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .with_context(|| format!("pane {pane_id} does not exist in this Herdr session"))?;
+        match pane.agent.as_deref() {
+            Some("claude") => {}
+            Some(other) => {
+                anyhow::bail!("pane {pane_id} runs {other}; only Claude Code can be adopted")
+            }
+            None => anyhow::bail!("pane {pane_id} is not running a recognised agent CLI"),
+        }
+        if pane.terminal_id.is_none() {
+            anyhow::bail!(
+                "Herdr did not report a terminal ID for {pane_id}, so it cannot be verified"
+            );
+        }
+        // One lock across the duplicate check and the insert.
+        let mut store = self.store.lock().unwrap();
+        let tracked = store.data.runs.iter().find(|r| {
+            r.status == RunStatus::Running
+                && r.pane_id.as_deref() == Some(pane_id)
+                && r.terminal_id == pane.terminal_id
+                && (r.agent_session.is_none()
+                    || pane.agent_session.is_none()
+                    || r.agent_session == pane.agent_session)
+        });
+        if let Some(r) = tracked {
+            anyhow::bail!("pane {pane_id} is already tracked as {}", r.id);
+        }
+        store.adopt_run(workstream_id, "claude", &self.herdr.session, pane)
+    }
+
+    async fn run_views(&self) -> Vec<RunView> {
+        let runs = self.store.lock().unwrap().data.runs.clone();
+        let panes = self.herdr.panes().await;
+        runs.into_iter()
+            .map(|run| {
+                let verification = match &panes {
+                    Ok(p) => verify(&run, p),
+                    Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
+                };
+                RunView { run, verification }
+            })
+            .collect()
+    }
+
+    /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
+    /// never receives the action.
+    async fn focus(&self, run_id: &str) -> Result<RunView> {
+        let run = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .cloned()
+            .with_context(|| format!("unknown run {run_id}"))?;
+        let panes = self
+            .herdr
+            .panes()
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let verification = verify(&run, &panes);
+        if !verification.controls.iter().any(|c| c == "focus") {
+            anyhow::bail!("refused: {} ({})", verification.reason, run.id);
+        }
+        let pane = run.pane_id.as_deref().unwrap_or_default();
+        self.herdr
+            .focus_pane(pane)
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
+        Ok(RunView { run, verification })
     }
 
     fn set(&self, id: &str, f: impl FnOnce(&mut Run)) {
@@ -218,7 +327,18 @@ impl Hub {
             },
             Request::Runs => Response::Runs {
                 ok: true,
-                runs: self.store.lock().unwrap().data.runs.clone(),
+                runs: self.run_views().await,
+            },
+            Request::AdoptPane {
+                workstream_id,
+                pane_id,
+            } => match self.adopt(&workstream_id, &pane_id).await {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::FocusRun { run_id } => match self.focus(&run_id).await {
+                Ok(v) => Response::RunView { ok: true, run: v },
+                Err(e) => err(e),
             },
             Request::Panes => {
                 let (panes, error) = match self.herdr.panes().await {

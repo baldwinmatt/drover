@@ -38,6 +38,8 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/panes", get(panes))
         .route("/runs", get(runs))
         .route("/workstreams/:id/runs", post(launch_run))
+        .route("/workstreams/:id/adopt", post(adopt_pane))
+        .route("/runs/:id/focus", post(focus_run))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -179,6 +181,30 @@ async fn launch_run(
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct AdoptBody {
+    pane_id: String,
+}
+
+async fn adopt_pane(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<AdoptBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::AdoptPane {
+            workstream_id: id,
+            pane_id: b.pane_id,
+        },
+    )
+    .await
+}
+
+async fn focus_run(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::FocusRun { run_id: id }).await
 }
 
 #[derive(Deserialize)]

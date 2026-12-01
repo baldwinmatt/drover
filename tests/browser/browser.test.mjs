@@ -70,6 +70,18 @@ try {
   await page.waitForFunction(() => /Launch refused: working directory must be an absolute path/.test(document.getElementById('banner').innerText));
   assert.equal((await page.$$('#runs-table tbody tr')).length, 1);
 
+  // Adopt the already running Claude pane: the run shows verified controls.
+  await page.waitForSelector('button[data-pane="w1:p1"]', { visible: true });
+  await page.click('button[data-pane="w1:p1"]');
+  await page.waitForSelector('#runs-table td[data-verification="verified"]', { timeout: 15000 });
+  const adopted = await page.$eval('#runs-table tr:has(td[data-verification="verified"])', r => r.innerText);
+  assert.match(adopted, /Adopted a running pane \(adopted\)\s+w1:p1\s+Verified\s+Focus pane/);
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(b => b.textContent === 'Focus pane').click());
+  // Adopting the same pane again is refused with a visible reason.
+  await page.click('button[data-pane="w1:p1"]');
+  await page.waitForFunction(() => /Adopt refused: pane w1:p1 is already tracked/.test(document.getElementById('banner').innerText));
+  assert.equal((await page.$$('#runs-table tbody tr')).length, 2);
+
   assert.deepEqual(errors, [], 'page raised JavaScript errors');
   console.log('browser test passed');
 } finally {

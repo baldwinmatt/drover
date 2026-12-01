@@ -36,14 +36,15 @@
   <h2>Runs</h2>
   <p id="runs-empty" class="muted" hidden>No runs yet. Launch one from a workstream.</p>
   <table id="runs-table" hidden>
-    <thead><tr><th>Run</th><th>Workstream</th><th>CLI</th><th>Status</th><th>Detail</th><th>Pane</th></tr></thead>
+    <thead><tr><th>Run</th><th>Workstream</th><th>CLI</th><th>Status</th><th>Detail</th><th>Pane</th><th>Verification</th><th>Controls</th></tr></thead>
     <tbody></tbody>
   </table>
 
   <h2>Live panes <span id="session" class="muted"></span></h2>
+  <form id="adopt-form"><label>Adopt into workstream <select id="adopt-ws"></select></label></form>
   <div id="panes-err" class="err" hidden></div>
   <table id="panes-table" hidden>
-    <thead><tr><th>Pane</th><th>Workspace</th><th>Tab</th><th>Agent</th><th>Status</th><th>Focus</th></tr></thead>
+    <thead><tr><th>Pane</th><th>Workspace</th><th>Tab</th><th>Agent</th><th>Status</th><th>Focus</th><th></th></tr></thead>
     <tbody></tbody>
   </table>
   <p id="panes-empty" class="muted" hidden>The session is reachable but has no panes.</p>
@@ -115,30 +116,42 @@ async function refreshOverview() {
   const o = await api('/overview');
   banner('');
   $('session').textContent = `(Herdr session: ${o.herdr_session})`;
+  workstreams = o.workstreams;
+  const sel = $('adopt-ws'), prev = sel.value; sel.replaceChildren();
+  const pname = Object.fromEntries(o.projects.map(p => [p.id, p.name]));
+  for (const w of o.workstreams) { const op = text('option', `${pname[w.project_id] ?? ''} / ${w.name}`); op.value = w.id; sel.append(op); }
+  if (prev) sel.value = prev;
   renderProjects(o);
 }
 
-let lastPanes = null;
+let workstreams = [];
 
 async function refreshRuns() {
   const { runs } = await api('/runs');
-  const names = Object.fromEntries(((await api('/overview')).workstreams).map(w => [w.id, w.name]));
+  const names = Object.fromEntries(workstreams.map(w => [w.id, w.name]));
   const tbody = $('runs-table').querySelector('tbody'); tbody.replaceChildren();
   for (const r of [...runs].reverse()) {
     const tr = document.createElement('tr');
     tr.dataset.run = r.id;
-    // A pane only counts as this run's when both IDs still match.
-    let pane = '—';
-    if (r.pane_id) {
-      const live = lastPanes && lastPanes.find(p => p.pane_id === r.pane_id);
-      pane = !lastPanes ? r.pane_id + ' (not checked)'
-        : !live ? r.pane_id + ' (gone)'
-        : live.terminal_id && r.terminal_id && live.terminal_id !== r.terminal_id ? r.pane_id + ' (reused, unverified)'
-        : r.pane_id + (live.agent_status ? ' · ' + live.agent_status : '');
+    const pane = r.pane_id ?? '—';
+    const vf = r.verification;
+    const vtd = text('td', vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : vf.state[0].toUpperCase() + vf.state.slice(1) + ': ' + vf.reason, vf.state === 'verified' ? 'ok' : 'muted');
+    vtd.dataset.verification = vf.state; vtd.title = vf.reason;
+    const ctl = document.createElement('td');
+    for (const c of vf.controls) {
+      if (c !== 'focus') continue;
+      const btn = text('button', 'Focus pane');
+      btn.onclick = async () => {
+        let msg = '';
+        try { await api(`/runs/${encodeURIComponent(r.id)}/focus`, { method: 'POST' }); }
+        catch (err) { msg = 'Focus refused: ' + err.message; }
+        await refreshPanes(); banner(msg);
+      };
+      ctl.append(btn);
     }
     const st = text('td', r.status === 'unknown' ? 'Launch outcome unknown' : r.status, r.status === 'failed' || r.status === 'unknown' ? 'err' : r.status === 'running' ? 'ok' : '');
     st.dataset.status = r.status;
-    tr.append(text('td', r.id), text('td', names[r.workstream_id] ?? r.workstream_id), text('td', r.cli), st, text('td', r.detail), text('td', pane));
+    tr.append(text('td', r.id), text('td', names[r.workstream_id] ?? r.workstream_id), text('td', r.cli), st, text('td', r.detail + (r.adopted ? ' (adopted)' : '')), text('td', pane), vtd, ctl);
     tbody.append(tr);
   }
   show($('runs-table'), runs.length > 0); show($('runs-empty'), runs.length === 0);
@@ -147,7 +160,6 @@ async function refreshRuns() {
 async function refreshPanes() {
   try {
     const r = await api('/panes');
-    lastPanes = r.error ? null : r.panes;
     await refreshRuns();
     const tbody = $('panes-table').querySelector('tbody'); tbody.replaceChildren();
     if (r.error) {
@@ -158,6 +170,20 @@ async function refreshPanes() {
       for (const p of r.panes) {
         const tr = document.createElement('tr');
         for (const v of [p.pane_id, p.workspace_id, p.tab_id, p.agent, p.agent_status, p.focused ? 'yes' : '']) tr.append(text('td', v ?? '—'));
+        const act = document.createElement('td');
+        if (p.agent === 'claude') {
+          const btn = text('button', 'Adopt'); btn.dataset.pane = p.pane_id;
+          btn.onclick = async () => {
+            const ws = $('adopt-ws').value;
+            if (!ws) { banner('Create a workstream before adopting a pane.'); return; }
+            let msg = '';
+            try { await api(`/workstreams/${encodeURIComponent(ws)}/adopt`, { method: 'POST', body: JSON.stringify({ pane_id: p.pane_id }) }); }
+            catch (err) { msg = 'Adopt refused: ' + err.message; }
+            await refreshPanes(); banner(msg);
+          };
+          act.append(btn);
+        }
+        tr.append(act);
         tbody.append(tr);
       }
       show($('panes-table'), r.panes.length > 0); show($('panes-empty'), r.panes.length === 0);

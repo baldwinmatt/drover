@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod herdr;
 pub mod http;
 pub mod state;
+pub mod verify;
 
 /// Random lowercase-hex string of `bytes` random bytes.
 pub fn random_hex(bytes: usize) -> String {

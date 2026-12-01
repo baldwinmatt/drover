@@ -20,6 +20,9 @@ pub struct Pane {
     pub focused: bool,
     pub agent_status: Option<String>,
     pub agent: Option<String>,
+    /// Identity of the agent's conversation, when Herdr reports one.
+    pub agent_session: Option<String>,
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +122,13 @@ impl HerdrClient {
         )
         .await
         .map(|_| ())
+    }
+
+    /// Focus the agent in `pane` in the Herdr UI.
+    pub async fn focus_pane(&self, pane: &str) -> Result<(), HerdrError> {
+        self.exec(&["agent", "focus", pane], self.timeout)
+            .await
+            .map(|_| ())
     }
 
     /// Run `herdr --session <session> <args>`; return stdout on success.
@@ -283,7 +293,20 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Pane>, HerdrError> {
                 .find(|a| s(a, "pane_id").as_deref() == Some(&pane_id))
                 .and_then(|a| ["name", "kind", "agent"].iter().find_map(|k| s(a, k)))
         });
+        let session_of = |v: &Value| {
+            v.get("agent_session")
+                .and_then(|a| s(a, "value"))
+                .or_else(|| s(v, "agent_session"))
+        };
+        let agent_session = session_of(p).or_else(|| {
+            agents?
+                .iter()
+                .find(|a| s(a, "pane_id").as_deref() == Some(&pane_id))
+                .and_then(session_of)
+        });
         out.push(Pane {
+            agent_session,
+            cwd: s(p, "cwd"),
             workspace_id: s(p, "workspace_id"),
             tab_id: s(p, "tab_id"),
             terminal_id: s(p, "terminal_id"),
@@ -305,11 +328,13 @@ mod tests {
         let raw = br#"{"id":"req_1","result":{"type":"session_snapshot",
           "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
                    {"pane_id":"w1:p2","focused":false}],
-          "agents":[{"pane_id":"w1:p1","name":"claude"}]}}"#;
+          "agents":[{"pane_id":"w1:p1","name":"claude","agent_session":{"kind":"id","value":"sess-1"}}]}}"#;
         let panes = parse_snapshot(raw).unwrap();
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].agent.as_deref(), Some("claude"));
         assert_eq!(panes[0].agent_status.as_deref(), Some("working"));
+        assert_eq!(panes[0].agent_session.as_deref(), Some("sess-1"));
+        assert_eq!(panes[1].agent_session, None);
         assert!(panes[0].focused && !panes[1].focused);
     }
 
