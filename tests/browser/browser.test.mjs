@@ -59,6 +59,33 @@ try {
   const row = await page.$eval('#runs-table tbody tr', r => r.innerText);
   assert.match(row, /run_[0-9a-f]{12}\s+feat\s+claude\s+running\s+Claude Code is ready/);
 
+  // The agent's run-scoped MCP server asks a question; the owner answers in the UI.
+  const runId = await page.$eval('#runs-table tbody tr', r => r.dataset.run);
+  const mcp = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', join(dir, 'hub.sock'), '--run', runId], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const reply = new Promise(res => { let buf = ''; mcp.stdout.on('data', d => { buf += d; if (buf.includes('\n')) res(JSON.parse(buf.split('\n')[0])); }); });
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question: 'Which color?', choices: ['red', 'blue'] } } }) + '\n');
+  await page.waitForSelector('#questions [data-status="waiting"]', { visible: true, timeout: 15000 });
+  assert.match(await page.$eval('#questions', e => e.innerText), /Waiting for owner[\s\S]*Which color\?/);
+  await page.evaluate(() => [...document.querySelectorAll('#questions button')].find(b => b.textContent === 'blue').click());
+  const answer = await reply;
+  assert.match(answer.result.content[0].text, /blue/);
+  await page.waitForSelector('#questions [data-status="delivered"]', { timeout: 15000 });
+  assert.match(await page.$eval('#questions', e => e.innerText), /Delivered[\s\S]*Answer: blue/);
+  mcp.kill();
+
+  // Typing a free-text answer keeps focus when another question arrives.
+  const ask = (id, question) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question, wait_seconds: 1 } } });
+  const mcp2 = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', join(dir, 'hub.sock'), '--run', runId], { stdio: ['pipe', 'ignore', 'inherit'] });
+  mcp2.stdin.write(JSON.stringify(ask(1, 'Name the branch?')) + '\n');
+  const field = '#questions [data-status="waiting"] input';
+  await page.waitForSelector(field, { visible: true, timeout: 15000 });
+  await page.type(field, 'ab');
+  mcp2.stdin.write(JSON.stringify(ask(2, 'Another one?')) + '\n');
+  await page.waitForFunction(() => document.querySelectorAll('#questions [data-status="waiting"]').length === 2, { timeout: 15000 });
+  const kept = await page.evaluate(() => { const a = document.activeElement; return [a.tagName, a.value, a.selectionStart]; });
+  assert.deepEqual(kept, ['INPUT', 'ab', 2]);
+  mcp2.kill();
+
   // The run survives a page reload (state lives in the hub).
   await page.reload();
   await page.waitForSelector('#runs-table td[data-status="running"]', { visible: true, timeout: 15000 });

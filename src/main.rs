@@ -31,11 +31,20 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: std::net::SocketAddr,
     },
+    /// Run-scoped MCP server on stdio. Agent CLIs start this from the MCP
+    /// config Drover writes for each run; it is not meant to be run by hand.
+    Mcp {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        run: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Mcp { socket, run } => drover::mcp::serve(&socket, &run).await,
         Cmd::Hub {
             state_dir,
             socket,
@@ -60,7 +69,12 @@ async fn main() -> Result<()> {
             let tcp = tokio::net::TcpListener::bind(listen)
                 .await
                 .with_context(|| format!("binding {listen}"))?;
-            let d = tokio::spawn(daemon::run(unix, store, herdr));
+            let mcp = daemon::McpSetup {
+                exe: std::env::current_exe().context("finding the drover executable")?,
+                socket: std::fs::canonicalize(&socket)?,
+                dir: std::fs::canonicalize(&state_dir)?.join("mcp"),
+            };
+            let d = tokio::spawn(daemon::run(unix, store, herdr, mcp));
             println!("Drover hub");
             println!("  web UI:        http://{}", tcp.local_addr()?);
             println!("  daemon socket: {}", socket.display());

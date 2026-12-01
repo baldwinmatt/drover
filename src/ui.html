@@ -40,6 +40,10 @@
     <tbody></tbody>
   </table>
 
+  <h2>Agent questions</h2>
+  <p id="questions-empty" class="muted">No questions from agents yet.</p>
+  <div id="questions"></div>
+
   <h2>Live panes <span id="session" class="muted"></span></h2>
   <form id="adopt-form"><label>Adopt into workstream <select id="adopt-ws"></select></label></form>
   <div id="panes-err" class="err" hidden></div>
@@ -140,7 +144,7 @@ async function refreshRuns() {
     const ctl = document.createElement('td');
     for (const c of vf.controls) {
       if (c !== 'focus') continue;
-      const btn = text('button', 'Focus pane');
+      const btn = text('button', r.awaiting_owner && r.status === 'launching' ? 'Open pane' : 'Focus pane');
       btn.onclick = async () => {
         let msg = '';
         try { await api(`/runs/${encodeURIComponent(r.id)}/focus`, { method: 'POST' }); }
@@ -149,18 +153,70 @@ async function refreshRuns() {
       };
       ctl.append(btn);
     }
-    const st = text('td', r.status === 'unknown' ? 'Launch outcome unknown' : r.status, r.status === 'failed' || r.status === 'unknown' ? 'err' : r.status === 'running' ? 'ok' : '');
+    const st = text('td', r.awaiting_owner && r.status === 'launching' ? 'Waiting for owner' : r.status === 'unknown' ? 'Launch outcome unknown' : r.status, (r.awaiting_owner && r.status === 'launching') || r.status === 'failed' || r.status === 'unknown' ? 'err' : r.status === 'running' ? 'ok' : '');
     st.dataset.status = r.status;
-    tr.append(text('td', r.id), text('td', names[r.workstream_id] ?? r.workstream_id), text('td', r.cli), st, text('td', r.detail + (r.adopted ? ' (adopted)' : '')), text('td', pane), vtd, ctl);
+    tr.append(text('td', r.id), text('td', names[r.workstream_id] ?? r.workstream_id), text('td', r.cli), st, text('td', r.detail + (r.adopted ? ' (adopted)' : '') + (r.reported_status ? ' · Agent says: ' + r.reported_status : '')), text('td', pane), vtd, ctl);
     tbody.append(tr);
   }
   show($('runs-table'), runs.length > 0); show($('runs-empty'), runs.length === 0);
+}
+
+const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered' };
+const drafts = {};
+let qsig = '';
+
+async function refreshQuestions() {
+  const { questions } = await api('/questions');
+  const sig = JSON.stringify(questions);
+  if (sig === qsig) return;
+  qsig = sig;
+  // A rebuild must not take the caret away from an answer being typed.
+  const active = document.activeElement;
+  const typing = active && active.tagName === 'INPUT' && active.closest('[data-question]');
+  const typingId = typing ? active.closest('[data-question]').dataset.question : null;
+  const caret = typing ? [active.selectionStart, active.selectionEnd] : null;
+  const root = $('questions'); root.replaceChildren();
+  show($('questions-empty'), questions.length === 0);
+  for (const q of questions) {
+    const box = document.createElement('div');
+    box.dataset.question = q.id; box.dataset.status = q.status;
+    box.style.cssText = 'border:1px solid #8884;border-radius:6px;padding:.6rem .8rem;margin:.5rem 0';
+    const head = document.createElement('div');
+    head.append(text('strong', QLABEL[q.status] ?? q.status, q.status === 'waiting' ? 'err' : q.status === 'delivered' ? 'ok' : ''), text('span', ` · ${q.id} · from ${q.run_id}`, 'muted'));
+    box.append(head, text('p', q.text));
+    if (q.status === 'waiting') {
+      const send = async (answer) => {
+        try { await api(`/questions/${encodeURIComponent(q.id)}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }); banner(''); }
+        catch (err) { banner('Answer refused: ' + err.message); }
+        qsig = ''; await refreshQuestions();
+      };
+      if (q.choices.length) {
+        for (const c of q.choices) { const b = text('button', c); b.onclick = () => send(c); box.append(b, ' '); }
+      } else {
+        const f = document.createElement('form');
+        const i = document.createElement('input'); i.placeholder = 'Your answer'; i.required = true; i.value = drafts[q.id] ?? '';
+        i.oninput = () => { drafts[q.id] = i.value; };
+        f.append(i, text('button', 'Answer'));
+        f.onsubmit = (e) => { e.preventDefault(); send(i.value); };
+        box.append(f);
+      }
+    } else {
+      box.append(text('p', 'Answer: ' + q.answer));
+      if (q.status === 'answer_saved') box.append(text('p', 'Saved. The agent has not retrieved it yet; it can by question ID.', 'muted'));
+    }
+    root.append(box);
+  }
+  if (typingId) {
+    const input = root.querySelector(`[data-question="${typingId}"] input`);
+    if (input) { input.focus(); input.setSelectionRange(...caret); }
+  }
 }
 
 async function refreshPanes() {
   try {
     const r = await api('/panes');
     await refreshRuns();
+    await refreshQuestions();
     const tbody = $('panes-table').querySelector('tbody'); tbody.replaceChildren();
     if (r.error) {
       $('panes-err').textContent = `Herdr session "${r.herdr_session}" unavailable (${r.error.kind}): ${r.error.message}`;

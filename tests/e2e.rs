@@ -683,3 +683,459 @@ fn adopt_refuses_a_non_claude_agent() {
         "{v}"
     );
 }
+
+/// A stdio MCP client speaking to `drover mcp` as the config's command line.
+struct McpClient {
+    child: Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+    next: u64,
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+impl McpClient {
+    /// Start the exact command the run's MCP config names.
+    fn from_config(path: &str) -> Self {
+        let cfg = json(&std::fs::read_to_string(path).unwrap());
+        let s = &cfg["mcpServers"]["drover"];
+        let mut child = Command::new(s["command"].as_str().unwrap())
+            .args(
+                s["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.as_str().unwrap()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            out,
+            next: 1,
+        }
+    }
+
+    fn send(&mut self, method: &str, params: serde_json::Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        let msg = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let w = self.child.stdin.as_mut().unwrap();
+        writeln!(w, "{msg}").unwrap();
+        id
+    }
+
+    fn recv(&mut self) -> serde_json::Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        json(&line)
+    }
+
+    fn tool_send(&mut self, name: &str, args: serde_json::Value) -> u64 {
+        self.send(
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": args}),
+        )
+    }
+
+    fn tool(&mut self, name: &str, args: serde_json::Value) -> (bool, String) {
+        let id = self.tool_send(name, args);
+        let r = self.recv();
+        assert_eq!(r["id"], id);
+        (
+            r["result"]["isError"].as_bool().unwrap(),
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    }
+}
+
+fn questions(h: &Hub, cookie: &str) -> serde_json::Value {
+    let host = format!("127.0.0.1:{}", h.port);
+    json(&req(h.port, "GET", "/api/questions", &host, Some(cookie), None).2)["questions"].clone()
+}
+
+fn wait_for_question(h: &Hub, cookie: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(q) = questions(h, cookie).as_array().unwrap().first() {
+            return q.clone();
+        }
+        assert!(Instant::now() < deadline, "question never arrived");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run_id = v["run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["run"]["status"], "running");
+
+    // The agent is started with this run's MCP config, pre-approving only Drover's tools.
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let cfg_path = dir.path().canonicalize().unwrap().join("mcp");
+    let cfg = cfg_path.join(format!("{run_id}.json"));
+    assert!(
+        calls.contains(&format!("--mcp-config {}", cfg.display())),
+        "{calls}"
+    );
+    assert!(calls.contains("--allowedTools mcp__drover"), "{calls}");
+
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+    mcp.send(
+        "initialize",
+        serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+    );
+    let init = mcp.recv();
+    assert_eq!(init["result"]["serverInfo"]["name"], "drover");
+    writeln!(
+        mcp.child.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    mcp.send("tools/list", serde_json::json!({}));
+    let names: Vec<_> = mcp.recv()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "drover_report_status",
+            "drover_ask_question",
+            "drover_get_answer"
+        ]
+    );
+
+    // Status shows on the run.
+    let (err, _) = mcp.tool(
+        "drover_report_status",
+        serde_json::json!({"message":"Reading the repo"}),
+    );
+    assert!(!err);
+    assert_eq!(
+        run_view(&h, &cookie, &run_id)["reported_status"],
+        "Reading the repo"
+    );
+
+    // A live wait: the question appears, the owner answers, the call returns.
+    let id = mcp.tool_send(
+        "drover_ask_question",
+        serde_json::json!({"question":"Which database?","choices":["sqlite","postgres"]}),
+    );
+    let q = wait_for_question(&h, &cookie);
+    assert_eq!(q["status"], "waiting");
+    assert_eq!(q["run_id"], run_id.as_str());
+    let qid = q["id"].as_str().unwrap().to_string();
+    let host = format!("127.0.0.1:{}", h.port);
+    let path = format!("/api/questions/{qid}/answer");
+    // An answer outside the choices is refused and the question stays open.
+    let (st, _, _) = req(
+        h.port,
+        "POST",
+        &path,
+        &host,
+        Some(&cookie),
+        Some(r#"{"answer":"mongo"}"#),
+    );
+    assert_eq!(st, 400);
+    assert_eq!(questions(&h, &cookie)[0]["status"], "waiting");
+    let (st, _, _) = req(
+        h.port,
+        "POST",
+        &path,
+        &host,
+        Some(&cookie),
+        Some(r#"{"answer":"postgres"}"#),
+    );
+    assert_eq!(st, 200);
+    let r = mcp.recv();
+    assert_eq!(r["id"], id);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("postgres") && text.contains(&qid), "{text}");
+    // Delivery is confirmed once the result went out.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while questions(&h, &cookie)[0]["status"] != "delivered" {
+        assert!(Instant::now() < deadline, "never delivered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A repeated submission returns the existing status and keeps the first answer.
+    let (st, _, b) = req(
+        h.port,
+        "POST",
+        &path,
+        &host,
+        Some(&cookie),
+        Some(r#"{"answer":"sqlite"}"#),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(json(&b)["question"]["answer"], "postgres");
+    assert_eq!(json(&b)["question"]["status"], "delivered");
+}
+
+#[test]
+fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run_id = v["run"]["id"].as_str().unwrap().to_string();
+    let cfg = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("mcp/{run_id}.json"));
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+
+    // The live wait ends with no answer; the question stays open.
+    let (err, text) = mcp.tool(
+        "drover_ask_question",
+        serde_json::json!({"question":"Ship it?","wait_seconds":1}),
+    );
+    assert!(!err);
+    assert!(text.contains("No answer yet"), "{text}");
+    let q = wait_for_question(&h, &cookie);
+    assert_eq!(q["status"], "waiting");
+    let qid = q["id"].as_str().unwrap().to_string();
+    let (_, text) = mcp.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
+    assert!(text.contains("No answer yet"), "{text}");
+
+    // The owner answers later: saved, not yet delivered.
+    let host = format!("127.0.0.1:{}", h.port);
+    let (st, _, _) = req(
+        h.port,
+        "POST",
+        &format!("/api/questions/{qid}/answer"),
+        &host,
+        Some(&cookie),
+        Some(r#"{"answer":"yes, ship"}"#),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(questions(&h, &cookie)[0]["status"], "answer_saved");
+
+    // The saved answer survives a hub restart and is retrieved by ID, from a
+    // new bridge (a new agent process in the same run).
+    drop(mcp);
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h2 = start(dir.path(), "demo");
+    let cookie2 = login(&h2);
+    assert_eq!(questions(&h2, &cookie2)[0]["status"], "answer_saved");
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+    let (err, text) = mcp.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
+    assert!(!err && text.contains("yes, ship"), "{text}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while questions(&h2, &cookie2)[0]["status"] != "delivered" {
+        assert!(Instant::now() < deadline, "never delivered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Another run cannot read this run's question.
+    let (_, v2) = launch(&h2, &cookie2, &ws, dir.path().to_str().unwrap());
+    let other = v2["run"]["id"].as_str().unwrap();
+    let cfg2 = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("mcp/{other}.json"));
+    let mut mcp2 = McpClient::from_config(cfg2.to_str().unwrap());
+    let (err, text) = mcp2.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
+    assert!(err && text.contains("has no question"), "{text}");
+}
+
+#[test]
+fn trust_dialog_holds_the_launch_for_the_owner_instead_of_failing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let trust = dir.path().join("trust-dialog");
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&trust, "").unwrap();
+    std::fs::write(
+        &panes,
+        r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent":"claude"}]}}"#,
+    )
+    .unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_TRUST", trust.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let cwd = dir.path().to_str().unwrap();
+    let (st, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({ "cwd": cwd }).to_string(),
+    );
+    assert_eq!(st, 200);
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+
+    // The run is waiting for the owner, not failed, and its pane can be opened.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let run = loop {
+        let r = run_view(&h, &cookie, &id);
+        if !r["awaiting_owner"].is_null() {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "never waited: {r}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(run["status"], "launching");
+    assert_eq!(run["awaiting_owner"], "trust_folder");
+    assert!(
+        run["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Waiting for owner: Claude Code asks whether to trust"),
+        "{run}"
+    );
+    assert_eq!(run["verification"]["state"], "verified");
+    assert_eq!(run["verification"]["controls"][0], "focus");
+    let (st, _) = post(&h, &cookie, &format!("/api/runs/{id}/focus"), "");
+    assert_eq!(st, 200);
+
+    // The owner answers in the pane; Drover notices and finishes the launch.
+    std::fs::remove_file(&trust).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let run = loop {
+        let r = run_view(&h, &cookie, &id);
+        if r["status"] != "launching" {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "never finished: {r}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["status"], "running", "{run}");
+    assert!(run["awaiting_owner"].is_null());
+    assert_eq!(run["detail"], "Claude Code is ready");
+}
+
+#[test]
+fn a_launch_waits_for_claude_to_start_after_the_trust_dialog_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let trust = dir.path().join("trust-dialog");
+    let panes = dir.path().join("panes.json");
+    let with_agent = r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent":"claude"}]}}"#;
+    let without_agent = r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9"}]}}"#;
+    std::fs::write(&trust, "").unwrap();
+    std::fs::write(&panes, with_agent).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_TRUST", trust.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({ "cwd": dir.path().to_str().unwrap() }).to_string(),
+    );
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run_view(&h, &cookie, &id)["awaiting_owner"].is_null() {
+        assert!(Instant::now() < deadline, "never waited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The dialog closes but Herdr does not report Claude Code yet: keep waiting.
+    std::fs::write(&panes, without_agent).unwrap();
+    std::fs::remove_file(&trust).unwrap();
+    std::thread::sleep(Duration::from_millis(3500));
+    let run = run_view(&h, &cookie, &id);
+    assert_eq!(run["status"], "launching", "{run}");
+
+    // Once Herdr reports Claude Code, the run is running.
+    std::fs::write(&panes, with_agent).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let run = loop {
+        let r = run_view(&h, &cookie, &id);
+        if r["status"] != "launching" {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "never finished: {r}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(run["status"], "running", "{run}");
+}
+
+#[test]
+fn a_cancelled_ask_leaves_the_saved_answer_undelivered_and_retrievable() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run_id = v["run"]["id"].as_str().unwrap();
+    let cfg = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("mcp/{run_id}.json"));
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+
+    // Ask with a long wait, then cancel the call as the CLI does on Esc.
+    let call = mcp.tool_send(
+        "drover_ask_question",
+        serde_json::json!({"question":"Proceed?","wait_seconds":3600}),
+    );
+    let q = wait_for_question(&h, &cookie);
+    let qid = q["id"].as_str().unwrap().to_string();
+    writeln!(
+        mcp.child.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{call}}}}}"#
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The answer is saved but never delivered to a call nobody is waiting on.
+    let host = format!("127.0.0.1:{}", h.port);
+    let (st, _, _) = req(
+        h.port,
+        "POST",
+        &format!("/api/questions/{qid}/answer"),
+        &host,
+        Some(&cookie),
+        Some(r#"{"answer":"go"}"#),
+    );
+    assert_eq!(st, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(questions(&h, &cookie)[0]["status"], "answer_saved");
+
+    // The agent can still retrieve it by ID on the same bridge.
+    let (err, text) = mcp.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
+    assert!(!err && text.contains("go"), "{text}");
+}

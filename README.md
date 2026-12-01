@@ -1,6 +1,6 @@
 # Drover
 
-Slices 01, 17 and 18: see local Herdr panes, launch Claude Code runs and adopt running ones (single host).
+Slices 01, 17, 18 and 19: see local Herdr panes, launch Claude Code runs, adopt running ones and answer their questions (single host).
 
 ```sh
 cargo build
@@ -16,6 +16,10 @@ Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir pa
 Launch: in the UI, enter an absolute working directory on a workstream and press **Launch Claude Code**. Needs `claude` installed.
 
 Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane Herdr reports as `claude`. Drover records the pane's terminal and agent session. A run's **Verification** column says whether the live pane still matches; only a verified run offers **Focus pane**, and the hub re-verifies before acting. A reused, replaced or vanished pane is refused.
+
+Questions: a launched run gets its own MCP server (`drover mcp`, config in `<state-dir>/mcp/<run-id>.json`) with `drover_report_status`, `drover_ask_question` and `drover_get_answer`. A question shows under **Agent questions** as *Waiting for owner*; answering saves it (*Answer saved*) and completes the agent's live wait, and *Delivered* appears once the tool result went out. If the wait ended first, the agent retrieves the saved answer by question ID. Adopted panes have no MCP server.
+
+Trust dialog: if Claude Code asks to trust a new working directory, the run stays `launching` as **Waiting for owner** and offers **Open pane**. Answer in the pane; Drover sees the dialog close and moves the run to `running`, or to `unknown` if Claude Code left the pane. Drover does not answer it for you yet.
 
 ## Tests
 

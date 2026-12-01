@@ -3,6 +3,8 @@
 # session fails like a missing server. Launch behaviour is driven by --cwd:
 #   */no-tab      `tab create` fails      (confirmed non-launch)
 # and by FAKE_HERDR_NOT_READY=1, which makes `agent start` fail (outcome unknown).
+# While the file $FAKE_HERDR_TRUST exists, `agent start` is blocked on Claude Code's
+# trust dialog, which `agent read` shows.
 # Every call is appended to $FAKE_HERDR_LOG when set.
 [ "$1" = "--session" ] || { echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2; }
 session=$2; shift 2
@@ -25,7 +27,14 @@ JSON
   case "$*" in *"/no-tab"*) echo '{"error":{"code":"workspace_not_found","message":"no such workspace"}}' >&2; exit 1;; esac
   echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
 ;;
+"agent read")
+  # The trust dialog shows while the file named by $FAKE_HERDR_TRUST exists.
+  if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then
+    printf 'Quick safety check: Is this a project you created?\n\n ❯ No, exit\n   Yes, I trust this folder\n'
+  else printf '✳ Claude Code\n❯ \n'; fi
+;;
 "agent start")
+  if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked during startup"}}' >&2; exit 1; fi
   if [ "$FAKE_HERDR_NOT_READY" = 1 ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked"}}' >&2; exit 1; fi
   echo '{"id":"cli:agent:start","result":{"type":"agent_started"}}'
 ;;

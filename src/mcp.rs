@@ -1,0 +1,274 @@
+//! Run-scoped MCP server for one agent run, spoken over stdio.
+//!
+//! The agent CLI starts `drover mcp --socket <hub.sock> --run <run-id>` from
+//! the MCP config Drover wrote for that run. Every tool call is forwarded to
+//! the hub daemon, scoped to that one run. The bridge holds no state.
+
+use crate::daemon::{call, Request};
+use crate::state::{Question, QuestionStatus};
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::task::AbortHandle;
+
+const PROTOCOL: &str = "2025-06-18";
+const DEFAULT_WAIT_SECS: u64 = 300;
+const MAX_WAIT_SECS: u64 = 3600;
+
+/// The MCP server name; tools surface in Claude Code as `mcp__drover__*`.
+pub const SERVER_NAME: &str = "drover";
+
+/// Guidance appended to the agent's system prompt at launch.
+pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
+
+struct Bridge {
+    socket: PathBuf,
+    run: String,
+}
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "drover_report_status",
+            "description": "Report your current status to the owner in Drover.",
+            "inputSchema": {"type": "object", "properties": {
+                "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."}
+            }, "required": ["message"]}
+        },
+        {
+            "name": "drover_ask_question",
+            "description": "Ask the owner a question in Drover and wait for the answer. If the wait ends first, the question stays open: call drover_get_answer with the returned question_id.",
+            "inputSchema": {"type": "object", "properties": {
+                "question": {"type": "string"},
+                "choices": {"type": "array", "items": {"type": "string"}, "description": "Optional. When given, the owner picks one of these."},
+                "wait_seconds": {"type": "integer", "description": format!("How long to wait for the answer. Default {DEFAULT_WAIT_SECS}, at most {MAX_WAIT_SECS}.")}
+            }, "required": ["question"]}
+        },
+        {
+            "name": "drover_get_answer",
+            "description": "Retrieve the owner's answer to an earlier question by its question_id.",
+            "inputSchema": {"type": "object", "properties": {
+                "question_id": {"type": "string"},
+                "wait_seconds": {"type": "integer", "description": "Optional. How long to wait if there is no answer yet. Default 0."}
+            }, "required": ["question_id"]}
+        }
+    ])
+}
+
+impl Bridge {
+    async fn daemon(&self, req: Request) -> Result<Value> {
+        let v = call(&self.socket, &req).await?;
+        if v.get("ok") == Some(&Value::Bool(true)) {
+            Ok(v)
+        } else {
+            anyhow::bail!(
+                "{}",
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the Drover hub refused the request")
+            )
+        }
+    }
+
+    async fn question(&self, req: Request) -> Result<Question> {
+        let v = self.daemon(req).await?;
+        Ok(serde_json::from_value(
+            v.get("question").cloned().unwrap_or(Value::Null),
+        )?)
+    }
+
+    /// Run a tool. The returned question, when present, carries an answer that
+    /// must be acknowledged after the result reaches the agent.
+    async fn tool(&self, name: &str, args: &Value) -> Result<(String, Option<Question>)> {
+        let str_arg = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let wait = |default: u64| {
+            args.get("wait_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(default)
+                .min(MAX_WAIT_SECS)
+        };
+        match name {
+            "drover_report_status" => {
+                self.daemon(Request::ReportStatus {
+                    run_id: self.run.clone(),
+                    message: str_arg("message"),
+                })
+                .await?;
+                Ok(("Status reported to the owner.".into(), None))
+            }
+            "drover_ask_question" => {
+                let choices = args
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let q = self
+                    .question(Request::AskQuestion {
+                        run_id: self.run.clone(),
+                        text: str_arg("question"),
+                        choices,
+                    })
+                    .await?;
+                self.wait_for(&q.id, wait(DEFAULT_WAIT_SECS)).await
+            }
+            "drover_get_answer" => self.wait_for(&str_arg("question_id"), wait(0)).await,
+            other => anyhow::bail!("unknown tool {other}"),
+        }
+    }
+
+    async fn wait_for(&self, question_id: &str, secs: u64) -> Result<(String, Option<Question>)> {
+        let q = self
+            .question(Request::WaitAnswer {
+                run_id: self.run.clone(),
+                question_id: question_id.to_string(),
+                wait_ms: secs * 1000,
+            })
+            .await?;
+        Ok(match (&q.status, &q.answer) {
+            (QuestionStatus::Waiting, _) | (_, None) => (
+                format!(
+                    "No answer yet. The question is still waiting for the owner. Call drover_get_answer with question_id \"{}\" later.",
+                    q.id
+                ),
+                None,
+            ),
+            (_, Some(a)) => (
+                format!("The owner answered question {}: {a}", q.id),
+                Some(q.clone()),
+            ),
+        })
+    }
+}
+
+type Out = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
+
+async fn send(out: &Out, msg: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(msg)?;
+    line.push(b'\n');
+    let mut o = out.lock().await;
+    o.write_all(&line).await?;
+    o.flush().await?;
+    Ok(())
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value) {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")}
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let (text, is_error, delivered) = match bridge.tool(name, &args).await {
+                Ok((t, q)) => (t, false, q),
+                Err(e) => (format!("{e:#}"), true, None),
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": {
+                "content": [{"type": "text", "text": text}], "isError": is_error}});
+            // Confirm delivery only once the result is on its way to the agent.
+            if send(&out, &reply).await.is_ok() {
+                if let Some(q) = delivered {
+                    let _ = bridge
+                        .daemon(Request::AckDelivery {
+                            run_id: bridge.run.clone(),
+                            question_id: q.id,
+                        })
+                        .await;
+                }
+            }
+            return;
+        }
+        _ => {
+            if !id.is_null() {
+                let _ = send(&out, &rpc_error(&id, -32601, "method not found")).await;
+            }
+            return;
+        }
+    };
+    let _ = send(&out, &json!({"jsonrpc": "2.0", "id": id, "result": result})).await;
+}
+
+/// Serve one run's MCP session on stdin and stdout until stdin closes.
+pub async fn serve(socket: &Path, run: &str) -> Result<()> {
+    let bridge = Arc::new(Bridge {
+        socket: socket.to_path_buf(),
+        run: run.to_string(),
+    });
+    let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let inflight: Arc<Mutex<HashMap<String, AbortHandle>>> = Arc::default();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            let _ = send(&out, &rpc_error(&Value::Null, -32700, "parse error")).await;
+            continue;
+        };
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            // A cancelled call must not consume an answer the agent will not see.
+            if let Some(rid) = msg.pointer("/params/requestId") {
+                if let Some(h) = inflight.lock().unwrap().remove(&rid.to_string()) {
+                    h.abort();
+                }
+            }
+            continue;
+        }
+        let key = msg.get("id").map(|i| i.to_string());
+        let (b, o, map) = (bridge.clone(), out.clone(), inflight.clone());
+        let k2 = key.clone();
+        // Hold the lock across the spawn so a fast task cannot remove its
+        // entry before it is inserted.
+        let mut running = inflight.lock().unwrap();
+        let task = tokio::spawn(async move {
+            handle(b, o, msg).await;
+            if let Some(k) = k2 {
+                map.lock().unwrap().remove(&k);
+            }
+        });
+        if let Some(k) = key {
+            running.insert(k, task.abort_handle());
+        }
+    }
+    Ok(())
+}
+
+/// Write the MCP config file for `run_id` and return the extra arguments that
+/// make `claude` load it and pre-approve only Drover's own tools.
+pub fn launch_args(dir: &Path, exe: &Path, socket: &Path, run_id: &str) -> Result<Vec<String>> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{run_id}.json"));
+    let cfg = json!({"mcpServers": {SERVER_NAME: {
+        "command": exe,
+        "args": ["mcp", "--socket", socket, "--run", run_id],
+    }}});
+    std::fs::write(&path, serde_json::to_vec_pretty(&cfg)?)?;
+    Ok(vec![
+        "--mcp-config".into(),
+        path.to_string_lossy().into_owned(),
+        "--append-system-prompt".into(),
+        AGENT_GUIDANCE.into(),
+        "--allowedTools".into(),
+        format!("mcp__{SERVER_NAME}"),
+    ])
+}

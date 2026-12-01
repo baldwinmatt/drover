@@ -39,7 +39,9 @@ fn v(state: VerificationState, reason: &str) -> Verification {
 
 pub fn verify(run: &Run, panes: &[Pane]) -> Verification {
     use VerificationState::*;
-    if run.status != RunStatus::Running {
+    // A launch held up by a CLI dialog can still be opened to answer it.
+    let waiting = run.status == RunStatus::Launching && run.awaiting_owner.is_some();
+    if run.status != RunStatus::Running && !waiting {
         return v(Unverified, "the run is not running");
     }
     let (Some(pane_id), Some(terminal)) = (&run.pane_id, &run.terminal_id) else {
@@ -96,6 +98,9 @@ mod tests {
             created_ms: 0,
             adopted: true,
             agent_session: Some("sess".into()),
+            reported_status: None,
+            reported_ms: None,
+            awaiting_owner: None,
         }
     }
 

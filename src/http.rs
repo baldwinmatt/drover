@@ -40,6 +40,8 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/workstreams/:id/runs", post(launch_run))
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
+        .route("/questions", get(questions))
+        .route("/questions/:id/answer", post(answer_question))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -225,6 +227,30 @@ async fn create_workstream(
         Request::CreateWorkstream {
             project_id: id,
             name: b.name,
+        },
+    )
+    .await
+}
+
+async fn questions(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Questions).await
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: String,
+}
+
+async fn answer_question(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<AnswerBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::AnswerQuestion {
+            question_id: id,
+            answer: b.answer,
         },
     )
     .await

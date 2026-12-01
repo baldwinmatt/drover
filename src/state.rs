@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const MAX_NAME: usize = 200;
+const MAX_TEXT: usize = 4000;
+const MAX_CHOICES: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
@@ -52,6 +54,41 @@ pub struct Run {
     /// in the same pane is a different agent.
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// Latest status the agent reported through its run-scoped MCP tool.
+    #[serde(default)]
+    pub reported_status: Option<String>,
+    #[serde(default)]
+    pub reported_ms: Option<u64>,
+    /// Set while the CLI waits on the owner for something only its own
+    /// dialog can take, such as `trust_folder`. The run stays `launching`.
+    #[serde(default)]
+    pub awaiting_owner: Option<String>,
+}
+
+/// `waiting` → `answer_saved` → `delivered`. A saved answer stays available
+/// by question ID until Drover confirms the agent received it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    Waiting,
+    AnswerSaved,
+    Delivered,
+}
+
+/// A structured request for owner input from one agent run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Question {
+    pub id: String,
+    pub run_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    pub status: QuestionStatus,
+    #[serde(default)]
+    pub answer: Option<String>,
+    pub asked_ms: u64,
+    #[serde(default)]
+    pub answered_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +99,8 @@ pub struct StateData {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub workstreams: Vec<Workstream>,
+    #[serde(default)]
+    pub questions: Vec<Question>,
 }
 
 pub struct Store {
@@ -78,6 +117,17 @@ fn clean_name(raw: &str, what: &str) -> Result<String> {
         bail!("{what} name must be at most {MAX_NAME} characters");
     }
     Ok(name.to_string())
+}
+
+fn clean_text(raw: &str, what: &str, max: usize) -> Result<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        bail!("{what} must not be empty");
+    }
+    if t.chars().count() > max {
+        bail!("{what} must be at most {max} characters");
+    }
+    Ok(t.to_string())
 }
 
 impl Store {
@@ -100,6 +150,7 @@ impl Store {
             .filter(|r| r.status == RunStatus::Launching)
         {
             r.status = RunStatus::Unknown;
+            r.awaiting_owner = None;
             r.detail = "Launch outcome unknown: the hub stopped while launching".into();
             dirty = true;
         }
@@ -148,6 +199,9 @@ impl Store {
             created_ms: now_ms(),
             adopted: false,
             agent_session: None,
+            reported_status: None,
+            reported_ms: None,
+            awaiting_owner: None,
         };
         self.data.runs.push(run.clone());
         if let Err(e) = self.save() {
@@ -198,6 +252,100 @@ impl Store {
         let r = r.clone();
         self.save()?;
         Ok(r)
+    }
+
+    /// Record the status an agent reported for `run_id`.
+    pub fn report_status(&mut self, run_id: &str, message: &str) -> Result<Run> {
+        let message = clean_text(message, "status", MAX_TEXT)?;
+        self.update_run(run_id, |r| {
+            r.reported_status = Some(message);
+            r.reported_ms = Some(now_ms());
+        })
+    }
+
+    /// Save a new question from `run_id`. A run that never started cannot ask.
+    pub fn ask_question(
+        &mut self,
+        run_id: &str,
+        text: &str,
+        choices: &[String],
+    ) -> Result<Question> {
+        let run = self
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .with_context(|| format!("unknown run {run_id}"))?;
+        if matches!(run.status, RunStatus::Failed) {
+            bail!("run {run_id} did not start, so it cannot ask questions");
+        }
+        let text = clean_text(text, "question", MAX_TEXT)?;
+        if choices.len() > MAX_CHOICES {
+            bail!("a question can offer at most {MAX_CHOICES} choices");
+        }
+        let choices = choices
+            .iter()
+            .map(|c| clean_text(c, "choice", MAX_NAME))
+            .collect::<Result<Vec<_>>>()?;
+        let q = Question {
+            id: format!("q_{}", crate::random_hex(6)),
+            run_id: run_id.to_string(),
+            text,
+            choices,
+            status: QuestionStatus::Waiting,
+            answer: None,
+            asked_ms: now_ms(),
+            answered_ms: None,
+        };
+        self.data.questions.push(q.clone());
+        if let Err(e) = self.save() {
+            self.data.questions.pop();
+            return Err(e);
+        }
+        Ok(q)
+    }
+
+    pub fn question(&self, id: &str) -> Option<&Question> {
+        self.data.questions.iter().find(|q| q.id == id)
+    }
+
+    /// Save the owner's answer. Repeating a submission returns the question
+    /// as it stands, with the first answer kept.
+    pub fn answer_question(&mut self, id: &str, answer: &str) -> Result<Question> {
+        let q = self
+            .question(id)
+            .with_context(|| format!("unknown question {id}"))?;
+        if q.status != QuestionStatus::Waiting {
+            return Ok(q.clone());
+        }
+        let answer = clean_text(answer, "answer", MAX_TEXT)?;
+        if !q.choices.is_empty() && !q.choices.contains(&answer) {
+            bail!("the answer must be one of the offered choices");
+        }
+        let q = self.data.questions.iter_mut().find(|q| q.id == id).unwrap();
+        q.status = QuestionStatus::AnswerSaved;
+        q.answer = Some(answer);
+        q.answered_ms = Some(now_ms());
+        let q = q.clone();
+        self.save()?;
+        Ok(q)
+    }
+
+    /// Mark a saved answer delivered once the agent's tool call has returned it.
+    pub fn confirm_delivery(&mut self, id: &str) -> Result<Question> {
+        let q = self
+            .data
+            .questions
+            .iter_mut()
+            .find(|q| q.id == id)
+            .with_context(|| format!("unknown question {id}"))?;
+        if q.status == QuestionStatus::AnswerSaved {
+            q.status = QuestionStatus::Delivered;
+            let q = q.clone();
+            self.save()?;
+            return Ok(q);
+        }
+        Ok(q.clone())
     }
 
     pub fn create_project(&mut self, name: &str) -> Result<Project> {
@@ -276,6 +424,66 @@ mod tests {
         assert_eq!(s.data.runs[0].id, r.id);
         assert_eq!(s.data.runs[0].status, RunStatus::Unknown);
         assert!(s.data.runs[0].detail.contains("unknown"));
+    }
+
+    #[test]
+    fn restart_stops_a_launch_from_waiting_on_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("A").unwrap();
+        let w = s.create_workstream(&p.id, "w").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        s.update_run(&r.id, |r| r.awaiting_owner = Some("trust_folder".into()))
+            .unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.data.runs[0].status, RunStatus::Unknown);
+        assert_eq!(s.data.runs[0].awaiting_owner, None);
+    }
+
+    #[test]
+    fn question_lifecycle_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("A").unwrap();
+        let w = s.create_workstream(&p.id, "w").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        assert!(s.ask_question("run_nope", "q?", &[]).is_err());
+        assert!(s.ask_question(&r.id, "  ", &[]).is_err());
+        let q = s
+            .ask_question(&r.id, "Which?", &["a".into(), "b".into()])
+            .unwrap();
+        assert_eq!(q.status, QuestionStatus::Waiting);
+        assert!(s.answer_question(&q.id, "c").is_err());
+        assert!(s.answer_question("q_nope", "a").is_err());
+        let saved = s.answer_question(&q.id, "a").unwrap();
+        assert_eq!(saved.status, QuestionStatus::AnswerSaved);
+        // A repeat keeps the first answer.
+        let again = s.answer_question(&q.id, "b").unwrap();
+        assert_eq!(again.answer.as_deref(), Some("a"));
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.question(&q.id).unwrap().status,
+            QuestionStatus::AnswerSaved
+        );
+        let done = s.confirm_delivery(&q.id).unwrap();
+        assert_eq!(done.status, QuestionStatus::Delivered);
+        assert_eq!(done.answer.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn failed_run_cannot_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(state_path(dir.path())).unwrap();
+        let p = s.create_project("A").unwrap();
+        let w = s.create_workstream(&p.id, "w").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        s.update_run(&r.id, |r| r.status = RunStatus::Failed)
+            .unwrap();
+        assert!(s.ask_question(&r.id, "hi", &[]).is_err());
     }
 
     #[test]

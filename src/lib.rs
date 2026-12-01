@@ -4,6 +4,7 @@
 pub mod daemon;
 pub mod herdr;
 pub mod http;
+pub mod mcp;
 pub mod state;
 pub mod verify;
 

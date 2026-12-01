@@ -103,25 +103,34 @@ impl HerdrClient {
         name: &str,
         kind: &str,
         pane: &str,
+        agent_args: &[String],
         ready_timeout: Duration,
     ) -> Result<(), HerdrError> {
         let ms = ready_timeout.as_millis().to_string();
-        self.exec(
-            &[
-                "agent",
-                "start",
-                name,
-                "--kind",
-                kind,
-                "--pane",
-                pane,
-                "--timeout",
-                &ms,
-            ],
-            ready_timeout + Duration::from_secs(5),
-        )
-        .await
-        .map(|_| ())
+        let mut args = vec![
+            "agent",
+            "start",
+            name,
+            "--kind",
+            kind,
+            "--pane",
+            pane,
+            "--timeout",
+            &ms,
+        ];
+        if !agent_args.is_empty() {
+            args.push("--");
+            args.extend(agent_args.iter().map(String::as_str));
+        }
+        self.exec(&args, ready_timeout + Duration::from_secs(5))
+            .await
+            .map(|_| ())
+    }
+
+    /// The visible terminal text of the agent in `pane`.
+    pub async fn read_agent(&self, pane: &str) -> Result<String, HerdrError> {
+        let out = self.exec(&["agent", "read", pane], self.timeout).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// Focus the agent in `pane` in the Herdr UI.
@@ -186,6 +195,11 @@ impl HerdrClient {
         }
         Ok(out.stdout)
     }
+}
+
+/// True when `screen` shows Claude Code's "trust this folder" dialog.
+pub fn is_trust_dialog(screen: &str) -> bool {
+    screen.contains("Quick safety check") && screen.contains("Yes, I trust this folder")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +376,14 @@ mod tests {
         assert_eq!(t.pane_id, "w1:p4");
         assert_eq!(t.terminal_id.as_deref(), Some("term_q"));
         assert!(find_tab_pane(raw, "claude run_y").is_none());
+    }
+
+    #[test]
+    fn recognises_the_trust_dialog() {
+        let shown = "Quick safety check: Is this a project you created?\n ❯ No, exit\n   Yes, I trust this folder";
+        assert!(is_trust_dialog(shown));
+        assert!(!is_trust_dialog("✳ Claude Code\n❯ "));
+        assert!(!is_trust_dialog("Quick safety check"));
     }
 
     #[test]
