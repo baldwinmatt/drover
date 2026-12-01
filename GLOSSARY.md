@@ -13,6 +13,9 @@ A unit of activity within one project, such as a feature or investigation. A wor
 **Agent run**  
 Drover's durable record of an agent launched or adopted into a workstream. A run can continue across verified resumes.
 
+**Priority**  
+An owner-set rank (now, next, later, parked) on a workstream or project that orders the attention queue. Items below next stay out of the queue.
+
 **Workflow**  
 A project-scoped template for starting agent runs with reusable instructions and optional launch defaults.
 
@@ -31,11 +34,12 @@ The Drover instance that owns shared state and coordinates owner actions across 
 **Spoke**  
 The Drover instance on a managed remote execution host that connects its local agent runs to the hub.
 
-**Wayfinder map**  
-A planning record that names a destination and tracks the decision tickets needed to reach it.
+**Map**  
+A planning record owned by one project that names a destination and tracks the decision tickets needed to reach it.  
+_Avoid_: Wayfinder map
 
 **Frontier**  
-The open, unblocked, unclaimed decision tickets on a Wayfinder map.
+The open, unblocked, unclaimed decision tickets on a map.
 
 **Artifact**  
 A work product or reference tracked in Drover, such as a document, pull request, or ticket. An attachment associates an artifact with related work.
