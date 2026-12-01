@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drover</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 62rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .2rem } h2 { margin-top: 2rem; font-size: 1.1rem }
+  .muted { opacity: .65 } .err { color: #b00020; border: 1px solid #b00020; padding: .6rem .8rem; border-radius: 6px }
+  .ok { color: #1b7f3b }
+  table { border-collapse: collapse; width: 100% } th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid #8884 }
+  form { display: flex; gap: .5rem; margin: .5rem 0 } input { padding: .4rem; flex: 1; max-width: 22rem }
+  ul { padding-left: 1.2rem } li { margin: .2rem 0 } [hidden] { display: none }
+</style>
+</head>
+<body>
+<h1>Drover</h1>
+<p class="muted">Single-host hub · read-only pane view</p>
+
+<section id="login" hidden>
+  <h2>Sign in</h2>
+  <p>Paste the login token printed by <code>drover hub</code> (also in <code>auth-token</code> in the state directory).</p>
+  <form id="login-form"><input id="token" type="password" placeholder="login token" autocomplete="off" required><button>Sign in</button></form>
+  <div id="login-err" class="err" hidden></div>
+</section>
+
+<section id="main" hidden>
+  <div id="banner" class="err" hidden></div>
+
+  <h2>Projects and workstreams</h2>
+  <form id="project-form"><input id="project-name" placeholder="New project name" required><button>Create project</button></form>
+  <div id="projects"></div>
+
+  <h2>Live panes <span id="session" class="muted"></span></h2>
+  <div id="panes-err" class="err" hidden></div>
+  <table id="panes-table" hidden>
+    <thead><tr><th>Pane</th><th>Workspace</th><th>Tab</th><th>Agent</th><th>Status</th><th>Focus</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p id="panes-empty" class="muted" hidden>The session is reachable but has no panes.</p>
+  <p id="updated" class="muted"></p>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const show = (el, on) => { el.hidden = !on; };
+
+async function api(path, opts = {}) {
+  const res = await fetch('/api' + path, {
+    credentials: 'same-origin',
+    ...opts,
+    headers: opts.body ? { 'content-type': 'application/json' } : {},
+  });
+  let body = null;
+  try { body = await res.json(); } catch {}
+  if (res.status === 401 && path !== '/login') { showLogin(); throw new Error('not authenticated'); }
+  if (!res.ok) throw new Error((body && body.error) || res.statusText);
+  return body;
+}
+
+let timer = null;
+function showLogin() { clearInterval(timer); show($('login'), true); show($('main'), false); }
+
+function text(tag, s, cls) { const e = document.createElement(tag); e.textContent = s; if (cls) e.className = cls; return e; }
+
+function renderProjects(o) {
+  const root = $('projects'); root.replaceChildren();
+  if (!o.projects.length) root.append(text('p', 'No projects yet.', 'muted'));
+  for (const p of o.projects) {
+    const box = document.createElement('div');
+    box.append(text('h3', p.name), text('div', p.id, 'muted'));
+    const ul = document.createElement('ul');
+    for (const w of o.workstreams.filter(w => w.project_id === p.id)) ul.append(text('li', w.name));
+    box.append(ul);
+    const f = document.createElement('form');
+    const i = document.createElement('input'); i.placeholder = 'New workstream name'; i.required = true;
+    const b = text('button', 'Add workstream');
+    f.append(i, b);
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      try { await api(`/projects/${encodeURIComponent(p.id)}/workstreams`, { method: 'POST', body: JSON.stringify({ name: i.value }) }); await refreshOverview(); }
+      catch (err) { banner(err.message); }
+    };
+    box.append(f); root.append(box);
+  }
+}
+
+function banner(msg) { $('banner').textContent = msg; show($('banner'), !!msg); }
+
+async function refreshOverview() {
+  const o = await api('/overview');
+  banner('');
+  $('session').textContent = `(Herdr session: ${o.herdr_session})`;
+  renderProjects(o);
+}
+
+async function refreshPanes() {
+  try {
+    const r = await api('/panes');
+    const tbody = $('panes-table').querySelector('tbody'); tbody.replaceChildren();
+    if (r.error) {
+      $('panes-err').textContent = `Herdr session "${r.herdr_session}" unavailable (${r.error.kind}): ${r.error.message}`;
+      show($('panes-err'), true); show($('panes-table'), false); show($('panes-empty'), false);
+    } else {
+      show($('panes-err'), false);
+      for (const p of r.panes) {
+        const tr = document.createElement('tr');
+        for (const v of [p.pane_id, p.workspace_id, p.tab_id, p.agent, p.agent_status, p.focused ? 'yes' : '']) tr.append(text('td', v ?? '—'));
+        tbody.append(tr);
+      }
+      show($('panes-table'), r.panes.length > 0); show($('panes-empty'), r.panes.length === 0);
+    }
+    $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    banner('');
+  } catch (err) {
+    if (err.message !== 'not authenticated') banner('Hub unreachable: ' + err.message);
+  }
+}
+
+async function start() {
+  show($('login'), false); show($('main'), true);
+  try { await refreshOverview(); } catch (err) { if (err.message !== 'not authenticated') banner('Hub unreachable: ' + err.message); }
+  await refreshPanes();
+  clearInterval(timer); timer = setInterval(refreshPanes, 2000);
+}
+
+$('login-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try { await api('/login', { method: 'POST', body: JSON.stringify({ token: $('token').value }) }); $('token').value = ''; show($('login-err'), false); start(); }
+  catch (err) { $('login-err').textContent = err.message; show($('login-err'), true); }
+};
+$('project-form').onsubmit = async (e) => {
+  e.preventDefault();
+  try { await api('/projects', { method: 'POST', body: JSON.stringify({ name: $('project-name').value }) }); $('project-name').value = ''; await refreshOverview(); }
+  catch (err) { banner(err.message); }
+};
+
+api('/session').then(s => s.authenticated ? start() : showLogin()).catch(showLogin);
+</script>
+</body>
+</html>

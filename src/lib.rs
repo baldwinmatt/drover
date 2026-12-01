@@ -1,0 +1,15 @@
+//! Drover hub: durable state, a Herdr observer, a Unix-socket daemon and a
+//! loopback HTTP service that talks to the daemon over that socket.
+
+pub mod daemon;
+pub mod herdr;
+pub mod http;
+pub mod state;
+
+/// Random lowercase-hex string of `bytes` random bytes.
+pub fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}

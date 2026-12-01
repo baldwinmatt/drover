@@ -1,0 +1,179 @@
+//! Loopback HTTP service: serves the web UI and proxies owner actions to the
+//! hub daemon over its Unix socket. It holds no durable state of its own.
+
+use crate::daemon::{call, Request};
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const COOKIE: &str = "drover_session";
+const INDEX: &str = include_str!("ui.html");
+
+pub struct App {
+    pub socket: PathBuf,
+    pub token: String,
+    sessions: Mutex<HashSet<String>>,
+}
+
+type Shared = Arc<App>;
+
+pub fn router(socket: PathBuf, token: String) -> Router {
+    let app: Shared = Arc::new(App {
+        socket,
+        token,
+        sessions: Mutex::new(HashSet::new()),
+    });
+    let api = Router::new()
+        .route("/overview", get(overview))
+        .route("/projects", post(create_project))
+        .route("/projects/:id/workstreams", post(create_workstream))
+        .route("/panes", get(panes))
+        .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
+    Router::new()
+        .route("/", get(|| async { Html(INDEX) }))
+        .route("/api/login", post(login))
+        .route("/api/session", get(session))
+        .nest("/api", api)
+        .layer(middleware::from_fn(require_loopback_host))
+        .with_state(app)
+}
+
+/// Reject requests whose Host is not a loopback name (DNS-rebinding defence).
+async fn require_loopback_host(
+    headers: HeaderMap,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
+    if matches!(name, "127.0.0.1" | "localhost" | "::1") {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "Drover only answers on loopback host names",
+        )
+            .into_response()
+    }
+}
+
+fn cookie_value(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+fn is_authed(app: &App, headers: &HeaderMap) -> bool {
+    cookie_value(headers).is_some_and(|c| app.sessions.lock().unwrap().contains(&c))
+}
+
+async fn require_auth(
+    State(app): State<Shared>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if is_authed(&app, req.headers()) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "not authenticated"})),
+        )
+            .into_response()
+    }
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+#[derive(Deserialize)]
+struct Login {
+    token: String,
+}
+
+async fn login(State(app): State<Shared>, Json(body): Json<Login>) -> Response {
+    if !ct_eq(body.token.trim(), &app.token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid token"})),
+        )
+            .into_response();
+    }
+    let sid = crate::random_hex(24);
+    app.sessions.lock().unwrap().insert(sid.clone());
+    let cookie = format!("{COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/");
+    let mut resp = Json(json!({"ok": true})).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    resp
+}
+
+async fn session(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
+    Json(json!({"authenticated": is_authed(&app, &headers)}))
+}
+
+/// Forward to the daemon; map transport failure to 502 and daemon-reported
+/// errors to 400.
+async fn forward(app: &App, req: Request) -> Response {
+    match call(&app.socket, &req).await {
+        Ok(v) if v.get("ok") == Some(&Value::Bool(true)) => Json(v).into_response(),
+        Ok(v) => (StatusCode::BAD_REQUEST, Json(v)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "error": format!("{e:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn overview(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Overview).await
+}
+async fn panes(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Panes).await
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+async fn create_project(State(app): State<Shared>, Json(b): Json<NameBody>) -> Response {
+    forward(&app, Request::CreateProject { name: b.name }).await
+}
+async fn create_workstream(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<NameBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::CreateWorkstream {
+            project_id: id,
+            name: b.name,
+        },
+    )
+    .await
+}
