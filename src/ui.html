@@ -5,270 +5,313 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Drover</title>
 <style>
-  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-  body { max-width: 62rem; margin: 2rem auto; padding: 0 1rem; }
-  h1 { margin-bottom: .2rem } h2 { margin-top: 2rem; font-size: 1.1rem }
-  .muted { opacity: .65 } .err { color: #b00020; border: 1px solid #b00020; padding: .6rem .8rem; border-radius: 6px }
-  .ok { color: #1b7f3b }
-  table { border-collapse: collapse; width: 100% } th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid #8884 }
-  form { display: flex; gap: .5rem; margin: .5rem 0 } input { padding: .4rem; flex: 1; max-width: 22rem }
-  ul { padding-left: 1.2rem } li { margin: .2rem 0 } [hidden] { display: none }
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f4; --panel: #fff; --rail: #eef1ee; --ink: #1c2420; --muted: #5d6b64; --line: #dfe5e1; --sel: #dbeadf; --accent: #165940; --accent-ink: #fff;
+    --warn: #a35a00; --warn-bg: #fff3df; --bad: #b00020; --bad-bg: #fde8eb; --ok: #1b7f3b; --ok-bg: #e5f4ea; --info-bg: #e8eef6; --info: #274b7a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) { :root {
+    --bg: #0e1210; --panel: #151a17; --rail: #121714; --ink: #e6ece8; --muted: #8fa097; --line: #26302a; --sel: #1d3a2b; --accent: #4cc38a; --accent-ink: #08140e;
+    --warn: #f0b058; --warn-bg: #33270f; --bad: #ff8095; --bad-bg: #3a1620; --ok: #6fd391; --ok-bg: #12301d; --info-bg: #15263a; --info: #8db8ee;
+  } }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; } body { margin: 0; background: var(--bg); color: var(--ink); font-size: 13px; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header strong { font-size: 15px; letter-spacing: -.02em; margin-right: 6px; }
+  header .sp { margin-left: auto; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .pill.bad { color: var(--bad); border-color: var(--bad); }
+  #banner { margin: 0; padding: 7px 14px; background: var(--bad-bg); color: var(--bad); border-bottom: 1px solid var(--bad); }
+  .body { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; }
+  #rail { background: var(--rail); border-right: 1px solid var(--line); overflow: auto; padding-bottom: 20px; }
+  #detail { overflow: auto; padding: 22px clamp(16px, 3vw, 40px) 40px; }
+  #detail > .wrap { max-width: 920px; }
+  footer { border-top: 1px solid var(--line); background: var(--panel); padding: 5px 14px; color: var(--muted); font-size: 11.5px; display: flex; gap: 14px; flex-wrap: wrap; }
+  kbd { font-family: var(--mono); font-size: 10.5px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-right: 3px; color: var(--ink); }
+
+  .filter { padding: 8px 10px; position: sticky; top: 0; background: var(--rail); z-index: 2; }
+  .filter input { width: 100%; }
+  .sec { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); padding: 12px 12px 4px; display: flex; justify-content: space-between; }
+  .row { display: flex; align-items: center; gap: 7px; padding: 4px 12px; cursor: pointer; white-space: nowrap; border-left: 3px solid transparent; }
+  .row:hover { background: color-mix(in srgb, var(--sel) 45%, transparent); }
+  .row[aria-selected="true"] { background: var(--sel); border-left-color: var(--accent); }
+  .row .t { overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+  .row .meta { color: var(--muted); font-size: 11.5px; }
+  .row.proj { font-weight: 650; margin-top: 4px; } .row.ws { padding-left: 26px; } .row.run { padding-left: 46px; color: var(--muted); }
+  .caret { width: 10px; color: var(--muted); font-size: 9px; flex: none; }
+  .need { background: var(--bad); color: #fff; border-radius: 99px; font-size: 10.5px; padding: 0 6px; font-weight: 650; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.running { background: var(--ok); } .dot.launching { background: var(--info); } .dot.failed, .dot.unknown { background: var(--warn); } .dot.waiting { background: var(--bad); }
+  .qrow { padding: 6px 12px; border-left: 3px solid transparent; cursor: pointer; }
+  .qrow:hover { background: color-mix(in srgb, var(--sel) 45%, transparent); } .qrow[aria-selected="true"] { background: var(--sel); border-left-color: var(--bad); }
+  .qrow .l1 { display: flex; gap: 6px; align-items: center; } .qrow .l1 .tx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qrow .l2 { color: var(--muted); font-size: 11.5px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .newproj { display: flex; gap: 6px; padding: 12px; } .newproj input { min-width: 0; }
+
+  h2 { font-size: 20px; margin: 0 0 2px; letter-spacing: -.02em; } h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 22px 0 8px; font-weight: 600; }
+  .crumb { color: var(--muted); margin-bottom: 14px; } a.lnk { cursor: pointer; text-decoration: underline dotted; color: inherit; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; margin-bottom: 10px; }
+  .card.urgent { border-left: 4px solid var(--bad); } .card.warn { border-left: 4px solid var(--warn); } .card.info { border-left: 4px solid var(--info); }
+  .chip { font-size: 10.5px; font-weight: 650; padding: 2px 8px; border-radius: 99px; background: var(--info-bg); color: var(--info); white-space: nowrap; }
+  .chip.bad { background: var(--bad-bg); color: var(--bad); } .chip.warn { background: var(--warn-bg); color: var(--warn); } .chip.ok { background: var(--ok-bg); color: var(--ok); }
+  .actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  button.b, input, select { font: inherit; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 5px 10px; }
+  button.b { cursor: pointer; border-color: color-mix(in srgb, var(--ink) 28%, transparent); } button.b:hover:not(:disabled) { background: var(--bg); }
+  button.b.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); } button.b:disabled { opacity: .45; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input { flex: 1; min-width: 10rem; }
+  .kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; margin: 6px 0; } .kv dt { color: var(--muted); } .kv dd { margin: 0; word-break: break-word; }
+  .item { display: flex; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); align-items: center; } .item.click { cursor: pointer; } .item .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .muted { color: var(--muted); } .mono { font-family: var(--mono); font-size: 12px; } .ok { color: var(--ok); }
+  .empty { text-align: center; padding: 40px; color: var(--muted); border: 1px dashed var(--line); border-radius: 10px; }
+  .perr { color: var(--bad); border: 1px solid var(--bad); border-radius: 8px; padding: 8px 12px; }
+  .backbtn { display: none; margin-bottom: 12px; }
+  @media (max-width: 760px) {
+    body { font-size: 15px; } footer, header .sp { display: none; }
+    .body { grid-template-columns: 1fr; } .body[data-m="list"] #detail, .body[data-m="detail"] #rail { display: none; }
+    .backbtn { display: inline-block; } #detail { padding: 14px; }
+    .qrow { margin: 6px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 10px 12px; } .qrow[aria-selected="true"] { background: var(--panel); border-left-color: transparent; }
+    .row { padding-top: 11px; padding-bottom: 11px; } .row.ws { margin: 5px 10px; padding-left: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); border-left-width: 1px; }
+    .row[aria-selected="true"], .row.ws[aria-selected="true"] { background: var(--panel); border-left-color: transparent; }
+    .row.run { padding-left: 34px; } .row.proj { padding-left: 14px; } button.b { padding: 9px 14px; }
+  }
 </style>
 </head>
 <body>
-<h1>Drover</h1>
-<p class="muted">Single-host hub · launch Claude Code runs and watch their panes</p>
-
-<section id="login" hidden>
-  <h2>Sign in</h2>
+<section id="login" hidden style="max-width:34rem;margin:4rem auto;padding:0 1rem">
+  <h2>Drover</h2>
+  <h3>Sign in</h3>
   <p>Paste the login token printed by <code>drover hub</code> (also in <code>auth-token</code> in the state directory).</p>
-  <form id="login-form"><input id="token" type="password" placeholder="login token" autocomplete="off" required><button>Sign in</button></form>
-  <div id="login-err" class="err" hidden></div>
+  <form id="login-form" class="actions"><input id="token" type="password" placeholder="login token" autocomplete="off" required><button class="b primary">Sign in</button></form>
+  <div id="login-err" class="perr" hidden></div>
 </section>
 
-<section id="main" hidden>
-  <div id="banner" class="err" hidden></div>
-
-  <h2>Projects and workstreams</h2>
-  <form id="project-form"><input id="project-name" placeholder="New project name" required><button>Create project</button></form>
-  <div id="projects"></div>
-
-  <h2>Runs</h2>
-  <p id="runs-empty" class="muted" hidden>No runs yet. Launch one from a workstream.</p>
-  <table id="runs-table" hidden>
-    <thead><tr><th>Run</th><th>Workstream</th><th>CLI</th><th>Status</th><th>Detail</th><th>Pane</th><th>Verification</th><th>Controls</th></tr></thead>
-    <tbody></tbody>
-  </table>
-
-  <h2>Agent questions</h2>
-  <p id="questions-empty" class="muted">No questions from agents yet.</p>
-  <div id="questions"></div>
-
-  <h2>Live panes <span id="session" class="muted"></span></h2>
-  <form id="adopt-form"><label>Adopt into workstream <select id="adopt-ws"></select></label></form>
-  <div id="panes-err" class="err" hidden></div>
-  <table id="panes-table" hidden>
-    <thead><tr><th>Pane</th><th>Workspace</th><th>Tab</th><th>Agent</th><th>Status</th><th>Focus</th><th></th></tr></thead>
-    <tbody></tbody>
-  </table>
-  <p id="panes-empty" class="muted" hidden>The session is reachable but has no panes.</p>
-  <p id="updated" class="muted"></p>
-</section>
+<header id="top" hidden>
+  <strong>drover</strong>
+  <span class="pill" id="session"></span>
+  <span class="pill sp" id="updated"></span>
+</header>
+<div id="banner" hidden role="alert"></div>
+<div class="body" id="shell" hidden data-m="list"><div id="rail" role="tree" aria-label="Work"></div><div id="detail"></div></div>
+<footer id="keys" hidden></footer>
 
 <script>
 const $ = (id) => document.getElementById(id);
-const show = (el, on) => { el.hidden = !on; };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// ---- API ----------------------------------------------------------------------
 async function api(path, opts = {}) {
-  const res = await fetch('/api' + path, {
-    credentials: 'same-origin',
-    ...opts,
-    headers: opts.body ? { 'content-type': 'application/json' } : {},
-  });
+  const res = await fetch('/api' + path, { credentials: 'same-origin', ...opts, headers: opts.body ? { 'content-type': 'application/json' } : {} });
   let body = null;
   try { body = await res.json(); } catch {}
   if (res.status === 401 && path !== '/login') { showLogin(); throw new Error('not authenticated'); }
   if (!res.ok) throw new Error((body && body.error) || res.statusText);
   return body;
 }
+const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
 
-let timer = null;
-function showLogin() { clearInterval(timer); show($('login'), true); show($('main'), false); }
-
-function text(tag, s, cls) { const e = document.createElement(tag); e.textContent = s; if (cls) e.className = cls; return e; }
-
-function renderProjects(o) {
-  const root = $('projects'); root.replaceChildren();
-  if (!o.projects.length) root.append(text('p', 'No projects yet.', 'muted'));
-  for (const p of o.projects) {
-    const box = document.createElement('div');
-    box.append(text('h3', p.name), text('div', p.id, 'muted'));
-    const ul = document.createElement('ul');
-    for (const w of o.workstreams.filter(w => w.project_id === p.id)) {
-      const li = document.createElement('li');
-      li.append(text('strong', w.name), text('span', ' ' + w.id, 'muted'));
-      const lf = document.createElement('form');
-      const dir = document.createElement('input'); dir.placeholder = 'Absolute working directory on this host'; dir.required = true;
-      dir.value = localStorage.getItem('drover.cwd') || '';
-      lf.append(dir, text('button', 'Launch Claude Code'));
-      lf.onsubmit = async (e) => {
-        e.preventDefault();
-        try {
-          await api(`/workstreams/${encodeURIComponent(w.id)}/runs`, { method: 'POST', body: JSON.stringify({ cwd: dir.value }) });
-          localStorage.setItem('drover.cwd', dir.value); banner(''); await refreshRuns();
-        } catch (err) { banner('Launch refused: ' + err.message); }
-      };
-      li.append(lf); ul.append(li);
-    }
-    box.append(ul);
-    const f = document.createElement('form');
-    const i = document.createElement('input'); i.placeholder = 'New workstream name'; i.required = true;
-    const b = text('button', 'Add workstream');
-    f.append(i, b);
-    f.onsubmit = async (e) => {
-      e.preventDefault();
-      try { await api(`/projects/${encodeURIComponent(p.id)}/workstreams`, { method: 'POST', body: JSON.stringify({ name: i.value }) }); await refreshOverview(); }
-      catch (err) { banner(err.message); }
-    };
-    box.append(f); root.append(box);
-  }
-}
-
-function banner(msg) { $('banner').textContent = msg; show($('banner'), !!msg); }
-
-async function refreshOverview() {
-  const o = await api('/overview');
-  banner('');
-  $('session').textContent = `(Herdr session: ${o.herdr_session})`;
-  workstreams = o.workstreams;
-  const sel = $('adopt-ws'), prev = sel.value; sel.replaceChildren();
-  const pname = Object.fromEntries(o.projects.map(p => [p.id, p.name]));
-  for (const w of o.workstreams) { const op = text('option', `${pname[w.project_id] ?? ''} / ${w.name}`); op.value = w.id; sel.append(op); }
-  if (prev) sel.value = prev;
-  renderProjects(o);
-}
-
-let workstreams = [];
-
-async function refreshRuns() {
-  const { runs } = await api('/runs');
-  const names = Object.fromEntries(workstreams.map(w => [w.id, w.name]));
-  const tbody = $('runs-table').querySelector('tbody'); tbody.replaceChildren();
-  for (const r of [...runs].reverse()) {
-    const tr = document.createElement('tr');
-    tr.dataset.run = r.id;
-    const pane = r.pane_id ?? '—';
-    const vf = r.verification;
-    const vtd = text('td', vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : vf.state[0].toUpperCase() + vf.state.slice(1) + ': ' + vf.reason, vf.state === 'verified' ? 'ok' : 'muted');
-    vtd.dataset.verification = vf.state; vtd.title = vf.reason;
-    const ctl = document.createElement('td');
-    for (const c of vf.controls) {
-      if (c !== 'focus') continue;
-      const btn = text('button', r.awaiting_owner && r.status === 'launching' ? 'Open pane' : 'Focus pane');
-      btn.onclick = async () => {
-        let msg = '';
-        try { await api(`/runs/${encodeURIComponent(r.id)}/focus`, { method: 'POST' }); }
-        catch (err) { msg = 'Focus refused: ' + err.message; }
-        await refreshPanes(); banner(msg);
-      };
-      ctl.append(btn);
-    }
-    const st = text('td', r.awaiting_owner && r.status === 'launching' ? 'Waiting for owner' : r.status === 'unknown' ? 'Launch outcome unknown' : r.status, (r.awaiting_owner && r.status === 'launching') || r.status === 'failed' || r.status === 'unknown' ? 'err' : r.status === 'running' ? 'ok' : '');
-    st.dataset.status = r.status;
-    tr.append(text('td', r.id), text('td', names[r.workstream_id] ?? r.workstream_id), text('td', r.cli), st, text('td', r.detail + (r.adopted ? ' (adopted)' : '') + (r.reported_status ? ' · Agent says: ' + r.reported_status : '')), text('td', pane), vtd, ctl);
-    tbody.append(tr);
-  }
-  show($('runs-table'), runs.length > 0); show($('runs-empty'), runs.length === 0);
-}
-
+// ---- state --------------------------------------------------------------------
+let D = { projects: [], workstreams: [], runs: [], questions: [], panes: null, session: '' };
+let sig = '', timer = null, sel = location.hash.slice(1) || '', m = 'list';
+const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '' };
+const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => D.runs.find(r => r.id === id);
+const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
+const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; };
+const lnk = (s, label) => `<a class="lnk" data-sel="${esc(s)}">${esc(label)}</a>`;
+const STATUS = (r) => r.awaiting_owner && r.status === 'launching' ? 'Waiting for owner' : r.status === 'unknown' ? 'Launch outcome unknown' : r.status[0].toUpperCase() + r.status.slice(1);
+const dotOf = (r) => r.awaiting_owner && r.status === 'launching' ? 'waiting' : r.status;
 const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered' };
-const drafts = {};
-let qsig = '';
 
-async function refreshQuestions() {
-  const { questions } = await api('/questions');
-  const sig = JSON.stringify(questions);
-  if (sig === qsig) return;
-  qsig = sig;
-  // A rebuild must not take the caret away from an answer being typed.
-  const active = document.activeElement;
-  const typing = active && active.tagName === 'INPUT' && active.closest('[data-question]');
-  const typingId = typing ? active.closest('[data-question]').dataset.question : null;
-  const caret = typing ? [active.selectionStart, active.selectionEnd] : null;
-  const root = $('questions'); root.replaceChildren();
-  show($('questions-empty'), questions.length === 0);
-  for (const q of questions) {
-    const box = document.createElement('div');
-    box.dataset.question = q.id; box.dataset.status = q.status;
-    box.style.cssText = 'border:1px solid #8884;border-radius:6px;padding:.6rem .8rem;margin:.5rem 0';
-    const head = document.createElement('div');
-    head.append(text('strong', QLABEL[q.status] ?? q.status, q.status === 'waiting' ? 'err' : q.status === 'delivered' ? 'ok' : ''), text('span', ` · ${q.id} · from ${q.run_id}`, 'muted'));
-    box.append(head, text('p', q.text));
-    if (q.status === 'waiting') {
-      const send = async (answer) => {
-        try { await api(`/questions/${encodeURIComponent(q.id)}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }); banner(''); }
-        catch (err) { banner('Answer refused: ' + err.message); }
-        qsig = ''; await refreshQuestions();
-      };
-      if (q.choices.length) {
-        for (const c of q.choices) { const b = text('button', c); b.onclick = () => send(c); box.append(b, ' '); }
-      } else {
-        const f = document.createElement('form');
-        const i = document.createElement('input'); i.placeholder = 'Your answer'; i.required = true; i.value = drafts[q.id] ?? '';
-        i.oninput = () => { drafts[q.id] = i.value; };
-        f.append(i, text('button', 'Answer'));
-        f.onsubmit = (e) => { e.preventDefault(); send(i.value); };
-        box.append(f);
-      }
-    } else {
-      box.append(text('p', 'Answer: ' + q.answer));
-      if (q.status === 'answer_saved') box.append(text('p', 'Saved. The agent has not retrieved it yet; it can by question ID.', 'muted'));
+function banner(msg) { $('banner').textContent = msg; $('banner').hidden = !msg; }
+
+// Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
+// is confirmed), and runs stopped on a trust dialog only their own pane can take. Oldest first.
+function needs() {
+  const items = [];
+  for (const q of D.questions) if (q.status !== 'delivered') items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
+  for (const r of D.runs) if (r.awaiting_owner && r.status === 'launching') items.push({ id: 't:' + r.id, kind: 'trust', run: r, ms: r.created_ms });
+  const rank = { question: 0, trust: 0, saved: 1 };
+  return items.sort((a, b) => rank[a.kind] - rank[b.kind] || a.ms - b.ms);
+}
+const wsNeeds = (w) => needs().filter(n => n.run && n.run.workstream_id === w).length;
+const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
+const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'] };
+
+// ---- rail ---------------------------------------------------------------------
+function rail() {
+  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), N = needs();
+  let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"></div>`;
+  h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
+  if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
+  for (const n of N) {
+    const [label, chip] = KIND[n.kind];
+    h += `<div class="qrow" role="treeitem" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.q ? n.q.text : 'Claude Code asks to trust the working directory')}</span></div><div class="l2">${esc(where(n.run))} · ${ago(n.ms)}</div></div>`;
+  }
+  h += `<div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
+  if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
+  for (const p of D.projects) {
+    const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id))));
+    if (f && !wss.length) continue;
+    const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0);
+    h += `<div class="row proj" role="treeitem" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
+    if (!isOpen) continue;
+    for (const w of wss) {
+      const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
+      h += `<div class="row ws" role="treeitem" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
+      if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(r.id)}</span><span class="meta">${esc(STATUS(r))}</span></div>`;
     }
-    root.append(box);
   }
-  if (typingId) {
-    const input = root.querySelector(`[data-question="${typingId}"] input`);
-    if (input) { input.focus(); input.setSelectionRange(...caret); }
-  }
+  h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><button class="b">Create project</button></form>`;
+  $('rail').innerHTML = h;
 }
 
-async function refreshPanes() {
+// ---- detail -------------------------------------------------------------------
+function qcard(q, withRun) {
+  const run = runOf(q.run_id);
+  let h = `<div class="card ${q.status === 'waiting' ? 'urgent' : ''}" data-question="${esc(q.id)}" data-status="${q.status}"><span class="chip ${q.status === 'waiting' ? 'bad' : q.status === 'delivered' ? 'ok' : ''}">${QLABEL[q.status] ?? q.status}</span> <span class="muted">${esc(q.id)} · ${ago(q.asked_ms)} ago${withRun && run ? ' · ' + lnk('run:' + run.id, run.id) : ''}</span><p style="font-size:14px;margin:8px 0">${esc(q.text)}</p>`;
+  if (q.status === 'waiting') {
+    h += `<div class="actions">${q.choices.map(c => `<button class="b" data-answer="${esc(q.id)}" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div>`;
+    h += `<form class="actions" data-answer-form="${esc(q.id)}"><input data-key="a:${esc(q.id)}" placeholder="${q.choices.length ? 'Or type an answer' : 'Your answer'}" aria-label="Your answer" ${q.choices.length ? '' : 'required'}><button class="b primary">Answer</button></form>`;
+  } else {
+    h += `<p>Answer: ${esc(q.answer)}</p>`;
+    if (q.status === 'answer_saved') h += `<p class="muted">Saved. The agent has not retrieved it yet; it can by question ID.</p>`;
+  }
+  return h + '</div>';
+}
+function runCrumb(r) { const w = wsOf(r.workstream_id); return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
+function runPanel(r) {
+  const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
+  const trust = r.awaiting_owner && r.status === 'launching';
+  const focus = vf.controls.includes('focus');
+  return `${runCrumb(r)}<h2>${esc(r.id)}</h2>
+   <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
+   <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
+   ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Answer in the pane; Drover does not answer it for you.</p></div>` : ''}
+   ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
+   <h3>Verification</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd></dl>
+   <h3>Questions ${qs.length}</h3><div id="questions">${qs.length ? qs.map(q => qcard(q, false)).join('') : '<div class="muted">No questions from this agent.</div>'}</div>`;
+}
+function wsPanel(w) {
+  const rs = runsOf(w.id), P = D.panes;
+  const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
+    : P.panes.length ? P.panes.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
+    : '<div class="muted">The session is reachable but has no panes.</div>';
+  return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>
+   <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0"><input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><button class="b primary">Launch Claude Code</button></form></div>
+   <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
+   <h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
+}
+function projPanel(p) {
+  const wss = D.workstreams.filter(w => w.project_id === p.id);
+  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>
+   <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
+   <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
+}
+function needPanel(n) {
+  const r = n.run;
+  if (n.kind === 'trust') return `${runCrumb(r)}<div class="card urgent"><span class="chip bad">Trust dialog</span> <span class="muted">${ago(n.ms)} ago</span><p style="font-size:14px;margin:8px 0">Claude Code is asking whether to trust <span class="mono">${esc(r.cwd)}</span>. Answer in the pane; Drover sees the dialog close and continues.</p>${r.verification.controls.includes('focus') ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">Open pane</button></div>` : ''}</div><p>${lnk('run:' + r.id, r.id)} · ${esc(r.detail)}</p>`;
+  return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, r.id)} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;
+}
+function home() {
+  return D.projects.length ? `<div class="empty">${needs().length ? 'Pick something from Needs you.' : 'Nothing needs you. Pick a workstream to launch an agent.'}</div>`
+    : `<div class="empty"><strong>Welcome to Drover.</strong><br>Create a project in the left rail, then add a workstream and launch Claude Code.</div>`;
+}
+function detail() {
+  const [t, ...rest] = sel.split(':'), id = rest.join(':'); let h = '';
+  if (t === 'q') { const q = D.questions.find(x => x.id === id); h = q ? needPanel({ kind: 'question', q, run: runOf(q.run_id), ms: q.asked_ms }) : ''; }
+  else if (t === 't') { const n = needs().find(x => x.id === sel); h = n ? needPanel(n) : ''; }
+  else if (t === 'run' && runOf(id)) h = runPanel(runOf(id));
+  else if (t === 'ws' && wsOf(id)) h = wsPanel(wsOf(id));
+  else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
+  if (!h) h = home();
+  $('detail').innerHTML = `<div class="wrap"><button class="b backbtn" data-back>← Needs you &amp; work</button>${h}</div>`;
+  const k = { q: ['Enter answer'], t: ['Enter open pane'], run: ['Esc back'], ws: [], proj: [] }[t] || [];
+  $('keys').innerHTML = [...k, 'j/k move', 'h/l collapse/expand', '/ filter'].map(x => { const [a, ...b] = x.split(' '); return `<span><kbd>${esc(a)}</kbd>${esc(b.join(' '))}</span>`; }).join('');
+}
+
+// ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
+function render() {
+  const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
+  const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
+  $('shell').dataset.m = m;
+  rail(); detail();
+  for (const i of document.querySelectorAll('[data-key]')) i.value = drafts[i.dataset.key] ?? '';
+  $('rail').scrollTop = sr; $('detail').scrollTop = sd;
+  if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus(); try { i.setSelectionRange(...caret); } catch {} } }
+}
+// Expand the tree so the selected row is visible.
+function expandFor(s) {
+  const [t, ...r] = s.split(':'), id = r.join(':');
+  if (t === 'run' && runOf(id)) { open.add(runOf(id).workstream_id); const w = wsOf(runOf(id).workstream_id); if (w) open.add(w.project_id); }
+  if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
+}
+const go = (s) => { sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); };
+
+// ---- data ---------------------------------------------------------------------
+async function refresh(force) {
   try {
-    const r = await api('/panes');
-    await refreshRuns();
-    await refreshQuestions();
-    const tbody = $('panes-table').querySelector('tbody'); tbody.replaceChildren();
-    if (r.error) {
-      $('panes-err').textContent = `Herdr session "${r.herdr_session}" unavailable (${r.error.kind}): ${r.error.message}`;
-      show($('panes-err'), true); show($('panes-table'), false); show($('panes-empty'), false);
-    } else {
-      show($('panes-err'), false);
-      for (const p of r.panes) {
-        const tr = document.createElement('tr');
-        for (const v of [p.pane_id, p.workspace_id, p.tab_id, p.agent, p.agent_status, p.focused ? 'yes' : '']) tr.append(text('td', v ?? '—'));
-        const act = document.createElement('td');
-        if (p.agent === 'claude') {
-          const btn = text('button', 'Adopt'); btn.dataset.pane = p.pane_id;
-          btn.onclick = async () => {
-            const ws = $('adopt-ws').value;
-            if (!ws) { banner('Create a workstream before adopting a pane.'); return; }
-            let msg = '';
-            try { await api(`/workstreams/${encodeURIComponent(ws)}/adopt`, { method: 'POST', body: JSON.stringify({ pane_id: p.pane_id }) }); }
-            catch (err) { msg = 'Adopt refused: ' + err.message; }
-            await refreshPanes(); banner(msg);
-          };
-          act.append(btn);
-        }
-        tr.append(act);
-        tbody.append(tr);
-      }
-      show($('panes-table'), r.panes.length > 0); show($('panes-empty'), r.panes.length === 0);
-    }
+    const [o, r, q, p] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes')]);
+    const next = { projects: o.projects, workstreams: o.workstreams, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), panes: p, session: o.herdr_session };
+    const s = JSON.stringify(next);
+    $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
-    banner('');
-  } catch (err) {
-    if (err.message !== 'not authenticated') banner('Hub unreachable: ' + err.message);
-  }
+    if (force || s !== sig) { sig = s; D = next; render(); }
+    $('session').classList.toggle('bad', !!p.error);
+  } catch (err) { if (err.message !== 'not authenticated') banner('Hub unreachable: ' + err.message); }
+}
+async function act(fn, refusal) {
+  try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return; }
+  await refresh(true);
 }
 
+// ---- events -------------------------------------------------------------------
+document.addEventListener('click', (e) => {
+  const c = (s) => e.target.closest(s);
+  let t;
+  if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
+  if (c('[data-back]')) { m = 'list'; return render(); }
+  if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
+  if ((t = c('[data-focus]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');
+  if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
+    return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane }), 'Adopt refused'); }
+  if ((t = c('[data-sel]'))) go(t.dataset.sel);
+});
+document.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const f = e.target; let t;
+  if (f.id === 'login-form') return login();
+  if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name }); drafts['project-name'] = ''; }, 'Create refused'); }
+  if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name }); drafts[k] = ''; open.add(t); }, 'Create refused'); }
+  if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
+  if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
+});
+document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k === 'filter') render(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else { m = 'list'; render(); } return; }
+  if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
+  const rows = [...document.querySelectorAll('#rail [data-sel]')], i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
+  if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);
+  else if (e.key === '/') { e.preventDefault(); $('filter').focus(); }
+  else if (e.key === 'l' || (e.key === 'h' && open.has(k))) { e.key === 'l' ? open.add(k) : open.delete(k); render(); }
+  else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus]'); if (a) { e.preventDefault(); a.focus(); } }
+});
+
+function showLogin() { clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'shell', 'keys']) $(id).hidden = true; }
 async function start() {
-  show($('login'), false); show($('main'), true);
-  try { await refreshOverview(); } catch (err) { if (err.message !== 'not authenticated') banner('Hub unreachable: ' + err.message); }
-  await refreshPanes();
-  clearInterval(timer); timer = setInterval(refreshPanes, 2000);
+  $('login').hidden = true; for (const id of ['top', 'shell', 'keys']) $(id).hidden = false;
+  await refresh(true);
+  expandFor(sel);
+  if (!sel) { const n = needs()[0]; sel = n ? n.id : D.projects[0] ? 'proj:' + D.projects[0].id : ''; if (D.projects[0]) open.add(D.projects[0].id); render(); }
+  m = 'list'; render();
+  clearInterval(timer); timer = setInterval(() => refresh(false), 2000);
 }
-
-$('login-form').onsubmit = async (e) => {
-  e.preventDefault();
-  try { await api('/login', { method: 'POST', body: JSON.stringify({ token: $('token').value }) }); $('token').value = ''; show($('login-err'), false); start(); }
-  catch (err) { $('login-err').textContent = err.message; show($('login-err'), true); }
-};
-$('project-form').onsubmit = async (e) => {
-  e.preventDefault();
-  try { await api('/projects', { method: 'POST', body: JSON.stringify({ name: $('project-name').value }) }); $('project-name').value = ''; await refreshOverview(); }
-  catch (err) { banner(err.message); }
-};
-
+async function login() {
+  try { await post('/login', { token: $('token').value }); $('token').value = ''; $('login-err').hidden = true; start(); }
+  catch (err) { $('login-err').textContent = err.message; $('login-err').hidden = false; }
+}
 api('/session').then(s => s.authenticated ? start() : showLogin()).catch(showLogin);
 </script>
 </body>

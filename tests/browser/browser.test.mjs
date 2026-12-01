@@ -41,34 +41,49 @@ try {
   await page.type('#token', token);
   await page.click('#login-form button');
   await page.waitForSelector('#project-name', { visible: true });
+
+  // Create a project and a workstream from the rail and project page.
   await page.type('#project-name', 'Demo');
   await page.click('#project-form button');
-  const ws = '#projects input[placeholder="New workstream name"]';
-  await page.waitForSelector(ws, { visible: true });
-  await page.type(ws, 'feat');
-  await page.click('#projects form button');
+  await page.waitForSelector('#rail [data-sel^="proj:"]', { visible: true });
+  await page.click('#rail [data-sel^="proj:"]');
+  const wsField = 'input[placeholder="New workstream name"]';
+  await page.waitForSelector(wsField, { visible: true });
+  await page.type(wsField, 'feat');
+  await page.click('[data-newws] button');
+  await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true });
+  await page.click('#rail [data-sel^="ws:"]');
   const cwdInput = 'input[placeholder^="Absolute working"]';
   await page.waitForSelector(cwdInput, { visible: true });
-  const launch = () => page.evaluate(() => [...document.querySelectorAll('button')].find(b => b.textContent === 'Launch Claude Code').click());
+  const click = (text) => page.evaluate((t) => [...document.querySelectorAll('button')].find(b => b.textContent === t).click(), text);
+  const runCount = () => page.$$eval('#detail .item[data-run]', r => r.length);
 
   // Launch: the run appears, then reaches running.
   await page.type(cwdInput, dir);
-  await launch();
-  await page.waitForSelector('#runs-table tbody tr', { visible: true });
-  await page.waitForSelector('#runs-table td[data-status="running"]', { timeout: 15000 });
-  const row = await page.$eval('#runs-table tbody tr', r => r.innerText);
-  assert.match(row, /run_[0-9a-f]{12}\s+feat\s+claude\s+running\s+Claude Code is ready/);
+  await click('Launch Claude Code');
+  await page.waitForSelector('#detail .item[data-run]', { visible: true });
+  const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
+  assert.match(runId, /^run_[0-9a-f]{12}$/);
+  await page.click(`#detail .item[data-run="${runId}"]`);
+  await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
+  const head = await page.$eval('#detail', e => e.innerText);
+  assert.match(head, /feat[\s\S]*claude[\s\S]*Claude Code is ready/);
 
-  // The agent's run-scoped MCP server asks a question; the owner answers in the UI.
-  const runId = await page.$eval('#runs-table tbody tr', r => r.dataset.run);
+  // The agent's run-scoped MCP server asks a question; it reaches Needs you and the owner answers it.
   const mcp = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', join(dir, 'hub.sock'), '--run', runId], { stdio: ['pipe', 'pipe', 'inherit'] });
   const reply = new Promise(res => { let buf = ''; mcp.stdout.on('data', d => { buf += d; if (buf.includes('\n')) res(JSON.parse(buf.split('\n')[0])); }); });
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question: 'Which color?', choices: ['red', 'blue'] } } }) + '\n');
-  await page.waitForSelector('#questions [data-status="waiting"]', { visible: true, timeout: 15000 });
+  await page.waitForSelector('#rail .qrow', { visible: true, timeout: 15000 });
+  assert.match(await page.$eval('#rail', e => e.innerText), /NEEDS YOU[\s\S]*Question[\s\S]*Which color\?/i);
+  await page.click('#rail .qrow');
+  await page.waitForSelector('#questions [data-status="waiting"]', { visible: true });
   assert.match(await page.$eval('#questions', e => e.innerText), /Waiting for owner[\s\S]*Which color\?/);
-  await page.evaluate(() => [...document.querySelectorAll('#questions button')].find(b => b.textContent === 'blue').click());
+  await click('blue');
   const answer = await reply;
   assert.match(answer.result.content[0].text, /blue/);
+  // Delivered clears the item from Needs you; the confirmation stays on the run.
+  await page.waitForFunction(() => !document.querySelector('#rail .qrow'), { timeout: 15000 });
+  await page.click(`#rail [data-sel="run:${runId}"]`);
   await page.waitForSelector('#questions [data-status="delivered"]', { timeout: 15000 });
   assert.match(await page.$eval('#questions', e => e.innerText), /Delivered[\s\S]*Answer: blue/);
   mcp.kill();
@@ -86,28 +101,34 @@ try {
   assert.deepEqual(kept, ['INPUT', 'ab', 2]);
   mcp2.kill();
 
-  // The run survives a page reload (state lives in the hub).
+  // The run survives a page reload (state lives in the hub) and the selection with it.
   await page.reload();
-  await page.waitForSelector('#runs-table td[data-status="running"]', { visible: true, timeout: 15000 });
+  await page.waitForSelector('#detail strong[data-status="running"]', { visible: true, timeout: 15000 });
 
   // A relative directory is refused with a visible message and no new run.
+  await page.click('#detail .crumb a[data-sel^="ws:"]');
+  await page.waitForSelector(cwdInput, { visible: true });
   await page.$eval(cwdInput, i => { i.value = ''; });
   await page.type(cwdInput, 'relative/dir');
-  await launch();
+  await click('Launch Claude Code');
   await page.waitForFunction(() => /Launch refused: working directory must be an absolute path/.test(document.getElementById('banner').innerText));
-  assert.equal((await page.$$('#runs-table tbody tr')).length, 1);
+  assert.equal(await runCount(), 1);
 
   // Adopt the already running Claude pane: the run shows verified controls.
   await page.waitForSelector('button[data-pane="w1:p1"]', { visible: true });
   await page.click('button[data-pane="w1:p1"]');
-  await page.waitForSelector('#runs-table td[data-verification="verified"]', { timeout: 15000 });
-  const adopted = await page.$eval('#runs-table tr:has(td[data-verification="verified"])', r => r.innerText);
-  assert.match(adopted, /Adopted a running pane \(adopted\)\s+w1:p1\s+Verified\s+Focus pane/);
-  await page.evaluate(() => [...document.querySelectorAll('button')].find(b => b.textContent === 'Focus pane').click());
+  await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
+  const adopted = await page.$eval('#detail .item[data-run]:has([data-verification="verified"])', r => r.innerText);
+  assert.match(adopted, /Adopted a running pane \(adopted\)[\s\S]*Verified/);
+  await page.click('#detail .item[data-run]:has([data-verification="verified"])');
+  await page.waitForSelector('#detail [data-focus]', { visible: true });
+  await click('Focus pane');
   // Adopting the same pane again is refused with a visible reason.
-  await page.click('button[data-pane="w1:p1"]');
+  await page.click('#detail .crumb a[data-sel^="ws:"]');
+  await page.waitForSelector('button[data-pane="w1:p1"]', { visible: true });
+  await page.$eval('button[data-pane="w1:p1"]', b => b.click()); // the 2s refresh may replace the node
   await page.waitForFunction(() => /Adopt refused: pane w1:p1 is already tracked/.test(document.getElementById('banner').innerText));
-  assert.equal((await page.$$('#runs-table tbody tr')).length, 2);
+  assert.equal(await runCount(), 2);
 
   assert.deepEqual(errors, [], 'page raised JavaScript errors');
   console.log('browser test passed');
