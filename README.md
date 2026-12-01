@@ -14,3 +14,12 @@ Drover never falls back to another session. State lives in `<state-dir>/state.js
 Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir path is long.
 
 Launch: in the UI, enter an absolute working directory on a workstream and press **Launch Claude Code**. Needs `claude` installed.
+
+## Tests
+
+```sh
+cargo fmt --check && cargo clippy --all-targets && cargo test
+cargo build && (cd tests/browser && npm ci && npm test)   # headless Chrome UI test
+```
+
+The browser test uses the synthetic fake Herdr, so it needs only Chrome (`CHROME_PATH` overrides the lookup). CI runs both on every push to `main` and every pull request.

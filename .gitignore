@@ -1,3 +1,4 @@
 /.scratch
 /drover-data
 /target
+/tests/browser/node_modules

@@ -1,0 +1,79 @@
+// Drives the web UI in headless Chrome against a real `drover hub` and the
+// synthetic fake Herdr. Run `cargo build` first, then `npm ci && npm test`.
+// CHROME_PATH overrides the Chrome executable.
+import puppeteer from 'puppeteer-core';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const chrome = [process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(p => p && existsSync(p));
+assert(chrome, 'no Chrome found: set CHROME_PATH');
+
+const freePort = () => new Promise(res => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
+});
+
+const dir = mkdtempSync(join(tmpdir(), 'drover-browser-'));
+const port = await freePort();
+const hub = spawn(join(root, 'target/debug/drover'), ['hub', '--state-dir', dir, '--herdr-session', 'demo',
+  '--herdr-bin', join(root, 'tests/fixtures/fake-herdr.sh'), '--listen', `127.0.0.1:${port}`], { stdio: 'ignore' });
+let browser;
+try {
+  for (let i = 0; ; i++) {
+    if (existsSync(join(dir, 'auth-token')) && await new Promise(r => net.connect(port, '127.0.0.1').on('connect', function () { this.end(); r(true); }).on('error', () => r(false)))) break;
+    assert(i < 100 && hub.exitCode === null, 'hub did not start');
+    await new Promise(r => setTimeout(r, 100));
+  }
+  const token = readFileSync(join(dir, 'auth-token'), 'utf8').trim();
+  browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(String(e)));
+
+  await page.goto(`http://127.0.0.1:${port}/`);
+  await page.type('#token', token);
+  await page.click('#login-form button');
+  await page.waitForSelector('#project-name', { visible: true });
+  await page.type('#project-name', 'Demo');
+  await page.click('#project-form button');
+  const ws = '#projects input[placeholder="New workstream name"]';
+  await page.waitForSelector(ws, { visible: true });
+  await page.type(ws, 'feat');
+  await page.click('#projects form button');
+  const cwdInput = 'input[placeholder^="Absolute working"]';
+  await page.waitForSelector(cwdInput, { visible: true });
+  const launch = () => page.evaluate(() => [...document.querySelectorAll('button')].find(b => b.textContent === 'Launch Claude Code').click());
+
+  // Launch: the run appears, then reaches running.
+  await page.type(cwdInput, dir);
+  await launch();
+  await page.waitForSelector('#runs-table tbody tr', { visible: true });
+  await page.waitForSelector('#runs-table td[data-status="running"]', { timeout: 15000 });
+  const row = await page.$eval('#runs-table tbody tr', r => r.innerText);
+  assert.match(row, /run_[0-9a-f]{12}\s+feat\s+claude\s+running\s+Claude Code is ready/);
+
+  // The run survives a page reload (state lives in the hub).
+  await page.reload();
+  await page.waitForSelector('#runs-table td[data-status="running"]', { visible: true, timeout: 15000 });
+
+  // A relative directory is refused with a visible message and no new run.
+  await page.$eval(cwdInput, i => { i.value = ''; });
+  await page.type(cwdInput, 'relative/dir');
+  await launch();
+  await page.waitForFunction(() => /Launch refused: working directory must be an absolute path/.test(document.getElementById('banner').innerText));
+  assert.equal((await page.$$('#runs-table tbody tr')).length, 1);
+
+  assert.deepEqual(errors, [], 'page raised JavaScript errors');
+  console.log('browser test passed');
+} finally {
+  await browser?.close();
+  hub.kill();
+  rmSync(dir, { recursive: true, force: true });
+}
