@@ -36,6 +36,8 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/projects", post(create_project))
         .route("/projects/:id/workstreams", post(create_workstream))
         .route("/panes", get(panes))
+        .route("/runs", get(runs))
+        .route("/workstreams/:id/runs", post(launch_run))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -153,6 +155,30 @@ async fn overview(State(app): State<Shared>) -> Response {
 }
 async fn panes(State(app): State<Shared>) -> Response {
     forward(&app, Request::Panes).await
+}
+
+async fn runs(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Runs).await
+}
+
+#[derive(Deserialize)]
+struct LaunchBody {
+    cwd: String,
+}
+
+async fn launch_run(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<LaunchBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::LaunchRun {
+            workstream_id: id,
+            cwd: b.cwd,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]

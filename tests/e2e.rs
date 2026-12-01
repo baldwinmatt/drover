@@ -27,9 +27,14 @@ fn free_port() -> u16 {
 }
 
 fn start(dir: &std::path::Path, session: &str) -> Hub {
+    start_with(dir, session, &[])
+}
+
+fn start_with(dir: &std::path::Path, session: &str, env: &[(&str, &str)]) -> Hub {
     let port = free_port();
     let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-herdr.sh");
     let child = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .envs(env.iter().copied())
         .args(["hub", "--state-dir"])
         .arg(dir)
         .args(["--herdr-session", session, "--herdr-bin", fake, "--listen"])
@@ -316,4 +321,188 @@ fn daemon_line_limit_is_per_line_not_per_connection() {
     line.clear();
     r.read_line(&mut line).unwrap();
     assert!(line.contains("exceeds"), "{line}");
+}
+
+/// Create a project and workstream; return the workstream ID.
+fn workstream(h: &Hub, cookie: &str) -> String {
+    let host = format!("127.0.0.1:{}", h.port);
+    let c = Some(cookie);
+    let (_, _, b) = req(
+        h.port,
+        "POST",
+        "/api/projects",
+        &host,
+        c,
+        Some(r#"{"name":"P"}"#),
+    );
+    let pid = json(&b)["project"]["id"].as_str().unwrap().to_string();
+    let (_, _, b) = req(
+        h.port,
+        "POST",
+        &format!("/api/projects/{pid}/workstreams"),
+        &host,
+        c,
+        Some(r#"{"name":"W"}"#),
+    );
+    json(&b)["workstream"]["id"].as_str().unwrap().to_string()
+}
+
+/// Launch and poll until the run leaves `launching`.
+fn launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_json::Value) {
+    let host = format!("127.0.0.1:{}", h.port);
+    let body = serde_json::json!({ "cwd": cwd }).to_string();
+    let (st, _, b) = req(
+        h.port,
+        "POST",
+        &format!("/api/workstreams/{ws}/runs"),
+        &host,
+        Some(cookie),
+        Some(&body),
+    );
+    let mut v = json(&b);
+    if st != 200 {
+        return (st, v);
+    }
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["run"]["status"], "launching");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, _, b) = req(h.port, "GET", "/api/runs", &host, Some(cookie), None);
+        let runs = json(&b);
+        let run = runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .unwrap()
+            .clone();
+        if run["status"] != "launching" {
+            v["run"] = run;
+            return (st, v);
+        }
+        assert!(Instant::now() < deadline, "launch never finished");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn launch_records_a_durable_run_and_starts_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let mut h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let cwd = dir.path().to_str().unwrap();
+
+    let (st, v) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(st, 200);
+    let run = &v["run"];
+    assert_eq!(run["status"], "running", "{run}");
+    assert_eq!(run["cli"], "claude");
+    assert_eq!(run["pane_id"], "w1:p9");
+    assert_eq!(run["terminal_id"], "term_new");
+    let id = run["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("run_"));
+
+    // Herdr was asked to create a tab in the snapshot's workspace, then start
+    // claude in that pane — nothing else.
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("demo tab create --workspace w1 --cwd"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains(&format!("agent start {id} --kind claude --pane w1:p9")),
+        "{calls}"
+    );
+
+    // The run and its ID survive a restart.
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h2 = start(dir.path(), "demo");
+    let cookie2 = login(&h2);
+    let host2 = format!("127.0.0.1:{}", h2.port);
+    let (_, _, b) = req(h2.port, "GET", "/api/runs", &host2, Some(&cookie2), None);
+    let v = json(&b);
+    assert_eq!(v["runs"][0]["id"], id.as_str());
+    assert_eq!(v["runs"][0]["status"], "running");
+    assert_eq!(v["runs"][0]["workstream_id"], ws.as_str());
+}
+
+#[test]
+fn launch_refuses_bad_input_without_creating_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    for (w, cwd) in [
+        (ws.as_str(), "relative/dir"),
+        (ws.as_str(), "/definitely/not/here"),
+        ("ws_missing", dir.path().to_str().unwrap()),
+    ] {
+        assert_eq!(launch(&h, &cookie, w, cwd).0, 400, "{w} {cwd}");
+    }
+    let host = format!("127.0.0.1:{}", h.port);
+    let (_, _, b) = req(h.port, "GET", "/api/runs", &host, Some(&cookie), None);
+    assert!(json(&b)["runs"].as_array().unwrap().is_empty());
+    // Unauthenticated launch is refused.
+    let (st, _, _) = req(
+        h.port,
+        "POST",
+        &format!("/api/workstreams/{ws}/runs"),
+        &host,
+        None,
+        Some("{\"cwd\":\"/\"}"),
+    );
+    assert_eq!(st, 401);
+}
+
+#[test]
+fn confirmed_failure_and_unknown_outcome_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_tab = dir.path().join("no-tab");
+    std::fs::create_dir(&no_tab).unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, no_tab.to_str().unwrap());
+    assert_eq!(v["run"]["status"], "failed");
+    assert!(v["run"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no such workspace"));
+    drop(h);
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let h = start_with(dir2.path(), "demo", &[("FAKE_HERDR_NOT_READY", "1")]);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir2.path().to_str().unwrap());
+    assert_eq!(v["run"]["status"], "unknown");
+    assert!(v["run"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Launch outcome unknown"));
+    assert_eq!(
+        v["run"]["pane_id"], "w1:p9",
+        "the pane is kept so the owner can inspect it"
+    );
+}
+
+#[test]
+fn unavailable_herdr_fails_the_launch_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "ghost");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(v["run"]["status"], "failed");
+    assert!(v["run"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no running herdr server"));
 }

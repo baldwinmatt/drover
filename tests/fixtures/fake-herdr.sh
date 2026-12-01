@@ -1,15 +1,31 @@
 #!/bin/sh
-# Synthetic stand-in for `herdr --session <name> api snapshot`.
-# Only session "demo" exists; any other session fails like a missing server.
-if [ "$1" != "--session" ] || [ "$3" != "api" ] || [ "$4" != "snapshot" ]; then
-  echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2
+# Synthetic stand-in for the Herdr CLI. Only session "demo" exists; any other
+# session fails like a missing server. Launch behaviour is driven by --cwd:
+#   */no-tab      `tab create` fails      (confirmed non-launch)
+# and by FAKE_HERDR_NOT_READY=1, which makes `agent start` fail (outcome unknown).
+# Every call is appended to $FAKE_HERDR_LOG when set.
+[ "$1" = "--session" ] || { echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2; }
+session=$2; shift 2
+[ -n "$FAKE_HERDR_LOG" ] && echo "$session $*" >> "$FAKE_HERDR_LOG"
+if [ "$session" != "demo" ]; then
+  echo "no running herdr server for session '$session'" >&2; exit 1
 fi
-if [ "$2" != "demo" ]; then
-  echo "no running herdr server for session '$2'" >&2; exit 1
-fi
+case "$1 $2" in
+"api snapshot")
 cat <<'JSON'
 {"id":"req_1","result":{"type":"session_snapshot",
  "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
           {"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1","focused":false,"agent_status":"idle"}],
  "agents":[{"pane_id":"w1:p1","name":"claude"}]}}
 JSON
+;;
+"tab create")
+  case "$*" in *"/no-tab"*) echo '{"error":{"code":"workspace_not_found","message":"no such workspace"}}' >&2; exit 1;; esac
+  echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
+;;
+"agent start")
+  if [ "$FAKE_HERDR_NOT_READY" = 1 ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked"}}' >&2; exit 1; fi
+  echo '{"id":"cli:agent:start","result":{"type":"agent_started"}}'
+;;
+*) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;
+esac

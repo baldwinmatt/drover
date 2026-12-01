@@ -55,19 +55,82 @@ impl HerdrClient {
     }
 
     pub async fn panes(&self) -> Result<Vec<Pane>, HerdrError> {
+        let out = self.exec(&["api", "snapshot"], self.timeout).await?;
+        parse_snapshot(&out)
+    }
+
+    /// Create a background tab in `workspace` running a shell in `cwd`.
+    /// A failure here means nothing was launched.
+    pub async fn create_tab(
+        &self,
+        workspace: &str,
+        cwd: &str,
+        label: &str,
+    ) -> Result<NewTab, HerdrError> {
+        let out = self
+            .exec(
+                &[
+                    "tab",
+                    "create",
+                    "--workspace",
+                    workspace,
+                    "--cwd",
+                    cwd,
+                    "--label",
+                    label,
+                    "--no-focus",
+                ],
+                self.timeout,
+            )
+            .await?;
+        parse_new_tab(&out)
+    }
+
+    /// Start `kind` in an existing shell pane and wait for readiness. An
+    /// error here is uncertain: the agent may already be running.
+    pub async fn start_agent(
+        &self,
+        name: &str,
+        kind: &str,
+        pane: &str,
+        ready_timeout: Duration,
+    ) -> Result<(), HerdrError> {
+        let ms = ready_timeout.as_millis().to_string();
+        self.exec(
+            &[
+                "agent",
+                "start",
+                name,
+                "--kind",
+                kind,
+                "--pane",
+                pane,
+                "--timeout",
+                &ms,
+            ],
+            ready_timeout + Duration::from_secs(5),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Run `herdr --session <session> <args>`; return stdout on success.
+    async fn exec(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, HerdrError> {
+        let label = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["--session", &self.session, "api", "snapshot"])
+        cmd.args(["--session", &self.session])
+            .args(args)
             .env_remove("HERDR_SESSION")
             .env_remove("HERDR_SOCKET_PATH")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
-        let out = match tokio::time::timeout(self.timeout, cmd.output()).await {
+        let out = match tokio::time::timeout(timeout, cmd.output()).await {
             Err(_) => {
                 return Err(HerdrError::new(
                     "timeout",
                     format!(
-                        "`herdr api snapshot` for session '{}' timed out after {:?}",
-                        self.session, self.timeout
+                        "`herdr {label}` for session '{}' timed out after {:?}",
+                        self.session, timeout
                     ),
                 ))
             }
@@ -94,7 +157,7 @@ impl HerdrClient {
             return Err(HerdrError::new(
                 "unavailable",
                 format!(
-                    "Herdr session '{}' is unavailable (exit {}){}{}",
+                    "`herdr {label}` on session '{}' failed (exit {}){}{}",
                     self.session,
                     out.status
                         .code()
@@ -104,8 +167,31 @@ impl HerdrClient {
                 ),
             ));
         }
-        parse_snapshot(&out.stdout)
+        Ok(out.stdout)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTab {
+    pub pane_id: String,
+    pub terminal_id: Option<String>,
+    pub tab_id: Option<String>,
+}
+
+fn parse_new_tab(bytes: &[u8]) -> Result<NewTab, HerdrError> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| {
+        HerdrError::new("bad_output", format!("tab create output is not JSON: {e}"))
+    })?;
+    let root = v.get("result").unwrap_or(&v);
+    let pane = root
+        .get("root_pane")
+        .ok_or_else(|| HerdrError::new("bad_output", "tab create returned no root_pane"))?;
+    Ok(NewTab {
+        pane_id: s(pane, "pane_id")
+            .ok_or_else(|| HerdrError::new("bad_output", "root_pane has no pane_id"))?,
+        terminal_id: s(pane, "terminal_id"),
+        tab_id: s(pane, "tab_id"),
+    })
 }
 
 /// Herdr reports CLI errors as JSON on stderr; prefer its `error.message`.
@@ -201,6 +287,15 @@ mod tests {
         let raw = r#"{"id":"cli:api:snapshot","error":{"code":"server_not_running","message":"no herdr server is running"}}"#;
         assert_eq!(error_message(raw), "no herdr server is running");
         assert_eq!(error_message("plain text"), "plain text");
+    }
+
+    #[test]
+    fn parses_new_tab() {
+        let raw = br#"{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p2","tab_id":"w1:t2","terminal_id":"term_x"},"type":"tab_created"}}"#;
+        let t = parse_new_tab(raw).unwrap();
+        assert_eq!(t.pane_id, "w1:p2");
+        assert_eq!(t.terminal_id.as_deref(), Some("term_x"));
+        assert_eq!(parse_new_tab(b"{}").unwrap_err().kind, "bad_output");
     }
 
     #[test]

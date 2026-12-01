@@ -2,7 +2,7 @@
 //! line-delimited JSON protocol on a Unix socket (mode 0600).
 
 use crate::herdr::{HerdrClient, HerdrError, Pane};
-use crate::state::{Project, Store, Workstream};
+use crate::state::{Project, Run, RunStatus, Store, Workstream};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -14,9 +14,20 @@ use tokio::net::{UnixListener, UnixStream};
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Overview,
-    CreateProject { name: String },
-    CreateWorkstream { project_id: String, name: String },
+    CreateProject {
+        name: String,
+    },
+    CreateWorkstream {
+        project_id: String,
+        name: String,
+    },
     Panes,
+    /// Launch a Claude Code run into a workstream.
+    LaunchRun {
+        workstream_id: String,
+        cwd: String,
+    },
+    Runs,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,6 +42,14 @@ pub enum Response {
         herdr_session: String,
         projects: Vec<Project>,
         workstreams: Vec<Workstream>,
+    },
+    Run {
+        ok: bool,
+        run: Run,
+    },
+    Runs {
+        ok: bool,
+        runs: Vec<Run>,
     },
     Project {
         ok: bool,
@@ -48,13 +67,93 @@ pub enum Response {
     },
 }
 
+/// How long Herdr gets to report the started agent as ready.
+const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Hub {
     store: Mutex<Store>,
     herdr: HerdrClient,
 }
 
 impl Hub {
-    async fn handle(&self, req: Request) -> Response {
+    /// Validate, record the run as `launching`, and finish the launch in the
+    /// background so the owner sees progress.
+    fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str) -> Result<Run> {
+        let cwd = cwd.trim();
+        if !Path::new(cwd).is_absolute() {
+            anyhow::bail!("working directory must be an absolute path");
+        }
+        if !Path::new(cwd).is_dir() {
+            anyhow::bail!("working directory does not exist on this host: {cwd}");
+        }
+        let run = self.store.lock().unwrap().create_run(
+            workstream_id,
+            "claude",
+            cwd,
+            &self.herdr.session,
+        )?;
+        let hub = self.clone();
+        let task_run = run.clone();
+        tokio::spawn(async move { hub.finish_launch(task_run).await });
+        Ok(run)
+    }
+
+    fn set(&self, id: &str, f: impl FnOnce(&mut Run)) {
+        if let Err(e) = self.store.lock().unwrap().update_run(id, f) {
+            eprintln!("could not save run {id}: {e:#}");
+        }
+    }
+
+    async fn finish_launch(&self, run: Run) {
+        let fail = |detail: String| {
+            self.set(&run.id, |r| {
+                r.status = RunStatus::Failed;
+                r.detail = detail;
+            })
+        };
+        let workspace = match self.herdr.panes().await {
+            Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
+            Err(e) => return fail(format!("Herdr unavailable: {}", e.message)),
+        };
+        let Some(workspace) = workspace else {
+            return fail("the Herdr session has no workspace to launch into".into());
+        };
+        let label = format!("claude {}", run.id);
+        let tab = match self.herdr.create_tab(&workspace, &run.cwd, &label).await {
+            Ok(t) => t,
+            // Creating the tab is the only step before the agent starts, so
+            // a failure of it is a confirmed non-launch.
+            Err(e) if e.kind == "timeout" => {
+                return self.set(&run.id, |r| {
+                    r.status = RunStatus::Unknown;
+                    r.detail = format!("Launch outcome unknown: {}", e.message);
+                })
+            }
+            Err(e) => return fail(e.message),
+        };
+        self.set(&run.id, |r| {
+            r.pane_id = Some(tab.pane_id.clone());
+            r.terminal_id = tab.terminal_id.clone();
+            r.detail = "Starting Claude Code".into();
+        });
+        match self
+            .herdr
+            .start_agent(&run.id, "claude", &tab.pane_id, READY_TIMEOUT)
+            .await
+        {
+            Ok(()) => self.set(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.detail = "Claude Code is ready".into();
+            }),
+            // Herdr may have started the agent before reporting the error.
+            Err(e) => self.set(&run.id, |r| {
+                r.status = RunStatus::Unknown;
+                r.detail = format!("Launch outcome unknown: {}", e.message);
+            }),
+        }
+    }
+
+    async fn handle(self: &Arc<Self>, req: Request) -> Response {
         let err = |e: anyhow::Error| Response::Err {
             ok: false,
             error: e.to_string(),
@@ -89,6 +188,14 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::LaunchRun { workstream_id, cwd } => match self.launch(&workstream_id, &cwd) {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::Runs => Response::Runs {
+                ok: true,
+                runs: self.store.lock().unwrap().data.runs.clone(),
+            },
             Request::Panes => {
                 let (panes, error) = match self.herdr.panes().await {
                     Ok(p) => (Some(p), None),

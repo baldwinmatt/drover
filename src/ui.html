@@ -17,7 +17,7 @@
 </head>
 <body>
 <h1>Drover</h1>
-<p class="muted">Single-host hub · read-only pane view</p>
+<p class="muted">Single-host hub · launch Claude Code runs and watch their panes</p>
 
 <section id="login" hidden>
   <h2>Sign in</h2>
@@ -32,6 +32,13 @@
   <h2>Projects and workstreams</h2>
   <form id="project-form"><input id="project-name" placeholder="New project name" required><button>Create project</button></form>
   <div id="projects"></div>
+
+  <h2>Runs</h2>
+  <p id="runs-empty" class="muted" hidden>No runs yet. Launch one from a workstream.</p>
+  <table id="runs-table" hidden>
+    <thead><tr><th>Run</th><th>Workstream</th><th>CLI</th><th>Status</th><th>Detail</th><th>Pane</th></tr></thead>
+    <tbody></tbody>
+  </table>
 
   <h2>Live panes <span id="session" class="muted"></span></h2>
   <div id="panes-err" class="err" hidden></div>
@@ -72,7 +79,22 @@ function renderProjects(o) {
     const box = document.createElement('div');
     box.append(text('h3', p.name), text('div', p.id, 'muted'));
     const ul = document.createElement('ul');
-    for (const w of o.workstreams.filter(w => w.project_id === p.id)) ul.append(text('li', w.name));
+    for (const w of o.workstreams.filter(w => w.project_id === p.id)) {
+      const li = document.createElement('li');
+      li.append(text('strong', w.name), text('span', ' ' + w.id, 'muted'));
+      const lf = document.createElement('form');
+      const dir = document.createElement('input'); dir.placeholder = 'Absolute working directory on this host'; dir.required = true;
+      dir.value = localStorage.getItem('drover.cwd') || '';
+      lf.append(dir, text('button', 'Launch Claude Code'));
+      lf.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await api(`/workstreams/${encodeURIComponent(w.id)}/runs`, { method: 'POST', body: JSON.stringify({ cwd: dir.value }) });
+          localStorage.setItem('drover.cwd', dir.value); banner(''); await refreshRuns();
+        } catch (err) { banner('Launch refused: ' + err.message); }
+      };
+      li.append(lf); ul.append(li);
+    }
     box.append(ul);
     const f = document.createElement('form');
     const i = document.createElement('input'); i.placeholder = 'New workstream name'; i.required = true;
@@ -96,9 +118,37 @@ async function refreshOverview() {
   renderProjects(o);
 }
 
+let lastPanes = null;
+
+async function refreshRuns() {
+  const { runs } = await api('/runs');
+  const names = Object.fromEntries(((await api('/overview')).workstreams).map(w => [w.id, w.name]));
+  const tbody = $('runs-table').querySelector('tbody'); tbody.replaceChildren();
+  for (const r of [...runs].reverse()) {
+    const tr = document.createElement('tr');
+    tr.dataset.run = r.id;
+    // A pane only counts as this run's when both IDs still match.
+    let pane = '—';
+    if (r.pane_id) {
+      const live = lastPanes && lastPanes.find(p => p.pane_id === r.pane_id);
+      pane = !lastPanes ? r.pane_id + ' (not checked)'
+        : !live ? r.pane_id + ' (gone)'
+        : live.terminal_id && r.terminal_id && live.terminal_id !== r.terminal_id ? r.pane_id + ' (reused, unverified)'
+        : r.pane_id + (live.agent_status ? ' · ' + live.agent_status : '');
+    }
+    const st = text('td', r.status === 'unknown' ? 'Launch outcome unknown' : r.status, r.status === 'failed' || r.status === 'unknown' ? 'err' : r.status === 'running' ? 'ok' : '');
+    st.dataset.status = r.status;
+    tr.append(text('td', r.id), text('td', names[r.workstream_id] ?? r.workstream_id), text('td', r.cli), st, text('td', r.detail), text('td', pane));
+    tbody.append(tr);
+  }
+  show($('runs-table'), runs.length > 0); show($('runs-empty'), runs.length === 0);
+}
+
 async function refreshPanes() {
   try {
     const r = await api('/panes');
+    lastPanes = r.error ? null : r.panes;
+    await refreshRuns();
     const tbody = $('panes-table').querySelector('tbody'); tbody.replaceChildren();
     if (r.error) {
       $('panes-err').textContent = `Herdr session "${r.herdr_session}" unavailable (${r.error.kind}): ${r.error.message}`;
