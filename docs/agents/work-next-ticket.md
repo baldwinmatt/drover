@@ -1,47 +1,36 @@
 # Work the next ticket
 
-Reusable prompt: paste it into a fresh agent session to build the next unblocked Drover ticket.
+Build the frontier ticket of type `build` on the Drover v1 map. Any agent can run this: point it at this file, or invoke the `work-next-ticket` skill, which points here. Paths are relative to the repository root.
 
-```text
-Work the next unblocked Drover build ticket.
+`Type: build` extends the tracker's ticket types. A build ticket is one demo-able slice with explicit scope limits.
 
-1. Read AGENTS.md, GLOSSARY.md, docs/agents/issue-tracker.md, .scratch/drover-v1/spec.md,
-   and .scratch/drover-v1/map.md.
+## Procedure
 
-2. Find the ticket. Scan .scratch/drover-v1/issues/ for files with `Type: build` and
-   `Status: open`. A ticket is unblocked when every ticket in its `Blocked by:` line is
-   `Status: resolved`. Take the lowest number.
-   - If no `Type: build` tickets exist, or all are resolved but spec.md's
-     "Implementation sequence" has remaining work, first write the remaining slices as
-     ticket files (numbered after the highest existing number, `Type: build`, `Status: open`,
-     `Blocked by:` the previous slice, one demo-able outcome and explicit scope limits each).
-     Slice 01 (see a local Herdr session in Drover) is already built, so record it as a
-     resolved ticket pointing at its commit. Then continue with the first open one.
-   - If nothing is unblocked, say what blocks the lowest open ticket and stop.
+1. **Orient.** Read `AGENTS.md`, `GLOSSARY.md`, `docs/agents/issue-tracker.md`, `.scratch/drover-v1/spec.md` and `.scratch/drover-v1/map.md`. Use glossary terms in code, tickets and reports.
 
-3. Claim it: set `Status: claimed` and save before doing any work.
+2. **Take the frontier.** Apply the tracker's **Frontier** operation to `Type: build` tickets, lowest number first. Branch on what you find:
+   - **Frontier ticket exists:** take it.
+   - **No build tickets, or all resolved, while the spec's *Implementation sequence* has unbuilt work:** write a ticket per remaining slice. Number them after the highest existing ticket. Give each `Type: build`, `Status: open`, `Blocked by:` the previous slice, one demo outcome, and explicit scope limits. Record slice 01, "See a local Herdr session in Drover", as resolved, citing commits `c4b30f5` and `b4d9cd3`. Then take the new frontier.
+   - **Open tickets exist, all blocked:** report each blocker and stop.
+   - **Everything built:** say so and stop.
 
-4. Inspect the repo, then read the resolved Wayfinder decisions and research the ticket
-   links to. Use the glossary terms. Stay inside the ticket's scope. Use original code,
-   public references, and synthetic fixtures only.
+   Done when one ticket is named, or you have stopped with the reason.
 
-5. Work on a branch named `slice-<NN>-<slug>`, started from the latest slice branch (or main
-   if there is none). Do not commit to main, and do not push or merge.
+3. **Claim.** Apply the tracker's **Claim** operation before any work.
 
-6. Implement it. Run `cargo fmt`, `cargo clippy --all-targets`, and `cargo test`. Verify the
-   demo end to end in a real browser, and against a real Herdr session when one can run
-   locally. Say plainly what you could not verify. Do not claim anything you did not run.
+4. **Read the ticket's context.** Read the resolved Wayfinder decisions and research it links. The ticket's demo outcome and scope limits bound the work. Source material is original code, public references and synthetic fixtures.
 
-7. Commit the slice, ending the message with the attribution line given in the session
-   reminder. Then append `## Answer` to the ticket (what was built, commit, verification
-   results, remaining gaps), set `Status: resolved`, and add a pointer under Decisions so far
-   in map.md. If you hit a decision that belongs to me, stop and ask instead of guessing.
+5. **Branch.** Create `slice-<NN>-<slug>` from `main`, or from the previous slice's branch while that slice is unmerged. Commit on this branch only; the owner pushes and merges.
 
-8. Report what passed, any gaps, the exact commands to reproduce the demo, and the next
-   unblocked ticket.
-```
+6. **Implement and verify.** Done when all of these hold:
+   - `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` are clean.
+   - The ticket's demo has run end to end in a real browser.
+   - The demo has run against a real local Herdr session when `herdr` is installed.
 
-Notes:
+   Every check you could not run is a named gap with its reason.
 
-- `Type: build` is an addition to the tracker's ticket types (`research`, `prototype`, `grilling`, `task`).
-- `.scratch/` is gitignored, so ticket and map updates stay local.
+7. **Commit and resolve.** Commit the slice, ending the message with the attribution trailer your harness or the project instructions specify, if any. Apply the tracker's **Resolve** operation: the `## Answer` records what was built, the commit, verification results and remaining gaps.
+
+8. **Report.** State what passed, the gaps, the exact commands that reproduce the demo, and the next frontier ticket.
+
+A decision that belongs to the owner stops the work at any step: ask the owner, with a recommendation, and wait.
