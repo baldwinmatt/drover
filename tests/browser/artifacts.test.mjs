@@ -21,7 +21,7 @@ const fixture=http.createServer((req,res)=>{
  if(path==='/repos/example/repo/pulls') value=[pull(1),pull(2),pull(3)];
  else if(/^\/repos\/example\/repo\/pulls\/\d+$/.test(path)) value=pull(Number(path.split('/').at(-1)));
  else if(path.endsWith('/reviews')) value=[...(stage?[{id:11,state:'CHANGES_REQUESTED',submitted_at:'2026-12-01T00:00:00Z'}]:[]),...(stage===4?[{id:12,state:'APPROVED',submitted_at:'2026-12-01T01:00:00Z'}]:[])];
- else if(path.endsWith('/protection/required_status_checks')) value={contexts:['build'],checks:[{context:'build',app_id:7}]};
+ else if(path.endsWith('/protection/required_status_checks')) value={contexts:['build'],checks:[{context:'build',app_id:7},{context:'other-app-check',app_id:8}]};
  else if(path.endsWith('/check-runs')) value={total_count:1,check_runs:[{id:1,name:'build',app:{id:7},status:stage===5?'in_progress':'completed',conclusion:stage===5?null:[1,3,4].includes(stage)?'failure':'success'}]};
  else if(path.endsWith('/status')) value={statuses:[]};
  else if(path.includes('/rules/branches/')) value=[];

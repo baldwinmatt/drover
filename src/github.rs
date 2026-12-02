@@ -15,6 +15,10 @@ pub struct RepositoryWatch {
     pub repository: String,
     pub owner_login: String,
     pub last_sync_ms: Option<u64>,
+    #[serde(default)]
+    pub last_success_ms: Option<u64>,
+    #[serde(default)]
+    pub baselined_artifacts: BTreeSet<String>,
     pub error: Option<String>,
 }
 fn watch_id() -> String {
@@ -268,7 +272,7 @@ impl GitHub {
                 .await
                 .is_ok_and(|branch| branch["protected"] == false);
         let policy = required_checks(protection, rules, absent_known);
-        let (mut known, required) = match policy {
+        let (known, required) = match policy {
             Ok(required) => (true, required),
             Err(_) => (false, BTreeSet::new()),
         };
@@ -289,15 +293,13 @@ impl GitHub {
                     "statuses",
                 )
                 .await;
-            match (checks, statuses) {
-                (Ok(checks), Ok(statuses)) => {
-                    let result = evaluate_checks(&required, &checks, &statuses);
-                    known = result.known;
-                    failures = result.failures;
-                    pending = result.pending;
-                }
-                _ => known = false,
-            }
+            let result = evaluate_available_checks(
+                &required,
+                checks.as_deref().ok(),
+                statuses.as_deref().ok(),
+            );
+            failures = result.failures;
+            pending = result.pending;
         }
         let approvals = reviews
             .iter()
@@ -535,7 +537,6 @@ enum CheckOutcome {
     Failed,
 }
 struct CheckEvaluation {
-    known: bool,
     failures: BTreeSet<RequiredCheckIdentity>,
     pending: BTreeSet<RequiredCheckIdentity>,
 }
@@ -561,27 +562,35 @@ fn status_outcome(status: &Value) -> CheckOutcome {
         _ => CheckOutcome::Pending,
     }
 }
+#[cfg(test)]
 fn evaluate_checks(
     required: &BTreeSet<RequiredCheckIdentity>,
     checks: &[Value],
     statuses: &[Value],
 ) -> CheckEvaluation {
+    evaluate_available_checks(required, Some(checks), Some(statuses))
+}
+fn evaluate_available_checks(
+    required: &BTreeSet<RequiredCheckIdentity>,
+    checks: Option<&[Value]>,
+    statuses: Option<&[Value]>,
+) -> CheckEvaluation {
     let mut result = CheckEvaluation {
-        known: true,
         failures: BTreeSet::new(),
         pending: BTreeSet::new(),
     };
     for identity in required {
         let run = checks
+            .unwrap_or_default()
             .iter()
             .filter(|check| identity.matches_run(check))
             .max_by_key(|check| check["id"].as_u64().unwrap_or(0));
         let status = statuses
+            .unwrap_or_default()
             .iter()
             .filter(|status| identity.matches_status(status))
             .max_by_key(|status| status["id"].as_u64().unwrap_or(0));
         if identity.app_id.is_some() && run.is_none() {
-            result.known = false;
             result.pending.insert(identity.clone());
             continue;
         }
@@ -592,7 +601,11 @@ fn evaluate_checks(
             .collect();
         if outcomes.contains(&CheckOutcome::Failed) {
             result.failures.insert(identity.clone());
-        } else if outcomes.is_empty() || outcomes.contains(&CheckOutcome::Pending) {
+        } else if outcomes.is_empty()
+            || outcomes.contains(&CheckOutcome::Pending)
+            || checks.is_none()
+            || (identity.app_id.is_none() && statuses.is_none())
+        {
             result.pending.insert(identity.clone());
         }
     }
@@ -649,6 +662,8 @@ impl Store {
                     repository: repo,
                     owner_login,
                     last_sync_ms: None,
+                    last_success_ms: None,
+                    baselined_artifacts: BTreeSet::new(),
                     error: None,
                 });
             }
@@ -657,19 +672,6 @@ impl Store {
     }
     pub fn apply_github(&mut self, sync: SyncResult) -> Result<()> {
         self.artifact_transaction(|s| {
-            let initial_watches: BTreeSet<_> = sync
-                .watches
-                .iter()
-                .filter(|(identity, error)| {
-                    error.is_none()
-                        && s.data
-                            .artifact_data
-                            .watches
-                            .iter()
-                            .any(|w| w.matches(identity) && w.last_sync_ms.is_none())
-                })
-                .map(|(identity, _)| identity.id.clone())
-                .collect();
             for (identity, error) in sync.watches {
                 if let Some(w) = s
                     .data
@@ -679,6 +681,9 @@ impl Store {
                     .find(|w| w.matches(&identity))
                 {
                     w.last_sync_ms = Some(now_ms());
+                    if error.is_none() {
+                        w.last_success_ms = Some(now_ms());
+                    }
                     w.error = error;
                 }
             }
@@ -804,11 +809,14 @@ impl Store {
                             item.active = false;
                         }
                     }
-                    if !watch_id
-                        .as_ref()
-                        .is_some_and(|id| initial_watches.contains(id))
-                        && current.author.eq_ignore_ascii_case(&owner)
-                    {
+                    let initial_observation = watch_id.as_ref().is_some_and(|watch_id| {
+                        s.data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .any(|w| &w.id == watch_id && !w.baselined_artifacts.contains(&id))
+                    });
+                    if !initial_observation && current.author.eq_ignore_ascii_case(&owner) {
                         if let Some(old) = &old {
                             for review in current
                                 .changes_requested_reviews
@@ -850,6 +858,13 @@ impl Store {
                                 }
                             }
                         }
+                    }
+                    if let Some(watch) =
+                        s.data.artifact_data.watches.iter_mut().find(|w| {
+                            Some(&w.id) == watch_id.as_ref() && w.last_success_ms.is_some()
+                        })
+                    {
+                        watch.baselined_artifacts.insert(id.clone());
                     }
                     for item in &mut s.data.artifact_data.attention {
                         if item.artifact_id == id
@@ -919,6 +934,147 @@ mod tests {
             watches: vec![],
         })
         .unwrap();
+    }
+    #[test]
+    fn confirmed_checks_progress_independently_of_other_pending_producers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let a = RequiredCheckIdentity {
+            context: "A".into(),
+            app_id: Some(7),
+        };
+        let b = RequiredCheckIdentity {
+            context: "B".into(),
+            app_id: Some(8),
+        };
+        let required = BTreeSet::from([a.clone(), b.clone()]);
+        let run = |name: &str, app, conclusion: &str| serde_json::json!({"id":1,"name":name,"app":{"id":app},"conclusion":conclusion});
+        let view = |checks: Vec<Value>| {
+            let e = evaluate_checks(&required, &checks, &[]);
+            let mut v = snapshot(false, &[], &[]);
+            v.failing_required_checks = e.failures;
+            v.pending_required_checks = e.pending;
+            v
+        };
+        apply(&mut s, &p.id, Ok(view(vec![run("A", 7, "success")])));
+        apply(
+            &mut s,
+            &p.id,
+            Ok(view(vec![run("A", 7, "failure"), run("B", 99, "success")])),
+        );
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+        let first = s.data.artifact_data.attention[0].id.clone();
+        assert!(s.data.artifact_data.attention[0].active);
+        // B remains unknown, while A can definitively recover and fail again.
+        apply(&mut s, &p.id, Ok(view(vec![run("A", 7, "success")])));
+        assert!(!s.data.artifact_data.attention[0].active);
+        apply(&mut s, &p.id, Ok(view(vec![run("A", 7, "failure")])));
+        assert_eq!(s.data.artifact_data.attention.len(), 2);
+        assert_ne!(s.data.artifact_data.attention[1].id, first);
+        // Both checks pending: preserve A without synthesizing a new occurrence.
+        apply(&mut s, &p.id, Ok(view(vec![])));
+        assert!(s.data.artifact_data.attention[1].active);
+        apply(&mut s, &p.id, Ok(view(vec![run("A", 7, "failure")])));
+        assert_eq!(s.data.artifact_data.attention.len(), 2);
+        let legacy = RequiredCheckIdentity {
+            context: "legacy".into(),
+            app_id: None,
+        };
+        let e = evaluate_available_checks(
+            &BTreeSet::from([a.clone(), legacy.clone()]),
+            None,
+            Some(&[serde_json::json!({"context":"legacy","state":"failure"})]),
+        );
+        assert!(e.failures.contains(&legacy));
+        assert!(e.pending.contains(&a));
+        let e = evaluate_available_checks(&required, Some(&[run("A", 7, "success")]), None);
+        assert!(e.pending.contains(&b));
+        assert!(!e.pending.contains(&a));
+    }
+    #[test]
+    fn inaccessible_new_watch_does_not_consume_shared_pr_or_per_pull_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &[])));
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let sync = |s: &mut Store, error: Option<&str>, view: Result<PullObservation, String>| {
+            let w = s.data.artifact_data.watches[0].clone();
+            s.apply_github(SyncResult {
+                watches: vec![(w.identity(), error.map(str::to_string))],
+                pulls: vec![PullUpdate {
+                    repository: "example/repo".into(),
+                    number: 1,
+                    title: "PR".into(),
+                    observation: view,
+                    projects: vec![ProjectTarget {
+                        project_id: p.id.clone(),
+                        owner_login: "owner".into(),
+                        discovered: true,
+                        watch_id: Some(w.id),
+                    }],
+                }],
+            })
+            .unwrap();
+        };
+        sync(
+            &mut s,
+            Some("repo unavailable"),
+            Ok(snapshot(true, &["old-review"], &["build"])),
+        );
+        assert!(s.data.artifact_data.watches[0].last_sync_ms.is_some());
+        assert!(s.data.artifact_data.watches[0].last_success_ms.is_none());
+        assert!(s.data.artifact_data.watches[0]
+            .baselined_artifacts
+            .is_empty());
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+        assert_eq!(s.data.artifact_data.attention[0].kind, "review_requested");
+        sync(&mut s, None, Err("individual PR unavailable".into()));
+        assert!(s.data.artifact_data.watches[0]
+            .baselined_artifacts
+            .is_empty());
+        drop(s);
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        sync(
+            &mut s,
+            None,
+            Ok(snapshot(
+                true,
+                &["old-review", "historical-review"],
+                &["build", "historical-check"],
+            )),
+        );
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+        assert_eq!(s.data.artifact_data.watches[0].baselined_artifacts.len(), 1);
+        sync(
+            &mut s,
+            None,
+            Ok(snapshot(
+                true,
+                &["old-review", "historical-review", "new-review"],
+                &["build", "historical-check", "new-check"],
+            )),
+        );
+        assert_eq!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .filter(|a| a.kind == "changes_requested")
+                .count(),
+            1
+        );
+        assert_eq!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .filter(|a| a.kind == "required_check")
+                .count(),
+            1
+        );
     }
     #[test]
     fn stale_watch_owner_results_cannot_mutate_new_watch_state_or_attention() {
@@ -1079,7 +1235,11 @@ mod tests {
         for unavailable in [1, 2, 4, 5] {
             case.store(unavailable, Ordering::SeqCst);
             let observed = client.pull("example/repo", 1).await.unwrap().1;
-            assert!(!observed.required_checks_known, "case {unavailable}");
+            assert_eq!(
+                observed.required_checks_known,
+                unavailable == 5,
+                "case {unavailable}"
+            );
             apply(&mut s, &p.id, Ok(observed));
             assert_eq!(
                 s.data
@@ -1243,7 +1403,6 @@ mod tests {
         let project = |checks: Vec<Value>| {
             let evaluation = evaluate_checks(&required, &checks, &[]);
             let mut view = snapshot(false, &[], &[]);
-            view.required_checks_known = evaluation.known;
             view.failing_required_checks = evaluation.failures;
             view.pending_required_checks = evaluation.pending;
             view

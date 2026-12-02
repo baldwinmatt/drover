@@ -392,6 +392,27 @@ pub fn identify(
         }
     }
 }
+/// Shared preflight for hub application and execution-host durable enqueue.
+pub(crate) fn validate_report(
+    report_id: &str,
+    reference: &ArtifactReference,
+    group: Option<ArtifactGroup>,
+    title: &str,
+    handoff: bool,
+) -> Result<(String, String, ArtifactIdentity, ArtifactGroup)> {
+    let report_id = clean(report_id, 200, "report ID")?;
+    let title = if title.trim().is_empty() {
+        String::new()
+    } else {
+        clean(title, 300, "artifact title")?
+    };
+    let (identity, group, _) = identify(reference.clone(), group)?;
+    anyhow::ensure!(
+        !handoff || matches!(identity, ArtifactIdentity::PullRequest { .. }),
+        "handoff requires a PR artifact"
+    );
+    Ok((report_id, title, identity, group))
+}
 impl Store {
     pub fn artifact_transaction<T>(
         &mut self,
@@ -679,13 +700,8 @@ impl Store {
         title: &str,
         handoff: bool,
     ) -> Result<Artifact> {
-        let report_id = clean(report_id, 200, "report ID")?;
-        let report_title = if title.trim().is_empty() {
-            String::new()
-        } else {
-            clean(title, 300, "artifact title")?
-        };
-        let (report_identity, report_group, _) = identify(reference.clone(), group)?;
+        let (report_id, report_title, report_identity, report_group) =
+            validate_report(report_id, &reference, group, title, handoff)?;
         self.artifact_transaction(|s| {
             let run = s
                 .data

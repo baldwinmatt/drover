@@ -76,6 +76,8 @@ struct Data {
     #[serde(default)]
     channels: BTreeMap<String, Channel>,
     #[serde(default)]
+    tool_reports: BTreeMap<String, Value>,
+    #[serde(default)]
     next_sequence: u64,
     #[serde(default)]
     questions: Vec<Question>,
@@ -439,6 +441,7 @@ impl RemoteMcp {
             .get(&run_id)
             .is_some_and(|c| c.token == token);
         ensure!(allowed, "invalid run capability");
+        let original_operation = operation.clone();
         if let Request::ReportArtifact {
             reference, group, ..
         } = &mut request
@@ -479,6 +482,33 @@ impl RemoteMcp {
                 }
                 ArtifactReference::Url { .. } => {}
             }
+        }
+        match &request {
+            Request::ReportArtifact {
+                report_id,
+                reference,
+                group,
+                title,
+                handoff,
+                ..
+            } => {
+                crate::artifacts::validate_report(report_id, reference, *group, title, *handoff)?;
+            }
+            Request::ReportPush {
+                report_id,
+                repository,
+                reference,
+                sha,
+                ..
+            } => {
+                crate::provenance::validate_report(
+                    report_id,
+                    repository,
+                    reference,
+                    sha.as_deref(),
+                )?;
+            }
+            _ => {}
         }
         let operation = serde_json::to_value(&request)?;
         match request {
@@ -585,8 +615,29 @@ impl RemoteMcp {
                     serde_json::to_vec(&operation)?.len() <= 65536,
                     "report too large"
                 );
+                let report_id = operation["report_id"]
+                    .as_str()
+                    .context("missing report ID")?;
+                let key = serde_json::to_string(&(run_id.as_str(), name, report_id))?;
+                if let Some(previous) = self.store.lock().unwrap().data.tool_reports.get(&key) {
+                    ensure!(
+                        previous == &original_operation,
+                        "report ID already belongs to another payload"
+                    );
+                }
                 self.capture(&run_id).await;
                 self.store.lock().unwrap().edit(|d| {
+                    let report_id = operation["report_id"]
+                        .as_str()
+                        .context("missing report ID")?;
+                    let key = serde_json::to_string(&(run_id.as_str(), name, report_id))?;
+                    if let Some(previous) = d.tool_reports.get(&key) {
+                        ensure!(
+                            previous == &original_operation,
+                            "report ID already belongs to another payload"
+                        );
+                    }
+                    d.tool_reports.insert(key, original_operation);
                     event(d, &run_id, RemotePayload::Tool { request: operation });
                     Ok(())
                 })?;
@@ -741,6 +792,122 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn invalid_offline_reports_never_change_durable_state_or_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let open = || {
+            RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("spoke.sock"),
+                HerdrClient::new("missing-herdr", "demo"),
+            )
+            .unwrap()
+        };
+        let mcp = open();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let doc = json!({"op":"report_artifact","run_id":run.id,"report_id":"doc","reference":{"kind":"url","url":"https://example.test/doc"},"group":"doc","title":"Doc","handoff":false});
+        let push = json!({"op":"report_push","run_id":run.id,"report_id":"push","repository":"example/repo","reference":"refs/heads/feature","sha":null});
+        let mut invalid = vec![];
+        for url in [
+            "https://secret:credential@example.test/doc",
+            "ftp://example.test/doc",
+            "not a URL",
+            "https://github.com/example/repo/pull/0",
+            "https://github.com/example/repo/pull/nope",
+        ] {
+            let mut r = doc.clone();
+            r["reference"]["url"] = json!(url);
+            invalid.push(r);
+        }
+        for id in [String::new(), "bad\nID".into(), "x".repeat(201)] {
+            let mut r = doc.clone();
+            r["report_id"] = json!(id);
+            invalid.push(r);
+        }
+        for title in ["bad\nTitle".to_string(), "x".repeat(301)] {
+            let mut r = doc.clone();
+            r["title"] = json!(title);
+            invalid.push(r);
+        }
+        let mut r = doc.clone();
+        r["handoff"] = json!(true);
+        invalid.push(r);
+        let mut r = doc.clone();
+        r["group"] = json!("pr");
+        invalid.push(r);
+        for reference in [
+            json!({"kind":"file","host":"local","path":"relative.md"}),
+            json!({"kind":"file","host":"other","path":"/doc"}),
+            json!({"kind":"execution_file","host":"local","path":"/doc","resolved_path":"/doc","access":"Available"}),
+        ] {
+            let mut r = doc.clone();
+            r["reference"] = reference;
+            invalid.push(r);
+        }
+        for (field, values) in [
+            (
+                "repository",
+                vec![
+                    "invalid",
+                    "https://secret:credential@github.com/example/repo",
+                ],
+            ),
+            (
+                "reference",
+                vec![
+                    "feature",
+                    "refs/heads/bad..ref",
+                    "refs/heads/a.lock",
+                    "refs/heads/a b",
+                ],
+            ),
+            (
+                "sha",
+                vec!["abc", "x0123456789abcdef0123456789abcdef01234567"],
+            ),
+            ("report_id", vec!["", "bad\nID"]),
+        ] {
+            for value in values {
+                let mut r = push.clone();
+                r[field] = json!(value);
+                invalid.push(r);
+            }
+        }
+        let path = dir.path().join("agent-state.json");
+        let before = std::fs::read(&path).unwrap();
+        let state = serde_json::to_value(&mcp.store.lock().unwrap().data).unwrap();
+        for raw in invalid {
+            let request = serde_json::from_value(raw).unwrap();
+            assert!(mcp.agent(&token, request).await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                serde_json::to_value(&mcp.store.lock().unwrap().data).unwrap(),
+                state
+            );
+        }
+        mcp.agent(&token, serde_json::from_value(doc.clone()).unwrap())
+            .await
+            .unwrap();
+        mcp.agent(&token, serde_json::from_value(push).unwrap())
+            .await
+            .unwrap();
+        drop(mcp);
+        let mcp = open();
+        let persisted = std::fs::read(&path).unwrap();
+        let mut changed = doc;
+        changed["title"] = json!("Different payload");
+        assert!(mcp
+            .agent(&token, serde_json::from_value(changed).unwrap())
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), persisted);
+        assert_eq!(mcp.sync(&[], &[], 0).unwrap().events.len(), 2);
+    }
+
     #[tokio::test]
     async fn artifact_handoff_and_optional_push_replay_with_execution_identity_and_privacy() {
         use crate::artifacts::{ArtifactIdentity, ArtifactReference};

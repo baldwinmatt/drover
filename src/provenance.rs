@@ -39,6 +39,30 @@ fn git_reference(reference: &str) -> Result<String> {
     );
     Ok(reference.into())
 }
+/// Shared preflight: invalid claims never enter an offline outbox.
+pub(crate) fn validate_report(
+    report_id: &str,
+    raw_repository: &str,
+    reference: &str,
+    sha: Option<&str>,
+) -> Result<(String, String, Option<String>)> {
+    anyhow::ensure!(
+        !report_id.is_empty() && report_id.len() <= 200 && !report_id.chars().any(char::is_control),
+        "invalid push report ID"
+    );
+    let repository = repository(raw_repository)?;
+    let reference = git_reference(reference)?;
+    let sha = sha
+        .map(|sha| -> Result<String> {
+            anyhow::ensure!(
+                matches!(sha.len(), 40 | 64) && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "provide a full commit SHA when known"
+            );
+            Ok(sha.to_ascii_lowercase())
+        })
+        .transpose()?;
+    Ok((repository, reference, sha))
+}
 impl Store {
     pub fn report_push(
         &mut self,
@@ -48,23 +72,8 @@ impl Store {
         reference: &str,
         sha: Option<&str>,
     ) -> Result<PushReport> {
-        anyhow::ensure!(
-            !report_id.is_empty()
-                && report_id.len() <= 200
-                && !report_id.chars().any(char::is_control),
-            "invalid push report ID"
-        );
-        let repository = repository(raw_repository)?;
-        let reference = git_reference(reference)?;
-        let sha = sha
-            .map(|sha| -> Result<String> {
-                anyhow::ensure!(
-                    matches!(sha.len(), 40 | 64) && sha.chars().all(|c| c.is_ascii_hexdigit()),
-                    "provide a full commit SHA when known"
-                );
-                Ok(sha.to_ascii_lowercase())
-            })
-            .transpose()?;
+        let (repository, reference, sha) =
+            validate_report(report_id, raw_repository, reference, sha)?;
         self.artifact_transaction(|s| {
             let run=s.data.runs.iter().find(|r|r.id==run_id).context("unknown reporting run")?;
             anyhow::ensure!(run.status!=RunStatus::Failed,"run did not start");
