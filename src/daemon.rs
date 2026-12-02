@@ -2663,7 +2663,7 @@ pub async fn run(
 }
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
     if socket.as_os_str().len() >= 100 {
         anyhow::bail!(
@@ -2671,6 +2671,15 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
             socket.as_os_str().len(),
             socket.display()
         );
+    }
+    match std::fs::symlink_metadata(socket) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.file_type().is_socket(),
+            "refusing to replace a non-socket path: {}",
+            socket.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     if socket.exists() {
         // Refuse to steal a live socket; remove only a stale one.
@@ -3218,6 +3227,27 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn binding_preserves_non_socket_paths_and_replaces_only_stale_sockets() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("hub.sock");
+        std::fs::write(&path, "precious data").unwrap();
+        assert!(bind(&path).is_err(), "regular file must be refused");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious data");
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.path().join("missing");
+        symlink(&target, &path).unwrap();
+        assert!(bind(&path).is_err(), "dangling symlink must be refused");
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        std::fs::remove_file(&path).unwrap();
+        let live = bind(&path).unwrap();
+        assert!(bind(&path).is_err(), "live socket must be refused");
+        drop(live);
+        let replacement = bind(&path).unwrap();
+        drop(replacement);
+    }
+
     #[test]
     fn reconnect_requires_successful_start_and_recorded_conversation() {
         let dir = tempfile::tempdir().unwrap();
