@@ -31,8 +31,8 @@ def archive(source, path):
         with tarfile.open(fileobj=gz, mode='w') as tar:
             for item in sorted(source.rglob('*')):
                 info = tar.gettarinfo(str(item), str(item.relative_to(source)))
-                if info.issym() or info.islnk():
-                    raise RuntimeError('candidate symlinks are not supported')
+                if info.islnk() or (info.issym() and not item.resolve().is_relative_to(source.resolve())):
+                    raise RuntimeError('candidate link escapes its source tree')
                 info.uid = info.gid = info.mtime = 0
                 info.uname = info.gname = ''
                 if item.is_file():
@@ -93,23 +93,34 @@ def licenses(source, destination, target):
 
 
 def extract(tar, destination):
-    # Compatible with Python 3.9+. Do not restore links, devices, owners,
-    # setuid bits or traversal paths, even from an imported archive.
+    # Compatible with Python 3.9+. Reject devices, owners, setuid bits and
+    # traversal. Create safe internal symbolic links after all regular writes.
     total = 0
+    links = []
     for member in tar:
         path = (destination / member.name).resolve()
-        if not path.is_relative_to(destination.resolve()) or not (member.isfile() or member.isdir()):
+        if not path.is_relative_to(destination.resolve()) or not (member.isfile() or member.isdir() or member.issym()):
             raise RuntimeError('Unsafe source archive entry')
         total += member.size
         if total > 128 * 1024 * 1024:
             raise RuntimeError('Source archive exceeds 128 MiB')
-        if member.isdir():
+        if member.issym():
+            target = pathlib.Path(member.linkname)
+            if target.is_absolute() or not (path.parent / target).resolve().is_relative_to(destination.resolve()):
+                raise RuntimeError('Source link escapes archive')
+            links.append((path, member.linkname))
+        elif member.isdir():
             path.mkdir(parents=True, exist_ok=True)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as source, path.open('xb') as output:
                 shutil.copyfileobj(source, output)
             path.chmod(0o755 if member.mode & 0o111 else 0o644)
+    for path, target in links:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.parent.resolve().is_relative_to(destination.resolve()):
+            raise RuntimeError('Source link parent escapes archive')
+        path.symlink_to(target)
 
 
 def main():
