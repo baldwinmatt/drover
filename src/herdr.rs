@@ -246,8 +246,20 @@ pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'st
     if directories != [directory] {
         return None;
     }
+    // Echoed shell commands can wrap at a numeric run-ID fragment such as
+    // `2668.json`. Only the menu after the actual dialog header contains
+    // choices; earlier terminal text must not masquerade as another option.
+    let headers: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("Quick safety check"))
+        .map(|(index, _)| index)
+        .collect();
+    let [dialog_start] = headers.as_slice() else {
+        return None;
+    };
     let mut options = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in lines.iter().enumerate().skip(dialog_start + 1) {
         let selected = line.starts_with('❯') || line.starts_with('>');
         let text = if selected {
             line.chars().skip(1).collect::<String>()
@@ -510,6 +522,29 @@ mod tests {
             None
         );
         assert_eq!(trust_keys("ordinary question", "/work", true), None);
+    }
+
+    #[test]
+    fn wrapped_launch_echo_cannot_become_a_native_menu_option() {
+        let screen = "claude --mcp-config /synthetic/run_1234
+2668.json --allowedTools mcp__drover
+Accessing workspace:
+ /work
+Quick safety check
+❯ No, exit
+Yes, I trust this folder
+Enter to confirm";
+        assert_eq!(
+            trust_keys(screen, "/work", true),
+            Some(vec!["down", "enter"])
+        );
+        assert_eq!(trust_keys(screen, "/work", false), Some(vec!["enter"]));
+        let changed = screen.replace("❯ No, exit", "3. Unknown choice\n❯ No, exit");
+        assert_eq!(trust_keys(&changed, "/work", true), None);
+        assert_eq!(
+            trust_keys(&format!("{screen}\nQuick safety check\n"), "/work", true),
+            None
+        );
     }
 
     #[test]

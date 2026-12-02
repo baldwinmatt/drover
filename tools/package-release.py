@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Build an immutable local candidate from a Git revision; never publish it.
+
+Run natively for each target. Archives retain the committed source, full
+upstream notice files, dependency inventory and exact toolchain/build recipe.
+"""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+
+def run(*args, cwd=None):
+    return subprocess.check_output(args, cwd=cwd, text=True).strip()
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def archive(source, path):
+    # Fixed ownership/time/order make packaging deterministic for fixed bytes.
+    with path.open('xb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0, filename='') as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tar:
+            for item in sorted(source.rglob('*')):
+                info = tar.gettarinfo(str(item), str(item.relative_to(source)))
+                if info.issym() or info.islnk():
+                    raise RuntimeError('candidate symlinks are not supported')
+                info.uid = info.gid = info.mtime = 0
+                info.uname = info.gname = ''
+                if item.is_file():
+                    with item.open('rb') as stream:
+                        tar.addfile(info, stream)
+                else:
+                    tar.addfile(info)
+
+
+def licenses(source, destination, target):
+    metadata = json.loads(run('cargo', 'metadata', '--format-version', '1', '--locked', '--offline', '--filter-platform', target, cwd=source))
+    nodes = {n['id']: n for n in metadata['resolve']['nodes']}
+    pending = [metadata['resolve']['root']]
+    closure = set()
+    while pending:
+        ident = pending.pop()
+        if ident in closure:
+            continue
+        closure.add(ident)
+        pending.extend(d['pkg'] for d in nodes[ident]['deps']
+                       if any(k['kind'] != 'dev' for k in d['dep_kinds']))
+    inventory = []
+    for package in sorted(metadata['packages'], key=lambda p: (p['name'], p['version'])):
+        if package['id'] not in closure or package['source'] is None:
+            continue
+        crate = pathlib.Path(package['manifest_path']).parent
+        folder = destination / (package['name'] + '-' + package['version'])
+        texts = []
+        for path in sorted(crate.rglob('*')):
+            if path.is_file() and path.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE')):
+                relative = path.relative_to(crate)
+                (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, folder / relative)
+                texts.append(str(relative))
+        if package.get('license_file'):
+            path = (crate / package['license_file']).resolve()
+            if not path.is_relative_to(crate.resolve()):
+                raise RuntimeError('license_file escapes crate')
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, folder / path.name)
+            texts.append(path.name)
+        if package['name'] == 'libsqlite3-sys':
+            # SQLite's public-domain dedication lives in its bundled C source.
+            text = (crate / 'sqlite3/sqlite3.c').read_text()
+            start = text.index('/*\n** 2001 September 15')
+            end = text.index('*/', start) + 2
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'SQLITE-PUBLIC-DOMAIN.txt').write_text(text[start:end] + '\n')
+            texts.append('SQLITE-PUBLIC-DOMAIN.txt')
+        if not texts:
+            raise RuntimeError('No upstream license text found for ' + package['name'])
+        inventory.append({'name': package['name'], 'version': package['version'],
+                          'license': package['license'], 'source': package['source'],
+                          'notice_files': sorted(set(texts))})
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / 'inventory.json').write_text(json.dumps(inventory, indent=2) + '\n')
+    return len(inventory)
+
+
+def extract(tar, destination):
+    # Compatible with Python 3.9+. Do not restore links, devices, owners,
+    # setuid bits or traversal paths, even from an imported archive.
+    total = 0
+    for member in tar:
+        path = (destination / member.name).resolve()
+        if not path.is_relative_to(destination.resolve()) or not (member.isfile() or member.isdir()):
+            raise RuntimeError('Unsafe source archive entry')
+        total += member.size
+        if total > 128 * 1024 * 1024:
+            raise RuntimeError('Source archive exceeds 128 MiB')
+        if member.isdir():
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as source, path.open('xb') as output:
+                shutil.copyfileobj(source, output)
+            path.chmod(0o755 if member.mode & 0o111 else 0o644)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--revision', default='HEAD')
+    parser.add_argument('--out', required=True, type=pathlib.Path)
+    parser.add_argument('--source-archive', type=pathlib.Path,
+                        help='Build on another native host from a prepared source archive')
+    parser.add_argument('--source-sha256', help='Required verified source archive digest')
+    args = parser.parse_args()
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    if args.source_archive:
+        import re
+        if not re.fullmatch('[0-9a-f]{40}', args.revision) or not args.source_sha256:
+            raise RuntimeError('Imported source requires exact commit and verified SHA256')
+        if sha(args.source_archive) != args.source_sha256:
+            raise RuntimeError('Source archive digest mismatch')
+        revision = args.revision
+    else:
+        revision = run('git', 'rev-parse', args.revision + '^{commit}', cwd=repo)
+    args.out.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix='drover-release-') as temp:
+        source = pathlib.Path(temp) / 'source'
+        source.mkdir()
+        if args.source_archive:
+            with tarfile.open(args.source_archive, 'r:gz') as tar:
+                extract(tar, source)
+        else:
+            raw = subprocess.check_output(['git', 'archive', revision], cwd=repo)
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                extract(tar, source)
+        toolchain = run('rustc', '--version', '--verbose', cwd=source)
+        target = next(line.split(': ', 1)[1] for line in toolchain.splitlines() if line.startswith('host: '))
+        # Never package current dirty files, scratch state or credentials.
+        for required in ['Cargo.lock', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md']:
+            if not (source / required).is_file():
+                raise RuntimeError('Committed candidate missing ' + required)
+        prefix = 'drover-' + revision
+        src_archive = args.out / (prefix + '-source.tar.gz')
+        if args.source_archive:
+            shutil.copyfile(args.source_archive, src_archive)
+        else:
+            archive(source, src_archive)
+        cargo_home = pathlib.Path(os.environ.get('CARGO_HOME', pathlib.Path.home() / '.cargo')).resolve()
+        build_env = dict(os.environ)
+        build_env['RUSTFLAGS'] = f'--remap-path-prefix={source}=/drover/source --remap-path-prefix={cargo_home}=/drover/cargo'
+        build_env['CFLAGS'] = f'-ffile-prefix-map={source}=/drover/source -ffile-prefix-map={cargo_home}=/drover/cargo'
+        subprocess.check_call(['cargo', 'build', '--release', '--locked', '--offline', '--target', target], cwd=source, env=build_env)
+        stage = pathlib.Path(temp) / 'package'
+        stage.mkdir()
+        shutil.copyfile(source / 'target' / target / 'release/drover', stage / 'drover')
+        (stage / 'drover').chmod(0o755)
+        for name in ['LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md']:
+            shutil.copyfile(source / name, stage / name)
+        shutil.copytree(source / 'docs', stage / 'docs')
+        count = licenses(source, stage / 'licenses', target)
+        manifest = {'revision': revision, 'target': target, 'rustc': toolchain,
+                    'build': 'cargo build --release --locked --offline --target ' + target,
+                    'path_remapping': 'source -> /drover/source; Cargo home -> /drover/cargo (Rust and C)',
+                    'source_archive_sha256': sha(src_archive), 'binary_sha256': sha(stage / 'drover'),
+                    'dependency_notice_count': count, 'owner_provenance_signoff': 'pending; local candidate only'}
+        (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        binary_archive = args.out / (prefix + '-' + target + '.tar.gz')
+        archive(stage, binary_archive)
+        (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        (args.out / 'SHA256SUMS').write_text(''.join(sha(p) + '  ' + p.name + '\n' for p in [src_archive, binary_archive]))
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == '__main__':
+    main()

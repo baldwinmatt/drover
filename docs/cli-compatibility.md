@@ -1,36 +1,33 @@
-# Local CLI integration modes
+# Verified CLI compatibility
 
-Slice 21 uses the CLI's interactive terminal through Herdr. Install the desired CLI separately and sign in before launching. Select it on the workstream page. Adoption remains Claude Code only. Conversation forks, same-run resumes and remote MCP setup are not advertised by this slice.
+This is the local release-candidate matrix for Drover 0.1.0, tested December 2, 2026. Public publication and owner provenance sign-off are pending. Install Herdr and upstream CLIs separately; install each CLI's current Herdr integration on its execution host before launching. Without that integration Herdr can recognize a ready screen while lacking native conversation identity; Drover retains the answer and safely withholds wake.
 
-| CLI | Per-run MCP setup | Native requests in this mode |
+| Host topology / native target | Verified environment | Actual upstream owner loop |
 | --- | --- | --- |
-| Claude Code | A generated `--mcp-config`, appended Drover guidance and approval of Drover's tools only | The startup trust-folder menu is handled when its directory, two options and selection can be read and its run/pane still match. Trust folder and Exit target that freshly checked request. Other native approvals use Open pane. |
-| Codex | Invocation-local `-c mcp_servers.drover.*` overrides, including a 3700-second tool timeout and automatic approval for this server only | Open pane. Drover does not claim ownership of App Server requests from a separate interactive TUI client. |
-| OpenCode v2 | A per-tab `OPENCODE_CONFIG_CONTENT` overlay, private `--standalone` server, `mcp.servers.drover`, legacy MCP protocol and direct tools; Drover tools alone are allowed | Open pane. This adapter does not connect to an arbitrary shared server or reply to its experimental HTTP permission requests. |
+| macOS single host, `aarch64-apple-darwin` | macOS 27.0.1 (26A434); Rust 1.95.0; Herdr 0.9.5; Chrome 158.0.8127.89; Node 22.13.1 | Claude Code 2.1.334, Codex 0.172.0, OpenCode 2.4.2: launch, status, artifact, question, browser answer, native session capture, state-only hub restart and delayed wake/retrieval |
+| macOS hub / native Linux spoke, `aarch64-unknown-linux-gnu` | Linux 6.12.5-linuxkit / glibc 2.36 native ARM64 container over real SSH; Rust 1.95.0; Herdr 0.9.5; Claude Code 2.1.334 | Actual Claude map dispatch and document flow, real remote MCP question/browser answer; delayed answer after live wait, verified conversation wake and answer retrieval |
+| Native Linux single host, `aarch64-unknown-linux-gnu` | Same independently installed Linux dependencies; hub on Linux, owner Chrome through SSH loopback forwarding | Acceptance fixture runs the actual map/document owner loop and delayed wake on Linux |
 
-Drover's default live wait is 300 seconds, capped at 3600. Codex and OpenCode tool timeouts are set above that cap; a client cancellation still ends the live wait without consuming the answer. Answers remain retrievable by question ID.
+The installed macOS Herdr integrations are Claude v11, Codex v10 and OpenCode v13. The native Linux Claude integration is v11. No upstream credential files were copied between hosts or users. Linux build/tests use a separate unprivileged UID for POSIX permission-failure fixtures; actual authenticated Claude remains under its existing Linux account. Builds are native ARM64; these results do not verify x86_64, Windows or emulated binaries.
 
-A session ID is captured at launch when available, or when the launched process first reports through its run-scoped MCP bridge. Codex and OpenCode may create it only on the first turn. A recorded ID is never replaced. Wake-up requires that ID, the recorded Herdr server session, terminal and CLI, and a fresh idle/done observation. Drover saves the wake intent before submitting one new turn; an uncertain submission is preserved and never automatically retried. Only an MCP answer result confirms delivery. Native trust decisions use the same persist-before-input rule and a request ID derived from the run, terminal and observed menu. The parser requires the exact displayed directory and the full adjacent two-option menu; an unknown selected or numbered option, an extra row between the known choices, a path-prefix collision, a stale request or a reused terminal receives no input. Input outcomes are monotonic: a late send acknowledgment cannot erase an observed result, and a result opposed to the owner’s choice is marked Conflicted. Failed initial intent saves roll back so no skipped input is remembered as attempted. On restart, interrupted native Sending or Submitted attempts become Delivery unknown, remain in Needs you and retain their request ID for duplicate suppression. Stale trust controls are not re-enabled.
+## Launch and control modes
 
-The daemon socket remains user-private (0600). Run scoping uses the run ID in the per-run bridge; it is not isolation from other processes owned by the same OS user.
+| CLI mode | Per-run MCP | Native approval controls | Conversation fork / explicit resume |
+| --- | --- | --- | --- |
+| Claude interactive TUI through Herdr | Generated `--mcp-config`, appended guidance; only Drover tools pre-approved | Local startup trust-folder dialog: fresh exact directory/two-option menu and run identity required for Trust folder/Exit. Other requests and remote startup trust use **Open pane** | Not advertised |
+| Codex interactive TUI through Herdr | Invocation-local `-c mcp_servers.drover.*`, 3700-second timeout, approval for this server only | **Open pane** | Not advertised |
+| OpenCode v2 interactive TUI through Herdr | Per-tab `OPENCODE_CONFIG_CONTENT`, private `--standalone` server, `mcp.servers.drover`, legacy protocol/direct tools; Drover tools alone allowed | **Open pane** | Not advertised |
 
-## Verification
+Remote launches currently support Claude Code. Adoption supports local running Claude panes and verifies terminal/conversation continuity; adopted panes have no newly installed Drover MCP bridge. App Server, ACP, shared OpenCode server/HTTP permission control and cross-host resume are outside this verified matrix. No allow/deny claim is made for a request Drover cannot individually address. Linux local startup trust controls follow the same parser and identity checks; the actual fixture can use Open pane fallback when needed.
 
-On macOS, the installed versions used for the local real-browser demo are Herdr 0.9.5, Claude Code 2.1.334, Codex 0.172.0 and OpenCode 2.4.2. All three passed a real Chrome launch/status/question/answer flow, including answering after the one-second live wait ended, waking the same idle session, retrieving the answer and reporting it back. Claude also passed real browser Trust folder and Exit choices in separate new directories. The synthetic Rust and Chrome tests cover all three adapters, MCP status and answer flow, explicit native selection, stale request/pane refusal, native fallback, first-turn session binding, and no duplicate wake after an uncertain reply and restart.
+A live MCP wait defaults to 300 seconds and is capped at 3600; the Codex/OpenCode client timeout exceeds that cap. Ending or cancelling a wait leaves the question durable. Wake requires the pinned native conversation, Herdr session, terminal, CLI and a fresh idle/done observation. Drover persists one wake intent before input and never automatically repeats an uncertain attempt. A wake submission alone does not clear the question; an MCP answer result confirms delivery. Pane reuse, missing identity, a busy agent and host outages retain the saved answer.
 
-Run the automated checks with:
+## Acceptance coverage and limits
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets
-cargo test
-cargo build
-npm ci --prefix tests/browser
-npm test --prefix tests/browser
-```
+The nine real Chrome suites and Rust integration tests cover all adapter configuration paths, supported native trust choices, stale/mismatched request refusal, uncertain input/restart, adoption, immutable workflow overrides, priority/age queue gating, map source/claim/decision authority, document open-comment guidance, inaccessible documents, artifact detach/re-report and durable PR handoff acknowledgments. The remote lost-launch test disconnects after possible acceptance, keeps the ticket claim and reconciles after restart with no duplicate launch. History tests verify metadata collisions, bounded pages and immutable-prefix append behavior on both native targets.
 
-For a real demo, start a new named Herdr test server and a workspace, then point a Drover hub at it. Launch the selected CLI from the browser. Ask the agent to report status and call `drover_ask_question` with `wait_seconds: 1`, then end its turn if no answer has arrived. Answer after that wait ends. Confirm that a verified idle session is prompted to call `drover_get_answer`, the question becomes Delivered and a subsequent status report reflects the answer. For Claude, use a new untrusted directory to exercise Trust folder and a separate new directory for Exit. Stop only the test server and hub you created.
+The actual local fixture additionally restarts each live CLI run from a directory containing only `state.json`, verifies the same run/session/pane references and attachments, reconstructs the pending question and delivers an answer after the wait ended. A separate ledger-only fixture contains only the surviving ledger and recovers project/workstream context from published references. Actual remote map/document acceptance uses an authenticated upstream Claude conversation rather than a synthetic MCP bridge. The public GitHub observation check reports an existing public PR into synthetic local context, forwards only live GET responses, verifies one shared artifact, and preserves handoff acknowledgment and PR state through refresh/restart. It creates no PR or repository and establishes no private-repository or protected-check permission coverage.
 
-Linux and macOS-hub/Linux-spoke acceptance, remote MCP, App Server/HTTP/ACP permission modes and conversation forks still require the release matrix. These local tests do not establish support for those modes.
+See [reproducible checks and opt-in real fixtures](recovery-and-release.md) and the [quickstart](quickstart.md). The source build uses pinned Rust 1.95.0 and Cargo.lock; the local packager records exact commit/target/toolchain, SHA256 hashes and upstream legal texts. The final candidate's acceptance report records its immutable archive checksums and owner-review status. Successful automated tests do not supply owner provenance sign-off.
 
-Configuration references: [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [OpenCode MCP](https://opencode.ai/docs/mcp-servers/), [OpenCode configuration](https://opencode.ai/docs/config/). OpenCode's installed 2.4.2 executable also exposes its per-process `OPENCODE_CONFIG_CONTENT` setting; it is verified by the real launch rather than assumed from v1 flags.
+Public interface references: [Herdr integrations](https://herdr.dev/docs/integrations/), [Claude MCP](https://code.claude.com/docs/en/mcp), [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [OpenCode MCP](https://opencode.ai/docs/mcp-servers/).

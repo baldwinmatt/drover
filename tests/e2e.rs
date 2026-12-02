@@ -4631,3 +4631,76 @@ fn retargeted_metadata_edit_preserves_ownership_and_explicit_relocation_checks_u
         first["map"]["registration_revision"]
     );
 }
+
+#[test]
+fn doctor_reports_missing_dependencies_checkouts_and_mcp_connections_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--herdr-bin",
+            "/nonexistent-herdr",
+            "--checkout",
+            "/nonexistent-checkout",
+            "--socket",
+            "/nonexistent-hub",
+            "--run",
+            "missing",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let checks: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = |name: &str| {
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == name)
+            .unwrap()
+            .clone()
+    };
+    for name in [
+        "herdr version",
+        "herdr connection",
+        "claude session integration",
+        "checkout /nonexistent-checkout",
+        "MCP hub connection",
+        "MCP run scope",
+    ] {
+        assert_eq!(check(name)["ok"], false, "{name}");
+    }
+    assert_eq!(check("MCP stdio protocol")["ok"], true);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn recover_cli_needs_only_surviving_ledger_and_never_creates_daemon_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger.jsonl");
+    let record = serde_json::json!({"id":"synthetic","at_ms":1,"kind":"artifact_reported","actor":"agent","project_id":"p","project_name":"Synthetic project","workstream_id":"w","workstream_name":"Released work","run_id":"run","artifact_id":"a","reference":"https://example.org/published-plan","outcome":null});
+    std::fs::write(&ledger, format!("{record}\n{{torn-tail")).unwrap();
+    let before = std::fs::read(&ledger).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["recover", "--ledger"])
+        .arg(&ledger)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outline: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outline["projects"]["p"]["names"][0], "Synthetic project");
+    assert_eq!(
+        outline["projects"]["p"]["workstreams"]["w"]["references"][0],
+        "https://example.org/published-plan"
+    );
+    assert_eq!(std::fs::read(&ledger).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

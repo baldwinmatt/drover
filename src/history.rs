@@ -81,7 +81,6 @@ impl Stamp {
 struct Snapshot {
     source: Source,
     stamp: Stamp,
-    validated: Stamp,
     fingerprint: ring::digest::Digest,
     token: String,
     db: Connection,
@@ -178,20 +177,23 @@ impl Reader {
                 && (parsed.is_some() || s.stamp == stamp)
                 && parsed.as_ref().is_none_or(|c| c.snapshot == s.token)
         });
-        let snapshot = if let Some(index) = found {
+        let cached = if let Some(index) = found {
             let mut snapshot = self.snapshots.remove(index).unwrap();
-            if parsed.is_some() {
-                match snapshot.accept_append(&mut file, &stamp, &mut self.observer) {
-                    Ok(true) => {}
-                    Ok(false) => return changed(report_day),
-                    // A failed observation is not evidence that the prefix was
-                    // deleted. Keep the cursor/cache for the next page retry.
-                    Err(_) => {
-                        self.snapshots.push_front(snapshot);
-                        return unavailable(report_day);
-                    }
+            match snapshot.accept_append(&mut file, &stamp, &mut self.observer) {
+                Ok(true) => Some(snapshot),
+                Ok(false) if parsed.is_none() => None,
+                Ok(false) => return changed(report_day),
+                // A failed observation is not evidence that the prefix was
+                // deleted. Keep the cursor/cache for the next page retry.
+                Err(_) => {
+                    self.snapshots.push_front(snapshot);
+                    return unavailable(report_day);
                 }
             }
+        } else {
+            None
+        };
+        let snapshot = if let Some(snapshot) = cached {
             snapshot
         } else {
             if parsed.is_some() {
@@ -305,6 +307,7 @@ fn build(
     stamp: Stamp,
     observer: &mut Observer,
 ) -> anyhow::Result<Option<Snapshot>> {
+    file.rewind()?;
     // SQLite's empty filename creates a private delete-on-close temporary DB.
     // Disk spill is enabled, and mapping/page memory are explicitly bounded.
     let mut db = Connection::open("")?;
@@ -382,7 +385,6 @@ fn build(
     observer.at(Phase::Indexed);
     let mut snapshot = Snapshot {
         source,
-        validated: stamp.clone(),
         stamp,
         fingerprint,
         token: crate::random_hex(16),
@@ -442,46 +444,31 @@ impl Snapshot {
     ) -> anyhow::Result<bool> {
         if current.dev != self.stamp.dev
             || current.inode != self.stamp.inode
-            || current.length < self.validated.length
+            || current.length < self.stamp.length
         {
             return Ok(false);
         }
         let Some(observed) = self.observe(file, current)? else {
             return Ok(false);
         };
-        if self.validated == observed {
-            return Ok(true);
-        }
         if !self.prefix_matches(file, observer)? {
             return Ok(false);
         }
         let Some(after) = self.observe(file, &observed)? else {
             return Ok(false);
         };
-        // A second fixed-prefix read sees behind a writer that changed already
-        // read bytes during the first read. Appends can continue in both passes;
-        // neither pass requires the whole-file signature to become stationary.
-        if after == observed {
-            self.validated = after;
-        } else {
-            if !self.prefix_matches(file, observer)? {
-                return Ok(false);
-            }
-            let Some(latest) = self.observe(file, &after)? else {
-                return Ok(false);
-            };
-            if latest == after {
-                self.validated = latest;
-            } else {
-                // Growth after the last bytes were read is compatible with the
-                // proven prefix, but its newer signature was never proven. Do
-                // not memoize it: the next request must verify again. This also
-                // catches a rewrite behind the last read on the next request.
-                anyhow::ensure!(
-                    latest.length > after.length,
-                    "prefix observation changed without growth; retry this cursor"
-                );
-            }
+        // Metadata can remain identical across same-size rewrites (notably
+        // Linux overlay filesystems). Always verify twice, even on a cache hit:
+        // the second bounded pass catches a rewrite behind the first reader.
+        // No metadata signature is ever memoized as proof of unchanged bytes.
+        if !self.prefix_matches(file, observer)? {
+            return Ok(false);
+        }
+        let Some(latest) = self.observe(file, &after)? else {
+            return Ok(false);
+        };
+        if latest != after && latest.length == after.length {
+            anyhow::bail!("prefix observation changed without growth; retry this cursor");
         }
         Ok(true)
     }
@@ -954,6 +941,33 @@ mod tests {
                 reader.scans, 2,
                 "a failed candidate must not poison the next build"
             );
+        }
+    }
+
+    #[test]
+    fn metadata_collisions_never_prove_cached_prefix_content() {
+        for cursor_page in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger.jsonl");
+            write_events(
+                &path,
+                (0..110).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+            );
+            let source = source(&path, "w");
+            let mut reader = Reader::default();
+            let cursor = reader.page(source.clone(), None, None).next_cursor.unwrap();
+            let original = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, original.replace("entry109", "CHANGED9")).unwrap();
+            // Force the exact observed Linux failure: changed bytes share all
+            // cached metadata fields. This is deterministic on every filesystem.
+            reader.snapshots[0].stamp = Stamp::of(&std::fs::metadata(&path).unwrap());
+            let page = reader.page(source, cursor_page.then_some(cursor.as_str()), None);
+            if cursor_page {
+                assert!(page.reset_required);
+            } else {
+                assert_eq!(page.entries[0].id, "CHANGED9");
+                assert_eq!(reader.scans, 2);
+            }
         }
     }
 

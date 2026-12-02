@@ -1,0 +1,69 @@
+# Quickstart
+
+Install Herdr and the desired coding CLI separately, then sign in using that CLI's normal login. Drover distributes neither their binaries nor account state. The [compatibility matrix](cli-compatibility.md) records the tested versions and modes.
+
+Build the committed source with Rust 1.95.0 (the repository pins it):
+
+```sh
+cargo build --locked --release
+install -m 755 target/release/drover /your/bin/drover
+drover --version
+```
+
+Local candidate archives contain `drover`, its documentation, Apache license, dependency license texts and a manifest. Compare the archive against `SHA256SUMS`, unpack into a new directory, then install that binary. Check the manifest's target matches your host. The candidate is ready for owner review; public publication requires the owner's provenance sign-off.
+
+For each CLI you intend to use, install its upstream Herdr integration **on the execution host**. Native session identity is required for delayed answer wake. Screen detection alone is insufficient.
+
+```sh
+herdr integration install claude
+# For the other installed CLIs:
+herdr integration install codex
+herdr integration install opencode
+herdr integration status
+herdr                    # open the host's normal instance
+# In another terminal:
+drover doctor --cli claude --checkout /absolute/project/checkout
+drover hub --state-dir /short/private/drover-state
+```
+
+Open the printed loopback URL and sign in with the private token. Create a project and workstream. Enter the absolute checkout, choose the installed CLI, and launch. Complete a startup trust dialog only for a checkout you trust. Ask the agent to report status and use `drover_ask_question` with a choice and `wait_seconds: 1`. Let its turn finish, then answer in the browser. The answer is saved first; the verified idle conversation is prompted to retrieve it. **Delivered** means the MCP answer result was written, rather than merely that a wake was submitted. **Open pane** handles native requests outside the matrix's verified controls.
+
+Check a launched local run's MCP prerequisites with the socket and run ID from this hub:
+
+```sh
+drover doctor --cli claude --socket /short/private/drover-state/hub.sock --run run_EXAMPLE
+```
+
+Doctor checks the installed stdio MCP handshake/catalog and hub socket independently. It does not invoke agent tools or prove that a particular CLI approved its generated MCP configuration. A missing run, disconnected socket or absent integration receives a named remedy. Use the generated per-run config; an adopted pane has no Drover MCP bridge.
+
+## macOS hub and Linux execution host
+
+On Linux, install the same tested Drover source, Herdr and Claude Code, sign in locally, and install the Claude Herdr integration. Configure normal noninteractive SSH with host-key verification; keep account credentials on Linux.
+
+```sh
+# Linux, beside the host's normal Herdr instance:
+herdr integration install claude
+herdr
+# Another Linux terminal:
+drover doctor --cli claude --checkout /absolute/linux/checkout
+drover spoke --state-dir /short/private/drover-spoke
+```
+
+On macOS:
+
+```sh
+drover doctor --cli claude --host user@linux-host --spoke-socket /short/private/drover-spoke/spoke.sock
+drover hub --state-dir /short/private/drover-hub --host linux=user@linux-host --spoke-socket /short/private/drover-spoke/spoke.sock
+```
+
+Configure the project's Linux checkout and host in the UI, then preview and launch a workflow, map ticket or document run. `--remote-drover /absolute/path/drover` selects a remote binary outside PATH. Doctor checks SSH and the spoke protocol without saving a binding; the hub pins the first spoke ID and requires explicit rebind if it changes. Outages retain last-known state and disable host-dependent controls. A lost launch reply remains uncertain and is reconciled without repeating the launch.
+
+The normal Herdr instance is the default. To isolate a demo, explicitly create a **new named** test server and pass the same selection to Drover:
+
+```sh
+herdr --session drover-release-demo server &
+herdr --session drover-release-demo workspace create --cwd /absolute/synthetic/checkout --label demo --no-focus
+drover hub --state-dir /short/private/demo --herdr-session drover-release-demo
+```
+
+Only stop the named demo server you created. Never use a default/focused user session for automated acceptance. For a remote owner browser, forward the hub's loopback port with SSH, e.g. `ssh -N -L 7878:127.0.0.1:7878 user@hub`. See [recovery](recovery-and-release.md), [managed hosts](spoke.md), [maps and documents](maps-and-documents.md) and [artifacts](artifacts.md).

@@ -12,6 +12,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Diagnose dependencies, integrations, checkout and MCP/SSH connections.
+    Doctor(drover::doctor::Options),
+    /// Print a best-effort project outline using only a surviving ledger.
+    Recover {
+        #[arg(long)]
+        ledger: PathBuf,
+    },
     /// Use the same atomic Markdown claim operation as tracked dispatch.
     Tracker {
         #[command(subcommand)]
@@ -117,6 +124,22 @@ enum TrackerAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Doctor(options) => {
+            let checks = drover::doctor::diagnose(options).await;
+            let ok = checks.iter().all(|c| c.ok);
+            println!("{}", serde_json::to_string_pretty(&checks)?);
+            if !ok {
+                bail!("diagnostic checks failed; see remedies above");
+            }
+            Ok(())
+        }
+        Cmd::Recover { ledger } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&drover::recovery::recover(&ledger)?)?
+            );
+            Ok(())
+        }
         Cmd::Tracker { action } => {
             use drover::planning::{execute, SourceOperation};
             let operation = match action {

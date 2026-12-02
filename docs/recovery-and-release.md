@@ -1,0 +1,62 @@
+# Recovery and local release candidates
+
+`state.json` is authoritative for projects, workstreams, run identity, questions/answers, attachments, acknowledgments, unresolved actions and last observations. The separate ledger supplies history. Back up private state securely; it contains prompt and question/answer text. Credentials and account files stay in their upstream tools.
+
+Stop the hub before restoring its state. Restore `state.json` into a private state directory and start the hub with the original Herdr session and execution-host configuration. Keep live panes running. The hub reconstructs the queue and verifies the current pane, terminal and native session before offering controls. A missing ledger makes history unavailable, while current work remains available. A new login token is generated if the old token is absent; use the newly printed token. Missing generated MCP configs can be regenerated for new launches; an already connected bridge continues to use the same restored socket. Do not move an existing run's socket while its agent uses it.
+
+Uncertain launches and input are never repeated automatically. Reconnect the same spoke, inspect the recorded outcome and current verified pane, and let Drover reconcile. An uncertain launch keeps its map claim. Inspect **Unknown** outcomes before taking further action; no new launch is proof of the old launch failing.
+
+## Ledger-only recovery
+
+With private state and working files lost, preserve the surviving ledger and print a project outline:
+
+```sh
+drover recover --ledger /backup/ledger.jsonl > recovered-outline.json
+```
+
+This command reads only that ledger and writes JSON to stdout. It groups historical project/workstream names, run IDs and sanitized published HTTP(S) artifact/PR references. It does not fetch a reference, recreate sessions, recover private answers or replace `state.json`. An incomplete final record is skipped; malformed complete records fail visibly. URLs with credentials, queries or fragments and local host paths are excluded from the outline. Referenced work products supply context for rebuilding the project manually.
+
+The history index is disposable. It retains at most four snapshots with bounded SQLite caches and bounded response sizes. Every access verifies the captured ledger prefix by hashing its bytes twice, even when inode/size/timestamps match: some Linux filesystems preserve all those metadata fields across rapid same-size rewrites. This costs two reads of the fixed captured prefix, uses bounded memory, and reuses the existing index. Appends never extend the verification boundary or require a quiet writer. Scanning and verification run on a blocking worker independently of live controls. Replacement, truncation and confirmed prefix changes invalidate old cursors; an inconclusive observation retains the cursor for retry.
+
+## Verification and packaging
+
+Required checks:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+npm ci --prefix tests/browser
+npm test --prefix tests/browser
+```
+
+The nine Chrome suites exercise synthetic local/SSH endpoints, adapters, priority, workflow overrides, map claim-before-launch and lost-reply reconciliation, document comments/direction, private history and state-only acknowledgment recovery. These fixtures supplement actual upstream CLI acceptance; they do not establish support for untested native protocols.
+
+Opt-in actual upstream CLI fixtures create only new named Herdr sessions and synthetic temporary state. They may consume your CLI provider usage. Install and authenticate upstream tools first:
+
+```sh
+node tests/acceptance/local.mjs                 # all three installed local CLIs
+# Optional single CLI: node tests/acceptance/local.mjs claude
+DROVER_ACCEPTANCE_SSH_TARGET=user@linux-host node tests/acceptance/mixed.mjs
+# Linux single-host hub, accessed by the macOS browser through SSH:
+DROVER_ACCEPTANCE_LINUX_LOCAL=1 DROVER_ACCEPTANCE_SSH_TARGET=user@linux-host node tests/acceptance/mixed.mjs
+```
+
+The SSH fixture uses an existing authenticated host; it installs nothing and retains upstream account files. Set `DROVER_ACCEPTANCE_SSH_BIN` for an SSH wrapper and `DROVER_ACCEPTANCE_REMOTE_BIN` for the candidate's remote absolute path. Both fixtures print a synthetic evidence directory and stop only the sessions/processes they created. The local fixture removes everything except `state.json` before each restart, then verifies native conversation continuity, reconstructed questions, attachments and delayed wake. Its separate ledger-only directory contains no state, tickets or scratch files.
+
+After committing a reviewed candidate, prepare native archives locally with Python 3.9+:
+
+```sh
+python3 tools/package-release.py --revision COMMIT_SHA --out /tmp/drover-candidate-macos
+```
+
+The packager uses only that committed tree, builds with the pinned Rust version and Cargo.lock offline, bundles full dependency legal texts and SQLite's source dedication, and records target, commit, toolchain, source/binary hashes and dependency inventory. The output directory must be new. Source archive timestamps/ownership/order are normalized; the build recipe is pinned and reproducible from cached dependencies, but byte-identical native binaries across different toolchain installations/build paths are not promised.
+
+Copy the prepared source archive to a native Linux host and verify its recorded SHA256. From its extracted source, build/package without importing Git history:
+
+```sh
+python3 tools/package-release.py --revision COMMIT_SHA --source-archive /tmp/drover-COMMIT_SHA-source.tar.gz --source-sha256 VERIFIED_SHA256 --out /tmp/drover-candidate-linux
+```
+
+Dependencies must already be cached (`cargo fetch --locked` prepares a new source checkout for an offline build). Python 3.9+ and a native Rust/C build toolchain are packaging dependencies. Do not substitute an emulated target result for native acceptance. Review `SHA256SUMS`, `manifest.json`, archive file lists, dependency legal texts, source and Git history together. The manifest records **owner provenance sign-off pending**. Only the owner can perform that final sign-off; these commands never publish, push, create a PR or send messages.
