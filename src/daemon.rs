@@ -58,6 +58,9 @@ pub enum Request {
         expected: Box<crate::workflow::EffectiveLaunch>,
     },
     Panes,
+    DismissHostWarning {
+        outage_id: String,
+    },
     /// Launch a Claude Code run into a workstream.
     LaunchRun {
         workstream_id: String,
@@ -138,6 +141,10 @@ pub enum Response {
         workstreams: Vec<Workstream>,
         workflows: Vec<crate::workflow::Workflow>,
     },
+    HostWarningDismissed {
+        ok: bool,
+        outage_id: String,
+    },
     WorkflowLaunchStatus {
         ok: bool,
         run: Option<Run>,
@@ -183,6 +190,8 @@ pub enum Response {
         herdr_session: String,
         panes: Option<Vec<Pane>>,
         error: Option<HerdrError>,
+        outage: Option<crate::state::HostOutage>,
+        affected_run_ids: Vec<String>,
     },
 }
 
@@ -209,6 +218,7 @@ struct Hub {
     /// Woken whenever an owner saves an answer.
     answered: tokio::sync::Notify,
     interactions: tokio::sync::Mutex<()>,
+    host_observations: tokio::sync::Mutex<()>,
     active_waits: Mutex<HashMap<String, usize>>,
 }
 
@@ -267,7 +277,7 @@ impl Hub {
         cwd: &str,
         cli: &str,
         settings: Option<crate::workflow::EffectiveLaunch>,
-        request_id: Option<&str>,
+        confirmation: Option<(&str, &crate::workflow::LaunchOptions)>,
     ) -> Result<Run> {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
@@ -282,25 +292,27 @@ impl Hub {
         if !Path::new(cwd).is_dir() {
             anyhow::bail!("working directory does not exist on this host: {cwd}");
         }
-        let (run, created) =
-            if let (Some(request_id), Some(settings)) = (request_id, settings.as_ref()) {
-                self.store.lock().unwrap().create_workflow_run(
-                    request_id,
-                    settings.clone(),
+        let (run, created) = if let (Some((request_id, options)), Some(settings)) =
+            (confirmation, settings.as_ref())
+        {
+            self.store.lock().unwrap().create_workflow_run(
+                request_id,
+                settings.clone(),
+                &self.herdr.session,
+                options,
+            )?
+        } else {
+            (
+                self.store.lock().unwrap().create_run_with_launch(
+                    workstream_id,
+                    cli,
+                    cwd,
                     &self.herdr.session,
-                )?
-            } else {
-                (
-                    self.store.lock().unwrap().create_run_with_launch(
-                        workstream_id,
-                        cli,
-                        cwd,
-                        &self.herdr.session,
-                        settings,
-                    )?,
-                    true,
-                )
-            };
+                    settings,
+                )?,
+                true,
+            )
+        };
         if !created {
             return Ok(run);
         }
@@ -1049,7 +1061,7 @@ impl Hub {
                             &cwd,
                             &cli,
                             Some(settings),
-                            Some(&request_id),
+                            Some((&request_id, &options)),
                         ) {
                             Ok(run) => Response::Run { ok: true, run },
                             Err(e) => err(e),
@@ -1212,16 +1224,49 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::DismissHostWarning { outage_id } => match self
+                .store
+                .lock()
+                .unwrap()
+                .dismiss_host_outage(&self.herdr.session, &outage_id)
+            {
+                Ok(()) => Response::HostWarningDismissed {
+                    ok: true,
+                    outage_id,
+                },
+                Err(e) => err(e),
+            },
             Request::Panes => {
+                let _observation = self.host_observations.lock().await;
                 let (panes, error) = match self.herdr.panes().await {
                     Ok(p) => (Some(p), None),
                     Err(e) => (None, Some(e)),
+                };
+                let mut store = self.store.lock().unwrap();
+                let outage = match store.observe_host(&self.herdr.session, error.is_some()) {
+                    Ok(outage) => outage,
+                    Err(e) => return err(e),
+                };
+                let affected_run_ids = if error.is_some() {
+                    store
+                        .data
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            r.herdr_session == self.herdr.session && r.status != RunStatus::Failed
+                        })
+                        .map(|r| r.id.clone())
+                        .collect()
+                } else {
+                    vec![]
                 };
                 Response::Panes {
                     ok: true,
                     herdr_session: self.herdr.session.clone(),
                     panes,
                     error,
+                    outage,
+                    affected_run_ids,
                 }
             }
         }
@@ -1299,6 +1344,7 @@ pub async fn run(
         mcp,
         answered: tokio::sync::Notify::new(),
         interactions: tokio::sync::Mutex::new(()),
+        host_observations: tokio::sync::Mutex::new(()),
         active_waits: Mutex::new(HashMap::new()),
     });
     let waking = hub.clone();
@@ -1370,6 +1416,7 @@ mod tests {
             },
             answered: tokio::sync::Notify::new(),
             interactions: tokio::sync::Mutex::new(()),
+            host_observations: tokio::sync::Mutex::new(()),
             active_waits: Mutex::new(HashMap::new()),
         })
     }

@@ -179,8 +179,19 @@ pub struct Question {
     pub wake_outcome: Option<InputOutcome>,
 }
 
+/// One observed outage of a named local execution host. Its identity and owner
+/// dismissal survive browser views and hub restarts until an observed reconnect.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostOutage {
+    pub id: String,
+    pub started_ms: u64,
+    pub dismissed: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
+    #[serde(default)]
+    pub host_outages: std::collections::BTreeMap<String, HostOutage>,
     #[serde(default)]
     pub workflows: Vec<crate::workflow::Workflow>,
     #[serde(default)]
@@ -349,6 +360,56 @@ impl Store {
         Ok(run)
     }
 
+    pub fn observe_host(&mut self, session: &str, unreachable: bool) -> Result<Option<HostOutage>> {
+        let previous = self.data.host_outages.get(session).cloned();
+        if unreachable {
+            if previous.is_some() {
+                return Ok(previous);
+            }
+            self.data.host_outages.insert(
+                session.into(),
+                HostOutage {
+                    id: format!("outage_{}", crate::random_hex(8)),
+                    started_ms: now_ms(),
+                    dismissed: false,
+                },
+            );
+        } else if previous.is_none() {
+            return Ok(None);
+        } else {
+            self.data.host_outages.remove(session);
+        }
+        if let Err(e) = self.save() {
+            if let Some(previous) = previous {
+                self.data.host_outages.insert(session.into(), previous);
+            } else {
+                self.data.host_outages.remove(session);
+            }
+            return Err(e);
+        }
+        Ok(self.data.host_outages.get(session).cloned())
+    }
+
+    pub fn dismiss_host_outage(&mut self, session: &str, outage_id: &str) -> Result<()> {
+        let outage = self
+            .data
+            .host_outages
+            .get_mut(session)
+            .context("the host has no current outage")?;
+        if outage.id != outage_id {
+            bail!("the host outage changed; refresh before dismissing it");
+        }
+        if outage.dismissed {
+            return Ok(());
+        }
+        outage.dismissed = true;
+        if let Err(e) = self.save() {
+            self.data.host_outages.get_mut(session).unwrap().dismissed = false;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn workflow_request(&self, request_id: &str) -> Option<&Run> {
         self.data
             .runs
@@ -363,6 +424,7 @@ impl Store {
         request_id: &str,
         settings: crate::workflow::EffectiveLaunch,
         herdr_session: &str,
+        options: &crate::workflow::LaunchOptions,
     ) -> Result<(Run, bool)> {
         if request_id.is_empty()
             || request_id.len() > 100
@@ -373,11 +435,18 @@ impl Store {
             bail!("invalid workflow confirmation ID");
         }
         if let Some(run) = self.workflow_request(request_id) {
-            if run.workstream_id != settings.workstream_id || run.launch.as_ref() != Some(&settings)
+            if run.workstream_id != settings.workstream_id
+                || run.launch.as_ref() != Some(&settings)
+                || !options.agrees_with(&settings)
             {
                 bail!("confirmation ID already belongs to different launch settings");
             }
             return Ok((run.clone(), false));
+        }
+        // Validate and insert under this store lock: a concurrent template edit
+        // cannot turn a definitely rejected confirmation into a late accepted run.
+        if crate::workflow::resolve(&self.data, &settings.workstream_id, options)? != settings {
+            bail!("launch settings changed; preview again before launching");
         }
         let mut run = self.build_run(
             &settings.workstream_id,

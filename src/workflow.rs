@@ -419,30 +419,48 @@ mod tests {
         assert!(options.agrees_with(&expected));
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
         assert!(s
-            .create_workflow_run("confirmation", expected.clone(), "demo")
+            .create_workflow_run("confirmation", expected.clone(), "demo", &options)
             .is_err());
         assert!(s.data.runs.is_empty());
         std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
         let (first, created) = s
-            .create_workflow_run("confirmation", expected.clone(), "demo")
+            .create_workflow_run("confirmation", expected.clone(), "demo", &options)
             .unwrap();
         assert!(created);
         let (duplicate, created) = s
-            .create_workflow_run("confirmation", expected.clone(), "demo")
+            .create_workflow_run("confirmation", expected.clone(), "demo", &options)
             .unwrap();
         assert!(!created);
         assert_eq!(first.id, duplicate.id);
         let mut different = expected.clone();
         different.workstream_id = "different".into();
         assert!(s
-            .create_workflow_run("confirmation", different, "demo")
+            .create_workflow_run("confirmation", different, "demo", &options)
             .is_err());
+        s.save_workflow(
+            &p.id,
+            Some(&options.workflow_id),
+            WorkflowFields {
+                name: "Changed".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(s
+            .create_workflow_run("new-stale-confirmation", expected.clone(), "demo", &options)
+            .is_err());
+        assert!(
+            !s.create_workflow_run("confirmation", expected.clone(), "demo", &options)
+                .unwrap()
+                .1
+        );
+        let original_options = options.clone();
         options.prompt = "Different task".into();
         assert!(!options.agrees_with(&expected));
         drop(s);
         let mut s = Store::open(&path).unwrap();
         let (after_restart, created) = s
-            .create_workflow_run("confirmation", expected, "demo")
+            .create_workflow_run("confirmation", expected, "demo", &original_options)
             .unwrap();
         assert!(!created);
         assert_eq!(after_restart.id, first.id);

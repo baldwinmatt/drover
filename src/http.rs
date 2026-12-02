@@ -43,6 +43,7 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/workstreams/:id/priority", post(set_workstream_priority))
         .route("/projects/:id/workstreams", post(create_workstream))
         .route("/panes", get(panes))
+        .route("/host-warning/dismiss", post(dismiss_host_warning))
         .route("/runs", get(runs))
         .route("/workstreams/:id/runs", post(launch_run))
         .route("/workstreams/:id/adopt", post(adopt_pane))
@@ -406,4 +407,21 @@ async fn launch_workflow(
 
 async fn workflow_launch_status(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::WorkflowLaunchStatus { request_id: id }).await
+}
+
+#[derive(Deserialize)]
+struct DismissHostBody {
+    outage_id: String,
+}
+async fn dismiss_host_warning(
+    State(app): State<Shared>,
+    Json(b): Json<DismissHostBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::DismissHostWarning {
+            outage_id: b.outage_id,
+        },
+    )
+    .await
 }

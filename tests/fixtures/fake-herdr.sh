@@ -12,6 +12,9 @@ session=$2; shift 2
 if [ "$session" != "demo" ] && [ "$session" != "$FAKE_HERDR_ALLOW_SESSION" ]; then
   echo "no running herdr server for session '$session'" >&2; exit 1
 fi
+if [ -n "$FAKE_HERDR_OUTAGE" ] && [ -f "$FAKE_HERDR_OUTAGE" ]; then
+  echo '{"error":{"code":"unreachable","message":"synthetic local host outage"}}' >&2; exit 1
+fi
 case "$1 $2" in
 "api snapshot")
 # $FAKE_HERDR_PANES, when set to a file, replaces the default snapshot.
