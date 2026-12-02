@@ -913,7 +913,10 @@ impl Store {
             bail!("agent conversation changed before initial prompt");
         }
         run.launch_prompt_outcome = Some(InputOutcome::Sending);
-        if run.detail == FIRST_PROMPT_TIMEOUT {
+        // This namespace owns current/legacy readiness failures and errors
+        // from failed intent saves. None still means unsent; once Sending is
+        // durable, none of those diagnostics may claim the task was not sent.
+        if run.detail.starts_with("Workflow prompt was not sent:") {
             run.detail = "Initial task submission recorded; see its delivery status.".into();
         }
         if let Err(e) = self.save() {

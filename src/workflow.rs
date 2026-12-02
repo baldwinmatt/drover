@@ -324,106 +324,117 @@ mod tests {
     }
     #[test]
     fn initial_prompt_intent_rolls_back_on_failed_save_and_recovers_without_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let mut s = Store::open(&path).unwrap();
-        let p = s.create_project("P").unwrap();
-        let w = s.create_workstream(&p.id, "W").unwrap();
-        s.configure_project(
-            &p.id,
-            Some("local".into()),
-            [("local".into(), dir.path().to_str().unwrap().into())].into(),
-        )
-        .unwrap();
-        let f = s
-            .save_workflow(
+        for diagnostic in [
+            crate::state::FIRST_PROMPT_TIMEOUT,
+            "Workflow prompt was not sent: a verified idle pane was unavailable",
+            "Workflow prompt was not sent: synthetic initial intent save failed",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.json");
+            let mut s = Store::open(&path).unwrap();
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            s.configure_project(
                 &p.id,
-                None,
-                WorkflowFields {
-                    name: "F".into(),
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+            let f = s
+                .save_workflow(
+                    &p.id,
+                    None,
+                    WorkflowFields {
+                        name: "F".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let effective = resolve(
+                &s.data,
+                &w.id,
+                &LaunchOptions {
+                    workflow_id: f.id,
+                    prompt: "Task".into(),
                     ..Default::default()
                 },
             )
             .unwrap();
-        let effective = resolve(
-            &s.data,
-            &w.id,
-            &LaunchOptions {
-                workflow_id: f.id,
-                prompt: "Task".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let r = s
-            .create_run_with_launch(
-                &w.id,
-                "claude",
-                effective.cwd.as_str(),
-                "demo",
-                Some(effective.clone()),
-            )
+            let r = s
+                .create_run_with_launch(
+                    &w.id,
+                    "claude",
+                    effective.cwd.as_str(),
+                    "demo",
+                    Some(effective.clone()),
+                )
+                .unwrap();
+            s.update_run(&r.id, |r| {
+                r.status = crate::state::RunStatus::Running;
+                r.detail = diagnostic.into();
+            })
             .unwrap();
-        s.update_run(&r.id, |r| {
-            r.status = crate::state::RunStatus::Running;
-            r.detail = crate::state::FIRST_PROMPT_TIMEOUT.into();
-        })
-        .unwrap();
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
-        assert!(s
-            .begin_launch_prompt(&r.id, Some("session".into()))
-            .is_err());
-        assert_eq!(s.data.runs[0].launch_prompt_outcome, None);
-        assert_eq!(s.data.runs[0].agent_session, None);
-        assert_eq!(s.data.runs[0].detail, crate::state::FIRST_PROMPT_TIMEOUT);
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
-        assert!(s
-            .begin_launch_prompt(&r.id, Some("session".into()))
-            .unwrap());
-        let sending: crate::state::StateData =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            sending.runs[0].launch_prompt_outcome,
-            Some(crate::state::InputOutcome::Sending)
-        );
-        assert!(!sending.runs[0].detail.contains("restart"));
-        drop(s);
-        let mut s = Store::open(&path).unwrap();
-        assert_eq!(
-            s.data.runs[0].launch_prompt_outcome,
-            Some(crate::state::InputOutcome::DeliveryUnknown)
-        );
-        assert!(!s
-            .begin_launch_prompt(&r.id, Some("session".into()))
-            .unwrap());
-        assert_eq!(s.data.runs[0].launch, Some(effective.clone()));
-        assert!(!s.data.runs[0].detail.contains("restart"));
-        let other = s
-            .create_run_with_launch(
-                &w.id,
-                "claude",
-                effective.cwd.as_str(),
-                "demo",
-                Some(effective.clone()),
-            )
+            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            assert!(s
+                .begin_launch_prompt(&r.id, Some("session".into()))
+                .is_err());
+            assert_eq!(s.data.runs[0].launch_prompt_outcome, None);
+            assert_eq!(s.data.runs[0].agent_session, None);
+            assert_eq!(s.data.runs[0].detail, diagnostic);
+            std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+            assert!(s
+                .begin_launch_prompt(&r.id, Some("session".into()))
+                .unwrap());
+            let sending: crate::state::StateData =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                sending.runs[0].launch_prompt_outcome,
+                Some(crate::state::InputOutcome::Sending)
+            );
+            assert!(
+                !sending.runs[0]
+                    .detail
+                    .starts_with("Workflow prompt was not sent:"),
+                "{diagnostic}"
+            );
+            drop(s);
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(
+                s.data.runs[0].launch_prompt_outcome,
+                Some(crate::state::InputOutcome::DeliveryUnknown)
+            );
+            assert!(!s
+                .begin_launch_prompt(&r.id, Some("session".into()))
+                .unwrap());
+            assert_eq!(s.data.runs[0].launch, Some(effective.clone()));
+            assert!(!s.data.runs[0].detail.contains("restart"));
+            let other = s
+                .create_run_with_launch(
+                    &w.id,
+                    "claude",
+                    effective.cwd.as_str(),
+                    "demo",
+                    Some(effective.clone()),
+                )
+                .unwrap();
+            s.update_run(&other.id, |r| {
+                r.status = crate::state::RunStatus::Running;
+                r.detail = "Retain this unrelated diagnostic".into();
+            })
             .unwrap();
-        s.update_run(&other.id, |r| {
-            r.status = crate::state::RunStatus::Running;
-            r.detail = "Retain this unrelated diagnostic".into();
-        })
-        .unwrap();
-        assert!(s
-            .begin_launch_prompt(&other.id, Some("session".into()))
-            .unwrap());
-        assert_eq!(
-            s.data
-                .runs
-                .iter()
-                .find(|r| r.id == other.id)
-                .unwrap()
-                .detail,
-            "Retain this unrelated diagnostic"
-        );
+            assert!(s
+                .begin_launch_prompt(&other.id, Some("session".into()))
+                .unwrap());
+            assert_eq!(
+                s.data
+                    .runs
+                    .iter()
+                    .find(|r| r.id == other.id)
+                    .unwrap()
+                    .detail,
+                "Retain this unrelated diagnostic"
+            );
+        }
     }
     #[test]
     fn workflow_confirmation_is_atomic_idempotent_and_bound_to_effective_request() {
