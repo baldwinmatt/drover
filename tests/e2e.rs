@@ -3713,6 +3713,7 @@ fn map_lost_remote_launch_ack_retains_claim_and_never_duplicates_after_restart()
     );
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
     assert_eq!(count(&r.spoke_log, "agent start"), 0);
+    assert_eq!(count(&r.spoke_log, "agent prompt"), 0);
 }
 
 #[test]
@@ -4870,4 +4871,221 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
     assert!(args.contains("-o StrictHostKeyChecking=yes"));
     assert!(args.contains("-o UpdateHostKeys=no"));
     assert!(!dir.path().join("known_hosts").exists());
+}
+
+#[test]
+fn confirmed_lost_start_must_deliver_the_never_attempted_map_seed() {
+    let mut r = remote(&[("FAKE_HERDR_START_DELAY", "3")]);
+    let mut snapshot = json(launched_snapshot());
+    snapshot["result"]["panes"][0]["agent_session"] =
+        serde_json::json!("confirmed-seed-conversation");
+    std::fs::write(&r.panes, snapshot.to_string()).unwrap();
+    wait_host(&r.hub, &r.cookie, "remote connected", |v| {
+        v["state"] == "connected"
+    });
+    let checkout = r._dir.path().join("map-checkout");
+    planning_fixture(&checkout);
+    let (p, w) = planning_project(&r.hub, &r.cookie, &checkout, "linux");
+    let map = register_synthetic_map(&r.hub, &r.cookie, &p, &w, "linux");
+    let expected = map_preview(&r.hub, &r.cookie, &map, 1);
+    let frozen_prompt = expected["settings"]["final_prompt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, v) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/source-launches",
+        &serde_json::json!({"request_id":"first-seed-proof","expected":expected}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap();
+    wait_until("start accepted on spoke", || {
+        count(&r.spoke_log, "agent start") == 1
+    });
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_until("lost start unknown", || {
+        run_view(&r.hub, &r.cookie, id)["status"] == "unknown"
+    });
+    let journal_path = r._dir.path().join("spoke/journal.json");
+    wait_until("durable successful start with native session", || {
+        let Ok(bytes) = std::fs::read(&journal_path) else {
+            return false;
+        };
+        let Ok(j) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let entry = &j[format!("{id}:start")];
+        entry["reply"]["ok"] == true && entry["reply"]["data"]["agent_session"].is_string()
+    });
+    assert_eq!(count(&r.spoke_log, "agent prompt"), 0);
+    std::fs::remove_file(&r.down).unwrap();
+    wait_host(&r.hub, &r.cookie, "same host recovers", |v| {
+        v["state"] == "connected"
+    });
+    wait_until("same recorded conversation reconciles", || {
+        let v = run_view(&r.hub, &r.cookie, id);
+        v["status"] == "running" && v["verification"]["state"] == "verified"
+    });
+    assert!(
+        std::fs::read_to_string(checkout.join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Drover claim: first-seed-proof")
+    );
+    assert_eq!(count(&r.spoke_log, "tab create"), 1);
+    assert_eq!(count(&r.spoke_log, "agent start"), 1);
+    eprintln!("PROVEN confirmed same-conversation start; one tab/start; retained exact claim; prompt calls={} outcome={}",count(&r.spoke_log,"agent prompt"),run_view(&r.hub,&r.cookie,id)["launch_prompt_outcome"]);
+    wait_until("never-attempted frozen exact-ticket seed", || {
+        count(&r.spoke_log, "agent prompt") == 1
+    });
+    assert!(std::fs::read_to_string(&r.spoke_log)
+        .unwrap()
+        .contains(&frozen_prompt));
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+    r.hub = start_remote_hub(&r._dir.path().join("hub"), &r.spoke, &[]);
+    r.cookie = login(&r.hub);
+    wait_host(&r.hub, &r.cookie, "restarted host connected", |v| {
+        v["state"] == "connected"
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        run_view(&r.hub, &r.cookie, id)["launch_prompt_outcome"],
+        "submitted"
+    );
+    assert_eq!(count(&r.spoke_log, "agent prompt"), 1);
+    assert_eq!(count(&r.spoke_log, "tab create"), 1);
+    assert_eq!(count(&r.spoke_log, "agent start"), 1);
+}
+
+#[test]
+fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_identity() {
+    use drover::state::{InputOutcome, RunStatus, Store};
+    let cases = [
+        (None, Some("recorded"), "recorded", true),
+        (
+            Some(InputOutcome::Sending),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::Submitted),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::DeliveryUnknown),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::Confirmed),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::Conflicted),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (None, None, "unproven", false),
+        (None, Some("recorded"), "replacement", false),
+    ];
+    for (outcome, recorded, observed, should_submit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let panes = dir.path().join("panes");
+        std::fs::write(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":observed,"agent_status":"idle"}]}).to_string()).unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&p.id, "W").unwrap();
+        store
+            .configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        let workflow = store
+            .save_workflow(
+                &p.id,
+                None,
+                drover::workflow::WorkflowFields {
+                    name: "Frozen task".into(),
+                    instructions: "Original frozen instructions".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let options = drover::workflow::LaunchOptions {
+            workflow_id: workflow.id.clone(),
+            prompt: "Exact original task".into(),
+            ..Default::default()
+        };
+        let expected = drover::workflow::resolve(&store.data, &ws.id, &options).unwrap();
+        let frozen = expected.final_prompt.clone();
+        let (run, _) = store
+            .create_workflow_run("startup-first-prompt", expected, "demo", &options)
+            .unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.pane_id = Some("w1:p9".into());
+                r.terminal_id = Some("term_new".into());
+                r.agent_session = recorded.map(str::to_string);
+                r.launch_prompt_outcome = outcome;
+            })
+            .unwrap();
+        // The persisted confirmation owns the old task even after its workflow changes.
+        store
+            .save_workflow(
+                &p.id,
+                Some(&workflow.id),
+                drover::workflow::WorkflowFields {
+                    name: "Edited task".into(),
+                    instructions: "Must never replace the original".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+        let envs = [
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ];
+        let mut h = start_with(dir.path(), "demo", &envs);
+        let cookie = login(&h);
+        if should_submit {
+            wait_until("startup first prompt", || {
+                run_view(&h, &cookie, &run.id)["launch_prompt_outcome"] == "submitted"
+            });
+            assert_eq!(count(&log, "agent prompt"), 1);
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(calls.contains(&frozen));
+            assert!(!calls.contains("Must never replace"));
+            h.child.kill().unwrap();
+            h.child.wait().unwrap();
+            drop(h);
+            h = start_with(dir.path(), "demo", &envs);
+            let cookie = login(&h);
+            assert_eq!(
+                run_view(&h, &cookie, &run.id)["launch_prompt_outcome"],
+                "submitted"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            count(&log, "agent prompt"),
+            usize::from(should_submit),
+            "{outcome:?}/{recorded:?}/{observed}"
+        );
+        assert_eq!(count(&log, "tab create"), 0);
+        assert_eq!(count(&log, "agent start"), 0);
+    }
 }

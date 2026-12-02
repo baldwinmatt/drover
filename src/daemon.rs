@@ -12,7 +12,7 @@ use crate::state::{
 use crate::verify::{matching_instance, unchecked, verify, Verification};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -392,7 +392,20 @@ struct Hub {
     source_launches: tokio::sync::Mutex<()>,
     source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_waits: Mutex<HashMap<String, usize>>,
+    resuming_prompts: Mutex<HashSet<String>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
+}
+
+// Admission lasts only for this bounded readiness task, including cancellation
+// or panic. Durable input intent, rather than this set, prevents repeat input.
+struct FirstPromptResume {
+    hub: Arc<Hub>,
+    id: String,
+}
+impl Drop for FirstPromptResume {
+    fn drop(&mut self) {
+        self.hub.resuming_prompts.lock().unwrap().remove(&self.id);
+    }
 }
 
 struct AnswerWait<'a> {
@@ -1027,6 +1040,32 @@ impl Hub {
         let id = run.id.clone();
         self.start_launch(run).await;
         self.submit_workflow_prompt(&id).await;
+    }
+
+    /// Resume a never-attempted task once at startup or after a confirmed start.
+    /// Recovery requires a recorded native conversation; it cannot discover one
+    /// by sending the task. Fresh pane verification still occurs before intent.
+    fn resume_first_prompt(self: &Arc<Self>, id: &str) {
+        let Ok(run) = self.recorded_run(id) else {
+            return;
+        };
+        if run.status != RunStatus::Running
+            || run.launch.is_none()
+            || run.launch_prompt_outcome.is_some()
+            || run.agent_session.is_none()
+        {
+            return;
+        }
+        if !self.resuming_prompts.lock().unwrap().insert(id.into()) {
+            return;
+        }
+        let task = FirstPromptResume {
+            hub: self.clone(),
+            id: id.into(),
+        };
+        tokio::spawn(async move {
+            task.hub.submit_workflow_prompt(&task.id).await;
+        });
     }
 
     async fn submit_workflow_prompt(&self, id: &str) {
@@ -2141,8 +2180,8 @@ impl Hub {
     }
 
     /// Settle `unknown` runs of a reconnected host from the spoke's journal and
-    /// Herdr's live state. Never launches anything: an outcome that cannot be
-    /// established stays `unknown` for the owner to inspect.
+    /// Herdr's live state. Never repeats a launch: an outcome that cannot be
+    /// established stays `unknown`. A proven start may resume its unsent task.
     async fn reconcile_host(self: &Arc<Self>, host: &str, link: &Arc<Link>) {
         let pinned = link.pinned();
         let server_session = link.status().herdr_session.unwrap_or_default();
@@ -2220,6 +2259,7 @@ impl Hub {
                     if let Some(session)=continuity {
                         let session=Some(session);
                         self.set(&run.id,|r|{if r.pin_session(session){r.status=RunStatus::Running;r.detail="Claude Code is running in its recorded conversation (confirmed after reconnecting)".into();r.pane_id=Some(tab.pane_id);r.terminal_id=tab.terminal_id;}});
+                        self.resume_first_prompt(&run.id);
                     } else {update(RunStatus::Unknown,"Launch outcome unknown: recorded start and current conversation continuity are not both verified. Drover will not start it again.".into(),Some(tab));}
                 }
             }
@@ -2328,8 +2368,23 @@ pub async fn run(
         source_launches: tokio::sync::Mutex::new(()),
         source_observations: Mutex::new(HashMap::new()),
         active_waits: Mutex::new(HashMap::new()),
+        resuming_prompts: Mutex::new(HashSet::new()),
         history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
     });
+    // Store::open preserves Running and turns interrupted input intents into
+    // DeliveryUnknown. Only an explicit None can resume after this crash gap.
+    let recorded: Vec<_> = hub
+        .store
+        .lock()
+        .unwrap()
+        .data
+        .runs
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
+    for id in recorded {
+        hub.resume_first_prompt(&id);
+    }
     let planning = hub.clone();
     tokio::spawn(async move {
         loop {
@@ -3024,8 +3079,53 @@ mod tests {
             source_launches: tokio::sync::Mutex::new(()),
             source_observations: Mutex::new(HashMap::new()),
             active_waits: Mutex::new(HashMap::new()),
+            resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_prompt_recovery_coalesces_tasks_and_releases_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let id = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let ws = store.create_workstream(&p.id, "W").unwrap();
+            let run = store
+                .create_run(&ws.id, "claude", "/synthetic", "none")
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.agent_session = Some("recorded".into());
+                    r.launch = Some(crate::workflow::EffectiveLaunch {
+                        workstream_id: ws.id,
+                        workflow_id: "frozen".into(),
+                        workflow_revision: 1,
+                        workflow_name: "F".into(),
+                        host: LOCAL_HOST.into(),
+                        cwd: r.cwd.clone(),
+                        cli: r.cli.clone(),
+                        model: None,
+                        instructions: String::new(),
+                        prompt: "exact task".into(),
+                        final_prompt: "exact task".into(),
+                    });
+                })
+                .unwrap();
+            run.id
+        };
+        // Startup and reconciliation can request the same recovery without
+        // creating a queue of readiness tasks or authorizing more input.
+        hub.resume_first_prompt(&id);
+        hub.resume_first_prompt(&id);
+        assert_eq!(hub.resuming_prompts.lock().unwrap().len(), 1);
+        hub.set(&id, |r| r.status = RunStatus::Failed);
+        tokio::task::yield_now().await;
+        assert!(hub.resuming_prompts.lock().unwrap().is_empty());
+        hub.resume_first_prompt(&id);
+        assert!(hub.resuming_prompts.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
