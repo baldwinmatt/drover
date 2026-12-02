@@ -1,0 +1,230 @@
+//! Explicit agent push reports and separately attributed provider evidence.
+//! This module records claims; it never executes git or changes a remote.
+use crate::artifacts::{repository, ArtifactIdentity};
+use crate::state::{now_ms, RunStatus, Store};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushReport {
+    pub id: String,
+    pub report_id: String,
+    pub run_id: String,
+    pub project_id: String,
+    pub workstream_id: String,
+    pub repository: String,
+    pub reference: String,
+    pub sha: String,
+    pub reported_ms: u64,
+    pub evidence_artifacts: BTreeSet<String>,
+}
+fn git_reference(reference: &str) -> Result<String> {
+    anyhow::ensure!(
+        (reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+            && reference.len() <= 255
+            && !reference.ends_with('/')
+            && !reference.ends_with('.')
+            && !reference.ends_with(".lock")
+            && !reference.contains("..")
+            && !reference.contains("//")
+            && !reference.contains("@{")
+            && !reference
+                .split('/')
+                .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+            && !reference
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c)),
+        "provide a full git branch or tag ref"
+    );
+    Ok(reference.into())
+}
+impl Store {
+    pub fn report_push(
+        &mut self,
+        run_id: &str,
+        report_id: &str,
+        raw_repository: &str,
+        reference: &str,
+        sha: &str,
+    ) -> Result<PushReport> {
+        anyhow::ensure!(
+            !report_id.is_empty()
+                && report_id.len() <= 200
+                && !report_id.chars().any(char::is_control),
+            "invalid push report ID"
+        );
+        let repository = repository(raw_repository)?;
+        let reference = git_reference(reference)?;
+        anyhow::ensure!(
+            matches!(sha.len(), 40 | 64) && sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "provide a full commit SHA"
+        );
+        let sha = sha.to_ascii_lowercase();
+        self.artifact_transaction(|s| {
+            let run=s.data.runs.iter().find(|r|r.id==run_id).context("unknown reporting run")?;
+            anyhow::ensure!(run.status!=RunStatus::Failed,"run did not start");
+            if let Some(report)=s.data.push_reports.iter().find(|p|p.run_id==run_id && p.report_id==report_id) {
+                anyhow::ensure!(report.repository==repository && report.reference==reference && report.sha==sha,"push report ID already belongs to another payload");
+                return Ok(report.clone());
+            }
+            let workstream=s.data.workstreams.iter().find(|w|w.id==run.workstream_id).context("unknown workstream")?;
+            let evidence_artifacts=s.data.artifact_data.artifacts.iter().filter(|a|matches!(&a.identity,ArtifactIdentity::PullRequest {repository:repo,..} if repo==&repository) && a.github.as_ref().is_some_and(|p|p.head_sha==sha)).map(|a|a.id.clone()).collect();
+            let report=PushReport {id:format!("push_{}",crate::random_hex(12)),report_id:report_id.into(),run_id:run_id.into(),project_id:workstream.project_id.clone(),workstream_id:workstream.id.clone(),repository,reference,sha,reported_ms:now_ms(),evidence_artifacts};
+            s.data.push_reports.push(report.clone());Ok(report)
+        })
+    }
+    pub(crate) fn observe_push_evidence(&mut self, repository: &str, sha: &str, artifact_id: &str) {
+        for report in &mut self.data.push_reports {
+            if report.repository == repository && report.sha == sha {
+                report.evidence_artifacts.insert(artifact_id.into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::{ProjectTarget, PullObservation, PullUpdate, SyncResult};
+    fn observation(project: &str, sha: &str) -> SyncResult {
+        SyncResult {
+            watches: vec![],
+            pulls: vec![PullUpdate {
+                repository: "example/repo".into(),
+                number: 1,
+                title: "PR".into(),
+                observation: Ok(PullObservation {
+                    state: "open".into(),
+                    author: "owner".into(),
+                    head_sha: sha.into(),
+                    requested_reviewers: BTreeSet::new(),
+                    changes_requested_reviews: BTreeSet::new(),
+                    approved_reviews: BTreeSet::new(),
+                    failing_required_checks: BTreeSet::new(),
+                    required_checks_known: true,
+                    required_checks_baselined: true,
+                }),
+                projects: vec![ProjectTarget {
+                    project_id: project.into(),
+                    owner_login: "owner".into(),
+                    discovered: true,
+                    watch_id: None,
+                }],
+            }],
+        }
+    }
+    fn observe(s: &mut Store, project: &str, sha: &str) {
+        s.apply_github(observation(project, sha)).unwrap();
+    }
+    #[test]
+    fn explicit_push_reports_replay_once_and_provider_sha_is_only_linked_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let sha = "a".repeat(40);
+        observe(&mut s, &p.id, &"b".repeat(40));
+        assert!(s.data.push_reports.is_empty());
+        assert!(s
+            .ledger_events()
+            .unwrap()
+            .iter()
+            .all(|e| e.kind != "push_reported"));
+        let report = s
+            .report_push(
+                &r.id,
+                "PRIVATE_CLIENT_REPORT_ID",
+                "example/repo",
+                "refs/heads/feature",
+                &sha,
+            )
+            .unwrap();
+        assert!(report.evidence_artifacts.is_empty());
+        let count = s.ledger_events().unwrap().len();
+        s.report_push(
+            &r.id,
+            "PRIVATE_CLIENT_REPORT_ID",
+            "example/repo",
+            "refs/heads/feature",
+            &sha,
+        )
+        .unwrap();
+        assert_eq!(s.ledger_events().unwrap().len(), count);
+        assert!(s
+            .report_push(
+                &r.id,
+                "PRIVATE_CLIENT_REPORT_ID",
+                "example/repo",
+                "refs/heads/other",
+                &sha
+            )
+            .is_err());
+        assert!(s
+            .report_push(
+                &r.id,
+                "bad",
+                "https://secret:PRIVATE_TOKEN@github.com/example/repo",
+                "refs/heads/feature",
+                &sha
+            )
+            .is_err());
+        observe(&mut s, &p.id, &sha);
+        let events = s.ledger_events().unwrap();
+        let claim = events.iter().find(|e| e.kind == "push_reported").unwrap();
+        let evidence = events.iter().find(|e| e.kind == "push_evidence").unwrap();
+        assert_eq!(claim.actor, format!("run:{}", r.id));
+        assert_eq!(evidence.actor, "github");
+        assert_eq!(
+            claim.push.as_ref().unwrap().report_id,
+            evidence.push.as_ref().unwrap().report_id
+        );
+        assert_eq!(evidence.run_id.as_ref(), Some(&r.id));
+        assert_eq!(evidence.workstream_id.as_ref(), Some(&w.id));
+        let serialized = std::fs::read_to_string(s.ledger_path()).unwrap();
+        assert!(!serialized.contains("PRIVATE_TOKEN"));
+        assert!(!serialized.contains("PRIVATE_CLIENT_REPORT_ID"));
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        let count = s.ledger_events().unwrap().len();
+        s.report_push(
+            &r.id,
+            "PRIVATE_CLIENT_REPORT_ID",
+            "example/repo",
+            "refs/heads/feature",
+            &sha,
+        )
+        .unwrap();
+        observe(&mut s, &p.id, &sha);
+        assert_eq!(s.ledger_events().unwrap().len(), count);
+    }
+    #[test]
+    fn failed_push_save_rolls_back_report_and_provider_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let sha = "a".repeat(40);
+        assert!(s
+            .report_push(&r.id, "report", "example/repo", "refs/heads/feature", &sha)
+            .is_err());
+        assert!(s.data.push_reports.is_empty());
+        std::fs::remove_dir(&tmp).unwrap();
+        s.report_push(&r.id, "report", "example/repo", "refs/heads/feature", &sha)
+            .unwrap();
+        assert_eq!(s.data.push_reports.len(), 1);
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(s.apply_github(observation(&p.id, &sha)).is_err());
+        assert!(s.data.push_reports[0].evidence_artifacts.is_empty());
+        assert!(s.data.artifact_data.artifacts.is_empty());
+        std::fs::remove_dir(&tmp).unwrap();
+        observe(&mut s, &p.id, &sha);
+        assert_eq!(s.data.push_reports[0].evidence_artifacts.len(), 1);
+    }
+}

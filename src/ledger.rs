@@ -8,6 +8,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerEvent {
+    #[serde(default)]
+    pub push: Option<PushProvenance>,
     pub id: String,
     pub at_ms: u64,
     pub kind: String,
@@ -20,6 +22,13 @@ pub struct LedgerEvent {
     pub artifact_id: Option<String>,
     pub reference: Option<String>,
     pub outcome: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushProvenance {
+    pub report_id: String,
+    pub repository: String,
+    pub reference: String,
+    pub sha: String,
 }
 struct EventContext<'a> {
     ws: Option<&'a str>,
@@ -45,6 +54,7 @@ fn event(
         .or_else(|| w.map(|w| w.project_id.as_str()))
         .and_then(|id| data.projects.iter().find(|p| p.id == id));
     LedgerEvent {
+        push: None,
         id: format!("event_{}", crate::random_hex(12)),
         at_ms: now_ms(),
         kind: kind.into(),
@@ -347,6 +357,43 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
     }
+    for report in &new.push_reports {
+        let previous = old.push_reports.iter().find(|p| p.id == report.id);
+        let provenance = PushProvenance {
+            report_id: report.id.clone(),
+            repository: report.repository.clone(),
+            reference: report.reference.clone(),
+            sha: report.sha.clone(),
+        };
+        if previous.is_none() {
+            let mut entry = event(
+                new,
+                "push_reported",
+                &format!("run:{}", report.run_id),
+                EventContext {
+                    ws: Some(&report.workstream_id),
+                    project: Some(&report.project_id),
+                    run: Some(&report.run_id),
+                    artifact: None,
+                },
+                None,
+            );
+            entry.reference = Some(format!(
+                "https://github.com/{}/commit/{}",
+                report.repository, report.sha
+            ));
+            entry.push = Some(provenance.clone());
+            out.push(entry);
+        }
+        for artifact in &report.evidence_artifacts {
+            if previous.is_some_and(|p| p.evidence_artifacts.contains(artifact)) {
+                continue;
+            }
+            let mut entry=event(new,"push_evidence","github",EventContext {ws:Some(&report.workstream_id),project:Some(&report.project_id),run:Some(&report.run_id),artifact:Some(artifact)},Some("Observed matching commit; pusher attribution comes only from the explicit report".into()));
+            entry.push = Some(provenance.clone());
+            out.push(entry);
+        }
+    }
     for a in &new.artifact_data.artifacts {
         if let Some(current) = &a.github {
             if old
@@ -375,7 +422,11 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                                 run: None,
                                 artifact: Some(&a.id),
                             },
-                            Some(current.state.clone()),
+                            Some(format!(
+                                "{}; approvals={}",
+                                current.state,
+                                current.approved_reviews.len()
+                            )),
                         ));
                     }
                 }

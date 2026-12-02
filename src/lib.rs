@@ -10,6 +10,7 @@ pub mod http;
 pub mod ledger;
 pub mod mcp;
 pub mod spoke;
+pub mod provenance;
 pub mod state;
 pub mod verify;
 pub mod workflow;

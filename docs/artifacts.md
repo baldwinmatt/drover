@@ -1,8 +1,8 @@
 # Artifacts and GitHub observation
 
-An artifact can attach to a project, a workstream, or both. Workstream artifacts are grouped as PRs, Docs and Links. **Detach** removes that attachment; the artifact, other attachments, reporting runs and history remain. You can attach a URL, a managed-host absolute path, or an existing artifact ID on the project or workstream page.
+An artifact can attach to a project, a workstream, or both. Workstream artifacts are grouped as PRs, Docs and Links. **Detach** submits the displayed attachment revision and removes that attachment; the artifact, other attachments, reporting runs and history remain. You can attach a URL, a managed-host absolute path, or an existing artifact ID on the project or workstream page.
 
-A PR is identified by its case-insensitive GitHub repository and PR number. Other web artifacts use their URL. Files use host and resolved absolute path; local symlinks resolve before identity lookup. A remote file remains explicitly unverified until its host can verify it. Missing or inaccessible references stay visible. Embedded URL usernames and passwords are rejected.
+A PR is identified by its case-insensitive GitHub repository and PR number. Other web artifacts use their URL. Files use host and resolved absolute path; local symlinks resolve before identity lookup, including before a following `..`. Missing tails keep their resolved ancestor. Non-regular files such as FIFOs are refused before a nonblocking access probe. A remote file remains explicitly unverified until its host can verify it. Missing or inaccessible references stay visible. Embedded URL usernames and passwords are rejected.
 
 Agents can call `drover_report_artifact` or include an `artifacts` array in `drover_report_status`. Each entry uses this shape:
 
@@ -15,7 +15,9 @@ Agents can call `drover_report_artifact` or include an `artifacts` array in `dro
 }
 ```
 
-File references use `{"kind":"file","host":"local","path":"/absolute/path/design.md"}`. Optional `group` is `doc` or `link`; GitHub PRs are recognized automatically. A report automatically attaches to the reporting run's workstream and retains its provenance. Reuse a report ID only for an exact retry in that same run. Replaying an old report does not undo a later detach or create another handoff. A genuinely new report ID reattaches and can create a fresh handoff.
+File references use `{"kind":"file","host":"local","path":"/absolute/path/design.md"}`. Optional `group` is `doc` or `link`; GitHub PRs are recognized automatically. Detach retries cannot remove a newer reattachment: an outdated revision is refused and the owner must refresh.
+
+A report automatically attaches to the reporting run's workstream and retains its provenance. Reuse a report ID only for an exact retry in that same run. Replaying an old report does not undo a later detach or create another handoff. A genuinely new report ID reattaches and can create a fresh handoff.
 
 An explicit PR handoff creates an owner acknowledgment item. Acknowledgment is durable and independent of GitHub merge/review state. Ordinary reports and manual attachments do not create attention. An agent handoff inherits its run workstream's priority. GitHub discovery items inherit the explicitly watched project's priority.
 
@@ -31,9 +33,21 @@ Public repositories work without a token, subject to GitHub rate limits. For pri
 
 Use a separate token for each GitHub resource owner and select only the needed repositories in GitHub. Pull request reads need Pull requests read permission; checks/status reads and branch protection/rules reads need the corresponding Checks, Commit statuses and Administration/metadata access. Drover makes only GET requests, never reviews, merges, comments or changes GitHub. Credentials are held in memory and are absent from state, responses, process arguments and ledger events. No token is forwarded to a test API or a redirect.
 
-The observer queues active direct review requests on first sync. Existing changes-requested reviews and required-check failures establish a baseline; a new review or a required check that recovers and fails again creates a new occurrence. Withdrawing a review request or recovering a check clears its occurrence. Acknowledgments remain cleared across refresh and restart. Required check names come from branch protection and branch rules; unavailable rule/check access is shown explicitly and does not manufacture check transitions.
+The observer queues active direct review requests on first sync. Existing changes-requested reviews and required-check failures establish a baseline; a new review or a required check that recovers and fails again creates a new occurrence. Withdrawing a review request or recovering a check clears its occurrence. Acknowledgments remain cleared across refresh and restart. Required check identities include their configured GitHub App/integration ID. A result from another app with the same name cannot satisfy or fail that identity. Classic protection and branch-rules policy must both be known before a failure can be cleared; a 404 is treated as absence only when the branch is independently observed unprotected. Unavailable or incomplete rule/check access is shown explicitly and retains the previous failure baseline. Approvals update the artifact and ledger without creating attention. Watch results carry an immutable watch ID and owner login, so changing the owner or replacing a watch invalidates an in-flight result.
 
 The implementation follows GitHub's [fine-grained token permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens), [pull requests](https://docs.github.com/en/rest/pulls/pulls), [review requests](https://docs.github.com/en/rest/pulls/review-requests), [reviews](https://docs.github.com/en/rest/pulls/reviews), and [branch rules](https://docs.github.com/en/rest/repos/rules) APIs. `DROVER_GITHUB_API_BASE` permits only the official API or a credential-free loopback HTTP fixture.
+
+## Explicit push reports
+
+`drover_report_push` records a run's explicit report; it never runs git or pushes a ref:
+
+```json
+{"report_id":"push-report-17","repository":"example/project","reference":"refs/heads/feature","sha":"0123456789abcdef0123456789abcdef01234567"}
+```
+
+Use the same report ID only for an exact retry. Repository, full branch/tag ref and full commit SHA are validated and stored with the reporting run, project and workstream. The ledger records the agent's claim with that attribution. A later GitHub observation of the same repository and head SHA links a separately attributed `push_evidence` entry to the explicit report. Observing a matching SHA alone never invents a push report or identifies who pushed.
+
+A disconnected spoke can acknowledge artifact, push or status reports as **queued durably on the execution host**. This acknowledgment does not claim that the hub has applied them.
 
 ## Durable state and ledger
 

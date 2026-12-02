@@ -2,8 +2,8 @@
 use crate::state::{now_ms, StateData, Store};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,36 +155,77 @@ pub fn repository(raw: &str) -> Result<String> {
 fn absolute_path(raw: &str) -> Result<PathBuf> {
     let path = Path::new(raw);
     anyhow::ensure!(path.is_absolute(), "artifact file path must be absolute");
-    let mut result = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::Normal(p) => result.push(p),
-            Component::ParentDir => {
-                result.pop();
-            }
-            _ => {}
-        }
-    }
-    Ok(result)
+    Ok(path.to_path_buf())
 }
-/// Resolve the existing ancestor as well as the leaf, so a missing file keeps
-/// its identity when it later appears beneath a symlinked checkout.
-pub(crate) fn resolved_local_path(path: &Path) -> PathBuf {
-    let mut ancestor = path;
-    let mut missing = Vec::new();
-    loop {
-        if let Ok(mut resolved) = std::fs::canonicalize(ancestor) {
-            for part in missing.iter().rev() {
+/// Walk components in filesystem order. In particular, expand a symlink before
+/// interpreting a following `..`; missing tails remain stable once created.
+pub(crate) fn resolved_local_path(path: &Path) -> Result<PathBuf> {
+    let mut pending: VecDeque<_> = path
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == "/" {
+            resolved = PathBuf::from("/");
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&part);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                links += 1;
+                anyhow::ensure!(links <= 40, "artifact path contains a symlink loop");
+                let target =
+                    std::fs::read_link(&candidate).context("cannot resolve artifact symlink")?;
+                for component in target.components().rev() {
+                    pending.push_front(component.as_os_str().to_os_string());
+                }
+            }
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    pending.is_empty() || metadata.is_dir(),
+                    "artifact path traverses a non-directory"
+                );
                 resolved.push(part);
             }
-            return resolved;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => resolved.push(part),
+            Err(e) => return Err(e).context("cannot resolve artifact path"),
         }
-        if let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) {
-            missing.push(name.to_os_string());
-            ancestor = parent;
-        } else {
-            return path.to_path_buf();
+    }
+    Ok(resolved)
+}
+fn local_file_access(path: &Path) -> Result<&'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            anyhow::ensure!(metadata.is_file(), "artifact must be a regular file");
+            // Do not follow a swapped symlink or wait for a FIFO writer after
+            // the metadata check. Never read document contents for access status.
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+                .open(path)
+            {
+                Ok(file) => {
+                    anyhow::ensure!(
+                        file.metadata()?.is_file(),
+                        "artifact must be a regular file"
+                    );
+                    Ok("Available")
+                }
+                Err(_) => Ok("Unreadable"),
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("File missing"),
+        Err(_) => Ok("Unreadable"),
     }
 }
 pub fn identify(
@@ -236,20 +277,15 @@ pub fn identify(
             let host = clean(&host, 200, "artifact host")?;
             let mut path = absolute_path(&clean(&path, 4000, "artifact path")?)?;
             let access = if host == "local" {
-                path = resolved_local_path(&path);
-                match std::fs::canonicalize(&path) {
-                    Ok(p) => {
-                        path = p;
-                        if std::fs::File::open(&path).is_ok() {
-                            "Available"
-                        } else {
-                            "Unreadable"
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => "File missing",
-                    Err(_) => "Unreadable",
-                }
+                path = resolved_local_path(&path)?;
+                local_file_access(&path)?
             } else {
+                anyhow::ensure!(
+                    !path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir)),
+                    "remote artifact path must already be resolved on its execution host"
+                );
                 "Host unverified"
             };
             Ok((
@@ -269,12 +305,14 @@ impl Store {
         action: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let previous = self.data.artifact_data.clone();
+        let previous_pushes = self.data.push_reports.clone();
         let result = action(self).and_then(|value| {
             self.save()?;
             Ok(value)
         });
         if result.is_err() {
             self.data.artifact_data = previous;
+            self.data.push_reports = previous_pushes;
         }
         result
     }
@@ -379,7 +417,7 @@ impl Store {
                 .clone())
         })
     }
-    pub fn detach_artifact(&mut self, attachment_id: &str) -> Result<()> {
+    pub fn detach_artifact(&mut self, attachment_id: &str, expected_revision: u64) -> Result<()> {
         self.artifact_transaction(|s| {
             let a = s
                 .data
@@ -388,6 +426,11 @@ impl Store {
                 .iter_mut()
                 .find(|a| a.id == attachment_id)
                 .context("unknown attachment")?;
+            anyhow::ensure!(
+                a.revision == expected_revision
+                    || (!a.active && expected_revision.checked_add(1) == Some(a.revision)),
+                "attachment changed; refresh before detaching"
+            );
             if a.active {
                 a.active = false;
                 a.revision += 1;
@@ -601,6 +644,65 @@ mod tests {
         assert_eq!(after.2, "Available");
     }
     #[test]
+    fn symlinks_resolve_before_parent_components_for_existing_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let other = dir.path().join("other");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir_all(other.join("child")).unwrap();
+        std::os::unix::fs::symlink(other.join("child"), work.join("link")).unwrap();
+        std::fs::write(other.join("doc.md"), "correct target").unwrap();
+        std::fs::write(work.join("doc.md"), "different target").unwrap();
+        let reference = |path: PathBuf| ArtifactReference::File {
+            host: "local".into(),
+            path: path.to_string_lossy().into(),
+        };
+        assert_eq!(
+            identify(reference(work.join("link/../doc.md")), None)
+                .unwrap()
+                .0,
+            identify(reference(other.join("doc.md")), None).unwrap().0
+        );
+        let missing = reference(work.join("link/../missing/new.md"));
+        let before = identify(missing.clone(), None).unwrap();
+        std::fs::create_dir(other.join("missing")).unwrap();
+        std::fs::write(other.join("missing/new.md"), "new target").unwrap();
+        assert_eq!(before.0, identify(missing, None).unwrap().0);
+    }
+    #[test]
+    fn stale_detach_retries_cannot_remove_a_newer_report_attachment() {
+        let (_dir, mut s, _, _, r) = setup();
+        let artifact = s
+            .report_artifact(&r, "first", pr(), None, "PR", false)
+            .unwrap();
+        let a = s
+            .data
+            .artifact_data
+            .attachments
+            .iter()
+            .find(|a| a.artifact_id == artifact.id)
+            .unwrap()
+            .clone();
+        s.detach_artifact(&a.id, a.revision).unwrap();
+        let count = s.ledger_events().unwrap().len();
+        s.detach_artifact(&a.id, a.revision).unwrap();
+        assert_eq!(s.ledger_events().unwrap().len(), count);
+        s.report_artifact(&r, "new-report", pr(), None, "PR", false)
+            .unwrap();
+        let count = s.ledger_events().unwrap().len();
+        assert!(s.detach_artifact(&a.id, a.revision).is_err());
+        assert!(
+            s.data
+                .artifact_data
+                .attachments
+                .iter()
+                .find(|current| current.id == a.id)
+                .unwrap()
+                .active
+        );
+        assert_eq!(s.ledger_events().unwrap().len(), count);
+    }
+    #[test]
     fn reports_reattach_only_for_new_ids_and_detach_keeps_other_scopes_and_provenance() {
         let (_dir, mut s, p, w, r) = setup();
         let a = s
@@ -623,7 +725,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        s.detach_artifact(&attachment).unwrap();
+        s.detach_artifact(&attachment, 1).unwrap();
         s.report_artifact(&r, "first", pr(), None, "PR", true)
             .unwrap();
         assert!(

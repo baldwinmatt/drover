@@ -268,7 +268,7 @@ function artifactOf(id) { return D.artifact_data?.artifacts.find(a=>a.id===id); 
 function artifactCard(a, attachment) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;
-  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${ref.kind==='file' ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state) : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,id)).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}">Detach</button>` : ''}</div>`;
+  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${ref.kind==='file' ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,id)).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
 }
 function artifactPanel(scope) {
   const key=scope.kind+':'+scope.id, attachments=(D.artifact_data?.attachments ?? []).filter(a=>a.active && a.scope.kind===scope.kind && a.scope.id===scope.id);
@@ -387,7 +387,7 @@ function detail() {
 // ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
 function render() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
@@ -428,7 +428,7 @@ document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
   if((t=c('[data-dismiss-host]:not([data-remote])'))) return act(()=>post('/host-warning/dismiss',{outage_id:t.dataset.dismissHost}),'Dismiss refused');
-  if((t=c('[data-detach-artifact]'))) return act(()=>post('/attachments/'+encodeURIComponent(t.dataset.detachArtifact)+'/detach',{}),'Detach refused');
+  if((t=c('[data-detach-artifact]'))) return act(()=>post('/attachments/'+encodeURIComponent(t.dataset.detachArtifact)+'/detach',{revision:Number(t.dataset.attachmentRevision)}),'Detach refused');
   if((t=c('[data-ack-artifact]'))) return act(()=>post('/artifact-attention/'+encodeURIComponent(t.dataset.ackArtifact)+'/ack',{}),'Acknowledgment refused');
   if(c('[data-refresh-github]')) return act(()=>post('/github/refresh',{}),'GitHub refresh refused');
   if((t=c('[data-unwatch]'))) return act(()=>post('/projects/'+encodeURIComponent(t.dataset.project)+'/github/watches',{repository:t.dataset.unwatch,owner_login:t.dataset.owner,enabled:false}),'Watch change refused');

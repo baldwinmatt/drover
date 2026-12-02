@@ -22,7 +22,7 @@ const MAX_WAIT_SECS: u64 = 3600;
 pub const SERVER_NAME: &str = "drover";
 
 /// Guidance appended to the agent's system prompt at launch.
-pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
+pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
 
 struct Bridge {
     socket: PathBuf,
@@ -32,6 +32,11 @@ struct Bridge {
 
 fn tools() -> Value {
     json!([
+        {
+            "name":"drover_report_push",
+            "description":"Record your explicit report of an already performed push. This tool never executes git. Use a stable report_id for exact retries, a GitHub owner/repository, full refs/heads/... or refs/tags/... ref and full commit SHA. A later provider match is evidence, not independent proof of who pushed.",
+            "inputSchema":{"type":"object","properties":{"report_id":{"type":"string"},"repository":{"type":"string"},"reference":{"type":"string"},"sha":{"type":"string"}},"required":["report_id","repository","reference","sha"]}
+        },
         {
             "name": "drover_report_artifact",
             "description": "Report a document, PR or link. A new report reattaches a detached artifact. Reuse report_id only to retry the exact same report. Set handoff only when explicitly asking the owner to take over a PR.",
@@ -136,31 +141,66 @@ impl Bridge {
                 .min(MAX_WAIT_SECS)
         };
         match name {
+            "drover_report_push" => {
+                let result = self
+                    .daemon(Request::ReportPush {
+                        run_id: self.run.clone(),
+                        report_id: str_arg("report_id"),
+                        repository: str_arg("repository"),
+                        reference: str_arg("reference"),
+                        sha: str_arg("sha"),
+                    })
+                    .await?;
+                Ok((
+                    if result["queued"] == true {
+                        "Push report queued durably on this execution host; hub acknowledgment is pending.".into()
+                    } else {
+                        format!(
+                            "Push report recorded: {}",
+                            result["push_report"]["id"].as_str().unwrap_or("")
+                        )
+                    },
+                    None,
+                ))
+            }
             "drover_report_artifact" => {
                 let result = self.artifact(args).await?;
                 Ok((
-                    format!(
-                        "Artifact reported: {}",
-                        result["artifact"]["id"].as_str().unwrap_or("")
-                    ),
+                    if result["queued"] == true {
+                        "Artifact report queued durably on this execution host; hub attachment is pending.".into()
+                    } else {
+                        format!(
+                            "Artifact reported: {}",
+                            result["artifact"]["id"].as_str().unwrap_or("")
+                        )
+                    },
                     None,
                 ))
             }
             "drover_report_status" => {
-                self.daemon(Request::ReportStatus {
-                    run_id: self.run.clone(),
-                    message: str_arg("message"),
-                })
-                .await?;
+                let result = self
+                    .daemon(Request::ReportStatus {
+                        run_id: self.run.clone(),
+                        message: str_arg("message"),
+                    })
+                    .await?;
+                let mut queued = result["queued"] == true;
                 if let Some(artifacts) = args.get("artifacts") {
                     for artifact in artifacts
                         .as_array()
                         .ok_or_else(|| anyhow::anyhow!("artifacts must be an array"))?
                     {
-                        self.artifact(artifact).await?;
+                        queued |= self.artifact(artifact).await?["queued"] == true;
                     }
                 }
-                Ok(("Status and artifacts reported to the owner.".into(), None))
+                Ok((
+                    if queued {
+                        "Status/artifact reports queued durably on the execution host; hub acknowledgment is pending.".into()
+                    } else {
+                        "Status and artifacts reported to the owner.".into()
+                    },
+                    None,
+                ))
             }
             "drover_ask_question" => {
                 let choices = args
@@ -406,5 +446,54 @@ pub fn launch_setup(
             ))
         }
         _ => anyhow::bail!("unsupported agent CLI {cli}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn queued_artifact_push_and_status_tools_do_not_claim_hub_application() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bridge.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["run_id"], "run_fixture");
+                write
+                    .write_all(b"{\"ok\":true,\"queued\":true}\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let bridge = Bridge {
+            socket,
+            run: "run_fixture".into(),
+        };
+        let artifact = json!({"report_id":"artifact","reference":{"kind":"url","url":"https://example.test/doc"}});
+        for (name, args) in [
+            ("drover_report_artifact", artifact.clone()),
+            (
+                "drover_report_push",
+                json!({"report_id":"push","repository":"example/repo","reference":"refs/heads/feature","sha":"a".repeat(40)}),
+            ),
+            (
+                "drover_report_status",
+                json!({"message":"Queued status","artifacts":[artifact]}),
+            ),
+        ] {
+            let (message, question) = bridge.tool(name, &args).await.unwrap();
+            assert!(message.contains("queued durably"));
+            assert!(question.is_none());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

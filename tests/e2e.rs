@@ -3093,3 +3093,55 @@ fn spoke_without_session_flag_uses_normal_endpoint_and_preserves_session_identit
         400
     );
 }
+
+#[test]
+fn a_fifo_artifact_is_refused_without_holding_the_hub_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("document.fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let (_, project) = post(&h, &cookie, "/api/projects", r#"{"name":"P"}"#);
+    let project_id = project["project"]["id"].as_str().unwrap();
+    let body=serde_json::json!({"scope":{"kind":"project","id":project_id},"reference":{"kind":"file","host":"local","path":fifo},"group":"doc"}).to_string();
+    let port = h.port;
+    let owner = cookie.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    let request = std::thread::spawn(move || {
+        let response = req(
+            port,
+            "POST",
+            "/api/artifacts/attach",
+            &format!("127.0.0.1:{port}"),
+            Some(&owner),
+            Some(&body),
+        );
+        send.send(response).ok();
+    });
+    let response = match receive.recv_timeout(Duration::from_secs(2)) {
+        Ok(response) => response,
+        Err(error) => {
+            drop(h);
+            panic!("FIFO blocked hub request: {error}")
+        }
+    };
+    request.join().unwrap();
+    assert_eq!(response.0, 400);
+    assert!(response.2.contains("regular file"));
+    assert_eq!(
+        req(
+            h.port,
+            "GET",
+            "/api/overview",
+            &format!("127.0.0.1:{}", h.port),
+            Some(&cookie),
+            None
+        )
+        .0,
+        200
+    );
+}

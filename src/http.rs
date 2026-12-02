@@ -505,8 +505,23 @@ async fn attach_artifact(State(app): State<Shared>, Json(b): Json<AttachBody>) -
     )
     .await
 }
-async fn detach_artifact(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    forward(&app, Request::DetachArtifact { attachment_id: id }).await
+#[derive(Deserialize)]
+struct DetachBody {
+    revision: u64,
+}
+async fn detach_artifact(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<DetachBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::DetachArtifact {
+            attachment_id: id,
+            expected_revision: body.revision,
+        },
+    )
+    .await
 }
 async fn acknowledge_artifact(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::AcknowledgeArtifact { attention_id: id }).await

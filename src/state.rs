@@ -223,6 +223,8 @@ pub struct StateData {
     pub remote_event_ids: std::collections::BTreeSet<String>,
 
     #[serde(default)]
+    pub push_reports: Vec<crate::provenance::PushReport>,
+    #[serde(default)]
     pub artifact_data: crate::artifacts::ArtifactData,
     #[serde(default)]
     pub ledger_outbox: Vec<crate::ledger::LedgerEvent>,

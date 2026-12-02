@@ -9,11 +9,60 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryWatch {
+    #[serde(default = "watch_id")]
+    pub id: String,
     pub project_id: String,
     pub repository: String,
     pub owner_login: String,
     pub last_sync_ms: Option<u64>,
     pub error: Option<String>,
+}
+fn watch_id() -> String {
+    format!("watch_{}", crate::random_hex(12))
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchIdentity {
+    pub id: String,
+    pub project_id: String,
+    pub repository: String,
+    pub owner_login: String,
+}
+impl RepositoryWatch {
+    pub fn identity(&self) -> WatchIdentity {
+        WatchIdentity {
+            id: self.id.clone(),
+            project_id: self.project_id.clone(),
+            repository: self.repository.clone(),
+            owner_login: self.owner_login.clone(),
+        }
+    }
+    fn matches(&self, id: &WatchIdentity) -> bool {
+        self.id == id.id
+            && self.project_id == id.project_id
+            && self.repository == id.repository
+            && self.owner_login == id.owner_login
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RequiredCheckIdentity {
+    pub context: String,
+    pub app_id: Option<u64>,
+}
+impl RequiredCheckIdentity {
+    fn key(&self) -> String {
+        serde_json::to_string(self).expect("check identity is serializable")
+    }
+    fn matches_run(&self, run: &Value) -> bool {
+        run["name"].as_str() == Some(self.context.as_str())
+            && self
+                .app_id
+                .is_none_or(|id| run["app"]["id"].as_u64() == Some(id))
+    }
+    fn matches_status(&self, status: &Value) -> bool {
+        // Commit statuses do not expose a verified GitHub App identity. They
+        // can satisfy only policies that explicitly allow any producer.
+        self.app_id.is_none() && status["context"].as_str() == Some(self.context.as_str())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullObservation {
@@ -22,7 +71,9 @@ pub struct PullObservation {
     pub head_sha: String,
     pub requested_reviewers: BTreeSet<String>,
     pub changes_requested_reviews: BTreeSet<String>,
-    pub failing_required_checks: BTreeSet<String>,
+    pub failing_required_checks: BTreeSet<RequiredCheckIdentity>,
+    #[serde(default)]
+    pub approved_reviews: BTreeSet<String>,
     pub required_checks_known: bool,
     #[serde(default)]
     pub required_checks_baselined: bool,
@@ -32,6 +83,7 @@ pub struct ProjectTarget {
     pub project_id: String,
     pub owner_login: String,
     pub discovered: bool,
+    pub watch_id: Option<String>,
 }
 pub struct PullUpdate {
     pub repository: String,
@@ -42,7 +94,7 @@ pub struct PullUpdate {
 }
 pub struct SyncResult {
     pub pulls: Vec<PullUpdate>,
-    pub watches: Vec<(String, String, Option<String>)>,
+    pub watches: Vec<(WatchIdentity, Option<String>)>,
 }
 #[derive(Clone)]
 pub struct GitHub {
@@ -94,7 +146,7 @@ impl GitHub {
             tokens,
         })
     }
-    async fn get(&self, repository: &str, path: &str) -> Result<Value> {
+    async fn response(&self, repository: &str, path: &str) -> Result<reqwest::Response> {
         let mut request = self
             .client
             .get(format!("{}{}", self.base, path))
@@ -104,10 +156,13 @@ impl GitHub {
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
             request = request.bearer_auth(token);
         }
-        let response = request
+        request
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+            .map_err(|_| anyhow::anyhow!("GitHub connection failed"))
+    }
+    async fn get(&self, repository: &str, path: &str) -> Result<Value> {
+        let response = self.response(repository, path).await?;
         anyhow::ensure!(
             response.status().is_success(),
             "GitHub returned HTTP {}",
@@ -118,31 +173,29 @@ impl GitHub {
             .await
             .context("GitHub returned invalid JSON")
     }
-    async fn pages(&self, repository: &str, path: &str) -> Result<Vec<Value>> {
-        let mut all = vec![];
-        for page in 1..=100 {
-            let sep = if path.contains('?') { '&' } else { '?' };
-            let value = self
-                .get(repository, &format!("{path}{sep}per_page=100&page={page}"))
-                .await?;
-            let items = value
-                .as_array()
-                .context("GitHub list response was not an array")?;
-            all.extend(items.iter().cloned());
-            if items.len() < 100 {
-                return Ok(all);
-            }
+    async fn policy(&self, repository: &str, path: &str) -> Result<Option<Value>> {
+        let response = self.response(repository, path).await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
-        bail!("GitHub result exceeds the observation page limit")
+        anyhow::ensure!(
+            response.status().is_success(),
+            "GitHub policy unavailable (HTTP {})",
+            response.status().as_u16()
+        );
+        Ok(Some(
+            response.json().await.context("invalid GitHub policy")?,
+        ))
     }
-    async fn member_pages(&self, repository: &str, path: &str, field: &str) -> Result<Vec<Value>> {
+    async fn paged(&self, repository: &str, path: &str, field: Option<&str>) -> Result<Vec<Value>> {
         let mut all = vec![];
         for page in 1..=100 {
             let sep = if path.contains('?') { '&' } else { '?' };
             let value = self
                 .get(repository, &format!("{path}{sep}per_page=100&page={page}"))
                 .await?;
-            let items = value[field]
+            let items = field
+                .map_or(&value, |field| &value[field])
                 .as_array()
                 .context("GitHub paged response was incomplete")?;
             all.extend(items.iter().cloned());
@@ -151,6 +204,12 @@ impl GitHub {
             }
         }
         bail!("GitHub result exceeds the observation page limit")
+    }
+    async fn pages(&self, repository: &str, path: &str) -> Result<Vec<Value>> {
+        self.paged(repository, path, None).await
+    }
+    async fn member_pages(&self, repository: &str, path: &str, field: &str) -> Result<Vec<Value>> {
+        self.paged(repository, path, Some(field)).await
     }
     async fn pull(&self, repository: &str, number: u64) -> Result<(String, PullObservation)> {
         let path = format!("/repos/{repository}/pulls/{number}");
@@ -182,7 +241,7 @@ impl GitHub {
         let branch = pr["base"]["ref"].as_str().context("PR base missing")?;
         let encoded: String = url::form_urlencoded::byte_serialize(branch.as_bytes()).collect();
         let protection = self
-            .get(
+            .policy(
                 repository,
                 &format!(
                     "/repos/{repository}/branches/{encoded}/protection/required_status_checks"
@@ -190,51 +249,33 @@ impl GitHub {
             )
             .await;
         let rules = self
-            .get(
+            .policy(
                 repository,
                 &format!("/repos/{repository}/rules/branches/{encoded}"),
             )
             .await;
-        let mut names = BTreeSet::new();
-        let mut known = protection.is_ok() || rules.as_ref().is_ok_and(Value::is_array);
-        if let Ok(required) = protection {
-            names.extend(
-                required["contexts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| s.as_str().map(str::to_string)),
-            );
-            names.extend(
-                required["checks"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| c["context"].as_str().map(str::to_string)),
-            );
-        }
-        if let Ok(rules) = rules {
-            for rule in rules
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| r["type"] == "required_status_checks")
-            {
-                names.extend(
-                    rule["parameters"]["required_status_checks"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| c["context"].as_str().map(str::to_string)),
-                );
-            }
-        }
+        // GitHub can return 404 for either absence or insufficient visibility.
+        // Only an independently observed unprotected branch makes absence known.
+        let needs_absence_check = matches!(protection, Ok(None)) || matches!(rules, Ok(None));
+        let absent_known = needs_absence_check
+            && self
+                .get(
+                    repository,
+                    &format!("/repos/{repository}/branches/{encoded}"),
+                )
+                .await
+                .is_ok_and(|branch| branch["protected"] == false);
+        let policy = required_checks(protection, rules, absent_known);
+        let (mut known, required) = match policy {
+            Ok(required) => (true, required),
+            Err(_) => (false, BTreeSet::new()),
+        };
         let mut failures = BTreeSet::new();
-        if known && !names.is_empty() {
+        if known && !required.is_empty() {
             let checks = self
                 .member_pages(
                     repository,
-                    &format!("/repos/{repository}/commits/{sha}/check-runs?filter=latest"),
+                    &format!("/repos/{repository}/commits/{sha}/check-runs?filter=all"),
                     "check_runs",
                 )
                 .await;
@@ -245,38 +286,20 @@ impl GitHub {
                     "statuses",
                 )
                 .await;
-            if let (Ok(checks), Ok(statuses)) = (checks, statuses) {
-                for c in checks {
-                    if let Some(name) = c["name"].as_str() {
-                        if names.contains(name)
-                            && matches!(
-                                c["conclusion"].as_str(),
-                                Some(
-                                    "failure"
-                                        | "timed_out"
-                                        | "cancelled"
-                                        | "action_required"
-                                        | "startup_failure"
-                                )
-                            )
-                        {
-                            failures.insert(name.to_string());
-                        }
-                    }
+            match (checks, statuses) {
+                (Ok(checks), Ok(statuses)) => {
+                    let result = check_failures(&required, &checks, &statuses);
+                    known = result.0;
+                    failures = result.1;
                 }
-                for c in statuses {
-                    if let Some(name) = c["context"].as_str() {
-                        if names.contains(name)
-                            && matches!(c["state"].as_str(), Some("failure" | "error"))
-                        {
-                            failures.insert(name.to_string());
-                        }
-                    }
-                }
-            } else {
-                known = false;
+                _ => known = false,
             }
         }
+        let approvals = reviews
+            .iter()
+            .filter(|r| r["state"] == "APPROVED" && r["submitted_at"].is_string())
+            .filter_map(|r| r["id"].as_u64().map(|id| id.to_string()))
+            .collect();
         let state = if pr["merged_at"].is_string() {
             "merged"
         } else {
@@ -296,6 +319,7 @@ impl GitHub {
                 head_sha: sha,
                 requested_reviewers: requested,
                 changes_requested_reviews: changes,
+                approved_reviews: approvals,
                 failing_required_checks: failures,
                 required_checks_known: known,
                 required_checks_baselined: known,
@@ -341,16 +365,13 @@ impl GitHub {
                                     project_id: watch.project_id.clone(),
                                     owner_login: watch.owner_login.clone(),
                                     discovered: true,
+                                    watch_id: Some(watch.id.clone()),
                                 });
                         }
                     }
-                    watches.push((watch.project_id.clone(), watch.repository.clone(), None));
+                    watches.push((watch.identity(), None));
                 }
-                Err(e) => watches.push((
-                    watch.project_id.clone(),
-                    watch.repository.clone(),
-                    Some(e.to_string()),
-                )),
+                Err(e) => watches.push((watch.identity(), Some(e.to_string()))),
             }
         }
         for a in &data.artifact_data.artifacts {
@@ -372,9 +393,17 @@ impl GitHub {
                             .unwrap_or_default();
                         if !target.iter().any(|t| t.project_id == project) {
                             target.push(ProjectTarget {
-                                project_id: project,
+                                project_id: project.clone(),
                                 owner_login: owner,
                                 discovered: false,
+                                watch_id: data
+                                    .artifact_data
+                                    .watches
+                                    .iter()
+                                    .find(|w| {
+                                        w.project_id == project && w.repository == *repository
+                                    })
+                                    .map(|w| w.id.clone()),
                             });
                         }
                     }
@@ -399,6 +428,15 @@ impl GitHub {
                             project_id: attention.project_id.clone(),
                             owner_login: owner,
                             discovered: false,
+                            watch_id: data
+                                .artifact_data
+                                .watches
+                                .iter()
+                                .find(|w| {
+                                    w.project_id == attention.project_id
+                                        && w.repository == *repository
+                                })
+                                .map(|w| w.id.clone()),
                         });
                     }
                 }
@@ -420,6 +458,114 @@ impl GitHub {
             });
         }
         SyncResult { pulls, watches }
+    }
+}
+fn required_checks(
+    protection: Result<Option<Value>>,
+    rules: Result<Option<Value>>,
+    absent_known: bool,
+) -> Result<BTreeSet<RequiredCheckIdentity>> {
+    let mut required = BTreeSet::new();
+    match protection? {
+        Some(policy) => {
+            if let Some(checks) = policy.get("checks") {
+                for check in checks
+                    .as_array()
+                    .context("incomplete classic check policy")?
+                {
+                    required.insert(RequiredCheckIdentity {
+                        context: check["context"]
+                            .as_str()
+                            .context("missing check context")?
+                            .into(),
+                        app_id: check["app_id"].as_u64(),
+                    });
+                }
+            }
+            for context in policy["contexts"]
+                .as_array()
+                .context("incomplete classic context policy")?
+            {
+                let context = context.as_str().context("invalid required context")?;
+                if !required.iter().any(|check| check.context == context) {
+                    required.insert(RequiredCheckIdentity {
+                        context: context.into(),
+                        app_id: None,
+                    });
+                }
+            }
+        }
+        None => anyhow::ensure!(absent_known, "classic policy absence is unverified"),
+    }
+    match rules? {
+        Some(rules) => {
+            for rule in rules
+                .as_array()
+                .context("incomplete ruleset policy")?
+                .iter()
+                .filter(|r| r["type"] == "required_status_checks")
+            {
+                for check in rule["parameters"]["required_status_checks"]
+                    .as_array()
+                    .context("incomplete required ruleset checks")?
+                {
+                    required.insert(RequiredCheckIdentity {
+                        context: check["context"]
+                            .as_str()
+                            .context("missing rule context")?
+                            .into(),
+                        app_id: check["integration_id"].as_u64(),
+                    });
+                }
+            }
+        }
+        None => anyhow::ensure!(absent_known, "ruleset policy absence is unverified"),
+    }
+    Ok(required)
+}
+fn check_failures(
+    required: &BTreeSet<RequiredCheckIdentity>,
+    checks: &[Value],
+    statuses: &[Value],
+) -> (bool, BTreeSet<RequiredCheckIdentity>) {
+    let mut known = true;
+    let mut failures = BTreeSet::new();
+    for identity in required {
+        let run = checks
+            .iter()
+            .filter(|check| identity.matches_run(check))
+            .max_by_key(|check| check["id"].as_u64().unwrap_or(0));
+        let status = statuses
+            .iter()
+            .filter(|status| identity.matches_status(status))
+            .max_by_key(|status| status["id"].as_u64().unwrap_or(0));
+        if identity.app_id.is_some() && run.is_none() {
+            known = false;
+            continue;
+        }
+        if run.is_some_and(|run| {
+            matches!(
+                run["conclusion"].as_str(),
+                Some("failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure")
+            )
+        }) || status
+            .is_some_and(|status| matches!(status["state"].as_str(), Some("failure" | "error")))
+        {
+            failures.insert(identity.clone());
+        }
+    }
+    (known, failures)
+}
+fn target_is_current(data: &StateData, repository: &str, target: &ProjectTarget) -> bool {
+    let watch = data
+        .artifact_data
+        .watches
+        .iter()
+        .find(|w| w.project_id == target.project_id && w.repository == repository);
+    match (&target.watch_id, watch) {
+        (Some(id), Some(watch)) => id == &watch.id && target.owner_login == watch.owner_login,
+        (None, None) => true,
+        _ => false,
     }
 }
 impl Store {
@@ -450,6 +596,7 @@ impl Store {
                 .retain(|w| !(w.project_id == project_id && w.repository == repo));
             if enabled {
                 s.data.artifact_data.watches.push(RepositoryWatch {
+                    id: watch_id(),
                     project_id: project_id.into(),
                     repository: repo,
                     owner_login: owner_login.to_ascii_lowercase(),
@@ -465,34 +612,38 @@ impl Store {
             let initial_watches: BTreeSet<_> = sync
                 .watches
                 .iter()
-                .filter(|(project, repo, error)| {
+                .filter(|(identity, error)| {
                     error.is_none()
-                        && s.data.artifact_data.watches.iter().any(|w| {
-                            w.project_id == *project
-                                && w.repository == *repo
-                                && w.last_sync_ms.is_none()
-                        })
+                        && s.data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .any(|w| w.matches(identity) && w.last_sync_ms.is_none())
                 })
-                .map(|(p, r, _)| (p.clone(), r.clone()))
+                .map(|(identity, _)| identity.id.clone())
                 .collect();
-            let requested_watches: BTreeSet<_> = sync
-                .watches
-                .iter()
-                .map(|(p, r, _)| (p.clone(), r.clone()))
-                .collect();
-            for (project, repo, error) in sync.watches {
+            for (identity, error) in sync.watches {
                 if let Some(w) = s
                     .data
                     .artifact_data
                     .watches
                     .iter_mut()
-                    .find(|w| w.project_id == project && w.repository == repo)
+                    .find(|w| w.matches(&identity))
                 {
                     w.last_sync_ms = Some(now_ms());
                     w.error = error;
                 }
             }
             for update in sync.pulls {
+                let had_targets = !update.projects.is_empty();
+                let projects: Vec<_> = update
+                    .projects
+                    .into_iter()
+                    .filter(|target| target_is_current(&s.data, &update.repository, target))
+                    .collect();
+                if had_targets && projects.is_empty() {
+                    continue;
+                }
                 let id = s.ensure_artifact(
                     ArtifactReference::Url {
                         url: format!(
@@ -538,19 +689,9 @@ impl Store {
                     project_id: project,
                     owner_login: owner,
                     discovered,
-                } in update.projects
+                    watch_id,
+                } in projects
                 {
-                    if discovered
-                        && requested_watches.contains(&(project.clone(), update.repository.clone()))
-                        && !s
-                            .data
-                            .artifact_data
-                            .watches
-                            .iter()
-                            .any(|w| w.project_id == project && w.repository == update.repository)
-                    {
-                        continue;
-                    }
                     // Discovery may attach to the selected project, but never alters its watch list.
                     if discovered
                         && !s.data.artifact_data.attachments.iter().any(|a| {
@@ -603,7 +744,9 @@ impl Store {
                             item.active = false;
                         }
                     }
-                    if !initial_watches.contains(&(project.clone(), update.repository.clone()))
+                    if !watch_id
+                        .as_ref()
+                        .is_some_and(|id| initial_watches.contains(id))
                         && current.author.eq_ignore_ascii_case(&owner)
                     {
                         if let Some(old) = &old {
@@ -642,7 +785,7 @@ impl Store {
                                         scope.clone(),
                                         None,
                                         "required_check",
-                                        &format!("{check}:{occurrence}"),
+                                        &format!("{}:{occurrence}", check.key()),
                                     );
                                 }
                             }
@@ -657,13 +800,14 @@ impl Store {
                                     && !current.failing_required_checks.iter().any(|name| {
                                         item.source_key
                                             .rsplit_once(':')
-                                            .is_some_and(|(check, _)| check == name)
+                                            .is_some_and(|(check, _)| check == name.key())
                                     })))
                         {
                             item.active = false;
                         }
                     }
                 }
+                s.observe_push_evidence(&update.repository, &current.head_sha, &id);
                 s.data.artifact_data.artifacts[index].github = Some(current);
             }
             Ok(())
@@ -685,7 +829,14 @@ mod tests {
                 BTreeSet::new()
             },
             changes_requested_reviews: reviews.iter().map(|s| s.to_string()).collect(),
-            failing_required_checks: failures.iter().map(|s| s.to_string()).collect(),
+            failing_required_checks: failures
+                .iter()
+                .map(|s| RequiredCheckIdentity {
+                    context: s.to_string(),
+                    app_id: None,
+                })
+                .collect(),
+            approved_reviews: BTreeSet::new(),
             required_checks_known: true,
             required_checks_baselined: true,
         }
@@ -701,11 +852,201 @@ mod tests {
                     project_id: project.into(),
                     owner_login: "owner".into(),
                     discovered: true,
+                    watch_id: None,
                 }],
             }],
             watches: vec![],
         })
         .unwrap();
+    }
+    #[test]
+    fn stale_watch_owner_results_cannot_mutate_new_watch_state_or_attention() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let old = s.data.artifact_data.watches[0].clone();
+        s.watch_repository(&p.id, "example/repo", "newowner", true)
+            .unwrap();
+        let new_id = s.data.artifact_data.watches[0].id.clone();
+        let stale = || SyncResult {
+            watches: vec![(old.identity(), None)],
+            pulls: vec![PullUpdate {
+                repository: old.repository.clone(),
+                number: 1,
+                title: "Old owner's PR".into(),
+                observation: Ok(snapshot(true, &[], &[])),
+                projects: vec![ProjectTarget {
+                    project_id: p.id.clone(),
+                    owner_login: old.owner_login.clone(),
+                    discovered: true,
+                    watch_id: Some(old.id.clone()),
+                }],
+            }],
+        };
+        s.apply_github(stale()).unwrap();
+        assert_eq!(s.data.artifact_data.watches[0].id, new_id);
+        assert!(s.data.artifact_data.watches[0].last_sync_ms.is_none());
+        assert!(s.data.artifact_data.artifacts.is_empty());
+        assert!(s.data.artifact_data.attention.is_empty());
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        s.apply_github(stale()).unwrap();
+        assert!(s.data.artifact_data.artifacts.is_empty());
+        assert!(s.data.artifact_data.watches[0].last_sync_ms.is_none());
+    }
+    #[test]
+    fn approvals_update_same_head_artifact_and_ledger_without_creating_attention() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &[])));
+        let before = s.ledger_events().unwrap().len();
+        let mut approved = snapshot(false, &[], &[]);
+        approved.approved_reviews.insert("approval-12".into());
+        apply(&mut s, &p.id, Ok(approved));
+        assert!(s.data.artifact_data.artifacts[0]
+            .github
+            .as_ref()
+            .unwrap()
+            .approved_reviews
+            .contains("approval-12"));
+        assert!(s.data.artifact_data.attention.is_empty());
+        let events = s.ledger_events().unwrap();
+        assert!(events[before..]
+            .iter()
+            .any(|e| e.kind == "github_observed"
+                && e.outcome.as_deref() == Some("open; approvals=1")));
+    }
+    #[tokio::test]
+    async fn incomplete_policy_and_wrong_check_producers_never_clear_or_create_failures() {
+        use axum::{
+            extract::State,
+            http::{StatusCode, Uri},
+            response::IntoResponse,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        async fn fixture(
+            State(case): State<Arc<AtomicUsize>>,
+            uri: Uri,
+        ) -> axum::response::Response {
+            let case = case.load(Ordering::SeqCst);
+            let path = uri.path();
+            let mut status = StatusCode::OK;
+            let body = if path.ends_with("/reviews") {
+                serde_json::json!([])
+            } else if path.ends_with("/pulls/1") {
+                serde_json::json!({"title":"PR","user":{"login":"owner"},"head":{"sha":"abcd"},"base":{"ref":"main"},"requested_reviewers":[],"state":"open","merged_at":null})
+            } else if path.ends_with("/protection/required_status_checks") {
+                if case == 1 {
+                    status = StatusCode::FORBIDDEN;
+                    serde_json::json!({})
+                } else if case == 3 || case == 4 {
+                    status = StatusCode::NOT_FOUND;
+                    serde_json::json!({})
+                } else if case == 8 || case == 9 {
+                    serde_json::json!({"contexts":[],"checks":[]})
+                } else {
+                    serde_json::json!({"contexts":["build"],"checks":[{"context":"build","app_id":7}]})
+                }
+            } else if path.contains("/rules/branches/") {
+                if case == 2 {
+                    status = StatusCode::FORBIDDEN;
+                    serde_json::json!({})
+                } else if case == 8 || case == 9 {
+                    serde_json::json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":if case==9 {8}else{7}}]}}])
+                } else {
+                    serde_json::json!([])
+                }
+            } else if path.ends_with("/branches/main") {
+                serde_json::json!({"protected":case!=3})
+            } else if path.ends_with("/check-runs") {
+                if case == 5 {
+                    serde_json::json!({"check_runs":[{"id":99,"name":"build","app":{"id":8},"conclusion":"failure"}]})
+                } else if case == 6 || case == 8 || case == 9 {
+                    serde_json::json!({"check_runs":[{"id":1,"name":"build","app":{"id":7},"conclusion":"failure"},{"id":2,"name":"build","app":{"id":7},"conclusion":"success"},{"id":99,"name":"build","app":{"id":8},"conclusion":"failure"}]})
+                } else {
+                    serde_json::json!({"check_runs":[{"id":1,"name":"build","app":{"id":7},"conclusion":"failure"}]})
+                }
+            } else if path.ends_with("/status") {
+                serde_json::json!({"statuses":[{"id":999,"context":"build","creator":{"id":8},"state":"failure"}]})
+            } else {
+                status = StatusCode::NOT_FOUND;
+                serde_json::json!({})
+            };
+            (status, Json(body)).into_response()
+        }
+        let case = Arc::new(AtomicUsize::new(6));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(axum::routing::get(fixture))
+            .with_state(case.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = GitHub {
+            client: reqwest::Client::new(),
+            base: format!("http://{address}"),
+            tokens: BTreeMap::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let initial = client.pull("example/repo", 1).await.unwrap().1;
+        assert!(initial.required_checks_known);
+        assert!(initial.failing_required_checks.is_empty());
+        apply(&mut s, &p.id, Ok(initial));
+        case.store(0, Ordering::SeqCst);
+        apply(
+            &mut s,
+            &p.id,
+            Ok(client.pull("example/repo", 1).await.unwrap().1),
+        );
+        assert_eq!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .filter(|a| a.active)
+                .count(),
+            1
+        );
+        for unavailable in [1, 2, 4, 5] {
+            case.store(unavailable, Ordering::SeqCst);
+            let observed = client.pull("example/repo", 1).await.unwrap().1;
+            assert!(!observed.required_checks_known, "case {unavailable}");
+            apply(&mut s, &p.id, Ok(observed));
+            assert_eq!(
+                s.data
+                    .artifact_data
+                    .attention
+                    .iter()
+                    .filter(|a| a.active)
+                    .count(),
+                1
+            );
+        }
+        for recovery in [3, 6, 8] {
+            case.store(recovery, Ordering::SeqCst);
+            let observed = client.pull("example/repo", 1).await.unwrap().1;
+            assert!(observed.required_checks_known);
+            assert!(observed.failing_required_checks.is_empty());
+            apply(&mut s, &p.id, Ok(observed));
+            assert!(s.data.artifact_data.attention.iter().all(|a| !a.active));
+        }
+        case.store(9, Ordering::SeqCst);
+        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        assert!(observed
+            .failing_required_checks
+            .contains(&RequiredCheckIdentity {
+                context: "build".into(),
+                app_id: Some(8)
+            }));
+        server.abort();
     }
     #[test]
     fn check_baselines_survive_provider_failure_without_turning_first_observation_into_a_trigger() {
@@ -732,7 +1073,13 @@ mod tests {
             .artifact_data
             .attention
             .iter()
-            .find(|a| a.source_key.starts_with("build:slow:"))
+            .find(|a| a.source_key.starts_with(
+                &RequiredCheckIdentity {
+                    context: "build:slow".into(),
+                    app_id: None
+                }
+                .key()
+            ))
             .is_some_and(|a| !a.active));
     }
     #[test]
@@ -800,7 +1147,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        s.detach_artifact(&attachment).unwrap();
+        s.detach_artifact(&attachment, 1).unwrap();
         let mut closed = snapshot(false, &[], &[]);
         closed.state = "merged".into();
         apply(&mut s, &p.id, Ok(closed));

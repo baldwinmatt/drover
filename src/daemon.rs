@@ -33,6 +33,14 @@ pub enum Request {
     },
     DetachArtifact {
         attachment_id: String,
+        expected_revision: u64,
+    },
+    ReportPush {
+        run_id: String,
+        report_id: String,
+        repository: String,
+        reference: String,
+        sha: String,
     },
     ReportArtifact {
         run_id: String,
@@ -205,6 +213,10 @@ pub struct RunView {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    PushReport {
+        ok: bool,
+        push_report: crate::provenance::PushReport,
+    },
     Artifacts {
         ok: bool,
         artifact_data: crate::artifacts::ArtifactData,
@@ -1336,12 +1348,39 @@ impl Hub {
                 Ok(artifact) => Response::Artifact { ok: true, artifact },
                 Err(e) => err(e),
             },
-            Request::DetachArtifact { attachment_id } => {
-                match self.store.lock().unwrap().detach_artifact(&attachment_id) {
+            Request::DetachArtifact {
+                attachment_id,
+                expected_revision,
+            } => {
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .detach_artifact(&attachment_id, expected_revision)
+                {
                     Ok(()) => Response::Done { ok: true },
                     Err(e) => err(e),
                 }
             }
+            Request::ReportPush {
+                run_id,
+                report_id,
+                repository,
+                reference,
+                sha,
+            } => match self.store.lock().unwrap().report_push(
+                &run_id,
+                &report_id,
+                &repository,
+                &reference,
+                &sha,
+            ) {
+                Ok(push_report) => Response::PushReport {
+                    ok: true,
+                    push_report,
+                },
+                Err(e) => err(e),
+            },
             Request::ReportArtifact {
                 run_id,
                 report_id,
