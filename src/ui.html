@@ -340,12 +340,12 @@ function historyPanel(w) {
   let body = '<p class="muted">Loading history…</p>';
   if(value) {
     const warning = value.message ? `<p class="perr" role="status">${esc(value.message)}</p>` : '';
-    const navigation = `<div class="actions">${nav.previous.length ? '<button class="b" data-history-action="newer">Newer entries</button>' : ''}${value.next_cursor ? `<button class="b" data-history-action="older" data-history-cursor="${esc(value.next_cursor)}">Older entries</button>` : ''}${value.reset_required || nav.cursor ? '<button class="b" data-history-action="latest">Reload latest history</button>' : ''}${nav.report_day != null ? '<button class="b" data-history-action="timeline">Back to history</button>' : ''}</div>`;
+    const navigation = `<div class="actions">${nav.previous.length ? '<button class="b" data-history-action="newer">Newer entries</button>' : ''}${value.next_cursor ? `<button class="b" data-history-action="older" data-history-current="${esc(value.current_cursor ?? '')}" data-history-cursor="${esc(value.next_cursor)}">Older entries</button>` : ''}${value.reset_required || nav.cursor ? '<button class="b" data-history-action="latest">Reload latest history</button>' : ''}${nav.report_day != null ? '<button class="b" data-history-action="timeline">Back to history</button>' : ''}</div>`;
     body = warning + navigation + (value.entries.length ? `<ol class="history-list">${value.entries.map(e => {
       const date = new Date(e.at_ms), validDate = Number.isFinite(date.getTime()), stamp = validDate ? date.toISOString() : '';
       const label = e.report_count == null ? e.label : `${e.report_count} ${e.report_count === 1 ? 'report' : 'reports'} · ${validDate ? stamp.slice(0,10)+' (UTC)' : 'date unavailable'}`;
       const links = [...e.run_ids.map(id => runOf(id) ? link('run:'+id,id) : esc(id)), ...e.artifact_ids.map(id => artifactOf(id) ? link('artifact:'+id,artifactOf(id).title || id) : esc(id))];
-      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p>${e.report_day == null ? '' : `<button class="b" data-history-action="reports" data-history-day="${e.report_day}" data-history-cursor="${esc(e.report_cursor)}">Show all ${e.report_count} reports</button>`}</li>`;
+      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p>${e.report_day == null ? '' : `<button class="b" data-history-action="reports" data-history-current="${esc(value.current_cursor ?? '')}" data-history-day="${e.report_day}" data-history-cursor="${esc(e.report_cursor)}">Show all ${e.report_count} reports</button>`}</li>`;
     }).join('')}</ol>` : '<p class="muted">No recorded history for this workstream.</p>');
   }
   return `<section data-workstream-history="${esc(w.id)}"><h3 tabindex="-1" data-history-title>History${nav.report_day == null ? '' : ' · reports'}</h3>${body}</section>`;
@@ -361,6 +361,7 @@ function historyFocusSelector(element) {
 function updateHistorySection(id) {
   const section = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"]`);
   if(!section) return;
+  if(pointerRenderHeld) { deferredHistorySections.add(id); return; }
   const active = section.contains(document.activeElement) ? historyFocusSelector(document.activeElement) : null;
   const scroll = $('detail').scrollTop;
   section.outerHTML = historyPanel(wsOf(id));
@@ -374,9 +375,9 @@ function navigateHistory(button) {
   const [kind,...rest] = sel.split(':'), id = rest.join(':');
   if(kind !== 'ws' || !wsOf(id) || historyPage.workstream_id !== id) return;
   const action = button.dataset.historyAction;
-  if(action === 'older') { historyPage.previous.push(historyView.history?.current_cursor ?? historyPage.cursor); historyPage.cursor = button.dataset.historyCursor; }
+  if(action === 'older') { historyPage.previous.push(button.dataset.historyCurrent || historyPage.cursor); historyPage.cursor = button.dataset.historyCursor; }
   else if(action === 'newer') historyPage.cursor = historyPage.previous.pop() ?? null;
-  else if(action === 'reports') { historyPage = {...historyPage,cursor:button.dataset.historyCursor,previous:[],report_day:Number(button.dataset.historyDay),parent:{cursor:historyView.history?.current_cursor ?? historyPage.cursor,previous:[...historyPage.previous]}}; }
+  else if(action === 'reports') { historyPage = {...historyPage,cursor:button.dataset.historyCursor,previous:[],report_day:Number(button.dataset.historyDay),parent:{cursor:button.dataset.historyCurrent || historyPage.cursor,previous:[...historyPage.previous]}}; }
   else if(action === 'timeline') { const parent = historyPage.parent; historyPage = {workstream_id:id,cursor:parent?.cursor ?? null,previous:parent?.previous ?? [],report_day:null,parent:null}; }
   else historyPage = {workstream_id:id,cursor:null,previous:[],report_day:null,parent:null};
   historyGeneration++;historyView = {workstream_id:id,history:null};updateHistorySection(id);void refreshHistory();
@@ -481,7 +482,7 @@ async function recordMapDecision(f) {
   const map=mapOf(id),authority=JSON.parse(f.dataset.decisionAuthority),request_id=crypto.randomUUID();
   if(!sameDecisionAuthority(authority,decisionAuthority(map))) {render();banner('Decision authority changed. Review the current source before entering a new answer.');return;}
   if(decisionPendings(id,number).some(p=>sameDecisionAuthority(p.authority,authority))) {render();return;}
-  pending={authority,revision:map.snapshot.revision,request_id,answer:f.querySelector('textarea').value,storage_key:decisionPendingPrefix+id+':'+number+':'+request_id};
+  pending={authority,revision:f.dataset.decisionRevision,request_id,answer:f.querySelector('textarea').value,storage_key:decisionPendingPrefix+id+':'+number+':'+request_id};
   try {localStorage.setItem(pending.storage_key,JSON.stringify(pending));} catch {banner('Cannot preserve decision recovery; recording was not attempted.');return;}
  }
  if(!pending.authority) {banner('This saved answer has no original authority binding. Inspect the original source before recovering it.');return;}
@@ -504,7 +505,7 @@ function mapPanel(map,selectedTicket) {
  if(sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}))||(!map.unavailable&&t.status==='open'&&t.reason===null&&!t.owner_decision))h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
  const decisions=decisionPendings(map.id,t.number),authority=decisionAuthority(map);
  for(const decision of decisions)h+=pendingDecisionForm(map.id,t.number,decision);
- if(!decisions.some(p=>sameDecisionAuthority(p.authority,authority))&&t.owner_decision&&t.status==='open')h+=`<form data-map-decision="${esc(map.id)}:${t.number}" data-decision-authority="${esc(JSON.stringify(authority))}"><label>Owner decision<textarea data-key="${esc(decisionDraftKey(map.id,t.number,authority))}" required maxlength="4000"></textarea></label><button class="b primary" data-map-answer="${esc(map.id)}:${t.number}:new:${esc(decisionAuthorityKey(authority))}" ${map.unavailable||t.reason!=='needs owner decision'?'disabled':''}>Record decision</button></form>`;
+ if(!decisions.some(p=>sameDecisionAuthority(p.authority,authority))&&t.owner_decision&&t.status==='open')h+=`<form data-map-decision="${esc(map.id)}:${t.number}" data-decision-authority="${esc(JSON.stringify(authority))}" data-decision-revision="${esc(snapshot.revision)}"><label>Owner decision<textarea data-key="${esc(decisionDraftKey(map.id,t.number,authority))}" required maxlength="4000"></textarea></label><button class="b primary" data-map-answer="${esc(map.id)}:${t.number}:new:${esc(decisionAuthorityKey(authority))}" ${map.unavailable||t.reason!=='needs owner decision'?'disabled':''}>Record decision</button></form>`;
  h+='</div>';}
  for(const number of decisionTicketNumbers(map.id).filter(n=>!snapshot?.tickets.some(t=>t.number===n))) {
   h+=`<div class="card"><h3>Saved decision for original ticket ${number}</h3><p>The original ticket is not in the current map. Its saved answer still belongs to its original authority.</p>${decisionPendings(map.id,number).map(p=>pendingDecisionForm(map.id,number,p)).join('')}</div>`;
@@ -572,6 +573,7 @@ function detail() {
 // that node would otherwise discard the owner action before our click handler.
 const renderingPointers = new Set();
 let pointerRenderHeld = false, deferredRender = false;
+const deferredHistorySections = new Set();
 document.addEventListener('pointerdown', e => { renderingPointers.add(e.pointerId); pointerRenderHeld = true; }, true);
 function releasePointerRender(e) {
   if(e) renderingPointers.delete(e.pointerId); else renderingPointers.clear();
@@ -579,6 +581,10 @@ function releasePointerRender(e) {
     if(renderingPointers.size) return;
     pointerRenderHeld = false;
     if(deferredRender) render();
+    else {
+      const sections = [...deferredHistorySections];deferredHistorySections.clear();
+      for(const id of sections) updateHistorySection(id);
+    }
   }, 0);
 }
 // Click identity is now fixed; owner handlers retain synchronous rendering.
@@ -586,10 +592,11 @@ document.addEventListener('click', () => { if(!renderingPointers.size) pointerRe
 window.addEventListener('pointerup', releasePointerRender, true);
 window.addEventListener('pointercancel', releasePointerRender, true);
 window.addEventListener('lostpointercapture', releasePointerRender, true);
-window.addEventListener('blur', () => releasePointerRender(), true);
+window.addEventListener('blur', e => { if(e.target === window) releasePointerRender(); }, true);
 function render() {
   if(pointerRenderHeld) { deferredRender = true; return; }
   deferredRender = false;
+  deferredHistorySections.clear();
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
   const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;

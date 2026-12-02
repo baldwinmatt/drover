@@ -31,7 +31,25 @@ try{
  await api('/projects/'+empty+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${empty}"]`);await page.click(`#rail [data-sel="proj:${empty}"]`);
  assert.equal(await page.$eval('[data-register-map] button',b=>b.disabled),false);await page.type('input[placeholder^="Checkout-relative"]','independent/map.md');await click('Register map');await page.waitForSelector('#rail .map');
  const emptyMap=(await api('/planning')).planning.maps.find(m=>m.project_id===empty);assert.equal(emptyMap.default_workstream_id,null);
- await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.type('[data-map-decision] textarea','Choose green before a destination');await page.$eval('[data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>!document.querySelector('[data-map-decision]'));
+ await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ // Ordinary textarea blur must not release the pressed rail node early.
+ await page.focus('[data-map-decision] textarea');
+ const projectPoint=await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
+ await page.mouse.move(projectPoint.x,projectPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-register-map]');
+ await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ // Refresh observes revised wording during the press, but the owner still
+ // sees the original form. Its displayed revision must authorize submission.
+ await page.type('[data-map-decision] textarea','Outdated wording must not receive this answer');
+ const decisionPoint=await page.$eval('[data-map-answer]',e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
+ await page.mouse.move(decisionPoint.x,decisionPoint.y);await page.mouse.down();
+ writeFileSync(join(checkout,'independent/issues/01-choice.md'),'# Revised owner decision wording\nType: task\nStatus: open\nOwner decision: yes\n');
+ await api('/maps/'+emptyMap.id+'/refresh',{});await page.evaluate(()=>refresh(true));
+ assert(!await page.$eval('#detail',e=>e.innerText.includes('Revised owner decision wording')),'pressed form changed before release');
+ const staleDecisionReply=page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname===`/api/maps/${emptyMap.id}/decisions/1`);
+ await page.mouse.up();assert.equal((await(await staleDecisionReply).json()).outcome.kind,'refused','an answer must bind the displayed wording revision');await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('No decision files were written'));
+ assert.match(readFileSync(join(checkout,'independent/issues/01-choice.md'),'utf8'),/Status: open/);assert(!readFileSync(join(checkout,'independent/map.md'),'utf8').includes('Outdated wording'));
+ await page.waitForSelector('[data-map-decision] textarea');await page.$eval('[data-map-decision] textarea',e=>{e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));});
+ await page.type('[data-map-decision] textarea','Choose green before a destination');await page.$eval('[data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>!document.querySelector('[data-map-decision]'));
  symlinkSync(join(checkout,'independent/map.md'),join(checkout,'independent/alias.md'));
  await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.$eval('[data-update-map] input',e=>{e.value='independent/alias.md';e.dispatchEvent(new Event('input',{bubbles:true}));});await page.$eval('[data-update-map]',f=>f.requestSubmit());
  await page.waitForFunction(async mid=>(await(await fetch('/api/planning')).json()).planning.maps.find(m=>m.id===mid).source.path==='independent/alias.md',{},emptyMap.id);

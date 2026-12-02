@@ -35,6 +35,17 @@ try{
  await page.waitForSelector(`#rail [data-sel="ws:${ws}"]`);await click(`#rail [data-sel="ws:${ws}"]`);const section=`[data-workstream-history="${ws}"]`;await page.waitForFunction(s=>document.querySelector(s)?.innerText.includes('PR handoff acknowledged'),{timeout:15000},section);
  const text=await page.$eval(section,e=>e.innerText);for(const label of ['Run launched','Run adopted','Agent question asked','Agent question answered','Answer delivered','Artifact attached','Artifact detached','PR handed off','PR handoff acknowledged','Priority changed to now'])assert(text.includes(label),'missing '+label);for(const privateText of ['PRIVATE_QUESTION','PRIVATE_ANSWER','PRIVATE_STATUS_ONE','Priority changed to parked'])assert(!text.includes(privateText),'history leaked '+privateText);
  assert.equal(await page.$$eval(section+' [data-report-count]',e=>e.length),1);assert.equal(await page.$eval(section+' [data-report-count]',e=>e.dataset.reportCount),'5');const times=await page.$$eval(section+' time',e=>e.map(e=>Date.parse(e.dateTime)));assert(times.every((t,i)=>i===0||times[i-1]>=t));
+ // A new report may replace only the history section, independently of
+ // the full view refresh. A pressed original run link must keep its identity.
+ const pressedLink=section+` [data-sel="run:${adopted}"]`;
+ await page.waitForSelector(pressedLink,{timeout:15000});await page.$eval(pressedLink,e=>e.scrollIntoView({block:'center'}));
+ const pressedPoint=await page.$eval(pressedLink,e=>{e.dataset.pressWitness='original';const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
+ assert.equal(await page.evaluate(({x,y})=>document.elementFromPoint(x,y)?.closest('[data-sel]')?.dataset.sel,pressedPoint),'run:'+adopted);
+ await page.mouse.move(pressedPoint.x,pressedPoint.y);await page.mouse.down();
+ appendFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'pressed-history-report',at_ms:Date.now(),kind:'status_reported',actor:'agent',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:run,artifact_id:null,reference:null,outcome:null})+'\n');
+ await page.evaluate(()=>refreshHistory());await page.waitForFunction(()=>historyView.history?.entries.some(e=>e.report_count===6),{timeout:15000});assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','history replaced the pressed link');
+ await page.mouse.up();await page.waitForSelector('#detail [data-status="running"]');assert((await page.$eval('#detail',e=>e.innerText)).includes(adopted));
+ await click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector(section);
  // Let the ordinary live-state refresh settle before changing only the ledger.
  await new Promise(r=>setTimeout(r,4200));
  const older=(await api('/workstreams/'+ws+'/history')).history.entries.find(e=>e.label==='Run launched');
