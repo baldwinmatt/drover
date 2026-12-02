@@ -465,15 +465,27 @@ async function checkSource(id) {
  catch(e){banner('Cannot check source launch: '+e.message);}
 }
 const decisionPendingPrefix='drover.mapDecision:';
-function decisionPending(map,ticket) {try{return JSON.parse(localStorage.getItem(decisionPendingPrefix+map+':'+ticket));}catch{return null;}}
+function decisionAuthority(map) {return {registration:map.source,registration_revision:map.registration_revision,checkout:map.snapshot.checkout,location:map.snapshot.location};}
+function decisionPendings(map,ticket) {
+ const prefix=decisionPendingPrefix+map+':'+ticket;
+ try {return Object.keys(localStorage).filter(k=>k===prefix||k.startsWith(prefix+':')).flatMap(storage_key=>{try{const p=JSON.parse(localStorage.getItem(storage_key));return p?.request_id&&typeof p.answer==='string'?[{...p,storage_key}]:[];}catch{return [];}}).sort((a,b)=>a.request_id.localeCompare(b.request_id));}catch{return [];}
+}
 async function recordMapDecision(f) {
- const [id,number]=f.dataset.mapDecision.split(':'),key=decisionPendingPrefix+id+':'+number;
- let pending=decisionPending(id,number);
+ const [id,number]=f.dataset.mapDecision.split(':');
+ let pending=f.dataset.decisionRequest?decisionPendings(id,number).find(p=>p.request_id===f.dataset.decisionRequest):null;
  if(!pending) {
-  pending={revision:mapOf(id).snapshot.revision,request_id:crypto.randomUUID(),answer:f.querySelector('textarea').value};
-  try {localStorage.setItem(key,JSON.stringify(pending));} catch {banner('Cannot preserve decision recovery; recording was not attempted.');return;}
+  if(f.dataset.decisionRequest||decisionPendings(id,number).length) {render();return;}
+  const map=mapOf(id),request_id=crypto.randomUUID();
+  pending={authority:decisionAuthority(map),revision:map.snapshot.revision,request_id,answer:f.querySelector('textarea').value,storage_key:decisionPendingPrefix+id+':'+number+':'+request_id};
+  try {localStorage.setItem(pending.storage_key,JSON.stringify(pending));} catch {banner('Cannot preserve decision recovery; recording was not attempted.');return;}
  }
- return act(async()=>{await post('/maps/'+encodeURIComponent(id)+'/decisions/'+number,pending);localStorage.removeItem(key);},'Decision completion needs checking');
+ if(!pending.authority) {banner('This saved answer has no original authority binding. Inspect the original source before recovering it.');return;}
+ return act(async()=>{
+  const result=await post('/maps/'+encodeURIComponent(id)+'/decisions/'+number,pending);
+  if(result.outcome?.kind==='committed') {localStorage.removeItem(pending.storage_key);delete drafts['map-answer:'+id+':'+number];return;}
+  if(result.outcome?.kind==='refused') {localStorage.removeItem(pending.storage_key);drafts['map-answer:'+id+':'+number]=pending.answer;throw Error('No decision files were written. Refresh and review the editable answer again: '+result.outcome.error);}
+  throw Error(result.outcome?.error||'Decision outcome is uncertain; the original request and answer are retained.');
+ },'Decision completion needs checking');
 }
 window.addEventListener('storage',e=>{if(e.key?.startsWith(decisionPendingPrefix))render();});
 function mapPanel(map,selectedTicket) {
@@ -481,8 +493,9 @@ function mapPanel(map,selectedTicket) {
  let h=`<div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><p>Authoritative source: ${esc(map.source.host)}:${esc(map.source.path)} · ${snapshot?'last valid '+ago(snapshot.read_ms)+' ago':'not yet read'}</p><button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button>${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; last valid state is shown.</div>`:''}`;
  for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>r.source_preview?.source.kind==='map'&&r.source_preview.source.map_id===map.id&&r.source_preview.source.ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,r.id)} · ${esc(STATUS(r))}</p>`).join('')}`;
  if(sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}))||(!map.unavailable&&t.status==='open'&&t.reason===null&&!t.owner_decision))h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
- const decision=decisionPending(map.id,t.number);
- if(decision||(t.owner_decision&&t.status==='open'))h+=`<form data-map-decision="${esc(map.id)}:${t.number}">${decision?'<p>Decision completion needs checking. Retry the saved answer to confirm its ticket and map context.</p>':''}<label>Owner decision<textarea data-key="${decision?'saved-map-answer:':'map-answer:'}${esc(map.id)}:${t.number}" required maxlength="4000" ${decision?'readonly':''}>${decision?esc(decision.answer):''}</textarea></label><button class="b primary" data-map-answer="${esc(map.id)}:${t.number}" ${!decision&&(map.unavailable||t.reason!=='needs owner decision')?'disabled':''}>${decision?'Retry saved decision':'Record decision'}</button></form>`;
+ const decisions=decisionPendings(map.id,t.number);
+ for(const decision of decisions)h+=`<form data-map-decision="${esc(map.id)}:${t.number}" data-decision-request="${esc(decision.request_id)}"><p>Decision completion needs checking. Retry the saved answer to confirm its ticket and map context.</p><p>Original authority: ${decision.authority?esc(decision.authority.registration.host)+':'+esc(decision.authority.location)+' · spoke '+esc(decision.authority.registration.spoke_id??'local')+' · registration '+esc(decision.authority.registration_revision):'not recorded; inspect the original source before recovery'}</p><label>Saved owner decision<textarea readonly required maxlength="4000" data-frozen-decision="${esc(decision.request_id)}">${esc(decision.answer)}</textarea></label><button class="b primary" data-map-answer="${esc(map.id)}:${t.number}" ${!decision.authority?'disabled':''}>Retry saved decision</button></form>`;
+ if(!decisions.length&&t.owner_decision&&t.status==='open')h+=`<form data-map-decision="${esc(map.id)}:${t.number}"><label>Owner decision<textarea data-key="map-answer:${esc(map.id)}:${t.number}" required maxlength="4000"></textarea></label><button class="b primary" data-map-answer="${esc(map.id)}:${t.number}" ${map.unavailable||t.reason!=='needs owner decision'?'disabled':''}>Record decision</button></form>`;
  h+='</div>';}
  h+=`<details><summary>Update authoritative map location</summary><form class="card" data-update-map="${esc(map.id)}"><label>Host<select data-key="mapedit:${esc(map.id)}:host" data-default="${esc(map.source.host)}">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('mapedit:'+map.id+':path','Checkout-relative map path',map.source.path)}<label>Default workstream<select data-key="mapedit:${esc(map.id)}:workstream" data-default="${esc(map.default_workstream_id)}"><option value="">No default workstream</option>${wsOptions(map.project_id,map.default_workstream_id)}</select></label><button class="b">Update map source</button></form></details>`;
  return h;
@@ -619,7 +632,7 @@ document.addEventListener('submit', (e) => {
   const f = e.target; let t;
   if (f.id === 'login-form') return login();
   if(f.dataset.registerMap) return saveMapForm(f);
-  if(f.dataset.updateMap) {const map=mapOf(f.dataset.updateMap),read=n=>f.querySelector(`[data-key="${CSS.escape('mapedit:'+map.id+':'+n)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(map.project_id)+'/maps',{map_id:map.id,host:read('host'),path:read('path'),workstream_id:read('workstream')}),'Map update refused');}
+  if(f.dataset.updateMap) {const map=mapOf(f.dataset.updateMap),read=n=>f.querySelector(`[data-key="${CSS.escape('mapedit:'+map.id+':'+n)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(map.project_id)+'/maps',{map_id:map.id,host:read('host'),path:read('path'),workstream_id:read('workstream')||null}),'Map update refused');}
   if(f.dataset.defaultWorkstream) return act(()=>post('/projects/'+encodeURIComponent(f.dataset.defaultWorkstream)+'/default-workstream',{workstream_id:f.querySelector('select').value}),'Default workstream refused');
   if(f.dataset.mapDecision) return recordMapDecision(f);
   if(f.dataset.sourcePreview) return previewSourceForm(f);

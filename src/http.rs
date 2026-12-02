@@ -643,6 +643,7 @@ async fn refresh_map(State(app): State<Shared>, Path(id): Path<String>) -> Respo
 }
 #[derive(Deserialize)]
 struct MapDecisionBody {
+    authority: crate::planning::DecisionAuthority,
     revision: String,
     request_id: String,
     answer: String,
@@ -657,6 +658,7 @@ async fn resolve_map_decision(
         Request::ResolveMapDecision {
             map_id: id,
             ticket,
+            authority: b.authority,
             revision: b.revision,
             request_id: b.request_id,
             answer: b.answer,

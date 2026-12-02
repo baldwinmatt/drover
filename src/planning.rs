@@ -38,6 +38,62 @@ pub struct TrackedMap {
     pub retired_numbers: BTreeSet<u32>,
     #[serde(default)]
     pub location_binding: Option<String>,
+    #[serde(default)]
+    pub registration_revision: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionAuthority {
+    pub registration: MapSource,
+    pub registration_revision: u64,
+    pub checkout: String,
+    pub location: String,
+}
+impl DecisionAuthority {
+    pub fn for_map(map: &TrackedMap) -> Result<Self> {
+        let snapshot = map
+            .snapshot
+            .as_ref()
+            .context("map has no verified source")?;
+        Ok(Self {
+            registration: map.source.clone(),
+            registration_revision: map.registration_revision,
+            checkout: snapshot.checkout.clone(),
+            location: snapshot.location.clone(),
+        })
+    }
+    pub fn validate(&self, map: &TrackedMap) -> Result<()> {
+        ensure!(
+            *self == Self::for_map(map)?,
+            "decision authority changed; the saved answer remains bound to its original source"
+        );
+        Ok(())
+    }
+}
+#[derive(Debug)]
+pub struct DecisionRefused(pub String);
+impl std::fmt::Display for DecisionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for DecisionRefused {}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionOutcome {
+    Committed,
+    Refused { error: String },
+    Uncertain { error: String },
+}
+pub fn source_error(error: anyhow::Error) -> crate::herdr::HerdrError {
+    crate::herdr::HerdrError {
+        kind: if error.is::<DecisionRefused>() {
+            "decision_refused"
+        } else {
+            "source_unavailable"
+        }
+        .into(),
+        message: error.to_string(),
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MapSnapshot {
@@ -560,67 +616,97 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             let text = read_text(&file)?;
             let prefix = format!("<!-- drover-decision:{ticket}:{request_id}:");
             let marker = format!("{prefix}{} -->", digest(answer.trim().as_bytes()));
-            let mut updated_ticket = None;
-            if text.contains(&prefix) {
-                ensure!(
-                    text.contains(&marker),
-                    "decision request ID already belongs to another answer"
-                );
-            } else {
-                ensure!(
-                    &current.revision == revision,
-                    "tracker changed; refresh before answering"
-                );
-                ensure!(
-                    t.owner_decision
-                        && t.status == "open"
-                        && t.blockers.iter().all(|n| current
-                            .tickets
-                            .iter()
-                            .any(|t| t.number == *n && t.status == "resolved")),
-                    "ticket is not waiting for an owner decision"
-                );
-                ensure!(
-                    !answer.trim().is_empty() && answer.chars().count() <= 4000,
-                    "decision answer must contain 1 to 4000 characters"
-                );
-                let text = format!(
-                    "{}\n## Answer\n\n{}\n\n{marker}\n",
-                    status_text(&text, "resolved", None)?,
-                    answer.trim()
-                );
-                updated_ticket = Some(text);
+            let cancelled = map.with_extension(format!(
+                "md.drover-decision-cancelled.{ticket}.{request_id}"
+            ));
+            if cancelled.try_exists()? {
+                return Err(DecisionRefused(
+                    "decision request was refused before writing; refresh and review again".into(),
+                )
+                .into());
             }
-            // Complete a partially committed resolution on an idempotent retry.
-            let mut body = read_text(&map)?;
-            if !body.contains(&marker) {
-                let name = file.file_name().unwrap().to_string_lossy();
-                let gist: String = answer
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(160)
-                    .collect();
-                let pointer = format!(
-                    "\n- [{}](<issues/{}>) · {} {marker}\n",
-                    t.title.replace('[', "\\[").replace(']', "\\]"),
-                    name,
-                    gist
-                );
-                if let Some(start) = body.find("## Decisions so far\n") {
-                    let end = body[start + "## Decisions so far\n".len()..]
-                        .find("\n## ")
-                        .map(|p| start + "## Decisions so far\n".len() + p)
-                        .unwrap_or(body.len());
-                    body.insert_str(end, &pointer);
+            let prepared = (|| -> Result<(Option<String>, String)> {
+                let mut updated_ticket = None;
+                if text.contains(&prefix) {
+                    ensure!(
+                        text.contains(&marker),
+                        "decision request ID already belongs to another answer"
+                    );
                 } else {
-                    body.push_str(&format!("\n## Decisions so far\n{pointer}"));
+                    ensure!(
+                        &current.revision == revision,
+                        "tracker changed; refresh before answering"
+                    );
+                    ensure!(
+                        t.owner_decision
+                            && t.status == "open"
+                            && t.blockers.iter().all(|n| current
+                                .tickets
+                                .iter()
+                                .any(|t| t.number == *n && t.status == "resolved")),
+                        "ticket is not waiting for an owner decision"
+                    );
+                    ensure!(
+                        !answer.trim().is_empty() && answer.chars().count() <= 4000,
+                        "decision answer must contain 1 to 4000 characters"
+                    );
+                    let text = format!(
+                        "{}\n## Answer\n\n{}\n\n{marker}\n",
+                        status_text(&text, "resolved", None)?,
+                        answer.trim()
+                    );
+                    updated_ticket = Some(text);
                 }
-            }
-            // Validate both final encodings before either source can change.
-            validate_size(updated_ticket.as_deref().unwrap_or(&text))?;
-            validate_size(&body)?;
+                // Complete a partially committed resolution on an idempotent retry.
+                let mut body = read_text(&map)?;
+                if !body.contains(&marker) {
+                    let name = file.file_name().unwrap().to_string_lossy();
+                    let gist: String = answer
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(160)
+                        .collect();
+                    let pointer = format!(
+                        "\n- [{}](<issues/{}>) · {} {marker}\n",
+                        t.title.replace('[', "\\[").replace(']', "\\]"),
+                        name,
+                        gist
+                    );
+                    if let Some(start) = body.find("## Decisions so far\n") {
+                        let end = body[start + "## Decisions so far\n".len()..]
+                            .find("\n## ")
+                            .map(|p| start + "## Decisions so far\n".len() + p)
+                            .unwrap_or(body.len());
+                        body.insert_str(end, &pointer);
+                    } else {
+                        body.push_str(&format!("\n## Decisions so far\n{pointer}"));
+                    }
+                }
+                // Validate both final encodings before either source can change.
+                validate_size(updated_ticket.as_deref().unwrap_or(&text))?;
+                validate_size(&body)?;
+                Ok((updated_ticket, body))
+            })();
+            let (updated_ticket, body) = match prepared {
+                Ok(value) => value,
+                Err(e) if !text.contains(&prefix) => {
+                    // A refusal is definitive only after all earlier/later workers
+                    // with this request ID are prevented from writing under this lock.
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&cancelled)?;
+                    file.write_all(b"refused before writing\n")?;
+                    file.sync_all()?;
+                    File::open(map.parent().unwrap())?.sync_all()?;
+                    return Err(DecisionRefused(e.to_string()).into());
+                }
+                Err(e) => return Err(e),
+            };
             if let Some(ticket_text) = updated_ticket {
                 replace(&file, &ticket_text)?;
             }
@@ -1123,6 +1209,7 @@ mod tests {
             last_checked_ms: 0,
             retired_numbers: Default::default(),
             location_binding: None,
+            registration_revision: 1,
         });
         let first = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         assert!(first.snapshot.unwrap().tickets[2]
@@ -1462,6 +1549,7 @@ mod tests {
             last_checked_ms: 0,
             retired_numbers: Default::default(),
             location_binding: None,
+            registration_revision: 1,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         s.observe_map("m", &source, Err(anyhow::anyhow!("unreadable")))
@@ -1520,6 +1608,7 @@ mod tests {
             last_checked_ms: 0,
             retired_numbers: Default::default(),
             location_binding: None,
+            registration_revision: 1,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         let expected = preview(
@@ -1602,6 +1691,7 @@ mod tests {
             last_checked_ms: 0,
             retired_numbers: Default::default(),
             location_binding: None,
+            registration_revision: 1,
         });
         store
             .observe_map(

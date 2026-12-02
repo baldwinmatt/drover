@@ -769,10 +769,7 @@ impl Herdr {
             )
             .await
             {
-                Ok(result) => result.map_err(|e| HerdrError {
-                    kind: "source_unavailable".into(),
-                    message: e.to_string(),
-                }),
+                Ok(result) => result.map_err(crate::planning::source_error),
                 Err(_) => Err(HerdrError {
                     kind: "timeout".into(),
                     message: "source operation timed out; its outcome is uncertain".into(),

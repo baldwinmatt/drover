@@ -4027,7 +4027,8 @@ fn project_map_and_owner_decisions_work_without_a_destination_workstream() {
     assert_eq!(status, 400, "{v}");
     let revision =
         get(&h, &c, "/api/planning")["planning"]["maps"][0]["snapshot"]["revision"].clone();
-    let (status,v)=post(&h,&c,&format!("/api/maps/{map}/decisions/5"),&serde_json::json!({"revision":revision,"request_id":"no-destination","answer":"Use green"}).to_string());
+    let authority = decision_authority(&get(&h, &c, "/api/planning")["planning"]["maps"][0]);
+    let (status,v)=post(&h,&c,&format!("/api/maps/{map}/decisions/5"),&serde_json::json!({"authority":authority,"revision":revision,"request_id":"no-destination","answer":"Use green"}).to_string());
     assert_eq!(status, 200, "{v}");
     let (_, w) = post(
         &h,
@@ -4094,5 +4095,161 @@ fn local_source_confirmations_and_replays_are_bound_to_actual_herdr_selector() {
     assert_eq!(
         get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
         1
+    );
+}
+
+fn decision_authority(map: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"registration":map["source"],"registration_revision":map["registration_revision"],"checkout":map["snapshot"]["checkout"],"location":map["snapshot"]["location"]})
+}
+#[test]
+fn decision_refusal_is_structured_and_cancels_delayed_writes_on_local_and_spoke_sources() {
+    for remote_host in [false, true] {
+        let r = remote(&[]);
+        wait_host(&r.hub, &r.cookie, "decision source connected", |v| {
+            v["state"] == "connected"
+        });
+        let root = r._dir.path().join("decision-fixture");
+        planning_fixture(&root);
+        let host = if remote_host { "linux" } else { "local" };
+        let (p, w) = planning_project(&r.hub, &r.cookie, &root, host);
+        let map = register_synthetic_map(&r.hub, &r.cookie, &p, &w, host);
+        let tracked = get(&r.hub, &r.cookie, "/api/planning")["planning"]["maps"][0].clone();
+        let body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"stale-decision","answer":"Use green"});
+        let other = root.join("issues/02-ticket.md");
+        let original = std::fs::read(&other).unwrap();
+        std::fs::write(
+            &other,
+            "# Changed unrelated ticket\nType: task\nStatus: open\n",
+        )
+        .unwrap();
+        let endpoint = format!("/api/maps/{map}/decisions/5");
+        let (status, v) = post(&r.hub, &r.cookie, &endpoint, &body.to_string());
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["outcome"]["kind"], "refused", "{v}");
+        // Even restoring identical source bytes cannot let a delayed old request write.
+        std::fs::write(&other, original).unwrap();
+        let (_, v) = post(&r.hub, &r.cookie, &endpoint, &body.to_string());
+        assert_eq!(v["outcome"]["kind"], "refused", "{v}");
+        assert!(!std::fs::read_to_string(root.join("issues/05-ticket.md"))
+            .unwrap()
+            .contains("## Answer"));
+        let mut fresh = body;
+        fresh["request_id"] = "reviewed-again".into();
+        let (_, v) = post(&r.hub, &r.cookie, &endpoint, &fresh.to_string());
+        assert_eq!(v["outcome"]["kind"], "committed", "{v}");
+    }
+}
+#[test]
+fn saved_decisions_cannot_follow_host_alias_or_registration_changes() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "authority source connected", |v| {
+        v["state"] == "connected"
+    });
+    let root = r._dir.path().join("authority-fixture");
+    planning_fixture(&root);
+    std::os::unix::fs::symlink(root.join("map.md"), root.join("alias.md")).unwrap();
+    let (p, w) = planning_project(&r.hub, &r.cookie, &root, "local");
+    post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/projects/{p}/execution"),
+        &serde_json::json!({"default_host":"local","checkouts":{"local":root,"linux":root}})
+            .to_string(),
+    );
+    let map = register_synthetic_map(&r.hub, &r.cookie, &p, &w, "local");
+    let tracked = get(&r.hub, &r.cookie, "/api/planning")["planning"]["maps"][0].clone();
+    let mut body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"original-authority","answer":"Stay on original host"});
+    let endpoint = format!("/api/maps/{map}/decisions/5");
+    for (host, path) in [
+        ("linux", "map.md"),
+        ("linux", "alias.md"),
+        ("local", "map.md"),
+    ] {
+        let (_, v) = post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/projects/{p}/maps"),
+            &serde_json::json!({"map_id":map,"host":host,"path":path,"workstream_id":w})
+                .to_string(),
+        );
+        assert_eq!(
+            v["map"]["snapshot"]["revision"], tracked["snapshot"]["revision"],
+            "fixture paths/content should stay identical after canonicalization"
+        );
+        let (status, v) = post(&r.hub, &r.cookie, &endpoint, &body.to_string());
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["outcome"]["kind"], "uncertain", "{v}");
+        assert!(!std::fs::read_to_string(root.join("issues/05-ticket.md"))
+            .unwrap()
+            .contains("## Answer"));
+    }
+    let latest = get(&r.hub, &r.cookie, "/api/planning")["planning"]["maps"][0].clone();
+    body["authority"] = decision_authority(&latest);
+    body["authority"]["registration"]["spoke_id"] = "replacement-spoke".into();
+    let (_, v) = post(&r.hub, &r.cookie, &endpoint, &body.to_string());
+    assert_eq!(v["outcome"]["kind"], "uncertain");
+    assert!(!std::fs::read_to_string(root.join("issues/05-ticket.md"))
+        .unwrap()
+        .contains("## Answer"));
+}
+#[test]
+fn timed_out_decision_worker_cannot_write_after_confirmed_no_write_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    use drover::planning::{execute_sync, DecisionRefused, SourceOperation};
+    let checkout = root.path().to_str().unwrap().to_owned();
+    let snapshot = execute_sync(SourceOperation::ReadMap {
+        checkout: checkout.clone(),
+        path: "map.md".into(),
+    })
+    .unwrap()
+    .snapshot
+    .unwrap();
+    let operation = SourceOperation::Resolve {
+        checkout: checkout.clone(),
+        path: "map.md".into(),
+        ticket: 5,
+        revision: snapshot.revision,
+        request_id: "late-decision".into(),
+        answer: "Delayed answer".into(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    runtime.spawn_blocking(move || {
+        started_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+    });
+    started_rx.recv().unwrap();
+    let source = drover::host::Herdr::Local(drover::herdr::HerdrClient::new("unused", "demo"));
+    let error = runtime
+        .block_on(source.source_operation(
+            drover::host::RequestIdentity {
+                id: "decision",
+                spoke: None,
+                session: "demo",
+            },
+            operation.clone(),
+        ))
+        .unwrap_err();
+    assert_eq!(error.kind, "timeout");
+    let other = root.path().join("issues/02-ticket.md");
+    let original = std::fs::read(&other).unwrap();
+    std::fs::write(&other, "# Other edit\nType: task\nStatus: open\n").unwrap();
+    assert!(execute_sync(operation.clone())
+        .unwrap_err()
+        .is::<DecisionRefused>());
+    std::fs::write(&other, original).unwrap();
+    resume_tx.send(()).unwrap();
+    runtime.shutdown_timeout(Duration::from_secs(3));
+    assert!(execute_sync(operation).unwrap_err().is::<DecisionRefused>());
+    assert!(
+        !std::fs::read_to_string(root.path().join("issues/05-ticket.md"))
+            .unwrap()
+            .contains("## Answer")
     );
 }

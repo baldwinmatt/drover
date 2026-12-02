@@ -40,6 +40,7 @@ pub enum Request {
     ResolveMapDecision {
         map_id: String,
         ticket: u32,
+        authority: crate::planning::DecisionAuthority,
         revision: String,
         request_id: String,
         answer: String,
@@ -260,6 +261,11 @@ pub enum Response {
     Map {
         ok: bool,
         map: crate::planning::TrackedMap,
+    },
+    MapDecision {
+        ok: bool,
+        map: Option<crate::planning::TrackedMap>,
+        outcome: crate::planning::DecisionOutcome,
     },
     SourcePreview {
         ok: bool,
@@ -1429,15 +1435,32 @@ impl Hub {
             Request::ResolveMapDecision {
                 map_id,
                 ticket,
+                authority,
                 revision,
                 request_id,
                 answer,
             } => match self
-                .resolve_map_decision(&map_id, ticket, revision, request_id, answer)
+                .resolve_map_decision(&map_id, ticket, authority, revision, request_id, answer)
                 .await
             {
-                Ok(map) => Response::Map { ok: true, map },
-                Err(e) => err(e),
+                Ok(map) => Response::MapDecision {
+                    ok: true,
+                    map: Some(map),
+                    outcome: crate::planning::DecisionOutcome::Committed,
+                },
+                Err(e) => Response::MapDecision {
+                    ok: true,
+                    map: None,
+                    outcome: if e.is::<crate::planning::DecisionRefused>() {
+                        crate::planning::DecisionOutcome::Refused {
+                            error: e.to_string(),
+                        }
+                    } else {
+                        crate::planning::DecisionOutcome::Uncertain {
+                            error: e.to_string(),
+                        }
+                    },
+                },
             },
             Request::PreviewSource { request, options } => {
                 match self.source_preview(&request, &options).await {
@@ -2542,6 +2565,10 @@ impl Hub {
                     m.project_id == project,
                     "a map cannot move to another project"
                 );
+                m.registration_revision = m
+                    .registration_revision
+                    .checked_add(1)
+                    .context("map registration revision exhausted")?;
                 m.location_binding = observed.as_ref().ok().map(|s| s.location.clone());
                 m.source = source.clone();
                 m.default_workstream_id = ws.map(str::to_owned);
@@ -2561,6 +2588,7 @@ impl Hub {
                     last_checked_ms: 0,
                     retired_numbers: Default::default(),
                     location_binding: observed.as_ref().ok().map(|s| s.location.clone()),
+                    registration_revision: 1,
                 });
             }
             Ok(())
@@ -2620,20 +2648,41 @@ impl Hub {
         &self,
         id: &str,
         ticket: u32,
+        authority: crate::planning::DecisionAuthority,
         revision: String,
         request_id: String,
         answer: String,
     ) -> Result<crate::planning::TrackedMap> {
         let observation = self.observation_lock(id);
         let _observation = observation.lock().await;
+        {
+            let store = self.store.lock().unwrap();
+            authority.validate(
+                store
+                    .data
+                    .planning
+                    .maps
+                    .iter()
+                    .find(|m| m.id == id)
+                    .context("unknown map")?,
+            )?;
+        }
         let map = self.refresh_map_locked(id).await?;
+        authority.validate(&map)?;
         anyhow::ensure!(map.unavailable.is_none(), "map source is unavailable");
+        let mut canonical_source = authority.registration.clone();
+        canonical_source.checkout = authority.checkout.clone();
+        canonical_source.path = Path::new(&authority.location)
+            .strip_prefix(&authority.checkout)?
+            .to_str()
+            .context("source path is not UTF-8")?
+            .into();
         let result = self
             .source_call(
-                &map.source,
+                &canonical_source,
                 crate::planning::SourceOperation::Resolve {
-                    checkout: map.source.checkout.clone(),
-                    path: map.source.path.clone(),
+                    checkout: canonical_source.checkout.clone(),
+                    path: canonical_source.path.clone(),
                     ticket,
                     revision,
                     request_id,
@@ -2641,7 +2690,13 @@ impl Hub {
                 },
             )
             .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
+            .map_err(|e| {
+                if e.kind == "decision_refused" {
+                    anyhow::Error::new(crate::planning::DecisionRefused(e.message))
+                } else {
+                    anyhow::anyhow!(e.message)
+                }
+            })?;
         self.store.lock().unwrap().observe_map(
             id,
             &map.source,

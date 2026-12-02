@@ -232,7 +232,7 @@ impl Spoke {
             SpokeRequest::Source { operation } => SpokeReply::from(
                 crate::planning::execute(operation)
                     .await
-                    .map_err(Into::into),
+                    .map_err(crate::planning::source_error),
             ),
             SpokeRequest::Agent { .. } => SpokeReply::err(HerdrError {
                 kind: "bad_request".into(),
