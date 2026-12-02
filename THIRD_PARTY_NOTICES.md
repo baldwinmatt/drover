@@ -2,7 +2,7 @@
 
 Drover's own code and documentation use Apache-2.0; see LICENSE. The dependencies below retain their upstream terms. This inventory records upstream license expressions verbatim, including conjunctions and alternatives; it does not replace their license or notice texts.
 
-The Cargo inventory is the union of the locked macOS (`aarch64-apple-darwin`) and Linux (`aarch64-unknown-linux-gnu`) dependency metadata, including build and test dependencies, so it is broader than any one binary's linked dependencies. It was generated against Cargo.lock SHA-256 `d4ac9f418eb2b6ffeb987eed117bcaeeb1e877d59ca0618e2359815e8d2f10da`. Release packaging includes the relevant crates' upstream LICENSE/LICENCE, COPYING, COPYRIGHT, NOTICE and declared license-file contents in its dependency-license directory. Check the archive's manifest for the actual packaged files.
+The Cargo inventory is the union of the locked macOS (`aarch64-apple-darwin`) and Linux (`aarch64-unknown-linux-gnu`) dependency metadata, including build and test dependencies, so it is broader than any one binary's linked dependencies. It was generated against Cargo.lock SHA-256 `629cbd9021730069c3c9fcd4e2e96839730b1e857b1fadb7a598f25e600c3093`. Release packaging includes the relevant crates' upstream LICENSE/LICENCE, COPYING, COPYRIGHT, NOTICE and declared license-file contents in its dependency-license directory. Check the archive's manifest for the actual packaged files.
 
 Herdr, Claude Code, Codex, OpenCode, Google Chrome and Node.js are separately installed tools. They are not redistributed in Drover's binaries or source archive. No third-party image, font or other visual asset is embedded in the tracked Drover tree at this inventory's base.
 
@@ -34,6 +34,7 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [clap_derive](https://crates.io/crates/clap_derive/4.6.9) | 4.6.9 | `MIT OR Apache-2.0` |
 | [clap_lex](https://crates.io/crates/clap_lex/1.1.2) | 1.1.2 | `MIT OR Apache-2.0` |
 | [colorchoice](https://crates.io/crates/colorchoice/1.0.5) | 1.0.5 | `MIT OR Apache-2.0` |
+| [deunicode](https://crates.io/crates/deunicode/1.6.2) | 1.6.2 | `BSD-3-Clause` |
 | [displaydoc](https://crates.io/crates/displaydoc/0.2.7) | 0.2.7 | `MIT OR Apache-2.0` |
 | [errno](https://crates.io/crates/errno/0.3.15) | 0.3.15 | `MIT OR Apache-2.0` |
 | [fallible-iterator](https://crates.io/crates/fallible-iterator/0.3.0) | 0.3.0 | `MIT/Apache-2.0` |
