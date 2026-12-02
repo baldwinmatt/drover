@@ -109,7 +109,7 @@ pub fn validate_fields(fields: &WorkflowFields) -> Result<()> {
 }
 
 /// A deliberately bounded model surface; unknown models require the CLI default.
-fn validate_model(cli: &str, model: &str) -> Result<()> {
+pub(crate) fn validate_model(cli: &str, model: &str) -> Result<()> {
     let compatible = match cli {
         "claude" => matches!(model, "sonnet" | "opus" | "haiku") || model.starts_with("claude-"),
         "codex" => model.starts_with("gpt-") || model.starts_with("o3") || model.starts_with("o4"),

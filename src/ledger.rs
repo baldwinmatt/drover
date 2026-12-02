@@ -144,6 +144,55 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             _ => {}
         }
     }
+    for m in &new.planning.maps {
+        let previous = old.planning.maps.iter().find(|x| x.id == m.id);
+        if previous.is_none() {
+            let mut e = event(
+                new,
+                "map_registered",
+                "owner",
+                EventContext {
+                    ws: None,
+                    project: Some(&m.project_id),
+                    run: None,
+                    artifact: None,
+                },
+                Some(m.id.clone()),
+            );
+            e.reference = Some(format!(
+                "{}:{}",
+                m.source.host,
+                std::path::Path::new(&m.source.checkout)
+                    .join(&m.source.path)
+                    .display()
+            ));
+            out.push(e);
+        }
+        if let Some(snapshot) = &m.snapshot {
+            for t in &snapshot.tickets {
+                let before = previous
+                    .and_then(|m| m.snapshot.as_ref())
+                    .and_then(|s| s.tickets.iter().find(|p| p.number == t.number));
+                if t.owner_decision
+                    && t.status == "resolved"
+                    && before.is_some_and(|p| p.status != "resolved")
+                {
+                    out.push(event(
+                        new,
+                        "map_decision",
+                        "drover",
+                        EventContext {
+                            ws: None,
+                            project: Some(&m.project_id),
+                            run: None,
+                            artifact: None,
+                        },
+                        Some(format!("{}:{}", m.id, t.number)),
+                    ));
+                }
+            }
+        }
+    }
     for r in &new.runs {
         let old = old.runs.iter().find(|o| o.id == r.id);
         if old.is_none() {
@@ -191,6 +240,69 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 },
                 None,
             ));
+        }
+        if let Some(preview) = &r.source_preview {
+            let artifact = match &preview.source {
+                crate::planning::RunSource::Document { artifact_id, .. } => {
+                    Some(artifact_id.as_str())
+                }
+                _ => None,
+            };
+            if old.is_none() {
+                out.push(event(
+                    new,
+                    if artifact.is_some() {
+                        "document_launch"
+                    } else {
+                        "map_dispatch"
+                    },
+                    "owner",
+                    EventContext {
+                        ws: Some(&r.workstream_id),
+                        project: None,
+                        run: Some(&r.id),
+                        artifact,
+                    },
+                    Some("requested".into()),
+                ));
+            }
+            if old.and_then(|o| o.source_stage) != r.source_stage
+                && matches!(preview.source, crate::planning::RunSource::Map { .. })
+            {
+                out.push(event(
+                    new,
+                    "map_dispatch_outcome",
+                    "drover",
+                    EventContext {
+                        ws: Some(&r.workstream_id),
+                        project: None,
+                        run: Some(&r.id),
+                        artifact: None,
+                    },
+                    r.source_stage.map(|s| format!("{s:?}").to_lowercase()),
+                ));
+            }
+            if artifact.is_some()
+                && old.and_then(|o| o.reported_status.as_ref()) != r.reported_status.as_ref()
+            {
+                if let Some(status) = r.reported_status.as_ref().filter(|s| {
+                    s.starts_with("Ready for instructions:")
+                        || s.starts_with("Couldn't read document:")
+                }) {
+                    out.push(event(
+                        new,
+                        "document_read",
+                        &format!("run:{}", r.id),
+                        EventContext {
+                            ws: Some(&r.workstream_id),
+                            project: None,
+                            run: Some(&r.id),
+                            artifact,
+                        },
+                        Some(status.clone()),
+                    ));
+                }
+            }
         }
         if r.reported_status.is_some()
             && old.and_then(|o| o.reported_status.as_ref()) != r.reported_status.as_ref()

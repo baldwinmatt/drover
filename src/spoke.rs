@@ -17,11 +17,14 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SpokeRequest {
+    Source {
+        operation: crate::planning::SourceOperation,
+    },
     Agent {
         token: String,
         request: Value,
@@ -226,6 +229,11 @@ impl Spoke {
 
     pub async fn handle(&self, req: SpokeRequest) -> SpokeReply {
         match req {
+            SpokeRequest::Source { operation } => SpokeReply::from(
+                crate::planning::execute(operation)
+                    .await
+                    .map_err(Into::into),
+            ),
             SpokeRequest::Agent { .. } => SpokeReply::err(HerdrError {
                 kind: "bad_request".into(),
                 message: "agent requests require the authenticated agent endpoint".into(),

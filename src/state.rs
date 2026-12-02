@@ -54,6 +54,12 @@ pub enum RunStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
     #[serde(default)]
+    pub source_request_id: Option<String>,
+    #[serde(default)]
+    pub source_stage: Option<crate::planning::SourceStage>,
+    #[serde(default)]
+    pub source_preview: Option<crate::planning::SourcePreview>,
+    #[serde(default)]
     pub workflow_request_id: Option<String>,
     #[serde(default)]
     pub launch_prompt_outcome: Option<InputOutcome>,
@@ -216,6 +222,8 @@ pub struct HostOutage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
     #[serde(default)]
+    pub planning: crate::planning::PlanningData,
+    #[serde(default)]
     pub remote_answer_receipts: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub remote_sync_cursors: std::collections::BTreeMap<String, u64>,
@@ -295,6 +303,20 @@ impl Store {
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = false;
         for r in &mut store.data.runs {
+            if r.status == RunStatus::Launching
+                && matches!(
+                    r.source_stage,
+                    Some(
+                        crate::planning::SourceStage::Preparing
+                            | crate::planning::SourceStage::Claimed
+                    )
+                )
+            {
+                r.status = RunStatus::Failed;
+                r.detail =
+                    "Source launch stopped before any Herdr launch attempt; nothing started".into();
+                dirty = true;
+            }
             if r.status == RunStatus::Launching {
                 r.status = RunStatus::Unknown;
                 r.awaiting_owner = None;
@@ -489,7 +511,7 @@ impl Store {
         self.insert_run(run)
     }
 
-    fn build_run(
+    pub(crate) fn build_run(
         &self,
         workstream_id: &str,
         cli: &str,
@@ -501,6 +523,9 @@ impl Store {
             bail!("unknown workstream {workstream_id}");
         }
         let run = Run {
+            source_request_id: None,
+            source_stage: None,
+            source_preview: None,
             workflow_request_id: None,
             launch_prompt_outcome: None,
             attention_since_ms: None,
@@ -540,7 +565,7 @@ impl Store {
         Ok(run)
     }
 
-    fn insert_run(&mut self, run: Run) -> Result<Run> {
+    pub(crate) fn insert_run(&mut self, run: Run) -> Result<Run> {
         self.data.runs.push(run.clone());
         if let Err(e) = self.save() {
             self.data.runs.pop();

@@ -12,6 +12,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Use the same atomic Markdown claim operation as tracked dispatch.
+    Tracker {
+        #[command(subcommand)]
+        action: TrackerAction,
+    },
     /// Run the hub: daemon on a Unix socket plus the loopback web UI.
     Hub {
         /// Directory holding state.json, hub.sock and auth-token.
@@ -79,9 +84,82 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum TrackerAction {
+    Show {
+        #[arg(long)]
+        checkout: String,
+        #[arg(long)]
+        map: String,
+    },
+    Claim {
+        #[arg(long)]
+        checkout: String,
+        #[arg(long)]
+        map: String,
+        #[arg(long)]
+        ticket: u32,
+        #[arg(long)]
+        token: String,
+    },
+    Release {
+        #[arg(long)]
+        checkout: String,
+        #[arg(long)]
+        map: String,
+        #[arg(long)]
+        ticket: u32,
+        #[arg(long)]
+        token: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Tracker { action } => {
+            use drover::planning::{execute, SourceOperation};
+            let operation = match action {
+                TrackerAction::Show { checkout, map } => SourceOperation::ReadMap {
+                    checkout,
+                    path: map,
+                },
+                TrackerAction::Claim {
+                    checkout,
+                    map,
+                    ticket,
+                    token,
+                } => {
+                    let snapshot = execute(SourceOperation::ReadMap {
+                        checkout: checkout.clone(),
+                        path: map.clone(),
+                    })
+                    .await?
+                    .snapshot
+                    .context("map snapshot missing")?;
+                    SourceOperation::Claim {
+                        checkout,
+                        path: map,
+                        ticket,
+                        token,
+                        revision: snapshot.revision,
+                    }
+                }
+                TrackerAction::Release {
+                    checkout,
+                    map,
+                    ticket,
+                    token,
+                } => SourceOperation::Release {
+                    checkout,
+                    path: map,
+                    ticket,
+                    token,
+                },
+            };
+            println!("{}", serde_json::to_string(&execute(operation).await?)?);
+            Ok(())
+        }
         Cmd::Mcp {
             socket,
             run,

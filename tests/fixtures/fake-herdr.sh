@@ -43,6 +43,10 @@ cat <<'JSON'
 JSON
 ;;
 "tab create")
+  if [ -n "$FAKE_HERDR_CLAIM_CHECK" ]; then
+    grep -q '^Status: claimed$' "$FAKE_HERDR_CLAIM_CHECK" || { echo 'ticket was not claimed before launch' >&2; exit 1; }
+    printf '%s\n' 'claimed before launch' > "${FAKE_HERDR_CLAIM_CHECK}.observed"
+  fi
   # FAKE_HERDR_TAB_DELAY=<seconds> makes the tab appear only after a delay.
   [ -n "$FAKE_HERDR_TAB_DELAY" ] && sleep "$FAKE_HERDR_TAB_DELAY"
   case "$*" in *"/no-tab"*) echo '{"error":{"code":"workspace_not_found","message":"no such workspace"}}' >&2; exit 1;; esac

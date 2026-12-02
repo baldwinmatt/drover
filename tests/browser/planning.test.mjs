@@ -1,0 +1,44 @@
+// Real Chrome + real hub + synthetic tracker, documents and panes.
+import puppeteer from 'puppeteer-core';
+import {spawn} from 'node:child_process';
+import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync,mkdirSync} from 'node:fs';
+import {join,resolve,dirname} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
+const dir=mkdtempSync('/private/tmp/d24-ui-'), checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
+writeFileSync(join(checkout,'map.md'),'# Browser map\n\n## Decisions so far\n');
+for(const [number,status,extra] of [[1,'open',''],[2,'open',''],[3,'open','Blocked by: 1\n'],[4,'claimed',''],[5,'open','Owner decision: yes\n']])writeFileSync(join(checkout,`issues/0${number}-ticket.md`),`# Ticket ${number}\nType: build\nStatus: ${status}\n${extra}\n## Demo\nSynthetic task only.\n`);
+const document=join(checkout,'proposal.md');writeFileSync(document,'# Release color\nThe old prose proposes blue.\n\n## Open comment thread\nOwner (open): blue is superseded; use green.\n');
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const panes=join(dir,'panes.json'),log=join(dir,'calls');writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p9',terminal_id:'term_new',workspace_id:'w1',agent:'claude',agent_session:'planning-session',agent_status:'idle'}]}));
+const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',join(dir,'state'),'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:log,FAKE_HERDR_CLAIM_CHECK:join(checkout,'issues/01-ticket.md')}});
+let browser;const bridges=[];
+try{
+ for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
+ browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
+ const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
+ await page.goto(`http://127.0.0.1:${port}`);await page.type('#token',readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.click('#login-form button');await page.waitForSelector('#project-name',{visible:true});
+ const api=async(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,{method:b===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(JSON.stringify(v));return v;},path,body);
+ const project=(await api('/projects',{name:'Planning project'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Source work'})).workstream.id;
+ await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await page.click(`#rail [data-sel="proj:${project}"]`);
+ await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForSelector('#rail .map');const map=await page.$eval('#rail .map',e=>e.dataset.sel.slice(4));
+ await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);await click('−');await page.waitForFunction(()=>!document.querySelector('#rail [data-sel^="map-decision:"]'));assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);await click('+');await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);
+ await page.click(`#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"][data-ticket-state="blocked by unresolved tickets"]');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
+ const form='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(form);await page.$eval(form,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/exact ticket 01[\s\S]*drover_ask_question/);
+ // Hub accepts dispatch, browser loses reply. Reload must retain a recovery action even though tracker is now claimed.
+ await page.setRequestInterception(true);let dropped=false;
+ const intercept=async req=>{if(!dropped&&req.url().endsWith('/api/source-launches')&&req.method()==='POST'){dropped=true;const response=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert(response.ok);await response.json();await req.abort('failed');}else await req.continue();};page.on('request',intercept);
+ await click('Claim and dispatch');await page.waitForSelector('[data-check-source]');assert(dropped);await page.reload();await page.waitForSelector('[data-check-source]');await click('Check accepted run');await page.waitForSelector('#detail [data-status="running"]');page.off('request',intercept);await page.setRequestInterception(false);
+ const runs=(await api('/runs')).runs;assert.equal(runs.length,1);const run=runs[0].id;assert.equal(readFileSync(log,'utf8').match(/tab create/g).length,1);assert.match(readFileSync(join(checkout,'issues/01-ticket.md'),'utf8'),/Status: claimed/);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
+ // A structured question from the exact run can be answered and delivered while the map keeps the claim.
+ const bridge=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(dir,'state/hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(bridge);let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',d=>{buffer+=d;const line=buffer.split('\n').find(l=>l.includes('"id":1'));if(line)resolve(JSON.parse(line));}));bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Which fixture option?',choices:['blue','green'],wait_seconds:30}}})+'\n');await page.waitForSelector('#questions [data-status="waiting"]');await click('green');assert.match((await reply).result.content[0].text,/green/);bridge.kill();
+ // Explicit decisions use project priority, resolve through source and add map context exactly once.
+ await page.click(`#rail [data-sel="map-decision:${map}:5"]`);await page.type('[data-map-decision] textarea','Use the fixture choice');await page.$eval('[data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>!document.querySelector('#rail [data-sel^="map-decision:"]'));assert.match(readFileSync(join(checkout,'map.md'),'utf8'),/Use the fixture choice/);
+ await api('/artifacts/attach',{scope:{kind:'workstream',id:ws},reference:{kind:'file',host:'local',path:document},group:'doc',title:'Proposal'});await page.click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector('[data-read-document]');await page.click('[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await page.waitForSelector('#detail [data-status="running"]');assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);
+ // Unavailable source retains the last known view but no dispatch button.
+ rmSync(join(checkout,'map.md'));await page.click(`#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
+ assert.deepEqual(errors,[]);console.log('planning browser test passed: map source, project decision priority, claim before launch, lost reply/reload replay, structured answer, document seed, inaccessible source');
+}finally{for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});}

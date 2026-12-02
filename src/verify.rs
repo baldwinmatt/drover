@@ -106,6 +106,9 @@ mod tests {
 
     fn run() -> Run {
         Run {
+            source_request_id: None,
+            source_stage: None,
+            source_preview: None,
             workflow_request_id: None,
             launch_prompt_outcome: None,
             attention_since_ms: None,

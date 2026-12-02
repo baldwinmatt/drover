@@ -22,6 +22,39 @@ use tokio::net::{UnixListener, UnixStream};
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Planning,
+    SetDefaultWorkstream {
+        project_id: String,
+        workstream_id: String,
+    },
+    RegisterMap {
+        map_id: Option<String>,
+        project_id: String,
+        host: String,
+        path: String,
+        workstream_id: String,
+    },
+    RefreshMap {
+        map_id: String,
+    },
+    ResolveMapDecision {
+        map_id: String,
+        ticket: u32,
+        revision: String,
+        request_id: String,
+        answer: String,
+    },
+    PreviewSource {
+        request: crate::planning::SourceRequest,
+        options: crate::planning::SourceOptions,
+    },
+    LaunchSource {
+        request_id: String,
+        expected: Box<crate::planning::SourcePreview>,
+    },
+    SourceLaunchStatus {
+        request_id: String,
+    },
     Artifacts,
     AttachArtifact {
         scope: crate::artifacts::AttachmentScope,
@@ -220,6 +253,18 @@ pub struct RunView {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    Planning {
+        ok: bool,
+        planning: crate::planning::PlanningData,
+    },
+    Map {
+        ok: bool,
+        map: crate::planning::TrackedMap,
+    },
+    SourcePreview {
+        ok: bool,
+        source_preview: crate::planning::SourcePreview,
+    },
     PushReport {
         ok: bool,
         push_report: crate::provenance::PushReport,
@@ -338,6 +383,7 @@ struct Hub {
     interactions: tokio::sync::Mutex<()>,
     host_observations: tokio::sync::Mutex<()>,
     github_observations: tokio::sync::Mutex<()>,
+    source_launches: tokio::sync::Mutex<()>,
     active_waits: Mutex<HashMap<String, usize>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
 }
@@ -521,13 +567,16 @@ impl Hub {
         if !created {
             return Ok(run);
         }
+        self.spawn_recorded(run.clone());
+        Ok(run)
+    }
+
+    fn spawn_recorded(self: &Arc<Self>, run: Run) {
         let hub = self.clone();
-        let task_run = run.clone();
         tokio::spawn(async move {
-            // A panic must not leave the run `launching` until the next restart.
-            let id = task_run.id.clone();
+            let id = run.id.clone();
             let h = hub.clone();
-            if tokio::spawn(async move { h.finish_launch(task_run).await })
+            if tokio::spawn(async move { h.finish_launch(run).await })
                 .await
                 .is_err()
             {
@@ -536,8 +585,8 @@ impl Hub {
                     r.detail = "Launch outcome unknown: the launch task crashed".into();
                 });
             }
+            hub.release_failed_source(&id).await;
         });
-        Ok(run)
     }
 
     /// Adopt the live pane `pane_id`. Only a pane that Herdr reports as a
@@ -1339,6 +1388,81 @@ impl Hub {
             error: e.to_string(),
         };
         match req {
+            Request::Planning => Response::Planning {
+                ok: true,
+                planning: self.store.lock().unwrap().data.planning.clone(),
+            },
+            Request::SetDefaultWorkstream {
+                project_id,
+                workstream_id,
+            } => {
+                let result = self.store.lock().unwrap().planning_edit(|d| {
+                    crate::planning::check_workstream(d, &project_id, &workstream_id)?;
+                    d.planning
+                        .project_workstreams
+                        .insert(project_id, workstream_id);
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => Response::Done { ok: true },
+                    Err(e) => err(e),
+                }
+            }
+            Request::RegisterMap {
+                map_id,
+                project_id,
+                host,
+                path,
+                workstream_id,
+            } => match self
+                .register_map(map_id, &project_id, &host, &path, &workstream_id)
+                .await
+            {
+                Ok(map) => Response::Map { ok: true, map },
+                Err(e) => err(e),
+            },
+            Request::RefreshMap { map_id } => match self.refresh_map(&map_id).await {
+                Ok(map) => Response::Map { ok: true, map },
+                Err(e) => err(e),
+            },
+            Request::ResolveMapDecision {
+                map_id,
+                ticket,
+                revision,
+                request_id,
+                answer,
+            } => match self
+                .resolve_map_decision(&map_id, ticket, revision, request_id, answer)
+                .await
+            {
+                Ok(map) => Response::Map { ok: true, map },
+                Err(e) => err(e),
+            },
+            Request::PreviewSource { request, options } => {
+                match self.source_preview(&request, &options).await {
+                    Ok(source_preview) => Response::SourcePreview {
+                        ok: true,
+                        source_preview,
+                    },
+                    Err(e) => err(e),
+                }
+            }
+            Request::LaunchSource {
+                request_id,
+                expected,
+            } => match self.launch_source(&request_id, &expected).await {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::SourceLaunchStatus { request_id } => Response::WorkflowLaunchStatus {
+                ok: true,
+                run: self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .source_request(&request_id)
+                    .cloned(),
+            },
             Request::Artifacts => Response::Artifacts {
                 ok: true,
                 artifact_data: self.store.lock().unwrap().data.artifact_data.clone(),
@@ -2177,8 +2301,74 @@ pub async fn run(
         interactions: tokio::sync::Mutex::new(()),
         host_observations: tokio::sync::Mutex::new(()),
         github_observations: tokio::sync::Mutex::new(()),
+        source_launches: tokio::sync::Mutex::new(()),
         active_waits: Mutex::new(HashMap::new()),
         history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
+    });
+    let planning = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            let ids: Vec<_> = planning
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .planning
+                .maps
+                .iter()
+                .map(|m| m.id.clone())
+                .collect();
+            for id in ids {
+                let _ = planning.refresh_map(&id).await;
+            }
+            if let Ok(_idle) = planning.source_launches.try_lock() {
+                let unstarted: Vec<_> = planning
+                    .store
+                    .lock()
+                    .unwrap()
+                    .data
+                    .runs
+                    .iter()
+                    .filter(|r| {
+                        r.status == RunStatus::Launching
+                            && matches!(
+                                r.source_stage,
+                                Some(
+                                    crate::planning::SourceStage::Preparing
+                                        | crate::planning::SourceStage::Claimed
+                                )
+                            )
+                    })
+                    .map(|r| r.id.clone())
+                    .collect();
+                for id in unstarted {
+                    planning.set(&id, |r| {
+                        r.status = RunStatus::Failed;
+                        r.detail =
+                            "Source launch stopped before the Herdr attempt; nothing started"
+                                .into();
+                    });
+                }
+            }
+            let failed: Vec<_> = planning
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .runs
+                .iter()
+                .filter(|r| {
+                    r.status == RunStatus::Failed
+                        && r.source_request_id.is_some()
+                        && r.source_stage != Some(crate::planning::SourceStage::Released)
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            for id in failed {
+                planning.release_failed_source(&id).await;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     });
     let observing = hub.clone();
     tokio::spawn(async move {
@@ -2244,6 +2434,379 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
     serde_json::from_str(&reply).context("daemon sent invalid JSON")
 }
 
+impl Hub {
+    fn source_binding(
+        &self,
+        host: &str,
+        checkout: String,
+        path: String,
+    ) -> Result<crate::planning::MapSource> {
+        let endpoint = self.herdr_for(host)?;
+        let spoke_id = match &endpoint {
+            Herdr::Local(_) => None,
+            Herdr::Remote(l) => {
+                anyhow::ensure!(l.is_connected(), "source execution host is unavailable");
+                Some(
+                    l.pinned()
+                        .context("source spoke has no verified identity")?,
+                )
+            }
+        };
+        Ok(crate::planning::MapSource {
+            host: host.into(),
+            checkout,
+            path,
+            spoke_id,
+            herdr_session: endpoint.session(),
+        })
+    }
+    async fn source_call(
+        &self,
+        source: &crate::planning::MapSource,
+        operation: crate::planning::SourceOperation,
+    ) -> Result<crate::planning::SourceReply, HerdrError> {
+        self.herdr_for(&source.host)
+            .map_err(HerdrError::from)?
+            .source_operation(
+                crate::host::RequestIdentity {
+                    id: "planning-source",
+                    spoke: source.spoke_id.as_deref(),
+                    session: &source.herdr_session,
+                },
+                operation,
+            )
+            .await
+    }
+    async fn register_map(
+        &self,
+        map_id: Option<String>,
+        project: &str,
+        host: &str,
+        path: &str,
+        ws: &str,
+    ) -> Result<crate::planning::TrackedMap> {
+        crate::planning::relative(path)?;
+        let checkout = {
+            let store = self.store.lock().unwrap();
+            crate::planning::check_workstream(&store.data, project, ws)?;
+            store
+                .data
+                .projects
+                .iter()
+                .find(|p| p.id == project)
+                .context("unknown project")?
+                .checkouts
+                .get(host)
+                .context("configure the project checkout on the map host first")?
+                .clone()
+        };
+        let source = self.source_binding(host, checkout, path.into())?;
+        let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
+        self.store.lock().unwrap().planning_edit(|data| {
+            anyhow::ensure!(
+                !data.planning.maps.iter().any(|m| m.id != id
+                    && m.project_id == project
+                    && m.source.host == host
+                    && m.source.path == path),
+                "map source is already registered on this project"
+            );
+            if let Some(m) = data.planning.maps.iter_mut().find(|m| m.id == id) {
+                anyhow::ensure!(
+                    m.project_id == project,
+                    "a map cannot move to another project"
+                );
+                m.location_binding = None;
+                m.source = source;
+                m.default_workstream_id = ws.into();
+                m.unavailable = Some("source registration changed; refreshing".into());
+            } else {
+                anyhow::ensure!(
+                    data.planning.maps.len() < 64,
+                    "at most 64 maps may be registered"
+                );
+                data.planning.maps.push(crate::planning::TrackedMap {
+                    id: id.clone(),
+                    project_id: project.into(),
+                    source,
+                    default_workstream_id: ws.into(),
+                    snapshot: None,
+                    unavailable: Some("source has not been verified".into()),
+                    last_checked_ms: 0,
+                    retired_numbers: Default::default(),
+                    location_binding: None,
+                });
+            }
+            Ok(())
+        })?;
+        self.refresh_map(&id).await
+    }
+    async fn refresh_map(&self, id: &str) -> Result<crate::planning::TrackedMap> {
+        let (map, current_checkout) = {
+            let s = self.store.lock().unwrap();
+            let map = s
+                .data
+                .planning
+                .maps
+                .iter()
+                .find(|m| m.id == id)
+                .context("unknown map")?
+                .clone();
+            let checkout = s
+                .data
+                .projects
+                .iter()
+                .find(|p| p.id == map.project_id)
+                .and_then(|p| p.checkouts.get(&map.source.host))
+                .cloned();
+            (map, checkout)
+        };
+        let result = if current_checkout.as_ref() != Some(&map.source.checkout) {
+            Err(anyhow::anyhow!(
+                "project checkout changed; update the map registration explicitly"
+            ))
+        } else {
+            self.source_call(
+                &map.source,
+                crate::planning::SourceOperation::ReadMap {
+                    checkout: map.source.checkout.clone(),
+                    path: map.source.path.clone(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))
+            .and_then(|r| r.snapshot.context("source returned no map"))
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .observe_map(id, &map.source, result)
+    }
+    async fn resolve_map_decision(
+        &self,
+        id: &str,
+        ticket: u32,
+        revision: String,
+        request_id: String,
+        answer: String,
+    ) -> Result<crate::planning::TrackedMap> {
+        let map = self.refresh_map(id).await?;
+        anyhow::ensure!(map.unavailable.is_none(), "map source is unavailable");
+        let result = self
+            .source_call(
+                &map.source,
+                crate::planning::SourceOperation::Resolve {
+                    checkout: map.source.checkout.clone(),
+                    path: map.source.path.clone(),
+                    ticket,
+                    revision,
+                    request_id,
+                    answer,
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        self.store.lock().unwrap().observe_map(
+            id,
+            &map.source,
+            result.snapshot.context("source returned no map"),
+        )
+    }
+    async fn source_preview(
+        &self,
+        request: &crate::planning::SourceRequest,
+        options: &crate::planning::SourceOptions,
+    ) -> Result<crate::planning::SourcePreview> {
+        if let crate::planning::SourceRequest::Map { map_id, .. } = request {
+            self.refresh_map(map_id).await?;
+        }
+        let preview = crate::planning::preview(&self.store.lock().unwrap().data, request, options)?;
+        self.verify_workflow_host(&preview.settings).await?;
+        if let crate::planning::RunSource::Document { reference, .. } = &preview.source {
+            let binding =
+                self.source_binding(&preview.settings.host, String::new(), String::new())?;
+            anyhow::ensure!(
+                binding.spoke_id == preview.execution_spoke_id
+                    && preview
+                        .execution_session
+                        .as_ref()
+                        .is_none_or(|s| s == &binding.herdr_session),
+                "execution host changed while preparing the document"
+            );
+            self.source_call(
+                &binding,
+                crate::planning::SourceOperation::CheckDocument {
+                    reference: reference.clone(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        }
+        Ok(preview)
+    }
+    async fn launch_source(
+        self: &Arc<Self>,
+        request_id: &str,
+        expected: &crate::planning::SourcePreview,
+    ) -> Result<Run> {
+        crate::planning::valid_id(request_id)?;
+        // Serializes accepted intents, not source reads or long agent startup.
+        let _launch = self.source_launches.lock().await;
+        if let Some(run) = self
+            .store
+            .lock()
+            .unwrap()
+            .source_request(request_id)
+            .cloned()
+        {
+            anyhow::ensure!(
+                run.source_preview.as_ref() == Some(expected),
+                "request ID belongs to another launch"
+            );
+            return Ok(run);
+        }
+        anyhow::ensure!(
+            self.source_preview(&expected.request, &expected.options)
+                .await?
+                == *expected,
+            "source or launch settings changed; preview again"
+        );
+        let endpoint = self.herdr_for(&expected.settings.host)?;
+        let session = endpoint.session();
+        let (run, created) = self
+            .store
+            .lock()
+            .unwrap()
+            .create_source_run(request_id, expected, &session)?;
+        if !created {
+            return Ok(run);
+        }
+        if let crate::planning::RunSource::Map {
+            map_id,
+            ticket,
+            revision,
+            source,
+            registration,
+            ..
+        } = &expected.source
+        {
+            let result = self
+                .source_call(
+                    source,
+                    crate::planning::SourceOperation::Claim {
+                        checkout: source.checkout.clone(),
+                        path: source.path.clone(),
+                        ticket: *ticket,
+                        revision: revision.clone(),
+                        token: request_id.into(),
+                    },
+                )
+                .await;
+            match result {
+                Ok(reply) => {
+                    // A failed hub save cannot authorize a process launch; keep the claim for reconciliation.
+                    let observed = self.store.lock().unwrap().observe_map(
+                        map_id,
+                        registration,
+                        reply.snapshot.context("claim returned no map"),
+                    );
+                    if let Err(e) = observed {
+                        self.set(&run.id, |r| {
+                            r.status = RunStatus::Unknown;
+                            r.detail = format!("Ticket claimed; launch not confirmed: {e}");
+                        });
+                        return self.recorded_run(&run.id);
+                    }
+                    self.store.lock().unwrap().update_run(&run.id, |r| {
+                        r.source_stage = Some(crate::planning::SourceStage::Claimed)
+                    })?;
+                }
+                Err(e) => {
+                    let uncertain =
+                        matches!(e.kind.as_str(), "link_lost" | "timeout" | "ambiguous");
+                    self.set(&run.id, |r| {
+                        r.status = if uncertain {
+                            RunStatus::Unknown
+                        } else {
+                            RunStatus::Failed
+                        };
+                        r.detail = format!(
+                            "Ticket claim {}: {}",
+                            if uncertain {
+                                "outcome unknown; no duplicate launch will be attempted"
+                            } else {
+                                "refused; nothing launched"
+                            },
+                            e.message
+                        );
+                    });
+                    return self.recorded_run(&run.id);
+                }
+            }
+        }
+        // Persist the attempt boundary before any Herdr operation. A crash after
+        // this point is uncertain, while an earlier crash is a definite non-launch.
+        let run = self.store.lock().unwrap().update_run(&run.id, |r| {
+            r.source_stage = Some(crate::planning::SourceStage::Starting);
+            r.detail = "Source confirmed; creating a Herdr tab".into();
+        })?;
+        self.spawn_recorded(run.clone());
+        Ok(run)
+    }
+    async fn release_failed_source(&self, run_id: &str) {
+        let Ok(run) = self.recorded_run(run_id) else {
+            return;
+        };
+        if run.status != RunStatus::Failed
+            || run.source_stage == Some(crate::planning::SourceStage::Released)
+        {
+            return;
+        }
+        let (Some(token), Some(preview)) = (&run.source_request_id, &run.source_preview) else {
+            return;
+        };
+        if let crate::planning::RunSource::Map {
+            map_id,
+            ticket,
+            source,
+            registration,
+            ..
+        } = &preview.source
+        {
+            match self
+                .source_call(
+                    source,
+                    crate::planning::SourceOperation::Release {
+                        checkout: source.checkout.clone(),
+                        path: source.path.clone(),
+                        ticket: *ticket,
+                        token: token.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(reply) => {
+                    let _ = self.store.lock().unwrap().observe_map(
+                        map_id,
+                        registration,
+                        reply.snapshot.context("release returned no map"),
+                    );
+                    let _ = self.store.lock().unwrap().update_run(run_id, |r| {
+                        r.source_stage = Some(crate::planning::SourceStage::Released)
+                    });
+                }
+                Err(e) => {
+                    self.set(run_id, |r| {
+                        r.detail.push_str(&format!(
+                            " Ticket claim retained because release could not be confirmed: {}",
+                            e.message
+                        ))
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2303,6 +2866,7 @@ mod tests {
             interactions: tokio::sync::Mutex::new(()),
             host_observations: tokio::sync::Mutex::new(()),
             github_observations: tokio::sync::Mutex::new(()),
+            source_launches: tokio::sync::Mutex::new(()),
             active_waits: Mutex::new(HashMap::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })

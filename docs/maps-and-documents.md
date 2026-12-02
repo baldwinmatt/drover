@@ -1,0 +1,43 @@
+# Maps and document runs
+
+Configure a project's checkout on its execution host, create a workstream, then register a checkout-relative `map.md` on the project page. The map appears beneath the project. The registered host and checkout are authoritative; copies elsewhere are ignored. Use **Update authoritative map location** to change that source without changing the map ID.
+
+The map's sibling `issues/` directory contains numbered Markdown tickets. Metadata precedes the first `##` section:
+
+```markdown
+# Choose an approach
+Type: task
+Status: open
+Blocked by: 01, 02
+Owner decision: yes
+```
+
+`Type` accepts `build`, `task`, `research`, `prototype`, or `grilling`. `Status` is `open`, `claimed`, or `resolved`. `Blocked by` is optional. Add `Owner decision: yes` only when the ticket explicitly needs the owner; it then enters **Needs you** at the project's priority once its blockers are resolved. Ordinary progress remains on the map. Recording a decision writes its Answer and a context link in the map. Retries preserve the first decision.
+
+The map refreshes periodically and has a **Refresh map** button. Failed or invalid reads retain the last valid snapshot and timestamp, mark it unavailable, and disable dispatch. Removed ticket numbers are reserved; title and filename changes keep the same number's identity. The resolved map location is pinned too; changing a source alias requires an explicit registration update.
+
+## Dispatch
+
+Choose a frontier ticket, review its workstream, host, workflow, CLI, model and final instructions, then **Claim and dispatch**. The exact source revision is checked again; an authoritative file-locked claim is committed before Herdr starts anything. External claims and blocked tickets have no dispatch action. A fresh run is used; conversation forks are not advertised in the currently verified interactive modes.
+
+The run receives a targeted Wayfinder invocation with the authoritative map path and exact ticket, plus the Drover reporting/question instructions. The run and ticket are linked, but run completion does not resolve a ticket automatically.
+
+A confirmed failure to start releases only that dispatch's claim token. An uncertain launch retains the claim and is never automatically repeated. Interrupted pre-launch intents recover as confirmed non-launches, and their own claims are released when the authoritative host is reachable. A lost browser response offers **Check accepted run**, then an explicit same-ID retry if the hub never accepted it. Independent browser tabs keep separate recovery records.
+
+Local Wayfinder callers use the same cooperative claim operation:
+
+```sh
+drover tracker show --checkout /absolute/checkout --map .scratch/feature/map.md
+drover tracker claim --checkout /absolute/checkout --map .scratch/feature/map.md --ticket 3 --token unique-dispatch-id
+drover tracker release --checkout /absolute/checkout --map .scratch/feature/map.md --ticket 3 --token unique-dispatch-id
+```
+
+Claim writers must use this operation so the map's advisory lock serializes them. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released.
+
+## Documents
+
+Attach a managed-host Markdown/text file or readable document URL in **Docs**, then choose **Start from document**. A workstream attachment defaults to its workstream; a project attachment uses the project's configurable default workstream. Managed files default to their source host and cannot silently launch on another host. URLs use normal host selection. Workflow and launch overrides apply, and the confirmed run retains the effective settings and source attachment revision.
+
+Preflight runs on the selected execution host and surfaces missing, inaccessible or unsupported sources before launch. The agent reads the prose and accessible open comments, reports `Ready for instructions: <TL;DR>` through `drover_report_status`, and asks for direction through `drover_ask_question`. If reading fails later, it reports `Couldn't read document: <reason>` and asks for help. Full document/comment contents stay at the source. The private run keeps its instructions; the ledger records source links, launch outcomes and the agent's explicit short read summary.
+
+The file-backed source operations also run through the verified spoke transport. Changing a registered spoke or session cannot redirect an old source preview or control request to a replacement host.

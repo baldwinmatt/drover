@@ -757,6 +757,40 @@ impl Herdr {
             }
         }
     }
+    pub async fn source_operation(
+        &self,
+        identity: RequestIdentity<'_>,
+        operation: crate::planning::SourceOperation,
+    ) -> Result<crate::planning::SourceReply, HerdrError> {
+        match self {
+            Self::Local(_) => match tokio::time::timeout(
+                Duration::from_secs(15),
+                crate::planning::execute(operation),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|e| HerdrError {
+                    kind: "source_unavailable".into(),
+                    message: e.to_string(),
+                }),
+                Err(_) => Err(HerdrError {
+                    kind: "timeout".into(),
+                    message: "source operation timed out; its outcome is uncertain".into(),
+                }),
+            },
+            Self::Remote(link) => {
+                let value = link
+                    .bound_call(
+                        SpokeRequest::Source { operation },
+                        &identity,
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                serde_json::from_value(value).map_err(|e| bad("source result", e))
+            }
+        }
+    }
+
     pub async fn directory_exists(&self, path: &str) -> Result<bool, HerdrError> {
         match self {
             Self::Local(_) => Ok(std::path::Path::new(path).is_dir()),

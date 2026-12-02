@@ -3344,3 +3344,310 @@ fn a_fifo_artifact_is_refused_without_holding_the_hub_store() {
         200
     );
 }
+
+// Synthetic Markdown sources only: these tests never touch the project's tracker.
+fn planning_fixture(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("issues")).unwrap();
+    std::fs::write(
+        root.join("map.md"),
+        "# Synthetic map\n\n## Decisions so far\n",
+    )
+    .unwrap();
+    for (n, status, extra) in [
+        (1, "open", ""),
+        (2, "open", ""),
+        (3, "open", "Blocked by: 1\n"),
+        (4, "claimed", ""),
+        (5, "open", "Owner decision: yes\n"),
+    ] {
+        std::fs::write(root.join(format!("issues/{n:02}-ticket.md")),format!("# Synthetic ticket {n}\nType: build\nStatus: {status}\n{extra}\n## Demo\nSynthetic work only.\n")).unwrap();
+    }
+}
+fn planning_project(h: &Hub, cookie: &str, root: &std::path::Path, host: &str) -> (String, String) {
+    let (_, p) = post(h, cookie, "/api/projects", r#"{"name":"Planning fixture"}"#);
+    let p = p["project"]["id"].as_str().unwrap().to_owned();
+    let (_, w) = post(
+        h,
+        cookie,
+        &format!("/api/projects/{p}/workstreams"),
+        r#"{"name":"Source work"}"#,
+    );
+    let w = w["workstream"]["id"].as_str().unwrap().to_owned();
+    let (status, v) = post(
+        h,
+        cookie,
+        &format!("/api/projects/{p}/execution"),
+        &serde_json::json!({"default_host":host,"checkouts":{host:root}}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    (p, w)
+}
+fn register_synthetic_map(h: &Hub, cookie: &str, p: &str, w: &str, host: &str) -> String {
+    let (status, v) = post(
+        h,
+        cookie,
+        &format!("/api/projects/{p}/maps"),
+        &serde_json::json!({"host":host,"path":"map.md","workstream_id":w}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert!(v["map"]["unavailable"].is_null(), "{v}");
+    v["map"]["id"].as_str().unwrap().to_owned()
+}
+fn map_preview(h: &Hub, cookie: &str, map: &str, ticket: u32) -> serde_json::Value {
+    let (status, v) = post(
+        h,
+        cookie,
+        "/api/source-launches/preview",
+        &serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":ticket},"options":{}})
+            .to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    v["source_preview"].clone()
+}
+#[test]
+fn map_claim_precedes_launch_and_confirmations_replay_without_a_second_run() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let claim = root.path().join("issues/01-ticket.md");
+    let log = state.path().join("calls");
+    let panes = state.path().join("panes.json");
+    std::fs::write(&panes,r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"source-session","agent_status":"idle"}]}"#).unwrap();
+    let h = start_with(
+        state.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_CLAIM_CHECK", claim.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (p, w) = planning_project(&h, &cookie, root.path(), "local");
+    let map = register_synthetic_map(&h, &cookie, &p, &w, "local");
+    let expected = map_preview(&h, &cookie, &map, 1);
+    let body = serde_json::json!({"request_id":"map-confirmation","expected":expected}).to_string();
+    let (status, v) = post(&h, &cookie, "/api/source-launches", &body);
+    assert_eq!(status, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_owned();
+    wait_until("source launch", || {
+        run_view(&h, &cookie, &id)["status"] == "running"
+    });
+    assert!(claim.with_extension("md.observed").exists());
+    assert!(std::fs::read_to_string(&claim)
+        .unwrap()
+        .contains("Drover claim: map-confirmation"));
+    let (_, duplicate) = post(&h, &cookie, "/api/source-launches", &body);
+    assert_eq!(duplicate["run"]["id"], id);
+    wait_until("seed prompt", || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("Invoke the Wayfinder skill")
+    });
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("tab create").count(), 1);
+    assert!(calls.contains("exact ticket 01") && calls.contains("drover_ask_question"));
+    assert_eq!(
+        get(&h, &cookie, "/api/runs")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/source-launches/preview",
+            &serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":4},"options":{}})
+                .to_string()
+        )
+        .0,
+        400
+    );
+    let expected = map_preview(&h, &cookie, &map, 2);
+    std::fs::write(
+        root.path().join("issues/02-ticket.md"),
+        "# External claim\nType: build\nStatus: claimed\n",
+    )
+    .unwrap();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/source-launches",
+            &serde_json::json!({"request_id":"stale","expected":expected}).to_string()
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        get(&h, &cookie, "/api/runs")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    std::fs::remove_file(root.path().join("map.md")).unwrap();
+    let (_, v) = post(&h, &cookie, &format!("/api/maps/{map}/refresh"), "{}");
+    assert!(v["map"]["unavailable"].is_string());
+    assert_eq!(v["map"]["snapshot"]["title"], "Synthetic map");
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/source-launches/preview",
+            &serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":2},"options":{}})
+                .to_string()
+        )
+        .0,
+        400
+    );
+}
+#[test]
+fn map_definite_nonlaunch_releases_own_claim_but_unknown_launch_keeps_it() {
+    for unknown in [false, true] {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer
+            .path()
+            .join(if unknown { "checkout" } else { "no-tab" });
+        planning_fixture(&root);
+        let state = tempfile::tempdir().unwrap();
+        let env = if unknown {
+            vec![("FAKE_HERDR_NOT_READY", "1")]
+        } else {
+            vec![]
+        };
+        let h = start_with(state.path(), "demo", &env);
+        let c = login(&h);
+        let (p, w) = planning_project(&h, &c, &root, "local");
+        let map = register_synthetic_map(&h, &c, &p, &w, "local");
+        let expected = map_preview(&h, &c, &map, 1);
+        let (_, v) = post(
+            &h,
+            &c,
+            "/api/source-launches",
+            &serde_json::json!({"request_id":"failure-claim","expected":expected}).to_string(),
+        );
+        let id = v["run"]["id"].as_str().unwrap();
+        wait_until("final launch outcome", || {
+            run_view(&h, &c, id)["status"] == if unknown { "unknown" } else { "failed" }
+        });
+        if unknown {
+            assert!(std::fs::read_to_string(root.join("issues/01-ticket.md"))
+                .unwrap()
+                .contains("Status: claimed"));
+        } else {
+            wait_until("matching claim released", || {
+                std::fs::read_to_string(root.join("issues/01-ticket.md"))
+                    .unwrap()
+                    .contains("Status: open")
+            });
+        }
+        assert!(std::fs::read_to_string(root.join("issues/04-ticket.md"))
+            .unwrap()
+            .contains("Status: claimed"));
+    }
+}
+#[test]
+fn document_sources_are_attachment_bound_and_preflight_access_before_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("document.md");
+    std::fs::write(
+        &file,
+        "# Proposal\nUse blue.\n\n## Open comments\nOwner: use green instead.\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let (status,_)=post(&h,&c,"/api/artifacts/attach",&serde_json::json!({"scope":{"kind":"workstream","id":w},"reference":{"kind":"file","host":"local","path":file},"group":"doc","title":"Proposal"}).to_string());
+    assert_eq!(status, 200);
+    let data = get(&h, &c, "/api/artifacts");
+    let a = &data["artifact_data"]["attachments"][0];
+    let attachment = a["id"].as_str().unwrap();
+    let request = serde_json::json!({"kind":"document","attachment_id":attachment});
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/preview",
+        &serde_json::json!({"request":request,"options":{}}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    let expected = v["source_preview"].clone();
+    assert!(expected["settings"]["final_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("open threads"));
+    assert_eq!(expected["settings"]["workstream_id"], w);
+    post(
+        &h,
+        &c,
+        &format!("/api/attachments/{attachment}/detach"),
+        &serde_json::json!({"revision":a["revision"]}).to_string(),
+    );
+    assert_eq!(
+        post(
+            &h,
+            &c,
+            "/api/source-launches",
+            &serde_json::json!({"request_id":"detached","expected":expected}).to_string()
+        )
+        .0,
+        400
+    );
+    let (_,artifact)=post(&h,&c,"/api/artifacts/attach",&serde_json::json!({"scope":{"kind":"project","id":p},"reference":{"kind":"file","host":"local","path":file},"group":"doc"}).to_string());
+    assert!(artifact["ok"].as_bool().unwrap());
+    let data = get(&h, &c, "/api/artifacts");
+    let a = data["artifact_data"]["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["scope"]["kind"] == "project")
+        .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/preview",
+        &serde_json::json!({"request":{"kind":"document","attachment_id":a["id"]},"options":{}})
+            .to_string(),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("missing"));
+    assert!(get(&h, &c, "/api/runs")["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+#[test]
+fn remote_map_operations_claim_only_the_authoritative_spoke_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let spoke_dir = tempfile::tempdir().unwrap();
+    let claim = root.path().join("issues/01-ticket.md");
+    let spoke = start_spoke(
+        spoke_dir.path(),
+        &[("FAKE_HERDR_CLAIM_CHECK", claim.to_str().unwrap())],
+    );
+    let h = start_remote_hub(state.path(), &spoke, &[]);
+    let c = login(&h);
+    wait_host(&h, &c, "spoke connected", |v| v["state"] == "connected");
+    let (p, w) = planning_project(&h, &c, root.path(), "linux");
+    let map = register_synthetic_map(&h, &c, &p, &w, "linux");
+    let expected = map_preview(&h, &c, &map, 1);
+    assert_eq!(expected["settings"]["host"], "linux");
+    assert!(expected["execution_spoke_id"].is_string());
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches",
+        &serde_json::json!({"request_id":"remote-map","expected":expected}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert!(std::fs::read_to_string(claim)
+        .unwrap()
+        .contains("Drover claim: remote-map"));
+}

@@ -25,3 +25,5 @@ pub fn random_hex(bytes: usize) -> String {
 }
 
 pub mod remote_mcp;
+
+pub mod planning;

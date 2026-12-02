@@ -124,10 +124,11 @@ let historyView = { workstream_id: null, history: null };
 let historyGeneration = 0;
 const historyRequests = new Map();
 let historyPage = {workstream_id:null,cursor:null,previous:[],report_day:null,parent:null};
-let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [] };
+let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [], planning: {maps:[],project_workstreams:{}} };
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '', host: 'local' };
 const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => D.runs.find(r => r.id === id);
+const mapOf = id => D.planning.maps.find(m=>m.id===id);
 const hostOf = (id) => D.hosts.find(h => h.id === id);
 const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
 const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; };
@@ -203,6 +204,7 @@ async function changePriority(step) {
 // is confirmed), and native requests (with Open pane when this mode cannot address them). Oldest first.
 function allNeeds() {
   const items = [];
+  for(const map of D.planning.maps) for(const ticket of map.snapshot?.tickets ?? []) if(ticket.owner_decision && ticket.status==='open' && ticket.reason==='needs owner decision') items.push({id:'map-decision:'+map.id+':'+ticket.number,kind:'map',map,ticket,project_id:map.project_id,ms:ticket.decision_since_ms ?? map.snapshot.read_ms});
   for (const q of D.questions) if (q.status !== 'delivered') items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
   for (const r of D.runs) {
     const uncertain = r.trust_decision?.outcome === 'delivery_unknown' || r.launch_prompt_outcome === 'delivery_unknown';
@@ -218,7 +220,7 @@ const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needP
 function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run || n.workstream_id) {const id=n.run?.workstream_id ?? n.workstream_id;c[id]=(c[id]||0)+1;} return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
-const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'], host: ['Host warning', 'warn'], artifact:['PR attention','bad'] };
+const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'], host: ['Host warning', 'warn'], artifact:['PR attention','bad'], map:['Map decision','bad'] };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;
@@ -231,7 +233,7 @@ function rail() {
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
     const [label, chip] = KIND[n.kind];
-    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${n.affected} runs affected` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div></div>`;
+    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${n.affected} runs affected` : n.kind==='map' ? `${n.map.snapshot.title} · ${n.ticket.number}: ${n.ticket.title}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div></div>`;
   }
   h += `<div class="row muted" id="hidden-needs">${A.length - N.length} items hidden below next</div>`;
   h += `<div class="sec"><span>Hosts</span><span>${D.hosts.length}</span></div>`;
@@ -240,10 +242,12 @@ function rail() {
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
     const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id)))).sort(byPriority);
-    if (f && !wss.length) continue;
+    const maps = D.planning.maps.filter(x=>x.project_id===p.id && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name)));
+    if (f && !wss.length && !maps.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0) + N.filter(n=>n.project_id===p.id && !n.workstream_id && !n.run).length;
     h += `<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span><span class="meta">${esc(p.priority)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
     if (!isOpen) continue;
+    for(const map of maps) h+=`<div class="row map" role="treeitem" tabindex="0" data-sel="map:${esc(map.id)}" aria-selected="${sel==='map:'+map.id}"><span class="t">${esc(map.snapshot?.title ?? map.source.path)}</span><span class="meta">map${map.unavailable ? ' · unavailable' : ''}</span></div>`;
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
       h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
@@ -273,7 +277,7 @@ function artifactOf(id) { return D.artifact_data?.artifacts.find(a=>a.id===id ||
 function artifactCard(a, attachment) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;
-  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,id)).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
+  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,id)).join(', ')}</p>` : ''}${attachment && a.group==='doc' ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
 }
 function artifactPanel(scope) {
   const key=scope.kind+':'+scope.id, attachments=(D.artifact_data?.attachments ?? []).filter(a=>a.active && a.scope.kind===scope.kind && a.scope.id===scope.id);
@@ -284,11 +288,15 @@ function githubPanel(p) {
   return `<h3>GitHub observation</h3><p class="muted">Read-only observation of selected repositories. Review and merge in GitHub.</p>${watches.map(w=>`<div class="card"><strong>${esc(w.repository)}</strong><p>${esc(w.owner_login)} · ${w.error ? esc(w.error) : w.last_sync_ms ? 'Updated '+ago(w.last_sync_ms)+' ago' : 'Not yet observed'}</p><button class="b" data-unwatch="${esc(w.repository)}" data-project="${esc(p.id)}" data-owner="${esc(w.owner_login)}">Stop watching</button></div>`).join('')}<form class="card" data-watch-repository="${esc(p.id)}">${field('github-repo:'+p.id,'GitHub repository URL')}${field('github-owner:'+p.id,'Your GitHub login')}<button class="b">Watch repository</button></form><button class="b" data-refresh-github>Refresh GitHub</button>`;
 }
 function runCrumb(r) { const w = wsOf(r.workstream_id); if (!w) return ''; return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
+function sourceCrumb(r) {
+  const source=r.source_preview?.source;if(!source) return '';
+  return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
+}
 function runPanel(r) {
   const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
   const focus = vf.controls.includes('focus');
-  return `${runCrumb(r)}<h2>${esc(r.id)}</h2>
+  return `${runCrumb(r)}${sourceCrumb(r)}<h2>${esc(r.id)}</h2>
    <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
    <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}
@@ -407,17 +415,77 @@ function wsPanel(w) {
 function projPanel(p) {
   const wss = D.workstreams.filter(w => w.project_id === p.id).sort(byPriority);
   return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}
+   ${projectMaps(p)}
    ${projectWorkflows(p)}
    ${artifactPanel({kind:'project',id:p.id})}
    ${githubPanel(p)}
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
    <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
 }
+
+let sourcePreview=null,sourceGeneration=0,sourceBusy=false;
+const sourcePendingPrefix='drover.sourceConfirmation:';
+function readSourcePending(id) {try {const x=JSON.parse(localStorage.getItem(sourcePendingPrefix+id)||'null');return x?.request_id===id ? x : null;}catch{return null;}}
+function sourcePendings() {const out=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k?.startsWith(sourcePendingPrefix)){const x=readSourcePending(k.slice(sourcePendingPrefix.length));if(x)out.push(x);}}return out;}
+window.addEventListener('storage',e=>{if(e.key?.startsWith(sourcePendingPrefix)) render();});
+function sourceStillCurrent(expected) {
+  const s=expected.source;
+  if(s.kind==='map') {const map=mapOf(s.map_id);return map && !map.unavailable && map.snapshot?.revision===s.revision;}
+  const a=D.artifact_data?.attachments.find(a=>a.id===s.attachment_id);
+  return a?.active && a.revision===s.attachment_revision;
+}
+function wsOptions(project,selected) {return D.workstreams.filter(w=>w.project_id===project).map(w=>`<option value="${esc(w.id)}" ${w.id===selected?'selected':''}>${esc(w.name)}</option>`).join('');}
+function projectMaps(p) {
+ const maps=D.planning.maps.filter(m=>m.project_id===p.id),ws=D.planning.project_workstreams[p.id] ?? D.workstreams.find(w=>w.project_id===p.id)?.id;
+ return `<h3>Maps</h3>${maps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)}${m.unavailable?' · unavailable':''}</p>`).join('')||'<p class="muted">No maps registered.</p>'}<form class="card" data-register-map="${esc(p.id)}"><strong>Register a map</strong><label>Authoritative host<select data-key="map-host:${esc(p.id)}" data-default="local">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('map-path:'+p.id,'Checkout-relative map path (for example .scratch/feature/map.md)')}<label>Default workstream<select data-key="map-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}">${wsOptions(p.id,ws)}</select></label><button class="b" ${!ws?'disabled':''}>Register map</button></form><form class="actions" data-default-workstream="${esc(p.id)}"><label>Project default workstream<select data-key="project-default-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}">${wsOptions(p.id,ws)}</select></label><button class="b" ${!ws?'disabled':''}>Save default workstream</button></form>`;
+}
+async function saveMapForm(f) {const id=f.dataset.registerMap,read=s=>f.querySelector(`[data-key="${CSS.escape(s)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(id)+'/maps',{map_id:f.dataset.mapId||null,host:read('map-host:'+id),path:read('map-path:'+id),workstream_id:read('map-ws:'+id)}),'Map registration refused');}
+function sourceForm(request,project,defaultWs,requiredHost) {
+ const origin=JSON.stringify(request),key='source:'+origin+':',pending=sourcePendings().find(x=>x.origin===origin);
+ if(pending) return `<div class="card urgent" data-source-pending><h3>Launch outcome needs checking</h3><p>${esc(pending.expected.settings.workflow_name)} · ${esc(wsOf(pending.expected.settings.workstream_id)?.name ?? pending.expected.settings.workstream_id)} · ${esc(pending.expected.settings.host)}</p><pre>${esc(pending.expected.settings.final_prompt)}</pre><button class="b" data-check-source="${esc(pending.request_id)}">Check accepted run</button>${pending.checked_missing?`<button class="b" data-retry-source="${esc(pending.request_id)}">Retry this confirmed request</button>`:''}</div>`;
+ const workflows=D.workflows.filter(w=>w.project_id===project);
+ let html=`<form class="card" data-source-preview="${esc(origin)}" data-project="${esc(project)}"><h3>${request.kind==='map'?'Dispatch this ticket':'Start document run'}</h3><p class="muted">A fresh run is used. Conversation fork is unavailable in the current verified interactive modes.</p><label>Workstream<select data-key="${esc(key+'workstream')}" data-default="${esc(defaultWs)}">${wsOptions(project,defaultWs)}</select></label><label>Workflow<select data-key="${esc(key+'workflow')}"><option value="">No workflow</option>${workflows.map(w=>`<option value="${esc(w.id)}">${esc(w.fields?.name ?? w.name)}</option>`).join('')}</select></label><label>Host<select data-key="${esc(key+'host')}" data-default="${esc(requiredHost||'')}"><option value="">Workflow / project default</option>${D.hosts.filter(h=>!requiredHost||h.id===requiredHost).map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label><label>Agent CLI<select data-key="${esc(key+'cli')}"><option value="">Workflow / Claude Code</option><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="opencode">OpenCode</option></select></label>${field(key+'model','Model override (blank: workflow default)')}<label>Model policy<select data-key="${esc(key+'model-mode')}" data-default="inherit"><option value="inherit">Use template model unless overridden</option><option value="default">Use CLI default</option></select></label><label>Instructions<select data-key="${esc(key+'instructions-mode')}" data-default="inherit"><option value="inherit">Use workflow instructions</option><option value="replace">Replace workflow instructions</option></select><textarea data-key="${esc(key+'instructions')}" maxlength="16000" placeholder="Launch instructions override"></textarea></label><button class="b primary" data-source-submit="${esc(origin)}">Preview ${request.kind==='map'?'dispatch':'document launch'}</button></form>`;
+ if(sourcePreview?.origin===origin){const p=sourcePreview.expected.settings;html+=`<div class="card" data-source-confirmation><h3>Confirm launch settings</h3><p>${esc(wsOf(p.workstream_id)?.name??p.workstream_id)} · ${esc(p.cli)} · ${esc(p.model||'CLI default')} · ${esc(p.host)} · ${esc(p.cwd)} · ${esc(p.workflow_name)} revision ${p.workflow_revision}</p><pre style="white-space:pre-wrap">${esc(p.final_prompt)}</pre><button class="b primary" data-confirm-source ${sourceBusy?'disabled':''}>${request.kind==='map'?'Claim and dispatch':'Confirm document launch'}</button></div>`;}
+ return html;
+}
+async function previewSourceForm(f) {
+ const request=JSON.parse(f.dataset.sourcePreview),origin=JSON.stringify(request),key='source:'+origin+':',read=n=>f.querySelector(`[data-key="${CSS.escape(key+n)}"]`).value,options={workstream_id:read('workstream'),workflow_id:read('workflow')||null,host:read('host')||null,cli:read('cli')||null,model:read('model-mode')==='default'?'':read('model')||null,instructions:read('instructions-mode')==='replace'?read('instructions'):null},generation=++sourceGeneration,selection=sel;
+ sourcePreview=null;
+ return act(async()=>{const result=await post('/source-launches/preview',{request,options});if(generation===sourceGeneration&&selection===sel) sourcePreview={request_id:crypto.randomUUID(),origin,expected:result.source_preview};},'Source preview refused');
+}
+async function confirmSource(value,retry=false) {
+ if(!value||sourceBusy)return;sourceBusy=true;render();
+ const pending={...value,checked_missing:false};try{localStorage.setItem(sourcePendingPrefix+value.request_id,JSON.stringify(pending));}catch{sourceBusy=false;render();banner('Cannot save the confirmation for recovery. Nothing was launched.');return;}
+ try {const result=await post('/source-launches',{request_id:value.request_id,expected:value.expected});localStorage.removeItem(sourcePendingPrefix+value.request_id);sourcePreview=null;await refresh(true);go('run:'+result.run.id);banner('');}
+ catch(e) {if(e.definitive){localStorage.removeItem(sourcePendingPrefix+value.request_id);sourcePreview=null;banner('Source launch refused: '+e.message);}else banner('Launch response unavailable. Check the accepted request before retrying.');}
+ finally {sourceBusy=false;render();}
+}
+async function checkSource(id) {
+ try {const result=await api('/source-launches/'+encodeURIComponent(id));if(result.run){localStorage.removeItem(sourcePendingPrefix+id);sourcePreview=null;await refresh(true);go('run:'+result.run.id);}else{const p=readSourcePending(id);if(p)localStorage.setItem(sourcePendingPrefix+id,JSON.stringify({...p,checked_missing:true}));render();banner('No accepted run is recorded. You may explicitly retry the same confirmed request.');}}
+ catch(e){banner('Cannot check source launch: '+e.message);}
+}
+function mapPanel(map,selectedTicket) {
+ const snapshot=map.snapshot,ws=map.default_workstream_id;
+ let h=`<div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><p>Authoritative source: ${esc(map.source.host)}:${esc(map.source.path)} · ${snapshot?'last valid '+ago(snapshot.read_ms)+' ago':'not yet read'}</p><button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button>${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; last valid state is shown.</div>`:''}`;
+ for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>r.source_preview?.source.kind==='map'&&r.source_preview.source.map_id===map.id&&r.source_preview.source.ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.length?' · blocked by '+t.blockers.join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,r.id)} · ${esc(STATUS(r))}</p>`).join('')}`;
+ if(sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}))||(!map.unavailable&&t.status==='open'&&t.reason===null&&!t.owner_decision))h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
+ if(t.owner_decision&&t.status==='open')h+=`<form data-map-decision="${esc(map.id)}:${t.number}"><label>Owner decision<textarea data-key="map-answer:${esc(map.id)}:${t.number}" required maxlength="4000"></textarea></label><button class="b primary" data-map-answer="${esc(map.id)}:${t.number}" ${map.unavailable||t.reason!=='needs owner decision'?'disabled':''}>Record decision</button></form>`;
+ h+='</div>';}
+ h+=`<details><summary>Update authoritative map location</summary><form class="card" data-update-map="${esc(map.id)}"><label>Host<select data-key="mapedit:${esc(map.id)}:host" data-default="${esc(map.source.host)}">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('mapedit:'+map.id+':path','Checkout-relative map path',map.source.path)}<label>Default workstream<select data-key="mapedit:${esc(map.id)}:workstream" data-default="${esc(map.default_workstream_id)}">${wsOptions(map.project_id,map.default_workstream_id)}</select></label><button class="b">Update map source</button></form></details>`;
+ return h;
+}
+function documentPanel(id) {
+ const pending=sourcePendings().find(p=>p.origin===JSON.stringify({kind:'document',attachment_id:id}));if(pending)return sourceForm({kind:'document',attachment_id:id},'',pending.expected.settings.workstream_id,null);
+ const a=D.artifact_data?.attachments.find(a=>a.id===id&&a.active),artifact=a&&artifactOf(a.artifact_id);if(!a||!artifact)return '<p>Document attachment is no longer active.</p>';
+ const w=a.scope.kind==='workstream'?wsOf(a.scope.id):null,project=w?.project_id??a.scope.id,ws=w?.id??D.planning.project_workstreams[project]??D.workstreams.find(w=>w.project_id===project)?.id,host=['file','unresolved_file'].includes(artifact.identity.kind)?artifact.identity.host:null;
+ return `<div class="crumb">${lnk('proj:'+project,proj(project)?.name??'')}</div><h2>Read ${esc(artifact.title)}</h2>${artifactCard(artifact,null)}${sourceForm({kind:'document',attachment_id:id},project,ws??'',host)}`;
+}
 function localHostPanel() {
   const outage=D.panes?.outage, affected=(D.panes?.affected_run_ids ?? []).map(runOf).filter(Boolean);
   return `<h2>Local execution host</h2>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${affected.length} runs affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,r.id)}</p>`).join('')}`;
 }
 function needPanel(n) {
+  if(n.kind==='map') return mapPanel(n.map,n.ticket.number);
   if(n.kind==='host') return n.host ? hostPanel(n.host) : localHostPanel();
   if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null)}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
   const r = n.run;
@@ -447,6 +515,9 @@ function detail() {
   else if (t === 'h' && hostOf(id)) h = hostPanel(hostOf(id));
   else if(t==='artifact-attention') {const n=allNeeds().find(n=>n.id===sel);h=n ? needPanel(n) : '<p>This attention item is cleared.</p>';}
   else if (t === 'artifact' && artifactOf(id)) h = `<h2>Artifact</h2>${artifactCard(artifactOf(id),null)}`;
+  else if (t === 'map' && mapOf(id)) h=mapPanel(mapOf(id));
+  else if (t === 'map-decision') {const [mid,num]=id.split(':');if(mapOf(mid)) h=mapPanel(mapOf(mid),Number(num));}
+  else if(t==='document') h=documentPanel(id);
   else if (t === 'run' && runOf(id)) h = runPanel(runOf(id));
   else if (t === 'ws' && wsOf(id)) h = wsPanel(wsOf(id));
   else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
@@ -460,7 +531,7 @@ function detail() {
 // ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
 function render() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
@@ -477,18 +548,19 @@ function expandFor(s) {
   const [t, ...r] = s.split(':'), id = r.join(':');
   if (t === 'run' && runOf(id)) { open.add(runOf(id).workstream_id); const w = wsOf(runOf(id).workstream_id); if (w) open.add(w.project_id); }
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
+  if(t==='map' && mapOf(id)) open.add(mapOf(id).project_id);
 }
-const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
+const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;sourceGeneration++;sourcePreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
 
 // ---- data ---------------------------------------------------------------------
 async function refresh(force) {
   try {
-    const [o, r, q, p, hs, a] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts')]);
-    const next = { artifact_data:a.artifact_data, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
+    const [o, r, q, p, hs, a, planning] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning')]);
+    const next = { planning:planning.planning, artifact_data:a.artifact_data, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const s = JSON.stringify(next);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
-    if (force || s !== sig) { sig = s; D = next; render(); }
+    if (force || s !== sig) { sig = s; D = next; if(sourcePreview && !sourceStillCurrent(sourcePreview.expected)) {sourceGeneration++;sourcePreview=null;} render(); }
     $('session').classList.toggle('bad', !!p.error);
     if (hubDown) { hubDown = false; banner(''); }
     void refreshHistory();
@@ -503,6 +575,11 @@ async function act(fn, refusal) {
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
+  if((t=c('[data-read-document]'))) return go('document:'+t.dataset.readDocument);
+  if((t=c('[data-refresh-map]'))) {sourceGeneration++;sourcePreview=null;return act(()=>post('/maps/'+encodeURIComponent(t.dataset.refreshMap)+'/refresh',{}),'Map refresh refused');}
+  if(c('[data-confirm-source]')) return confirmSource(sourcePreview);
+  if((t=c('[data-check-source]'))) return checkSource(t.dataset.checkSource);
+  if((t=c('[data-retry-source]'))) return confirmSource(readSourcePending(t.dataset.retrySource),true);
   if((t=c('[data-dismiss-host]:not([data-remote])'))) return act(()=>post('/host-warning/dismiss',{outage_id:t.dataset.dismissHost}),'Dismiss refused');
   if((t=c('[data-detach-artifact]'))) return act(()=>post('/attachments/'+encodeURIComponent(t.dataset.detachArtifact)+'/detach',{revision:Number(t.dataset.attachmentRevision)}),'Detach refused');
   if((t=c('[data-ack-artifact]'))) return act(()=>post('/artifact-attention/'+encodeURIComponent(t.dataset.ackArtifact)+'/ack',{}),'Acknowledgment refused');
@@ -528,6 +605,12 @@ document.addEventListener('submit', (e) => {
   e.preventDefault();
   const f = e.target; let t;
   if (f.id === 'login-form') return login();
+  if(f.dataset.registerMap) return saveMapForm(f);
+  if(f.dataset.updateMap) {const map=mapOf(f.dataset.updateMap),read=n=>f.querySelector(`[data-key="${CSS.escape('mapedit:'+map.id+':'+n)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(map.project_id)+'/maps',{map_id:map.id,host:read('host'),path:read('path'),workstream_id:read('workstream')}),'Map update refused');}
+  if(f.dataset.defaultWorkstream) return act(()=>post('/projects/'+encodeURIComponent(f.dataset.defaultWorkstream)+'/default-workstream',{workstream_id:f.querySelector('select').value}),'Default workstream refused');
+  if(f.dataset.mapDecision) {const [id,number]=f.dataset.mapDecision.split(':'),map=mapOf(id),answer=f.querySelector('textarea').value;return act(()=>post('/maps/'+encodeURIComponent(id)+'/decisions/'+number,{revision:map.snapshot.revision,request_id:crypto.randomUUID(),answer}),'Map decision refused');}
+  if(f.dataset.sourcePreview) return previewSourceForm(f);
+
   const read = key => f.querySelector(`[data-key="${CSS.escape(key)}"]`).value;
   if((t=f.dataset.attachArtifact)) { const [kind,...rest]=t.split(':'),id=rest.join(':'),raw=read('artifact-ref:'+t),reference=/^https?:\/\//.test(raw) ? {kind:'url',url:raw} : {kind:'file',host:read('artifact-host:'+t)||'local',path:raw};return act(()=>post('/artifacts/attach',{scope:{kind,id},reference,group:read('artifact-group:'+t),title:read('artifact-title:'+t)}),'Attach refused'); }
   if((t=f.dataset.attachExisting)) {const [kind,...rest]=t.split(':');return act(()=>post('/artifacts/attach',{scope:{kind,id:rest.join(':')},artifact_id:read('artifact-existing:'+t)}),'Attach refused');}
@@ -545,7 +628,7 @@ document.addEventListener('submit', (e) => {
   if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd, cli: drafts.cli ?? 'claude', host: drafts.host || 'local' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
-document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });
+document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if(k.startsWith('source:')) {sourceGeneration++;sourcePreview=null;document.querySelector('[data-source-confirmation]')?.remove();} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else {previewGeneration++;launchPreview=null;m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');
@@ -557,7 +640,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);
   else if (e.key === '/') { e.preventDefault(); $('filter').focus(); }
   else if (e.key === 'l' || (e.key === 'h' && open.has(k))) { e.key === 'l' ? open.add(k) : open.delete(k); render(); }
-  else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus]'); if (a) { e.preventDefault(); a.focus(); } }
+  else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus], #detail .primary:not(:disabled)'); if (a) { e.preventDefault(); a.focus(); } }
 });
 
 function showLogin() { clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'shell', 'keys']) $(id).hidden = true; }

@@ -1,0 +1,1391 @@
+//! Authoritative Markdown maps and source-seeded, confirmed launches.
+//! Source I/O runs on the execution host; durable hub records contain metadata only.
+use crate::state::{now_ms, StateData, Store};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+
+const MAX_FILE: u64 = 64 * 1024;
+const MAX_TICKETS: usize = 128;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanningData {
+    pub maps: Vec<TrackedMap>,
+    pub project_workstreams: BTreeMap<String, String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapSource {
+    pub host: String,
+    pub checkout: String,
+    pub path: String,
+    pub spoke_id: Option<String>,
+    pub herdr_session: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrackedMap {
+    pub id: String,
+    pub project_id: String,
+    pub source: MapSource,
+    pub default_workstream_id: String,
+    pub snapshot: Option<MapSnapshot>,
+    pub unavailable: Option<String>,
+    pub last_checked_ms: u64,
+    pub retired_numbers: BTreeSet<u32>,
+    #[serde(default)]
+    pub location_binding: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapSnapshot {
+    pub checkout: String,
+    pub location: String,
+    pub title: String,
+    pub revision: String,
+    pub read_ms: u64,
+    pub tickets: Vec<MapTicket>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapTicket {
+    pub number: u32,
+    pub title: String,
+    pub path: String,
+    pub kind: String,
+    pub status: String,
+    pub blockers: Vec<u32>,
+    pub owner_decision: bool,
+    pub claim: Option<String>,
+    pub reason: Option<String>,
+    pub decision_since_ms: Option<u64>,
+}
+impl MapTicket {
+    pub fn frontier(&self) -> bool {
+        self.status == "open" && self.reason.is_none() && !self.owner_decision
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceRequest {
+    Map { map_id: String, ticket: u32 },
+    Document { attachment_id: String },
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceOptions {
+    pub workstream_id: Option<String>,
+    pub workflow_id: Option<String>,
+    pub host: Option<String>,
+    pub cli: Option<String>,
+    pub model: Option<String>,
+    pub instructions: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunSource {
+    Map {
+        map_id: String,
+        ticket: u32,
+        ticket_path: String,
+        revision: String,
+        source: MapSource,
+        registration: Box<MapSource>,
+    },
+    Document {
+        artifact_id: String,
+        attachment_id: String,
+        attachment_revision: u64,
+        reference: DocumentReference,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DocumentReference {
+    File { host: String, path: String },
+    Url { url: String },
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceStage {
+    Preparing,
+    Claimed,
+    Starting,
+    Released,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourcePreview {
+    pub request: SourceRequest,
+    pub options: SourceOptions,
+    pub source: RunSource,
+    pub settings: crate::workflow::EffectiveLaunch,
+    pub execution_spoke_id: Option<String>,
+    pub execution_session: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SourceOperation {
+    ReadMap {
+        checkout: String,
+        path: String,
+    },
+    Claim {
+        checkout: String,
+        path: String,
+        ticket: u32,
+        revision: String,
+        token: String,
+    },
+    Release {
+        checkout: String,
+        path: String,
+        ticket: u32,
+        token: String,
+    },
+    Resolve {
+        checkout: String,
+        path: String,
+        ticket: u32,
+        revision: String,
+        request_id: String,
+        answer: String,
+    },
+    CheckDocument {
+        reference: DocumentReference,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceReply {
+    pub snapshot: Option<MapSnapshot>,
+    pub readable: bool,
+}
+
+pub fn valid_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 100
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+        "invalid request ID"
+    );
+    Ok(())
+}
+pub(crate) fn relative(raw: &str) -> Result<&Path> {
+    let p = Path::new(raw);
+    ensure!(
+        !raw.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_))),
+        "map path must be checkout-relative without dot or parent components"
+    );
+    ensure!(
+        p.extension().is_some_and(|e| e == "md"),
+        "map source must be Markdown"
+    );
+    Ok(p)
+}
+fn source_path(checkout: &str, raw: &str) -> Result<PathBuf> {
+    ensure!(
+        Path::new(checkout).is_absolute(),
+        "checkout must be absolute"
+    );
+    let root = std::fs::canonicalize(checkout).context("project checkout is unavailable")?;
+    let path =
+        std::fs::canonicalize(root.join(relative(raw)?)).context("map source is unavailable")?;
+    ensure!(
+        path.starts_with(&root),
+        "map source escapes its project checkout"
+    );
+    Ok(path)
+}
+fn read_text(path: &Path) -> Result<String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .context("source is not readable")?;
+    ensure!(f.metadata()?.is_file(), "source must be a regular file");
+    let mut text = String::new();
+    Read::by_ref(&mut f)
+        .take(MAX_FILE + 1)
+        .read_to_string(&mut text)
+        .context("source must be UTF-8 text")?;
+    ensure!(text.len() as u64 <= MAX_FILE, "source exceeds 64 KiB");
+    Ok(text)
+}
+fn digest(bytes: &[u8]) -> String {
+    // A content revision guards stale previews, not an authentication primitive.
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+fn metadata<'a>(text: &'a str, key: &str) -> Result<Option<&'a str>> {
+    let mut found = None;
+    for line in text.lines().take_while(|l| !l.starts_with("## ")) {
+        if let Some(value) = line.strip_prefix(key) {
+            ensure!(found.is_none(), "duplicate {key} field");
+            found = Some(value.trim());
+        }
+    }
+    Ok(found)
+}
+fn title(text: &str) -> Result<String> {
+    let value = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .context("source has no title")?;
+    ensure!(
+        !value.trim().is_empty() && value.len() <= 500,
+        "invalid source title"
+    );
+    Ok(value.trim().into())
+}
+fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
+    let kind = metadata(text, "Type:")?.context("ticket has no Type")?;
+    ensure!(
+        matches!(
+            kind,
+            "build" | "task" | "research" | "prototype" | "grilling"
+        ),
+        "unsupported ticket type"
+    );
+    let status = metadata(text, "Status:")?.context("ticket has no Status")?;
+    ensure!(
+        matches!(status, "open" | "claimed" | "resolved"),
+        "invalid ticket status"
+    );
+    let blockers = metadata(text, "Blocked by:")?
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().context("invalid blocker number"))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!blockers.contains(&number), "ticket blocks itself");
+    let owner = metadata(text, "Owner decision:")?.unwrap_or("no");
+    ensure!(
+        matches!(owner, "yes" | "no"),
+        "Owner decision must be yes or no"
+    );
+    Ok(MapTicket {
+        number,
+        title: title(text)?,
+        path,
+        kind: kind.into(),
+        status: status.into(),
+        blockers,
+        owner_decision: owner == "yes",
+        claim: metadata(text, "Drover claim:")?.map(str::to_owned),
+        reason: None,
+        decision_since_ms: None,
+    })
+}
+fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
+    let map_path = source_path(checkout, raw)?;
+    let root = std::fs::canonicalize(checkout)?;
+    let body = read_text(&map_path)?;
+    let issues = map_path.parent().unwrap().join("issues");
+    let issues = std::fs::canonicalize(issues).context("map issues directory is unavailable")?;
+    ensure!(
+        issues.starts_with(&root),
+        "ticket directory escapes checkout"
+    );
+    let mut paths = std::fs::read_dir(&issues)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    let mut tickets = vec![];
+    let mut revision = map_path.to_string_lossy().as_bytes().to_vec();
+    revision.extend_from_slice(body.as_bytes());
+    for p in paths {
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((num, _)) = name.split_once('-') else {
+            continue;
+        };
+        if p.extension().is_none_or(|s| s != "md") || !num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        ensure!(tickets.len() < MAX_TICKETS, "map exceeds 128 tickets");
+        let number = num.parse::<u32>().context("invalid ticket number")?;
+        ensure!(
+            number > 0 && !tickets.iter().any(|t: &MapTicket| t.number == number),
+            "duplicate or zero ticket number"
+        );
+        let text = read_text(&p)?;
+        revision.extend_from_slice(name.as_bytes());
+        revision.extend_from_slice(text.as_bytes());
+        tickets.push(parse_ticket(
+            number,
+            p.strip_prefix(&root)?.to_string_lossy().into(),
+            &text,
+        )?);
+    }
+    tickets.sort_by_key(|t| t.number);
+    let states: BTreeMap<_, _> = tickets
+        .iter()
+        .map(|t| (t.number, t.status.clone()))
+        .collect();
+    for t in &mut tickets {
+        ensure!(
+            t.blockers.iter().all(|b| states.contains_key(b)),
+            "ticket {} names a missing blocker",
+            t.number
+        );
+        t.reason = if t.status != "open" {
+            Some(t.status.clone())
+        } else if t.blockers.iter().any(|b| states[b] != "resolved") {
+            Some("blocked by unresolved tickets".into())
+        } else if t.owner_decision {
+            Some("needs owner decision".into())
+        } else {
+            None
+        };
+    }
+    Ok(MapSnapshot {
+        checkout: root.to_string_lossy().into_owned(),
+        location: map_path.to_string_lossy().into_owned(),
+        title: title(&body)?,
+        revision: digest(&revision),
+        read_ms: now_ms(),
+        tickets,
+    })
+}
+struct SourceLock(File);
+impl SourceLock {
+    fn acquire(map: &Path) -> Result<Self> {
+        let path = map.with_extension("md.drover-lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "source lock is not a regular file"
+        );
+        // Never block a hub worker indefinitely behind a crashed or stalled writer.
+        let start = std::time::Instant::now();
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(e.into());
+            }
+            ensure!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "tracker is busy; refresh and retry"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(Self(file))
+    }
+}
+impl Drop for SourceLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+fn replace(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension(format!("md.{}.tmp", crate::random_hex(8)));
+    let result = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        File::open(path.parent().unwrap())?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+fn status_text(text: &str, status: &str, claim: Option<&str>) -> Result<String> {
+    let split = text.find("\n## ").unwrap_or(text.len());
+    let (header, body) = text.split_at(split);
+    let mut out = String::new();
+    let mut replaced = false;
+    for line in header.lines() {
+        if line.starts_with("Drover claim:") {
+            continue;
+        }
+        if line.starts_with("Status:") && !replaced {
+            out.push_str(&format!("Status: {status}\n"));
+            if let Some(token) = claim {
+                out.push_str(&format!("Drover claim: {token}\n"));
+            }
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    ensure!(replaced, "ticket status disappeared");
+    out.push_str(body.trim_start_matches('\n'));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Local host implementation shared with the spoke and `drover tracker` CLI.
+pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
+    let (checkout, path) = match &op {
+        SourceOperation::ReadMap { checkout, path }
+        | SourceOperation::Claim { checkout, path, .. }
+        | SourceOperation::Release { checkout, path, .. }
+        | SourceOperation::Resolve { checkout, path, .. } => (checkout, path),
+        _ => bail!("document checks are asynchronous"),
+    };
+    let root = std::fs::canonicalize(checkout).context("project checkout is unavailable")?;
+    let map = source_path(checkout, path)?;
+    let canonical_relative = map
+        .strip_prefix(&root)
+        .context("map location changed during source read")?
+        .to_str()
+        .context("map path is not UTF-8")?;
+    let checkout = root.to_str().context("checkout path is not UTF-8")?;
+    let path = canonical_relative;
+    if matches!(op, SourceOperation::ReadMap { .. }) {
+        return Ok(SourceReply {
+            snapshot: Some(snapshot_at(checkout, path)?),
+            readable: true,
+        });
+    }
+    let _lock = SourceLock::acquire(&map)?;
+    let current = snapshot_at(checkout, path)?;
+    match &op {
+        SourceOperation::ReadMap { .. } => {}
+        SourceOperation::Claim {
+            ticket,
+            revision,
+            token,
+            ..
+        } => {
+            valid_id(token)?;
+            let t = current
+                .tickets
+                .iter()
+                .find(|t| t.number == *ticket)
+                .context("ticket no longer exists")?;
+            if t.status == "claimed" && t.claim.as_deref() == Some(token) {
+                return Ok(SourceReply {
+                    snapshot: Some(current),
+                    readable: true,
+                });
+            }
+            ensure!(
+                &current.revision == revision,
+                "tracker changed; refresh and preview again"
+            );
+            ensure!(t.frontier(), "ticket is not an unclaimed frontier ticket");
+            let file = Path::new(checkout).join(&t.path);
+            replace(
+                &file,
+                &status_text(&read_text(&file)?, "claimed", Some(token))?,
+            )?;
+        }
+        SourceOperation::Release { ticket, token, .. } => {
+            valid_id(token)?;
+            let t = current
+                .tickets
+                .iter()
+                .find(|t| t.number == *ticket)
+                .context("ticket no longer exists")?;
+            if t.status == "claimed" && t.claim.as_deref() == Some(token) {
+                let file = Path::new(checkout).join(&t.path);
+                replace(&file, &status_text(&read_text(&file)?, "open", None)?)?;
+            }
+        }
+        SourceOperation::Resolve {
+            ticket,
+            revision,
+            request_id,
+            answer,
+            ..
+        } => {
+            valid_id(request_id)?;
+            let t = current
+                .tickets
+                .iter()
+                .find(|t| t.number == *ticket)
+                .context("ticket no longer exists")?;
+            let file = Path::new(checkout).join(&t.path);
+            let text = read_text(&file)?;
+            let prefix = format!("<!-- drover-decision:{ticket}:{request_id}:");
+            let marker = format!("{prefix}{} -->", digest(answer.trim().as_bytes()));
+            if text.contains(&prefix) {
+                ensure!(
+                    text.contains(&marker),
+                    "decision request ID already belongs to another answer"
+                );
+            } else {
+                ensure!(
+                    &current.revision == revision,
+                    "tracker changed; refresh before answering"
+                );
+                ensure!(
+                    t.owner_decision
+                        && t.status == "open"
+                        && t.blockers.iter().all(|n| current
+                            .tickets
+                            .iter()
+                            .any(|t| t.number == *n && t.status == "resolved")),
+                    "ticket is not waiting for an owner decision"
+                );
+                ensure!(
+                    !answer.trim().is_empty() && answer.chars().count() <= 4000,
+                    "decision answer must contain 1 to 4000 characters"
+                );
+                let text = format!(
+                    "{}\n## Answer\n\n{}\n\n{marker}\n",
+                    status_text(&text, "resolved", None)?,
+                    answer.trim()
+                );
+                replace(&file, &text)?;
+            }
+            // Complete a partially committed resolution on an idempotent retry.
+            let mut body = read_text(&map)?;
+            if !body.contains(&marker) {
+                let name = file.file_name().unwrap().to_string_lossy();
+                let gist: String = answer
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect();
+                let pointer = format!(
+                    "\n- [{}](<issues/{}>) · {} {marker}\n",
+                    t.title.replace('[', "\\[").replace(']', "\\]"),
+                    name,
+                    gist
+                );
+                if let Some(start) = body.find("## Decisions so far\n") {
+                    let end = body[start + "## Decisions so far\n".len()..]
+                        .find("\n## ")
+                        .map(|p| start + "## Decisions so far\n".len() + p)
+                        .unwrap_or(body.len());
+                    body.insert_str(end, &pointer);
+                } else {
+                    body.push_str(&format!("\n## Decisions so far\n{pointer}"));
+                }
+                replace(&map, &body)?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(SourceReply {
+        snapshot: Some(snapshot_at(checkout, path)?),
+        readable: true,
+    })
+}
+pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
+    if let SourceOperation::CheckDocument { reference } = op {
+        match reference {
+            DocumentReference::File { path, .. } => {
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    ensure!(
+                        matches!(
+                            Path::new(&path).extension().and_then(|e| e.to_str()),
+                            Some("md" | "txt" | "markdown")
+                        ),
+                        "managed file documents must be Markdown or plain text"
+                    );
+                    let mut file = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                        .open(&path)
+                        .context("document is missing or inaccessible")?;
+                    ensure!(file.metadata()?.is_file(), "document is not a regular file");
+                    let mut probe = [0u8; 4096];
+                    let n = file.read(&mut probe)?;
+                    ensure!(!probe[..n].contains(&0), "document is not plain text");
+                    if let Err(e) = std::str::from_utf8(&probe[..n]) {
+                        ensure!(
+                            e.error_len().is_none() && n == probe.len(),
+                            "document is not UTF-8 text"
+                        );
+                    }
+                    Ok(())
+                })
+                .await??;
+            }
+            DocumentReference::Url { url } => {
+                let parsed = url::Url::parse(&url).context("invalid document URL")?;
+                ensure!(
+                    matches!(parsed.scheme(), "http" | "https")
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none(),
+                    "document URL must be HTTP(S) without embedded credentials"
+                );
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .build()?;
+                let result = client.get(parsed).send().await.map_err(|_| {
+                    anyhow::anyhow!("document URL is unreachable from this execution host")
+                })?;
+                ensure!(
+                    result.status().is_success(),
+                    "document URL is not readable (HTTP {})",
+                    result.status().as_u16()
+                );
+            }
+        }
+        return Ok(SourceReply {
+            snapshot: None,
+            readable: true,
+        });
+    }
+    tokio::task::spawn_blocking(move || execute_sync(op)).await?
+}
+
+pub fn project_workstream(data: &StateData, project: &str) -> Result<String> {
+    if let Some(id) = data.planning.project_workstreams.get(project) {
+        return Ok(id.clone());
+    }
+    data.workstreams
+        .iter()
+        .find(|w| w.project_id == project)
+        .map(|w| w.id.clone())
+        .context("project needs a default workstream before launching")
+}
+pub fn check_workstream(data: &StateData, project: &str, ws: &str) -> Result<()> {
+    ensure!(
+        data.workstreams
+            .iter()
+            .any(|w| w.id == ws && w.project_id == project),
+        "workstream does not belong to this project"
+    );
+    Ok(())
+}
+pub fn seed_settings(
+    data: &StateData,
+    project: &str,
+    ws: &str,
+    options: &SourceOptions,
+    required_host: Option<&str>,
+    prompt: String,
+    label: &str,
+) -> Result<crate::workflow::EffectiveLaunch> {
+    check_workstream(data, project, ws)?;
+    let host = options
+        .host
+        .clone()
+        .or_else(|| required_host.map(str::to_owned));
+    if let Some(required) = required_host {
+        ensure!(
+            host.as_deref() == Some(required),
+            "source must launch on its authoritative execution host"
+        );
+    }
+    if let Some(workflow_id) = &options.workflow_id {
+        return crate::workflow::resolve(
+            data,
+            ws,
+            &crate::workflow::LaunchOptions {
+                workflow_id: workflow_id.clone(),
+                host,
+                cli: options.cli.clone(),
+                model: options.model.clone(),
+                instructions: options.instructions.clone(),
+                prompt,
+            },
+        );
+    }
+    let project = data
+        .projects
+        .iter()
+        .find(|p| p.id == project)
+        .context("unknown project")?;
+    let host = host
+        .or_else(|| project.default_host.clone())
+        .context("choose an execution host")?;
+    ensure!(
+        host == "local" || data.hosts.iter().any(|h| h.id == host),
+        "unknown execution host"
+    );
+    let cwd = project
+        .checkouts
+        .get(&host)
+        .context("project checkout is missing on the selected host")?
+        .clone();
+    let cli = options.cli.clone().unwrap_or_else(|| "claude".into());
+    crate::workflow::supported_cli(&cli)?;
+    if let Some(model) = options.model.as_deref().filter(|m| !m.is_empty()) {
+        crate::workflow::validate_model(&cli, model)?;
+    }
+    let instructions = options
+        .instructions
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    ensure!(
+        instructions.chars().count() <= 16000,
+        "instructions exceed 16000 characters"
+    );
+    let final_prompt = if instructions.is_empty() {
+        prompt.clone()
+    } else {
+        format!("{instructions}\n\n{prompt}")
+    };
+    Ok(crate::workflow::EffectiveLaunch {
+        workstream_id: ws.into(),
+        workflow_id: String::new(),
+        workflow_revision: 0,
+        workflow_name: label.into(),
+        host,
+        cwd,
+        cli,
+        model: options.model.clone().filter(|m| !m.is_empty()),
+        instructions,
+        prompt,
+        final_prompt,
+    })
+}
+impl Store {
+    pub fn planning_edit<T>(&mut self, f: impl FnOnce(&mut StateData) -> Result<T>) -> Result<T> {
+        let old = self.data.clone();
+        let result = match f(&mut self.data) {
+            Ok(v) => v,
+            Err(e) => {
+                self.data = old;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.save() {
+            self.data = old;
+            return Err(e);
+        }
+        Ok(result)
+    }
+    pub fn observe_map(
+        &mut self,
+        id: &str,
+        expected_source: &MapSource,
+        result: Result<MapSnapshot>,
+    ) -> Result<TrackedMap> {
+        self.planning_edit(|data| {
+            let m = data
+                .planning
+                .maps
+                .iter_mut()
+                .find(|m| m.id == id)
+                .context("unknown map")?;
+            ensure!(
+                &m.source == expected_source,
+                "map registration changed during refresh"
+            );
+            m.last_checked_ms = now_ms();
+            match result {
+                Ok(mut next) => {
+                    if m.location_binding.as_ref().is_some_and(|bound| bound != &next.location) {
+                        m.unavailable = Some("authoritative source resolved to another location; explicitly update its registration".into());
+                        return Ok(m.clone());
+                    }
+                    m.location_binding = Some(next.location.clone());
+                    if next
+                        .tickets
+                        .iter()
+                        .any(|t| m.retired_numbers.contains(&t.number))
+                    {
+                        m.unavailable = Some("a retired ticket number was reused".into());
+                        return Ok(m.clone());
+                    }
+                    if let Some(old) = &m.snapshot {
+                        for t in &old.tickets {
+                            if !next.tickets.iter().any(|n| n.number == t.number) {
+                                m.retired_numbers.insert(t.number);
+                            }
+                        }
+                        for t in &mut next.tickets {
+                            if t.owner_decision && t.status == "open" {
+                                t.decision_since_ms = old
+                                    .tickets
+                                    .iter()
+                                    .find(|o| {
+                                        o.number == t.number
+                                            && o.owner_decision
+                                            && o.status == "open"
+                                    })
+                                    .and_then(|o| o.decision_since_ms)
+                                    .or(Some(now_ms()));
+                            }
+                        }
+                    } else {
+                        for t in &mut next.tickets {
+                            if t.owner_decision && t.status == "open" {
+                                t.decision_since_ms = Some(now_ms());
+                            }
+                        }
+                    }
+                    m.snapshot = Some(next);
+                    m.unavailable = None;
+                }
+                Err(e) => m.unavailable = Some(format!("{e:#}")),
+            }
+            Ok(m.clone())
+        })
+    }
+}
+
+pub fn preview(
+    data: &StateData,
+    request: &SourceRequest,
+    options: &SourceOptions,
+) -> Result<SourcePreview> {
+    let (project, ws, host, source, prompt, label) = match request {
+        SourceRequest::Map { map_id, ticket } => {
+            let m = data
+                .planning
+                .maps
+                .iter()
+                .find(|m| &m.id == map_id)
+                .context("unknown map")?;
+            ensure!(
+                m.unavailable.is_none(),
+                "map source cannot be verified; refresh before dispatch"
+            );
+            let snapshot = m
+                .snapshot
+                .as_ref()
+                .context("map source has not been read")?;
+            let t = snapshot
+                .tickets
+                .iter()
+                .find(|t| t.number == *ticket)
+                .context("unknown ticket")?;
+            ensure!(t.frontier(), "ticket is not an unclaimed frontier ticket");
+            let ws = options
+                .workstream_id
+                .clone()
+                .unwrap_or_else(|| m.default_workstream_id.clone());
+            let path = snapshot.location.clone();
+            let mut canonical_source = m.source.clone();
+            canonical_source.checkout = snapshot.checkout.clone();
+            canonical_source.path = Path::new(&snapshot.location)
+                .strip_prefix(&snapshot.checkout)?
+                .to_string_lossy()
+                .into_owned();
+            let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it. Do not resolve the ticket until its requested result is achieved.", t.path);
+            (
+                m.project_id.clone(),
+                ws,
+                Some(m.source.host.clone()),
+                RunSource::Map {
+                    map_id: map_id.clone(),
+                    ticket: *ticket,
+                    ticket_path: t.path.clone(),
+                    revision: snapshot.revision.clone(),
+                    source: canonical_source,
+                    registration: Box::new(m.source.clone()),
+                },
+                prompt,
+                "Map dispatch",
+            )
+        }
+        SourceRequest::Document { attachment_id } => {
+            let a = data
+                .artifact_data
+                .attachments
+                .iter()
+                .find(|a| &a.id == attachment_id && a.active)
+                .context("document attachment is no longer active")?;
+            let (project, attachment_ws) = a.scope.attribution(data)?;
+            let artifact = data
+                .artifact_data
+                .artifacts
+                .iter()
+                .find(|x| x.id == a.artifact_id)
+                .context("unknown document artifact")?;
+            ensure!(
+                artifact.group == crate::artifacts::ArtifactGroup::Doc,
+                "select an artifact in Docs to start a document run"
+            );
+            let reference = match &artifact.identity {
+                crate::artifacts::ArtifactIdentity::File { host, path }
+                | crate::artifacts::ArtifactIdentity::UnresolvedFile { host, path } => {
+                    DocumentReference::File {
+                        host: host.clone(),
+                        path: path.clone(),
+                    }
+                }
+                crate::artifacts::ArtifactIdentity::Url { url } => {
+                    DocumentReference::Url { url: url.clone() }
+                }
+                _ => bail!("pull requests are not document launch sources"),
+            };
+            let host = match &reference {
+                DocumentReference::File { host, .. } => Some(host.clone()),
+                _ => None,
+            };
+            let ws = match &options.workstream_id {
+                Some(w) => w.clone(),
+                None => attachment_ws.unwrap_or(project_workstream(data, &project)?),
+            };
+            let display = match &reference {
+                DocumentReference::File { path, .. } => path.clone(),
+                DocumentReference::Url { url } => url.clone(),
+            };
+            let prompt = format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation. Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full document or comment contents into status reports.");
+            (
+                project,
+                ws,
+                host,
+                RunSource::Document {
+                    artifact_id: artifact.id.clone(),
+                    attachment_id: a.id.clone(),
+                    attachment_revision: a.revision,
+                    reference,
+                },
+                prompt,
+                "Read document",
+            )
+        }
+    };
+    let mut settings = seed_settings(data, &project, &ws, options, host.as_deref(), prompt, label)?;
+    if let RunSource::Map { source, .. } = &source {
+        settings.cwd = source.checkout.clone();
+    }
+    let binding = data.hosts.iter().find(|h| h.id == settings.host);
+    let execution_spoke_id = binding.and_then(|h| h.spoke_id.clone());
+    let execution_session = binding
+        .and_then(|h| h.link_status.as_ref())
+        .and_then(|s| s.herdr_session.clone());
+    if settings.host != "local" {
+        ensure!(
+            execution_spoke_id.is_some() && execution_session.is_some(),
+            "execution host has no verified binding"
+        );
+    }
+    Ok(SourcePreview {
+        request: request.clone(),
+        options: options.clone(),
+        source,
+        settings,
+        execution_spoke_id,
+        execution_session,
+    })
+}
+impl Store {
+    pub fn source_request(&self, id: &str) -> Option<&crate::state::Run> {
+        self.data
+            .runs
+            .iter()
+            .find(|r| r.source_request_id.as_deref() == Some(id))
+    }
+    pub fn create_source_run(
+        &mut self,
+        id: &str,
+        expected: &SourcePreview,
+        session: &str,
+    ) -> Result<(crate::state::Run, bool)> {
+        valid_id(id)?;
+        if let Some(run) = self.source_request(id) {
+            ensure!(
+                run.source_preview.as_ref() == Some(expected),
+                "request ID belongs to different source launch settings"
+            );
+            return Ok((run.clone(), false));
+        }
+        ensure!(
+            preview(&self.data, &expected.request, &expected.options)? == *expected,
+            "source launch settings changed; preview again"
+        );
+        ensure!(
+            expected
+                .execution_session
+                .as_deref()
+                .is_none_or(|s| s == session),
+            "execution session changed after preview"
+        );
+        let l = &expected.settings;
+        let mut run = self.build_run(&l.workstream_id, &l.cli, &l.cwd, session, Some(l.clone()))?;
+        run.source_request_id = Some(id.into());
+        run.source_stage = Some(SourceStage::Preparing);
+        run.source_preview = Some(expected.clone());
+        if matches!(expected.source, RunSource::Map { .. }) {
+            run.detail = "Acquiring the selected ticket claim before launch".into();
+        }
+        self.insert_run(run).map(|r| (r, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("issues")).unwrap();
+        std::fs::write(
+            d.path().join("map.md"),
+            "# Synthetic plan\n\n## Notes\nFixture only.\n",
+        )
+        .unwrap();
+        for (n, kind, status, extra) in [
+            (1, "build", "open", ""),
+            (2, "task", "open", ""),
+            (3, "task", "open", "Blocked by: 1\n"),
+            (4, "build", "claimed", ""),
+            (5, "grilling", "open", "Owner decision: yes\n"),
+        ] {
+            std::fs::write(d.path().join(format!("issues/{n:02}-ticket.md")), format!("# Ticket {n}\n\nType: {kind}\nStatus: {status}\n{extra}\n## Demo\nKeep this content.\nDrover claim: prose-example\n")).unwrap();
+        }
+        d
+    }
+    fn read(d: &Path) -> MapSnapshot {
+        snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
+    }
+    #[test]
+    fn map_metadata_frontier_and_source_safety() {
+        let d = fixture();
+        let s = read(d.path());
+        assert_eq!(
+            s.tickets
+                .iter()
+                .filter(|t| t.frontier())
+                .map(|t| t.number)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            s.tickets[2].reason.as_deref(),
+            Some("blocked by unresolved tickets")
+        );
+        assert_eq!(s.tickets[4].reason.as_deref(), Some("needs owner decision"));
+        assert!(snapshot_at(d.path().to_str().unwrap(), "../map.md").is_err());
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("map.md"), "# Other").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("map.md"), d.path().join("escape.md"))
+            .unwrap();
+        assert!(snapshot_at(d.path().to_str().unwrap(), "escape.md").is_err());
+        std::fs::copy(
+            d.path().join("issues/01-ticket.md"),
+            d.path().join("issues/01-duplicate.md"),
+        )
+        .unwrap();
+        assert!(snapshot_at(d.path().to_str().unwrap(), "map.md").is_err());
+    }
+    #[test]
+    fn one_atomic_claim_wins_and_release_never_overwrites_external_claim() {
+        let d = fixture();
+        let revision = read(d.path()).revision;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let mut threads = vec![];
+        for token in ["first", "second"] {
+            let b = barrier.clone();
+            let checkout = d.path().to_str().unwrap().to_owned();
+            let revision = revision.clone();
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                execute_sync(SourceOperation::Claim {
+                    checkout,
+                    path: "map.md".into(),
+                    ticket: 1,
+                    revision,
+                    token: token.into(),
+                })
+                .is_ok()
+            }));
+        }
+        barrier.wait();
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
+        let current = read(d.path());
+        let token = current.tickets[0].claim.clone().unwrap();
+        let checkout = d.path().to_str().unwrap().to_owned();
+        execute_sync(SourceOperation::Release {
+            checkout: checkout.clone(),
+            path: "map.md".into(),
+            ticket: 1,
+            token: "not-mine".into(),
+        })
+        .unwrap();
+        assert_eq!(read(d.path()).tickets[0].status, "claimed");
+        let file = d.path().join("issues/01-ticket.md");
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("\nExternal note survives.\n");
+        std::fs::write(&file, text).unwrap();
+        execute_sync(SourceOperation::Release {
+            checkout: checkout.clone(),
+            path: "map.md".into(),
+            ticket: 1,
+            token,
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(
+            text.contains("External note survives.")
+                && text.contains("Drover claim: prose-example")
+        );
+        assert_eq!(read(d.path()).tickets[0].status, "open");
+        assert!(execute_sync(SourceOperation::Claim {
+            checkout,
+            path: "map.md".into(),
+            ticket: 4,
+            revision: read(d.path()).revision,
+            token: "ours".into()
+        })
+        .is_err());
+    }
+    #[test]
+    fn stale_previews_and_owner_decision_retries_preserve_source() {
+        let d = fixture();
+        let old = read(d.path());
+        std::fs::write(
+            d.path().join("issues/02-ticket.md"),
+            "# Edited\nType: task\nStatus: claimed\n",
+        )
+        .unwrap();
+        let checkout = d.path().to_str().unwrap().to_owned();
+        assert!(execute_sync(SourceOperation::Claim {
+            checkout: checkout.clone(),
+            path: "map.md".into(),
+            ticket: 1,
+            revision: old.revision,
+            token: "claim".into()
+        })
+        .is_err());
+        assert_eq!(read(d.path()).tickets[0].status, "open");
+        let operation = SourceOperation::Resolve {
+            checkout: checkout.clone(),
+            path: "map.md".into(),
+            ticket: 5,
+            revision: read(d.path()).revision,
+            request_id: "decision".into(),
+            answer: "Use the synthetic choice".into(),
+        };
+        execute_sync(operation.clone()).unwrap();
+        execute_sync(operation).unwrap();
+        let text = std::fs::read_to_string(d.path().join("issues/05-ticket.md")).unwrap();
+        assert_eq!(text.matches("Use the synthetic choice").count(), 1);
+        assert_eq!(read(d.path()).tickets[4].status, "resolved");
+    }
+    #[test]
+    fn stale_maps_preserve_last_valid_state_and_retired_numbers() {
+        let d = fixture();
+        let mut s = Store::open(d.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        s.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id,
+            source: source.clone(),
+            default_workstream_id: w.id,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            location_binding: None,
+        });
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        s.observe_map("m", &source, Err(anyhow::anyhow!("unreadable")))
+            .unwrap();
+        assert_eq!(
+            s.data.planning.maps[0]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .tickets
+                .len(),
+            5
+        );
+        assert!(s.data.planning.maps[0].unavailable.is_some());
+        std::fs::remove_file(d.path().join("issues/02-ticket.md")).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::write(
+            d.path().join("issues/02-new.md"),
+            "# Replacement\nType: task\nStatus: open\n",
+        )
+        .unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(s.data.planning.maps[0]
+            .unavailable
+            .as_ref()
+            .unwrap()
+            .contains("retired"));
+    }
+    #[test]
+    fn seeded_intents_are_atomic_bound_and_restart_before_start_is_definitive() {
+        let d = fixture();
+        let path = d.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        s.configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), d.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        s.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id,
+            source: source.clone(),
+            default_workstream_id: w.id,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            location_binding: None,
+        });
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let expected = preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 1,
+            },
+            &SourceOptions::default(),
+        )
+        .unwrap();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(s.create_source_run("request", &expected, "demo").is_err());
+        assert!(s.data.runs.is_empty());
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        let (r, created) = s.create_source_run("request", &expected, "demo").unwrap();
+        assert!(created);
+        assert!(!s.create_source_run("request", &expected, "demo").unwrap().1);
+        let mut changed = expected.clone();
+        changed.options.cli = Some("codex".into());
+        assert!(s.create_source_run("request", &changed, "demo").is_err());
+        drop(s);
+        let s = Store::open(path).unwrap();
+        assert_eq!(s.data.runs[0].id, r.id);
+        assert_eq!(s.data.runs[0].status, crate::state::RunStatus::Failed);
+    }
+    #[tokio::test]
+    async fn source_and_document_fifo_checks_do_not_block() {
+        use std::ffi::CString;
+        let d = fixture();
+        let fifo = d.path().join("fifo.md");
+        let c = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let start = std::time::Instant::now();
+        assert!(execute(SourceOperation::CheckDocument {
+            reference: DocumentReference::File {
+                host: "local".into(),
+                path: fifo.to_str().unwrap().into()
+            }
+        })
+        .await
+        .is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        std::fs::rename(fifo, d.path().join("issues/07-fifo.md")).unwrap();
+        assert!(snapshot_at(d.path().to_str().unwrap(), "map.md").is_err());
+    }
+    #[test]
+    fn source_alias_retarget_requires_explicit_registration_update() {
+        let d = fixture();
+        let other = d.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(other.join("issues")).unwrap();
+        std::fs::write(other.join("map.md"), "# Different source\n").unwrap();
+        std::os::unix::fs::symlink(d.path().join("map.md"), d.path().join("alias.md")).unwrap();
+        let mut store = Store::open(d.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        store
+            .configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), d.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        let registration = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "alias.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        store.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id,
+            source: registration.clone(),
+            default_workstream_id: w.id,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            location_binding: None,
+        });
+        store
+            .observe_map(
+                "m",
+                &registration,
+                Ok(snapshot_at(&registration.checkout, "alias.md").unwrap()),
+            )
+            .unwrap();
+        let preview = preview(
+            &store.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 1,
+            },
+            &SourceOptions::default(),
+        )
+        .unwrap();
+        if let RunSource::Map { source, .. } = &preview.source {
+            assert_eq!(source.path, "map.md");
+            assert!(preview
+                .settings
+                .prompt
+                .contains(&d.path().join("map.md").to_string_lossy().to_string()));
+        } else {
+            panic!("wrong source")
+        }
+        std::fs::remove_file(d.path().join("alias.md")).unwrap();
+        std::os::unix::fs::symlink(other.join("map.md"), d.path().join("alias.md")).unwrap();
+        store
+            .observe_map(
+                "m",
+                &registration,
+                Ok(snapshot_at(&registration.checkout, "alias.md").unwrap()),
+            )
+            .unwrap();
+        assert!(store.data.planning.maps[0]
+            .unavailable
+            .as_ref()
+            .unwrap()
+            .contains("another location"));
+        assert_eq!(
+            store.data.planning.maps[0].snapshot.as_ref().unwrap().title,
+            "Synthetic plan"
+        );
+    }
+}

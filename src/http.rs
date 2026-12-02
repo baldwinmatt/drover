@@ -33,6 +33,14 @@ pub fn router(socket: PathBuf, token: String) -> Router {
     });
     let api = Router::new()
         .route("/overview", get(overview))
+        .route("/planning", get(planning))
+        .route("/projects/:id/default-workstream", post(default_workstream))
+        .route("/projects/:id/maps", post(register_map))
+        .route("/maps/:id/refresh", post(refresh_map))
+        .route("/maps/:id/decisions/:ticket", post(resolve_map_decision))
+        .route("/source-launches/preview", post(preview_source))
+        .route("/source-launches", post(launch_source))
+        .route("/source-launches/:id", get(source_launch_status))
         .route("/artifacts", get(artifacts))
         .route("/artifacts/attach", post(attach_artifact))
         .route("/attachments/:id/detach", post(detach_artifact))
@@ -583,4 +591,110 @@ async fn workstream_history(
 }
 async fn delete_ledger_event(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::DeleteLedgerEvent { event_id: id }).await
+}
+
+async fn planning(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Planning).await
+}
+#[derive(Deserialize)]
+struct DefaultWorkstreamBody {
+    workstream_id: String,
+}
+async fn default_workstream(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<DefaultWorkstreamBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::SetDefaultWorkstream {
+            project_id: id,
+            workstream_id: b.workstream_id,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct MapBody {
+    map_id: Option<String>,
+    host: String,
+    path: String,
+    workstream_id: String,
+}
+async fn register_map(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<MapBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::RegisterMap {
+            map_id: b.map_id,
+            project_id: id,
+            host: b.host,
+            path: b.path,
+            workstream_id: b.workstream_id,
+        },
+    )
+    .await
+}
+async fn refresh_map(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::RefreshMap { map_id: id }).await
+}
+#[derive(Deserialize)]
+struct MapDecisionBody {
+    revision: String,
+    request_id: String,
+    answer: String,
+}
+async fn resolve_map_decision(
+    State(app): State<Shared>,
+    Path((id, ticket)): Path<(String, u32)>,
+    Json(b): Json<MapDecisionBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ResolveMapDecision {
+            map_id: id,
+            ticket,
+            revision: b.revision,
+            request_id: b.request_id,
+            answer: b.answer,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct SourcePreviewBody {
+    request: crate::planning::SourceRequest,
+    #[serde(default)]
+    options: crate::planning::SourceOptions,
+}
+async fn preview_source(State(app): State<Shared>, Json(b): Json<SourcePreviewBody>) -> Response {
+    forward(
+        &app,
+        Request::PreviewSource {
+            request: b.request,
+            options: b.options,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct SourceLaunchBody {
+    request_id: String,
+    expected: crate::planning::SourcePreview,
+}
+async fn launch_source(State(app): State<Shared>, Json(b): Json<SourceLaunchBody>) -> Response {
+    forward(
+        &app,
+        Request::LaunchSource {
+            request_id: b.request_id,
+            expected: Box::new(b.expected),
+        },
+    )
+    .await
+}
+async fn source_launch_status(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::SourceLaunchStatus { request_id: id }).await
 }
