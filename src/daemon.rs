@@ -2967,10 +2967,24 @@ impl Hub {
         }
         // Persist the attempt boundary before any Herdr operation. A crash after
         // this point is uncertain, while an earlier crash is a definite non-launch.
-        let run = self.store.lock().unwrap().update_run(&run.id, |r| {
+        let starting = self.store.lock().unwrap().update_run(&run.id, |r| {
             r.source_stage = Some(crate::planning::SourceStage::Starting);
             r.detail = "Source confirmed; creating a Herdr tab".into();
-        })?;
+        });
+        let run = match starting {
+            Ok(run) => run,
+            Err(e) => {
+                self.set(&run.id, |r| {
+                    r.status = RunStatus::Failed;
+                    // Restore the durable pre-attempt boundary even if this
+                    // compensation save also fails. No Herdr operation ran.
+                    r.source_stage = Some(crate::planning::SourceStage::Preparing);
+                    r.detail = format!("No Herdr attempt; nothing started: {e}");
+                });
+                self.release_failed_source(&run.id).await;
+                return self.recorded_run(&run.id);
+            }
+        };
         self.spawn_recorded(run.clone());
         Ok(run)
     }

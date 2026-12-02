@@ -5134,3 +5134,67 @@ fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_ident
         assert_eq!(count(&log, "agent start"), 0);
     }
 }
+
+#[test]
+fn failed_starting_save_releases_claim_without_any_herdr_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("save-fault.so");
+    let mut cc = Command::new("cc");
+    cc.args(if cfg!(target_os = "macos") {
+        vec!["-dynamiclib"]
+    } else {
+        vec!["-shared", "-fPIC"]
+    });
+    assert!(cc
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fail-starting-save.c"
+        ))
+        .arg("-o")
+        .arg(&shim)
+        .status()
+        .unwrap()
+        .success());
+    let armed = dir.path().join("armed");
+    let log = dir.path().join("calls");
+    let hub_dir = dir.path().join("hub");
+    let h = start_with(
+        &hub_dir,
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_FAIL_STARTING_SAVE", armed.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let c = login(&h);
+    let root = dir.path().join("checkout");
+    planning_fixture(&root);
+    let (p, w) = planning_project(&h, &c, &root, "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let expected = map_preview(&h, &c, &map, 1);
+    std::fs::write(&armed, "fail the Starting intent rename").unwrap();
+    let (status, reply) = post(
+        &h,
+        &c,
+        "/api/source-launches",
+        &serde_json::json!({"request_id":"starting-save-fault", "expected":expected}).to_string(),
+    );
+    assert!(!armed.exists(), "the Starting write must actually fail");
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["run"]["status"], "failed");
+    wait_until("failed Starting claim released", || {
+        std::fs::read_to_string(root.join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Status: open")
+    });
+    assert_eq!(count(&log, "tab create"), 0);
+    assert_eq!(count(&log, "agent start"), 0);
+}
