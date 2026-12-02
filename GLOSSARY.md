@@ -16,6 +16,12 @@ Drover's durable record of an agent launched or adopted into a workstream. A run
 **Priority**  
 An owner-set rank (now, next, later, parked) on a workstream or project that orders the attention queue. Items below next stay out of the queue.
 
+**Slug**  
+A short, editable, readable reference for a project or workstream, separate from its friendly name and its permanent identity.
+
+**Agent kind**  
+An owner-chosen role for an agent run (review, research, implementation, grilling, design, or none) that derives its default name.
+
 **Workflow**  
 A project-scoped template for starting agent runs with reusable instructions and optional launch defaults.
 
