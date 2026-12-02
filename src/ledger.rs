@@ -674,6 +674,9 @@ fn still_authoritative(file: &std::fs::File, path: &Path) -> Result<()> {
 /// The same verified descriptor is used for repair, dedupe and append. A broken
 /// ledger path leaves the state outbox intact instead of blocking owner actions.
 pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -> Result<()> {
+    for id in deleted {
+        delete(path, id)?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     let mut file = regular(options, path)?;
@@ -700,7 +703,20 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
 pub fn delete(path: &Path, id: &str) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    let source = regular(options, path)?;
+    let mut source = match regular(options, path) {
+        Ok(file) => file,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(())
+        }
+        Err(e) => return Err(e),
+    };
+    if !read_open(&mut source)?.iter().any(|e| e.id == id) {
+        return Ok(());
+    }
+    source.rewind()?;
     let mut reader = BufReader::new(source);
     let tmp = path.with_extension(format!("jsonl.{}.tmp", crate::random_hex(12)));
     let mut options = std::fs::OpenOptions::new();
@@ -762,6 +778,17 @@ mod tests {
         let history = crate::history::read(&path, &s.data.ledger_deleted, &p.id, &w.id);
         assert_eq!(history.status, crate::history::HistoryStatus::Incomplete);
         assert!(crate::recovery::recover(&path).unwrap().events > 0);
+    }
+
+    #[test]
+    fn deleting_unknown_or_synthetic_ledger_ids_is_refused_without_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        s.create_project("P").unwrap();
+        for id in ["event_missing", "reports:123"] {
+            assert!(s.delete_ledger_event(id).is_err());
+            assert!(!s.data.ledger_deleted.contains(id));
+        }
     }
 
     #[test]

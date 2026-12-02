@@ -11,6 +11,8 @@
 #include <dlfcn.h>
 #endif
 static int faulty_rename(const char *from, const char *to) {
+    const char *purge = getenv("TEST_FAIL_LEDGER_PURGE");
+    if (purge && access(purge, F_OK) == 0 && strstr(to, "ledger.jsonl") && strstr(from, ".tmp")) { errno = EIO; return -1; }
     const char *armed = getenv("TEST_FAIL_STARTING_SAVE");
     if (armed && access(armed, F_OK) == 0 && strstr(from, "state.json.tmp")) {
         FILE *f = fopen(from, "r");

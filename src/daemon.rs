@@ -287,6 +287,11 @@ pub enum Response {
     Done {
         ok: bool,
     },
+    LedgerDeleted {
+        ok: bool,
+        purge_pending: bool,
+        message: Option<String>,
+    },
     Ledger {
         ok: bool,
         events: Vec<crate::ledger::LedgerEvent>,
@@ -1699,7 +1704,11 @@ impl Hub {
             },
             Request::DeleteLedgerEvent { event_id } => {
                 match self.store.lock().unwrap().delete_ledger_event(&event_id) {
-                    Ok(()) => Response::Done { ok: true },
+                    Ok(message) => Response::LedgerDeleted {
+                        ok: true,
+                        purge_pending: message.is_some(),
+                        message,
+                    },
                     Err(e) => err(e),
                 }
             }

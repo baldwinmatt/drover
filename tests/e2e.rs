@@ -5328,3 +5328,56 @@ fn state_and_ledger_sync_parent_directories() {
         "state and ledger deletion renames must sync their parent"
     );
 }
+
+#[test]
+fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let armed = dir.path().join("purge-fault");
+    let state = dir.path().join("hub");
+    let env = [
+        (
+            if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
+            } else {
+                "LD_PRELOAD"
+            },
+            shim.to_str().unwrap(),
+        ),
+        ("TEST_FAIL_LEDGER_PURGE", armed.to_str().unwrap()),
+    ];
+    let mut h = start_with(&state, "demo", &env);
+    let c = login(&h);
+    assert_eq!(
+        post(&h, &c, "/api/projects", r#"{"name":"Erased project"}"#).0,
+        200
+    );
+    let id = get(&h, &c, "/api/ledger")["events"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&armed, "keep failing physical purge").unwrap();
+    let (status, reply) = post(&h, &c, &format!("/api/ledger/{id}/delete"), "{}");
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["purge_pending"], true);
+    assert!(get(&h, &c, "/api/ledger")["events"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    std::fs::remove_file(&armed).unwrap();
+    h = start_with(&state, "demo", &env);
+    let c = login(&h);
+    assert!(get(&h, &c, "/api/ledger")["events"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let recovered = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["recover", "--ledger"])
+        .arg(state.join("ledger.jsonl"))
+        .output()
+        .unwrap();
+    assert!(recovered.status.success());
+    assert!(!String::from_utf8_lossy(&recovered.stdout).contains("Erased project"));
+}

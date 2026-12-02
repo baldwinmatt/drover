@@ -387,7 +387,10 @@ impl Store {
         Ok(())
     }
     fn flush_ledger(&mut self) {
-        if self.data.ledger_outbox.is_empty() && self.data.ledger_error.is_none() {
+        if self.data.ledger_outbox.is_empty()
+            && self.data.ledger_error.is_none()
+            && self.data.ledger_deleted.is_empty()
+        {
             return;
         }
         let previous_error = self.data.ledger_error.clone();
@@ -425,7 +428,16 @@ impl Store {
     pub(crate) fn history_deletions(&self) -> std::sync::Arc<std::collections::BTreeSet<String>> {
         self.history_deleted.clone()
     }
-    pub fn delete_ledger_event(&mut self, id: &str) -> Result<()> {
+    pub fn delete_ledger_event(&mut self, id: &str) -> Result<Option<String>> {
+        if !self.data.ledger_deleted.contains(id) {
+            anyhow::ensure!(
+                self.data.ledger_outbox.iter().any(|e| e.id == id)
+                    || crate::ledger::read(&self.ledger_path())?
+                        .iter()
+                        .any(|e| e.id == id),
+                "unknown ledger event {id}"
+            );
+        }
         let inserted = self.data.ledger_deleted.insert(id.into());
         if let Err(e) = self.save() {
             if inserted {
@@ -436,7 +448,15 @@ impl Store {
         if inserted {
             self.history_deleted = std::sync::Arc::new(self.data.ledger_deleted.clone());
         }
-        crate::ledger::delete(&self.ledger_path(), id)
+        match crate::ledger::delete(&self.ledger_path(), id) {
+            Ok(()) => Ok(None),
+            Err(e) => {
+                let message =
+                    format!("Entry hidden; physical purge pending and will be retried: {e:#}");
+                eprintln!("{message}");
+                Ok(Some(message))
+            }
+        }
     }
 
     /// Register `id` at SSH `target`, keeping any identity already pinned.
