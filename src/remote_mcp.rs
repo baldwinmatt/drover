@@ -407,7 +407,7 @@ impl RemoteMcp {
         self.answered.notify_waiters();
         Ok(events)
     }
-    pub async fn agent(&self, token: &str, request: Request) -> Result<Value> {
+    pub async fn agent(&self, token: &str, mut request: Request) -> Result<Value> {
         let operation = serde_json::to_value(&request)?;
         let name = operation
             .get("op")
@@ -439,6 +439,48 @@ impl RemoteMcp {
             .get(&run_id)
             .is_some_and(|c| c.token == token);
         ensure!(allowed, "invalid run capability");
+        if let Request::ReportArtifact {
+            reference, group, ..
+        } = &mut request
+        {
+            use crate::artifacts::{ArtifactIdentity, ArtifactReference};
+            match reference {
+                ArtifactReference::File { host, path } => {
+                    let run_host = self.store.lock().unwrap().data.channels[&run_id]
+                        .run
+                        .host
+                        .clone();
+                    ensure!(
+                        host == "local" || host == &run_host,
+                        "artifact file belongs to another execution host"
+                    );
+                    let original = path.clone();
+                    let (identity, _, access) = crate::artifacts::identify(
+                        ArtifactReference::File {
+                            host: "local".into(),
+                            path: original.clone(),
+                        },
+                        *group,
+                    )?;
+                    let resolved_path = match identity {
+                        ArtifactIdentity::File { path, .. } => Some(path),
+                        ArtifactIdentity::UnresolvedFile { .. } => None,
+                        _ => unreachable!(),
+                    };
+                    *reference = ArtifactReference::ExecutionFile {
+                        host: run_host,
+                        path: original,
+                        resolved_path,
+                        access,
+                    };
+                }
+                ArtifactReference::ExecutionFile { .. } => {
+                    anyhow::bail!("execution-host observations cannot be supplied by the agent")
+                }
+                ArtifactReference::Url { .. } => {}
+            }
+        }
+        let operation = serde_json::to_value(&request)?;
         match request {
             Request::ReportStatus { message, .. } => {
                 self.capture(&run_id).await;
@@ -699,6 +741,211 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn artifact_handoff_and_optional_push_replay_with_execution_identity_and_privacy() {
+        use crate::artifacts::{ArtifactIdentity, ArtifactReference};
+        use crate::state::Store;
+        let hub_dir = tempfile::tempdir().unwrap();
+        let spoke_dir = tempfile::tempdir().unwrap();
+        let (a, _) = runs(hub_dir.path());
+        let hub_path = hub_dir.path().join("hub.json");
+        let mut hub = Store::open(hub_path.clone()).unwrap();
+        let run = hub.data.runs.iter_mut().find(|r| r.id == a.id).unwrap();
+        run.host = "linux".into();
+        run.spoke_id = Some("spoke".into());
+        run.pane_id = Some("pane".into());
+        run.terminal_id = Some("terminal".into());
+        run.agent_session = Some("conversation".into());
+        run.status = RunStatus::Running;
+        let run = run.clone();
+        hub.save().unwrap();
+        let open = || {
+            RemoteMcp::open(
+                spoke_dir.path(),
+                &spoke_dir.path().join("spoke.sock"),
+                HerdrClient::new("missing-herdr", "demo"),
+            )
+            .unwrap()
+        };
+        let mcp = open();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let file = spoke_dir.path().join("private-doc.md");
+        std::fs::write(&file, "PRIVATE_DOCUMENT").unwrap();
+        let alias = spoke_dir.path().join("alias.md");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let doc = Request::ReportArtifact {
+            run_id: run.id.clone(),
+            report_id: "doc-1".into(),
+            reference: ArtifactReference::File {
+                host: "local".into(),
+                path: alias.to_string_lossy().into(),
+            },
+            group: None,
+            title: "Doc".into(),
+            handoff: false,
+        };
+        let pr = Request::ReportArtifact {
+            run_id: run.id.clone(),
+            report_id: "pr-1".into(),
+            reference: ArtifactReference::Url {
+                url: "https://github.com/example/repo/pull/1?PRIVATE_QUERY".into(),
+            },
+            group: None,
+            title: "PR".into(),
+            handoff: true,
+        };
+        let push = Request::ReportPush {
+            run_id: run.id.clone(),
+            report_id: "push-1".into(),
+            repository: "example/repo".into(),
+            reference: "refs/heads/feature".into(),
+            sha: None,
+        };
+        for request in [doc, pr, push] {
+            let result = mcp.agent(&token, request).await.unwrap();
+            assert_eq!(result["queued"], true);
+            assert!(result.get("artifact").is_none());
+        }
+        assert!(hub.data.artifact_data.artifacts.is_empty());
+        let events = mcp.sync(&[], &[], 0).unwrap().events;
+        assert_eq!(events.len(), 3);
+        drop(mcp);
+        let mcp = open();
+        assert_eq!(events, mcp.sync(&[], &[], 0).unwrap().events);
+        // Each binding mismatch and every owner operation fails before mutation.
+        for field in [
+            "pane",
+            "terminal",
+            "conversation",
+            "host",
+            "spoke",
+            "run",
+            "owner",
+        ] {
+            let mut bad = events[0].clone();
+            bad.id = format!("invalid-{field}");
+            let mut host = "linux";
+            let mut spoke = "spoke";
+            match field {
+                "pane" => bad.instance.as_mut().unwrap().pane_id = "replacement".into(),
+                "terminal" => bad.instance.as_mut().unwrap().terminal_id = "replacement".into(),
+                "conversation" => {
+                    bad.instance.as_mut().unwrap().agent_session = Some("replacement".into())
+                }
+                "host" => host = "replacement",
+                "spoke" => spoke = "replacement",
+                "run" => {
+                    if let RemotePayload::Tool { request } = &mut bad.payload {
+                        request["run_id"] = json!("other-run");
+                    }
+                }
+                "owner" => {
+                    bad.payload = RemotePayload::Tool {
+                        request: serde_json::to_value(Request::CreateProject {
+                            name: "Unauthorized".into(),
+                        })
+                        .unwrap(),
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let before = hub.data.clone();
+            assert!(
+                hub.apply_remote_event(host, spoke, "demo", &bad).is_err(),
+                "accepted {field}"
+            );
+            assert_eq!(before, hub.data);
+        }
+        for e in &events {
+            hub.apply_remote_event("linux", "spoke", "demo", e).unwrap();
+        }
+        assert_eq!(hub.data.artifact_data.artifacts.len(), 2);
+        assert_eq!(hub.data.artifact_data.reports.len(), 2);
+        assert_eq!(hub.data.push_reports.len(), 1);
+        assert!(hub.data.push_reports[0].sha.is_none());
+        let file_artifact = hub
+            .data
+            .artifact_data
+            .artifacts
+            .iter()
+            .find(|a| matches!(a.identity, ArtifactIdentity::File { .. }))
+            .unwrap();
+        assert_eq!(
+            file_artifact.identity,
+            ArtifactIdentity::File {
+                host: "linux".into(),
+                path: std::fs::canonicalize(&file)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into()
+            }
+        );
+        assert_eq!(file_artifact.access, "Available");
+        let handoff = hub.data.artifact_data.attention[0].clone();
+        hub.acknowledge_artifact(&handoff.id).unwrap();
+        let attached = hub
+            .data
+            .artifact_data
+            .attachments
+            .iter()
+            .find(|a| a.artifact_id == handoff.artifact_id)
+            .unwrap()
+            .clone();
+        hub.detach_artifact(&attached.id, attached.revision)
+            .unwrap();
+        // Lost transport acknowledgment: a distinct event replays the same report.
+        let mut retry = events[1].clone();
+        retry.id = "new-transport-id".into();
+        hub.apply_remote_event("linux", "spoke", "demo", &retry)
+            .unwrap();
+        assert!(
+            !hub.data
+                .artifact_data
+                .attachments
+                .iter()
+                .find(|a| a.id == attached.id)
+                .unwrap()
+                .active
+        );
+        drop(hub);
+        let mut hub = Store::open(hub_path).unwrap();
+        for e in &events {
+            hub.apply_remote_event("linux", "spoke", "demo", e).unwrap();
+        }
+        assert_eq!(hub.data.artifact_data.reports.len(), 2);
+        assert!(hub.data.artifact_data.attention[0]
+            .acknowledged_ms
+            .is_some());
+        let ledger = std::fs::read_to_string(hub_dir.path().join("ledger.jsonl")).unwrap();
+        assert!(!ledger.contains("PRIVATE_DOCUMENT"));
+        assert!(!ledger.contains("PRIVATE_QUERY"));
+        assert!(!ledger.contains(&token));
+        let ledger_events: Vec<crate::ledger::LedgerEvent> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            ledger_events
+                .iter()
+                .filter(|e| e.kind == "artifact_reported")
+                .count(),
+            2
+        );
+        assert_eq!(
+            ledger_events
+                .iter()
+                .filter(|e| e.kind == "push_reported")
+                .count(),
+            1
+        );
+        let acks: Vec<_> = events.iter().map(|e| e.id.clone()).collect();
+        mcp.sync(&acks, &[], 0).unwrap();
+        assert!(mcp.sync(&[], &[], 0).unwrap().events.is_empty());
+    }
+
     #[tokio::test]
     async fn bounded_replay_keeps_large_backlogs_and_receipts_across_restart() {
         let dir = tempfile::tempdir().unwrap();

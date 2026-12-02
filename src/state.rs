@@ -1051,17 +1051,6 @@ impl Store {
         );
         Ok(index)
     }
-    pub(crate) fn remember_remote_event(&mut self, spoke: &str, id: &str) -> Result<()> {
-        let key = format!("{spoke}:{id}");
-        if !self.data.remote_event_ids.insert(key.clone()) {
-            return Ok(());
-        }
-        if let Err(e) = self.save() {
-            self.data.remote_event_ids.remove(&key);
-            return Err(e);
-        }
-        Ok(())
-    }
     pub(crate) fn apply_remote_event(
         &mut self,
         host: &str,
@@ -1155,8 +1144,61 @@ impl Store {
                     anyhow::ensure!(q.answer.is_some(), "wake has no saved answer");
                     q.wake_outcome = Some(*outcome);
                 }
-                RemotePayload::Tool { .. } => {
-                    anyhow::bail!("run tool reports must use their idempotent hub handler")
+                RemotePayload::Tool { request } => {
+                    let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
+                    // The report handler saves this transport receipt in the same state
+                    // commit as the report and its ledger outbox. Exact report IDs also
+                    // remain idempotent if a caller retries with a different event ID.
+                    self.data
+                        .remote_event_ids
+                        .insert(format!("{spoke}:{}", event.id));
+                    return match request {
+                        crate::daemon::Request::ReportArtifact {
+                            run_id,
+                            report_id,
+                            reference,
+                            group,
+                            title,
+                            handoff,
+                        } => {
+                            anyhow::ensure!(
+                                run_id == event.run_id,
+                                "outbox operation belongs to another run"
+                            );
+                            anyhow::ensure!(
+                                !matches!(
+                                    reference,
+                                    crate::artifacts::ArtifactReference::File { .. }
+                                ),
+                                "execution-host file report must be normalized on its host"
+                            );
+                            self.report_artifact(
+                                &run_id, &report_id, reference, group, &title, handoff,
+                            )
+                            .map(|_| ())
+                        }
+                        crate::daemon::Request::ReportPush {
+                            run_id,
+                            report_id,
+                            repository,
+                            reference,
+                            sha,
+                        } => {
+                            anyhow::ensure!(
+                                run_id == event.run_id,
+                                "outbox operation belongs to another run"
+                            );
+                            self.report_push(
+                                &run_id,
+                                &report_id,
+                                &repository,
+                                &reference,
+                                sha.as_deref(),
+                            )
+                            .map(|_| ())
+                        }
+                        _ => anyhow::bail!("outbox operation is not an authorized run report"),
+                    };
                 }
             }
             self.data

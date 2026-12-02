@@ -9,8 +9,36 @@ use url::Url;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactReference {
-    Url { url: String },
-    File { host: String, path: String },
+    Url {
+        url: String,
+    },
+    File {
+        host: String,
+        path: String,
+    },
+    /// An execution host's observation. The hub never resolves this path locally.
+    ExecutionFile {
+        host: String,
+        path: String,
+        resolved_path: Option<String>,
+        access: String,
+    },
+}
+impl ArtifactReference {
+    fn original_file(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::File { host, path } | Self::ExecutionFile { host, path, .. } => {
+                Some((host, path))
+            }
+            Self::Url { .. } => None,
+        }
+    }
+    fn same_reference(&self, other: &Self) -> bool {
+        self == other
+            || self
+                .original_file()
+                .is_some_and(|file| Some(file) == other.original_file())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -246,6 +274,41 @@ pub fn identify(
     group: Option<ArtifactGroup>,
 ) -> Result<(ArtifactIdentity, ArtifactGroup, String)> {
     match reference {
+        ArtifactReference::ExecutionFile {
+            host,
+            path,
+            resolved_path,
+            access,
+        } => {
+            anyhow::ensure!(
+                group != Some(ArtifactGroup::Pr),
+                "PR artifacts require a GitHub pull request URL"
+            );
+            let host = clean(&host, 200, "artifact host")?;
+            let path = absolute_path(&clean(&path, 4000, "artifact path")?)?;
+            let access = clean(&access, 200, "artifact access")?;
+            let identity = match resolved_path {
+                Some(resolved) => {
+                    let resolved =
+                        absolute_path(&clean(&resolved, 4000, "resolved artifact path")?)?;
+                    anyhow::ensure!(
+                        !resolved
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir)),
+                        "execution-host artifact identity must already be resolved"
+                    );
+                    ArtifactIdentity::File {
+                        host,
+                        path: resolved.to_string_lossy().into(),
+                    }
+                }
+                None => ArtifactIdentity::UnresolvedFile {
+                    host,
+                    path: path.to_string_lossy().into(),
+                },
+            };
+            Ok((identity, group.unwrap_or(ArtifactGroup::Doc), access))
+        }
         ArtifactReference::Url { url } => {
             let url =
                 Url::parse(&clean(&url, 4000, "artifact URL")?).context("invalid artifact URL")?;
@@ -432,7 +495,10 @@ impl Store {
         let unresolved = matches!(identity, ArtifactIdentity::UnresolvedFile { .. });
         let mut candidates = vec![];
         for artifact in &self.data.artifact_data.artifacts {
-            let same_reference = artifact.references.contains(&reference)
+            let same_reference = artifact
+                .references
+                .iter()
+                .any(|old| old.same_reference(&reference))
                 || matches!((&artifact.identity,&reference),(ArtifactIdentity::File {host:a,path:b},ArtifactReference::File {host:c,path:d}) if a==c && b==d);
             let provisional = matches!(artifact.identity, ArtifactIdentity::UnresolvedFile { .. });
             let resolves_to_identity = !unresolved
@@ -631,6 +697,12 @@ impl Store {
                 run.status != crate::state::RunStatus::Failed,
                 "run did not start"
             );
+            if let ArtifactReference::ExecutionFile { host, .. } = &reference {
+                anyhow::ensure!(
+                    host == &run.host,
+                    "execution-host artifact belongs to another host"
+                );
+            }
             let scope = AttachmentScope::Workstream(run.workstream_id.clone());
             let (project_id, workstream_id) = scope.attribution(&s.data)?;
             if let Some(report) = s
@@ -650,7 +722,18 @@ impl Store {
                     .unwrap();
                 let initial = report.identity.as_ref().unwrap_or(&artifact.identity);
                 let expected_identity =
-                    if matches!(initial, ArtifactIdentity::UnresolvedFile { .. }) {
+                    if matches!(initial, ArtifactIdentity::UnresolvedFile { .. })
+                        && matches!(
+                            report.reference.as_ref(),
+                            Some(ArtifactReference::ExecutionFile { .. })
+                        )
+                        && report
+                            .reference
+                            .as_ref()
+                            .is_some_and(|old| old.same_reference(&reference))
+                    {
+                        report_identity.clone()
+                    } else if matches!(initial, ArtifactIdentity::UnresolvedFile { .. }) {
                         report
                             .reference
                             .as_ref()
@@ -663,7 +746,12 @@ impl Store {
                         initial.clone()
                     };
                 anyhow::ensure!(
-                    expected_identity == report_identity
+                    (expected_identity == report_identity
+                        || (matches!(report_identity, ArtifactIdentity::UnresolvedFile { .. })
+                            && report
+                                .reference
+                                .as_ref()
+                                .is_some_and(|old| old.same_reference(&reference))))
                         && report.handoff == handoff
                         && report.title == report_title
                         && report.group == report_group,
@@ -997,6 +1085,70 @@ mod tests {
             std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700)).ok();
         }
     }
+    #[test]
+    fn execution_file_observations_reconcile_without_resolving_on_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let run = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        s.data.runs[0].host = "linux".into();
+        let reference = |resolved: Option<&str>| ArtifactReference::ExecutionFile {
+            host: "linux".into(),
+            path: "/unsearchable/link/../doc.md".into(),
+            resolved_path: resolved.map(str::to_string),
+            access: if resolved.is_some() {
+                "Readable"
+            } else {
+                "Path inaccessible; identity unverified"
+            }
+            .into(),
+        };
+        let a = s
+            .report_artifact(&run.id, "r1", reference(None), None, "Doc", false)
+            .unwrap();
+        assert!(matches!(
+            a.identity,
+            ArtifactIdentity::UnresolvedFile { .. }
+        ));
+        let attachment = s.data.artifact_data.attachments[0].clone();
+        s.detach_artifact(&attachment.id, attachment.revision)
+            .unwrap();
+        let b = s
+            .report_artifact(
+                &run.id,
+                "r1",
+                reference(Some("/actual/doc.md")),
+                None,
+                "Doc",
+                false,
+            )
+            .unwrap();
+        assert_eq!(a.id, b.id);
+        assert_eq!(
+            b.identity,
+            ArtifactIdentity::File {
+                host: "linux".into(),
+                path: "/actual/doc.md".into()
+            }
+        );
+        assert!(!s.data.artifact_data.attachments[0].active);
+        assert_eq!(s.data.artifact_data.reports.len(), 1);
+        let inaccessible_again = s
+            .report_artifact(&run.id, "r1", reference(None), None, "Doc", false)
+            .unwrap();
+        assert_eq!(inaccessible_again.identity, b.identity);
+        assert!(!s.data.artifact_data.attachments[0].active);
+        let mut foreign = reference(Some("/actual/doc.md"));
+        if let ArtifactReference::ExecutionFile { host, .. } = &mut foreign {
+            *host = "another-host".into();
+        }
+        assert!(s
+            .report_artifact(&run.id, "bad-host", foreign, None, "Doc", false)
+            .is_err());
+        assert_eq!(s.data.artifact_data.artifacts.len(), 1);
+    }
+
     #[test]
     fn inaccessible_reports_reconcile_aliases_without_duplicate_active_attachments() {
         use std::os::unix::fs::PermissionsExt;

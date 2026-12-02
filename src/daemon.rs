@@ -417,7 +417,6 @@ impl Hub {
         }
     }
 
-
     async fn refresh_github(&self) -> Result<()> {
         let _observation = self.github_observations.lock().await;
         let data = self.store.lock().unwrap().data.clone();
@@ -1908,52 +1907,11 @@ impl Hub {
         };
         let mut acks = Vec::new();
         for event in page.events {
-            let result = if let crate::remote_mcp::RemotePayload::Tool { request } = &event.payload
-            {
-                let allowed = request
-                    .get("op")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|op| ["report_artifact", "report_push"].contains(&op))
-                    && request.get("run_id").and_then(serde_json::Value::as_str)
-                        == Some(event.run_id.as_str());
-                if !allowed {
-                    Err(anyhow::anyhow!("outbox operation is not run-scoped"))
-                } else {
-                    let validation = self.store.lock().unwrap().validate_remote_run(
-                        host,
-                        &spoke,
-                        &session,
-                        &event.run_id,
-                    );
-                    if validation.is_err() {
-                        validation.map(|_| ())
-                    } else if self
-                        .store
-                        .lock()
-                        .unwrap()
-                        .remote_event_seen(&spoke, &event.id)
-                    {
-                        Ok(())
-                    } else {
-                        match serde_json::from_value::<Request>(request.clone()) {
-                            Err(e) => Err(e.into()),
-                            Ok(request) => match self.handle(request).await {
-                                Response::Err { error, .. } => Err(anyhow::anyhow!(error)),
-                                _ => self
-                                    .store
-                                    .lock()
-                                    .unwrap()
-                                    .remember_remote_event(&spoke, &event.id),
-                            },
-                        }
-                    }
-                }
-            } else {
-                self.store
-                    .lock()
-                    .unwrap()
-                    .apply_remote_event(host, &spoke, &session, &event)
-            };
+            let result = self
+                .store
+                .lock()
+                .unwrap()
+                .apply_remote_event(host, &spoke, &session, &event);
             match result {
                 Ok(()) => acks.push(event.id),
                 Err(e) => {

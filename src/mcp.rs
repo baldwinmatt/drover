@@ -472,6 +472,7 @@ mod tests {
             }
         });
         let bridge = Bridge {
+            token: None,
             socket,
             run: "run_fixture".into(),
         };

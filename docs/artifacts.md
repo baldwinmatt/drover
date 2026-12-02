@@ -47,6 +47,8 @@ The implementation follows GitHub's [fine-grained token permissions](https://doc
 
 Use the same report ID only for an exact retry. Repository, full branch/tag ref and, when supplied, full commit SHA are validated and stored with the reporting run, project and workstream. SHA is optional when it is unavailable; such a report preserves explicit run/repository/ref attribution without matching provider commit evidence. The ledger records the agent's claim with that attribution. A later GitHub observation of the same repository and head SHA links a separately attributed `push_evidence` entry to the explicit report. Observing a matching SHA alone never invents a push report or identifies who pushed.
 
+A spoke resolves local file paths and probes access on the execution host before recording an artifact report. Its durable execution-file observation retains the original path, resolved host/path identity and access status; inaccessible parents remain provisional. The hub never resolves a remote path against its own filesystem. Replay validates the registered run, host, spoke, pane, terminal and conversation before applying an artifact or push report, and commits the transport receipt with the report.
+
 A disconnected spoke can acknowledge artifact, push or status reports as **queued durably on the execution host**. This acknowledgment does not claim that the hub has applied them.
 
 ## Durable state and ledger
