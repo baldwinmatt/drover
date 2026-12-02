@@ -129,6 +129,7 @@ pub struct Link {
     save_pin: PinSaver,
     save_status: StatusSaver,
     controls: tokio::sync::Mutex<()>,
+    status_writes: Mutex<()>,
 }
 
 enum CallErr {
@@ -178,6 +179,7 @@ impl Link {
             save_pin,
             save_status,
             controls: tokio::sync::Mutex::new(()),
+            status_writes: Mutex::new(()),
         })
     }
 
@@ -193,57 +195,103 @@ impl Link {
         self.pinned.lock().unwrap().clone()
     }
 
-    /// Dismiss the warning for the current outage only.
-    pub fn dismiss(&self) -> anyhow::Result<()> {
-        let mut s = self.status.lock().unwrap();
-        let previous = s.dismissed_outage;
-        s.dismissed_outage = Some(s.outage);
-        if let Err(e) = (self.save_status)(&s) {
-            s.dismissed_outage = previous;
+    /// Persist without holding status while calling the Store callback. A
+    /// separate writer gate keeps concurrent status checkpoints in order.
+    fn update_status(
+        &self,
+        f: impl FnOnce(&mut LinkStatus) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _writer = self.status_writes.lock().unwrap();
+        let (old, next) = {
+            let mut current = self.status.lock().unwrap();
+            let old = current.clone();
+            if let Err(e) = f(&mut current) {
+                *current = old;
+                return Err(e);
+            }
+            (old, current.clone())
+        };
+        if let Err(e) = (self.save_status)(&next) {
+            *self.status.lock().unwrap() = old;
             return Err(e);
         }
         Ok(())
     }
-
-    /// Forget the pinned identity so the next spoke to answer is trusted.
-    pub async fn rebind(&self) -> anyhow::Result<()> {
+    pub fn dismiss(&self, expected_outage: u64) -> anyhow::Result<()> {
+        self.update_status(|s| {
+            anyhow::ensure!(
+                s.outage == expected_outage && s.down_since_ms.is_some(),
+                "the host outage changed; refresh before dismissing"
+            );
+            s.dismissed_outage = Some(expected_outage);
+            Ok(())
+        })
+    }
+    /// Bind only the identity displayed in the owner's action, after checking
+    /// a fresh connection. A different next responder is never trusted.
+    pub async fn rebind(&self, expected_spoke: &str) -> anyhow::Result<()> {
         let _guard = self.controls.lock().await;
-        (self.save_pin)(None)?;
-        *self.pinned.lock().unwrap() = None;
-        *self.idle.lock().unwrap() = None;
-        let mut s = self.status.lock().unwrap();
-        s.state = HostState::Connecting;
-        s.detail = "rebinding: the next spoke to answer will be trusted".into();
-        s.spoke_id = None;
+        let displayed = self.status();
+        anyhow::ensure!(
+            displayed.state == HostState::IdentityMismatch
+                && displayed.spoke_id.as_deref() == Some(expected_spoke),
+            "the displayed spoke changed; refresh before rebinding"
+        );
+        let mut conn = self.spawn().await.map_err(anyhow::Error::msg)?;
+        let hello = Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            hello.ok
+                && hello.data.get("protocol").and_then(Value::as_u64)
+                    == Some(crate::spoke::PROTOCOL as u64)
+                && hello.data.get("spoke_id").and_then(Value::as_str) == Some(expected_spoke),
+            "a different spoke answered; refresh before rebinding"
+        );
+        let session = hello
+            .data
+            .get("herdr_session")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("spoke did not name its execution session"))?;
+        (self.save_pin)(Some(expected_spoke))?;
+        *self.pinned.lock().unwrap() = Some(expected_spoke.into());
+        self.mark_ok(expected_spoke, Some(session));
+        *self.idle.lock().unwrap() = Some(conn);
         Ok(())
     }
-
     fn mark_ok(&self, spoke_id: &str, session: Option<&str>) {
-        let mut s = self.status.lock().unwrap();
-        s.state = HostState::Connected;
-        s.detail = String::new();
-        s.spoke_id = Some(spoke_id.to_string());
-        s.herdr_session = session.map(str::to_string).or(s.herdr_session.take());
-        s.last_seen_ms = Some(now_ms());
-        s.down_since_ms = None;
-        if let Err(e) = (self.save_status)(&s) {
+        if let Err(e) = self.update_status(|s| {
+            s.state = HostState::Connected;
+            s.detail.clear();
+            s.spoke_id = Some(spoke_id.into());
+            s.herdr_session = session.map(str::to_string).or(s.herdr_session.take());
+            s.last_seen_ms = Some(now_ms());
+            s.down_since_ms = None;
+            Ok(())
+        }) {
             eprintln!("could not save host status: {e:#}");
         }
     }
-
     fn touch(&self) {
         self.status.lock().unwrap().last_seen_ms = Some(now_ms());
     }
-
     fn mark_down(&self, state: HostState, detail: &str) {
-        let mut s = self.status.lock().unwrap();
-        if s.down_since_ms.is_none() {
-            s.outage += 1;
-            s.down_since_ms = Some(now_ms());
-        }
-        s.state = state;
-        s.detail = detail.to_string();
-        if let Err(e) = (self.save_status)(&s) {
+        self.mark_down_as(state, detail, None);
+    }
+    fn mark_down_as(&self, state: HostState, detail: &str, observed: Option<&str>) {
+        if let Err(e) = self.update_status(|s| {
+            if s.down_since_ms.is_none() {
+                s.outage += 1;
+                s.down_since_ms = Some(now_ms());
+            }
+            s.state = state;
+            s.detail = detail.into();
+            if let Some(id) = observed {
+                s.spoke_id = Some(id.into());
+            }
+            Ok(())
+        }) {
             eprintln!("could not save host outage: {e:#}");
         }
     }
@@ -369,8 +417,7 @@ impl Link {
                     "{} now answers as {spoke_id}, not the {p} it was bound to. Rebind to trust the new spoke.",
                     self.cfg.target
                 );
-                self.mark_down(HostState::IdentityMismatch, &msg);
-                self.status.lock().unwrap().spoke_id = Some(spoke_id);
+                self.mark_down_as(HostState::IdentityMismatch, &msg, Some(&spoke_id));
                 return Err(CallErr::NotSent(msg));
             }
             Some(_) => {}
@@ -392,6 +439,7 @@ impl Link {
         req: &SpokeRequest,
         mutating: bool,
         timeout: Duration,
+        expected_session: Option<&str>,
     ) -> Result<Value, CallErr> {
         let taken = self.idle.lock().unwrap().take();
         let mut conn = match taken {
@@ -425,6 +473,13 @@ impl Link {
             Some(c) => c,
             None => self.connect().await?,
         };
+        if expected_session
+            .is_some_and(|expected| self.status().herdr_session.as_deref() != Some(expected))
+        {
+            return Err(CallErr::NotSent(
+                "the execution session changed before control; no control was sent".into(),
+            ));
+        }
         match Self::roundtrip(&mut conn, req, timeout).await {
             Ok(r) if r.ok => {
                 self.touch();
@@ -452,7 +507,19 @@ impl Link {
         mutating: bool,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
-        match self.call_raw(&req, mutating, timeout).await {
+        self.call_for(req, mutating, timeout, None).await
+    }
+    async fn call_for(
+        &self,
+        req: SpokeRequest,
+        mutating: bool,
+        timeout: Duration,
+        expected_session: Option<&str>,
+    ) -> Result<Value, HerdrError> {
+        match self
+            .call_raw(&req, mutating, timeout, expected_session)
+            .await
+        {
             Err(CallErr::NotSent(m)) => {
                 // A mismatch has already recorded its own state.
                 if self.status().state != HostState::IdentityMismatch {
@@ -469,17 +536,18 @@ impl Link {
     async fn bound_call(
         &self,
         req: SpokeRequest,
-        expected: Option<&str>,
+        expected: &RequestIdentity<'_>,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
         let _guard = self.controls.lock().await;
-        if expected.is_none() || self.pinned().as_deref() != expected {
+        if expected.spoke.is_none() || self.pinned().as_deref() != expected.spoke {
             return Err(HerdrError {
                 kind: "identity_mismatch".into(),
                 message: "the run no longer belongs to this spoke".into(),
             });
         }
-        self.call(req, true, timeout).await
+        self.call_for(req, true, timeout, Some(expected.session))
+            .await
     }
 
     /// Check the link; opens it if needed.
@@ -487,6 +555,28 @@ impl Link {
         self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
             .await
             .is_ok()
+    }
+
+    pub async fn sync_agents(
+        &self,
+        acks: Vec<String>,
+        answers: Vec<crate::remote_mcp::RemoteAnswer>,
+    ) -> Result<Vec<crate::remote_mcp::RemoteEvent>, HerdrError> {
+        let status = self.status();
+        let pin = self.pinned();
+        let identity = RequestIdentity {
+            id: "agent-sync",
+            spoke: pin.as_deref(),
+            session: status.herdr_session.as_deref().unwrap_or_default(),
+        };
+        let value = self
+            .bound_call(
+                SpokeRequest::SyncAgents { acks, answers },
+                &identity,
+                CALL_TIMEOUT,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| bad("agent sync", e))
     }
 
     /// What the spoke recorded for `request_id`.
@@ -508,6 +598,7 @@ impl Link {
 pub struct RequestIdentity<'a> {
     pub id: &'a str,
     pub spoke: Option<&'a str>,
+    pub session: &'a str,
 }
 
 /// A Herdr session on this host or on a remote one.
@@ -545,12 +636,11 @@ impl Herdr {
 
     pub async fn create_tab(
         &self,
-        request_id: &str,
+        identity: RequestIdentity<'_>,
         workspace: &str,
         cwd: &str,
         label: &str,
         env: &[String],
-        expected_spoke: Option<&str>,
     ) -> Result<NewTab, HerdrError> {
         match self {
             Herdr::Local(c) => c.create_tab(workspace, cwd, label, env).await,
@@ -558,16 +648,87 @@ impl Herdr {
                 let v = l
                     .bound_call(
                         SpokeRequest::CreateTab {
-                            request_id: request_id.into(),
+                            request_id: identity.id.into(),
                             workspace: workspace.into(),
                             cwd: cwd.into(),
                             label: label.into(),
                         },
-                        expected_spoke,
+                        &identity,
                         CALL_TIMEOUT,
                     )
                     .await?;
                 tab_from(&v).ok_or_else(|| bad("tab", &v))
+            }
+        }
+    }
+
+    pub async fn prepare_run(&self, run: &crate::state::Run) -> Result<Vec<String>, HerdrError> {
+        match self {
+            Self::Local(_) => Err(bad("prepare run", "local setup must use the hub")),
+            Self::Remote(link) => {
+                let identity = RequestIdentity {
+                    id: "prepare-run",
+                    spoke: run.spoke_id.as_deref(),
+                    session: &run.herdr_session,
+                };
+                let value = link
+                    .bound_call(
+                        SpokeRequest::PrepareRun {
+                            run: Box::new(run.clone()),
+                        },
+                        &identity,
+                        CALL_TIMEOUT,
+                    )
+                    .await?;
+                serde_json::from_value(value).map_err(|e| bad("MCP launch arguments", e))
+            }
+        }
+    }
+    pub async fn prompt_run(
+        &self,
+        run: &crate::state::Run,
+        prompt: &str,
+    ) -> Result<(), HerdrError> {
+        let pane = run
+            .pane_id
+            .as_deref()
+            .ok_or_else(|| bad("run", "missing pane"))?;
+        match self {
+            Self::Local(c) => c.prompt(pane, prompt).await,
+            Self::Remote(link) => {
+                let request_id = format!("{}:initial-prompt", run.id);
+                let identity = RequestIdentity {
+                    id: &request_id,
+                    spoke: run.spoke_id.as_deref(),
+                    session: &run.herdr_session,
+                };
+                link.bound_call(
+                    SpokeRequest::PromptRun {
+                        request_id: request_id.clone(),
+                        run_id: run.id.clone(),
+                        pane: pane.into(),
+                        prompt: prompt.into(),
+                    },
+                    &identity,
+                    CALL_TIMEOUT,
+                )
+                .await
+                .map(|_| ())
+            }
+        }
+    }
+    pub async fn directory_exists(&self, path: &str) -> Result<bool, HerdrError> {
+        match self {
+            Self::Local(_) => Ok(std::path::Path::new(path).is_dir()),
+            Self::Remote(l) => {
+                let value = l
+                    .call(
+                        SpokeRequest::CheckDirectory { path: path.into() },
+                        false,
+                        CALL_TIMEOUT,
+                    )
+                    .await?;
+                Ok(value.get("exists").and_then(Value::as_bool) == Some(true))
             }
         }
     }
@@ -617,7 +778,7 @@ impl Herdr {
                         args: agent_args.to_vec(),
                         ready_timeout_ms: ready_timeout.as_millis() as u64,
                     },
-                    identity.spoke,
+                    &identity,
                     ready_timeout + Duration::from_secs(10),
                 )
                 .await
@@ -644,18 +805,72 @@ impl Herdr {
     pub async fn focus_pane(
         &self,
         pane: &str,
-        expected_spoke: Option<&str>,
+        identity: RequestIdentity<'_>,
     ) -> Result<(), HerdrError> {
         match self {
             Herdr::Local(c) => c.focus_pane(pane).await,
             Herdr::Remote(l) => l
                 .bound_call(
                     SpokeRequest::FocusPane { pane: pane.into() },
-                    expected_spoke,
+                    &identity,
                     CALL_TIMEOUT,
                 )
                 .await
                 .map(|_| ()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn config() -> RemoteConfig {
+        RemoteConfig {
+            id: "test".into(),
+            target: "unused".into(),
+            ssh_bin: "unused".into(),
+            remote_drover: "unused".into(),
+            spoke_socket: None,
+        }
+    }
+    #[test]
+    fn status_persistence_callback_can_read_status_without_lock_inversion() {
+        let slot: Arc<Mutex<std::sync::Weak<Link>>> = Arc::default();
+        let callback = slot.clone();
+        let link = Link::new(
+            config(),
+            None,
+            None,
+            Box::new(|_| Ok(())),
+            Box::new(move |_| {
+                let link = callback.lock().unwrap().upgrade().unwrap();
+                let _ = link.status();
+                Ok(())
+            }),
+        );
+        *slot.lock().unwrap() = Arc::downgrade(&link);
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            link.mark_down(HostState::Unreachable, "test outage");
+            send.send(()).unwrap();
+        });
+        recv.recv_timeout(Duration::from_secs(2))
+            .expect("status callback held the status lock");
+    }
+    #[test]
+    fn a_stale_dismissal_cannot_clear_a_later_outage() {
+        let link = Link::new(
+            config(),
+            None,
+            None,
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        link.mark_down(HostState::Unreachable, "one");
+        let old = link.status().outage;
+        link.mark_ok("spoke", Some("session"));
+        link.mark_down(HostState::Unreachable, "two");
+        assert!(link.dismiss(old).is_err());
+        assert_ne!(link.status().dismissed_outage, Some(link.status().outage));
     }
 }

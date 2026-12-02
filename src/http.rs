@@ -180,11 +180,41 @@ async fn runs(State(app): State<Shared>) -> Response {
 async fn hosts(State(app): State<Shared>) -> Response {
     forward(&app, Request::Hosts).await
 }
-async fn dismiss_host(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    forward(&app, Request::DismissHost { host_id: id }).await
+#[derive(Deserialize)]
+struct RemoteDismissBody {
+    outage: u64,
 }
-async fn rebind_host(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    forward(&app, Request::RebindHost { host_id: id }).await
+#[derive(Deserialize)]
+struct RebindHostBody {
+    spoke_id: String,
+}
+async fn dismiss_host(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<RemoteDismissBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::DismissHost {
+            host_id: id,
+            outage: body.outage,
+        },
+    )
+    .await
+}
+async fn rebind_host(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<RebindHostBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::RebindHost {
+            host_id: id,
+            spoke_id: body.spoke_id,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]

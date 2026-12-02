@@ -286,7 +286,7 @@ function field(key, label, fallback = '', type = 'input') {
 }
 function projectWorkflows(p) {
   const workflows = D.workflows.filter(w => w.project_id === p.id);
-  return `<h3>Execution settings</h3><form data-execution="${esc(p.id)}" class="card">${field('host:'+p.id,'Project default host',p.default_host ?? '')}${field('checkout:'+p.id,'Local project checkout',p.checkouts.local ?? '')}<p class="muted">Use local for this hub. Remote hosts require the spoke integration. Leave the default host empty to choose at launch.</p><button class="b">Save execution settings</button></form>
+  return `<h3>Execution settings</h3><form data-execution="${esc(p.id)}" class="card">${field('host:'+p.id,'Project default host',p.default_host ?? '')}${D.hosts.map(h=>field(h.local ? 'checkout:'+p.id : 'checkout:'+p.id+':'+h.id,h.local ? 'Local project checkout' : 'Checkout on '+h.id,p.checkouts[h.id] ?? '')).join('')}<p class="muted">Configure a checkout on each execution host. Leave the default host empty to choose at launch.</p><button class="b">Save execution settings</button></form>
   <h3>Workflows</h3>${[...workflows, {id:'new', name:'', instructions:'', cli:null, model:null,host:null}].map(w => { const draftId=w.id==='new' ? 'new:'+p.id : w.id; return `<form class="card" data-workflow="${esc(w.id)}" data-project="${esc(p.id)}"><strong>${w.id === 'new' ? 'New workflow' : esc(w.name) + ' · revision ' + w.revision}</strong>${field('wf-name:'+draftId,'Workflow name',w.name)}${field('wf-instructions:'+draftId,'Reusable instructions',w.instructions,'textarea')}${field('wf-cli:'+draftId,'Default CLI (optional)',w.cli ?? '')}${field('wf-model:'+draftId,'Default model (optional)',w.model ?? '')}${field('wf-host:'+draftId,'Preferred host (optional)',w.host ?? '')}<button class="b">Save workflow</button></form>`; }).join('')}`;
 }
 function launchOptions(w) {
@@ -340,7 +340,7 @@ function hostPanel(x) {
    <p><span class="dot ${x.state === 'connected' ? 'running' : x.state === 'connecting' ? 'launching' : 'failed'}"></span> <strong data-host-state="${esc(x.state)}">${esc(HSTATE[x.state] ?? x.state)}</strong>${down && x.down_since_ms ? ` · down for ${ago(x.down_since_ms)}` : ''}</p>
    ${x.detail ? `<p>${esc(x.detail)}</p>` : ''}
    ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
-     <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
+     <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true" data-outage="${x.outage}">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}" data-spoke="${esc(x.spoke_id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
    <dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
    <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="muted">No runs on this host.</div>'}`;
 }
@@ -406,7 +406,7 @@ async function act(fn, refusal) {
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
-  if((t=c('[data-dismiss-host]'))) return act(()=>post('/host-warning/dismiss',{outage_id:t.dataset.dismissHost}),'Dismiss refused');
+  if((t=c('[data-dismiss-host]:not([data-remote])'))) return act(()=>post('/host-warning/dismiss',{outage_id:t.dataset.dismissHost}),'Dismiss refused');
   if((t=c('[data-retry-confirmation]'))) return confirmWorkflow(pendingConfirmation(t.dataset.retryConfirmation),true);
   if((t=c('[data-reconcile-launch]'))) return reconcileWorkflow(t.dataset.reconcileLaunch);
   if ((t = c('[data-confirm-launch]'))) return confirmWorkflow(launchPreview);
@@ -415,8 +415,8 @@ document.addEventListener('click', (e) => {
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');
-  if ((t = c('[data-dismiss-host][data-remote]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.dismissHost)}/dismiss`), 'Dismiss refused');
-  if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`), 'Rebind refused');
+  if ((t = c('[data-dismiss-host][data-remote]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.dismissHost)}/dismiss`,{outage:Number(t.dataset.outage)}), 'Dismiss refused');
+  if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`,{spoke_id:t.dataset.spoke}), 'Rebind refused');
   if ((t = c('[data-focus]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');
   if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
     return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane }), 'Adopt refused'); }
@@ -427,7 +427,7 @@ document.addEventListener('submit', (e) => {
   const f = e.target; let t;
   if (f.id === 'login-form') return login();
   const read = key => f.querySelector(`[data-key="${CSS.escape(key)}"]`).value;
-  if ((t=f.dataset.execution)) { const p=proj(t), cwd=read('checkout:'+t); return act(() => post(`/projects/${encodeURIComponent(t)}/execution`,{default_host:read('host:'+t)||null,checkouts:Object.fromEntries([...Object.entries(p.checkouts).filter(([h])=>h!=='local'),...(cwd ? [['local',cwd]] : [])])}),'Settings refused'); }
+  if ((t=f.dataset.execution)) { const p=proj(t), checkouts={...p.checkouts};for(const host of D.hosts){const value=read(host.local ? 'checkout:'+t : 'checkout:'+t+':'+host.id);if(value) checkouts[host.id]=value;else delete checkouts[host.id];}return act(() => post(`/projects/${encodeURIComponent(t)}/execution`,{default_host:read('host:'+t)||null,checkouts}),'Settings refused'); }
   if ((t=f.dataset.workflow)) { const draftId=t==='new' ? 'new:'+f.dataset.project : t, optional=key=>read(key+':'+draftId)||null; return act(async()=>{await post(`/projects/${encodeURIComponent(f.dataset.project)}/workflows`,{workflow_id:t==='new'?null:t,name:read('wf-name:'+draftId),instructions:read('wf-instructions:'+draftId),cli:optional('wf-cli'),model:optional('wf-model'),host:optional('wf-host')});for(const i of f.querySelectorAll('[data-key]')) delete drafts[i.dataset.key];},'Workflow refused'); }
   if ((t=f.dataset.workflowPreview)) {
     const w=wsOf(t), key='launch:'+t+':';for(const i of f.querySelectorAll('[data-key]')) if(!i.dataset.key.endsWith(':model') || Object.hasOwn(drafts,i.dataset.key)) drafts[i.dataset.key]=i.value;

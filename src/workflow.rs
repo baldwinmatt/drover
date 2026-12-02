@@ -150,14 +150,14 @@ pub fn resolve(
         .or(workflow.fields.host.as_deref())
         .or(project.default_host.as_deref())
         .context("choose an execution host")?;
-    if host != "local" {
-        bail!("host {host:?} is unavailable; select local explicitly (remote workflow execution requires the spoke integration)");
+    if host != "local" && !data.hosts.iter().any(|h| h.id == host) {
+        bail!("host {host:?} is unavailable; register its spoke or choose another host");
     }
     let cwd = project
         .checkouts
         .get(host)
         .context("project checkout is missing for this host; configure it on the project")?;
-    if !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir() {
+    if !Path::new(cwd).is_absolute() || (host == "local" && !Path::new(cwd).is_dir()) {
         bail!("project checkout is unavailable on {host}: {cwd}");
     }
     let cli = options

@@ -74,13 +74,19 @@ enum Cmd {
         socket: PathBuf,
         #[arg(long)]
         run: String,
+        #[arg(long)]
+        spoke_token: Option<String>,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Mcp { socket, run } => drover::mcp::serve(&socket, &run).await,
+        Cmd::Mcp {
+            socket,
+            run,
+            spoke_token,
+        } => drover::mcp::serve_scoped(&socket, &run, spoke_token).await,
         Cmd::Relay { socket, state_dir } => {
             let socket = match (socket, state_dir) {
                 (Some(s), _) => s,
@@ -106,7 +112,7 @@ async fn main() -> Result<()> {
             let socket = socket.unwrap_or_else(|| dir.join("spoke.sock"));
             let listener = daemon::bind(&socket)?;
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
-            let spoke = drover::spoke::Spoke::open(&dir, herdr)?;
+            let spoke = drover::spoke::Spoke::open_with_socket(&dir, herdr, &socket)?;
             println!("Drover spoke {}", spoke.spoke_id);
             println!("  socket:        {}", socket.display());
             println!("  herdr session: {herdr_session}");

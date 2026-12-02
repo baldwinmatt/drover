@@ -27,6 +27,7 @@ pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the dro
 struct Bridge {
     socket: PathBuf,
     run: String,
+    token: Option<String>,
 }
 
 fn tools() -> Value {
@@ -60,7 +61,18 @@ fn tools() -> Value {
 
 impl Bridge {
     async fn daemon(&self, req: Request) -> Result<Value> {
-        let v = call(&self.socket, &req).await?;
+        let v = if let Some(token) = &self.token {
+            call(
+                &self.socket,
+                &crate::spoke::SpokeRequest::Agent {
+                    token: token.clone(),
+                    request: serde_json::to_value(req)?,
+                },
+            )
+            .await?
+        } else {
+            call(&self.socket, &req).await?
+        };
         if v.get("ok") == Some(&Value::Bool(true)) {
             Ok(v)
         } else {
@@ -102,7 +114,15 @@ impl Bridge {
                     message: str_arg("message"),
                 })
                 .await?;
-                Ok(("Status reported to the owner.".into(), None))
+                Ok((
+                    if self.token.is_some() {
+                        "Saved on the execution host; forwarded to the owner when the hub connects."
+                    } else {
+                        "Status reported to the owner."
+                    }
+                    .into(),
+                    None,
+                ))
             }
             "drover_ask_question" => {
                 let choices = args
@@ -141,7 +161,7 @@ impl Bridge {
                 format!(
                     "No answer yet. The question is still waiting for the owner. Call drover_get_answer with question_id \"{}\" later.",
                     q.id
-                ),
+                ) + if self.token.is_some(){" The execution host retains the question and forwards it after reconnect; it may still be queued locally."}else{""},
                 None,
             ),
             (_, Some(a)) => (
@@ -214,9 +234,14 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value) {
 
 /// Serve one run's MCP session on stdin and stdout until stdin closes.
 pub async fn serve(socket: &Path, run: &str) -> Result<()> {
+    serve_scoped(socket, run, None).await
+}
+
+pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Result<()> {
     let bridge = Arc::new(Bridge {
         socket: socket.to_path_buf(),
         run: run.to_string(),
+        token,
     });
     let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let inflight: Arc<Mutex<HashMap<String, AbortHandle>>> = Arc::default();
@@ -257,13 +282,42 @@ pub async fn serve(socket: &Path, run: &str) -> Result<()> {
 /// Write the MCP config file for `run_id` and return the extra arguments that
 /// make `claude` load it and pre-approve only Drover's own tools.
 pub fn launch_args(dir: &Path, exe: &Path, socket: &Path, run_id: &str) -> Result<Vec<String>> {
+    launch_args_scoped(dir, exe, socket, run_id, None)
+}
+
+pub(crate) fn launch_args_scoped(
+    dir: &Path,
+    exe: &Path,
+    socket: &Path,
+    run_id: &str,
+    token: Option<&str>,
+) -> Result<Vec<String>> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{run_id}.json"));
+    let mut args = vec![
+        json!("mcp"),
+        json!("--socket"),
+        json!(socket),
+        json!("--run"),
+        json!(run_id),
+    ];
+    if let Some(token) = token {
+        args.extend([json!("--spoke-token"), json!(token)]);
+    }
     let cfg = json!({"mcpServers": {SERVER_NAME: {
         "command": exe,
-        "args": ["mcp", "--socket", socket, "--run", run_id],
+        "args": args,
     }}});
-    std::fs::write(&path, serde_json::to_vec_pretty(&cfg)?)?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
     Ok(vec![
         "--mcp-config".into(),
         path.to_string_lossy().into_owned(),

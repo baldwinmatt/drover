@@ -216,6 +216,8 @@ pub struct HostOutage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
     #[serde(default)]
+    pub remote_event_ids: std::collections::BTreeSet<String>,
+    #[serde(default)]
     pub host_outages: std::collections::BTreeMap<String, HostOutage>,
     #[serde(default)]
     pub workflows: Vec<crate::workflow::Workflow>,
@@ -938,6 +940,154 @@ pub(crate) fn now_ms() -> u64 {
 
 pub fn state_path(dir: &Path) -> PathBuf {
     dir.join("state.json")
+}
+
+impl Store {
+    pub(crate) fn remote_event_seen(&self, spoke: &str, id: &str) -> bool {
+        self.data
+            .remote_event_ids
+            .contains(&format!("{spoke}:{id}"))
+    }
+    pub(crate) fn validate_remote_run(
+        &self,
+        host: &str,
+        spoke: &str,
+        session: &str,
+        run_id: &str,
+    ) -> Result<usize> {
+        let index = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == run_id)
+            .context("remote event refers to an unknown run")?;
+        let run = &self.data.runs[index];
+        anyhow::ensure!(
+            run.host == host
+                && run.spoke_id.as_deref() == Some(spoke)
+                && run.herdr_session == session,
+            "remote event does not belong to this execution host"
+        );
+        Ok(index)
+    }
+    pub(crate) fn remember_remote_event(&mut self, spoke: &str, id: &str) -> Result<()> {
+        let key = format!("{spoke}:{id}");
+        if !self.data.remote_event_ids.insert(key.clone()) {
+            return Ok(());
+        }
+        if let Err(e) = self.save() {
+            self.data.remote_event_ids.remove(&key);
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub(crate) fn apply_remote_event(
+        &mut self,
+        host: &str,
+        spoke: &str,
+        session: &str,
+        event: &crate::remote_mcp::RemoteEvent,
+    ) -> Result<()> {
+        if self.remote_event_seen(spoke, &event.id) {
+            return Ok(());
+        }
+        let index = self.validate_remote_run(host, spoke, session, &event.run_id)?;
+        let previous = self.data.clone();
+        let update = (|| -> Result<()> {
+            if let Some(instance) = &event.instance {
+                let run = &mut self.data.runs[index];
+                anyhow::ensure!(
+                    run.pane_id.as_deref() == Some(instance.pane_id.as_str())
+                        && run.terminal_id.as_deref() == Some(instance.terminal_id.as_str()),
+                    "remote event instance changed"
+                );
+                anyhow::ensure!(
+                    run.pin_session(instance.agent_session.clone()),
+                    "remote conversation changed"
+                );
+            }
+            use crate::remote_mcp::RemotePayload;
+            match &event.payload {
+                RemotePayload::Status { message } => {
+                    let text = clean_text(message, "status", MAX_TEXT)?;
+                    let run = &mut self.data.runs[index];
+                    run.reported_status = Some(text);
+                    run.reported_ms = Some(event.emitted_ms);
+                }
+                RemotePayload::Question { question: q } => {
+                    anyhow::ensure!(
+                        q.run_id == event.run_id
+                            && q.id.starts_with("q_")
+                            && q.id.len() <= 80
+                            && q.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                        "invalid remote question identity"
+                    );
+                    anyhow::ensure!(
+                        q.status == QuestionStatus::Waiting
+                            && q.answer.is_none()
+                            && q.choices.len() <= MAX_CHOICES,
+                        "invalid remote question state"
+                    );
+                    clean_text(&q.text, "question", MAX_TEXT)?;
+                    for c in &q.choices {
+                        clean_text(c, "choice", MAX_NAME)?;
+                    }
+                    if let Some(old) = self.question(&q.id) {
+                        anyhow::ensure!(
+                            old.run_id == q.run_id
+                                && old.text == q.text
+                                && old.choices == q.choices
+                                && old.asked_ms == q.asked_ms,
+                            "question ID was reused"
+                        );
+                    } else {
+                        self.data.questions.push(q.clone());
+                    }
+                }
+                RemotePayload::Delivered { question_id } => {
+                    let q = self
+                        .data
+                        .questions
+                        .iter_mut()
+                        .find(|q| q.id == *question_id && q.run_id == event.run_id)
+                        .context("delivery refers to another question")?;
+                    anyhow::ensure!(q.answer.is_some(), "delivery has no saved answer");
+                    q.status = QuestionStatus::Delivered;
+                }
+                RemotePayload::Wake {
+                    question_id,
+                    outcome,
+                } => {
+                    anyhow::ensure!(
+                        matches!(
+                            outcome,
+                            InputOutcome::Submitted | InputOutcome::DeliveryUnknown
+                        ),
+                        "invalid wake outcome"
+                    );
+                    let q = self
+                        .data
+                        .questions
+                        .iter_mut()
+                        .find(|q| q.id == *question_id && q.run_id == event.run_id)
+                        .context("wake refers to another question")?;
+                    anyhow::ensure!(q.answer.is_some(), "wake has no saved answer");
+                    q.wake_outcome = Some(*outcome);
+                }
+                RemotePayload::Tool { .. } => {
+                    anyhow::bail!("run tool reports must use their idempotent hub handler")
+                }
+            }
+            self.data
+                .remote_event_ids
+                .insert(format!("{spoke}:{}", event.id));
+            self.save()
+        })();
+        if update.is_err() {
+            self.data = previous;
+        }
+        update
+    }
 }
 
 #[cfg(test)]

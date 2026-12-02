@@ -26,7 +26,7 @@ const dir = mkdtempSync(join(tmpdir(), 'drover-remote-'));
 const spokeDir = join(dir, 'spoke'), hubDir = join(dir, 'hub');
 mkdirSync(spokeDir); mkdirSync(hubDir);
 const panes = join(dir, 'panes.json'), down = join(dir, 'ssh-down'), pids = join(dir, 'ssh-pids');
-writeFileSync(panes, JSON.stringify({ result: { panes: [{ pane_id: 'w1:p9', terminal_id: 'term_new', workspace_id: 'w1', tab_id: 'w1:t9', agent_status: 'idle', agent: 'claude', cwd: '/work' }] } }));
+writeFileSync(panes, JSON.stringify({ result: { panes: [{ pane_id: 'w1:p9', terminal_id: 'term_new', workspace_id: 'w1', tab_id: 'w1:t9', agent_status: 'idle', agent: 'claude', agent_session:'remote-chrome', cwd: '/work' }] } }));
 const fakeHerdr = join(root, 'tests/fixtures/fake-herdr.sh');
 const spoke = spawn(bin, ['spoke', '--state-dir', spokeDir, '--herdr-session', 'demo', '--herdr-bin', fakeHerdr],
   { stdio: 'ignore', env: { ...process.env, FAKE_HERDR_PANES: panes } });
@@ -34,7 +34,7 @@ const port = await freePort();
 const hub = spawn(bin, ['hub', '--state-dir', hubDir, '--herdr-session', 'demo', '--herdr-bin', fakeHerdr, '--listen', `127.0.0.1:${port}`,
   '--host', 'linux=fakehost', '--ssh-bin', join(root, 'tests/fixtures/fake-ssh.sh'), '--remote-drover', bin, '--spoke-socket', join(spokeDir, 'spoke.sock')],
   { stdio: 'ignore', env: { ...process.env, FAKE_SSH_DOWN: down, FAKE_SSH_PIDFILE: pids } });
-let browser;
+let browser, bridge;
 try {
   for (let i = 0; ; i++) {
     if (existsSync(join(hubDir, 'auth-token')) && await listening(port)) break;
@@ -90,6 +90,16 @@ try {
   assert.equal((await page.$$('#detail [data-focus]')).length, 0, 'controls must be off');
   assert.match(await page.$eval('#detail', e => e.innerText), /Not checked/);
 
+  // The agent retains reports and questions on the spoke while the link is down.
+  const config=JSON.parse(readFileSync(join(spokeDir,'mcp',runId+'.json'),'utf8')).mcpServers.drover;
+  bridge=spawn(config.command,config.args,{stdio:['pipe','pipe','inherit']});
+  let buffer='',nextId=0;const pending=new Map();
+  bridge.stdout.on('data',chunk=>{buffer+=chunk;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const reply=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);const call=pending.get(reply.id);if(call){clearTimeout(call.timer);pending.delete(reply.id);call.resolve(reply);}}});
+  const tool=(name,args)=>new Promise((resolve,reject)=>{const id=++nextId;const timer=setTimeout(()=>{pending.delete(id);reject(new Error('remote MCP tool timed out'));},20000);pending.set(id,{resolve,timer});bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}})+'\n');});
+  assert.equal((await tool('drover_report_status',{message:'Offline Chrome report'})).result.isError,false);
+  const asked=await tool('drover_ask_question',{question:'Offline Chrome choice?',choices:['blue','red'],wait_seconds:0});assert.equal(asked.result.isError,false);assert.match(asked.result.content[0].text,/queued locally/);
+  const qid=asked.result.content[0].text.match(/q_[a-f0-9]+/)[0];
+
   // Opening the warning shows the host with Dismiss. Dismissing clears it for this outage.
   await page.click('#rail .qrow');
   await page.waitForSelector('#detail [data-dismiss-host]', { visible: true });
@@ -110,9 +120,13 @@ try {
   await page.waitForFunction(() => /Connected/.test(document.querySelector('#rail [data-sel="host:linux"]').innerText), { timeout: 15000 });
   await page.waitForSelector(`#detail .item[data-run="${runId}"] [data-verification="verified"]`, { timeout: 15000 });
 
+  await page.waitForSelector(`#rail [data-sel="q:${qid}"]`,{timeout:15000});await page.click(`#rail [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
+  const answer=await tool('drover_get_answer',{question_id:qid,wait_seconds:10});assert.equal(answer.result.isError,false);assert.match(answer.result.content[0].text,/blue/);
+  await page.waitForFunction(id=>!document.querySelector(`#rail [data-sel="q:${id}"]`),{timeout:15000},qid);
+
   assert.deepEqual(errors, [], 'page raised JavaScript errors');
   console.log('remote browser test passed');
 } finally {
   await browser?.close();
-  hub.kill(); spoke.kill();
+  bridge?.kill(); hub.kill(); spoke.kill();
 }

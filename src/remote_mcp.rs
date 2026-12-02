@@ -1,0 +1,803 @@
+//! Execution-host MCP state. Capabilities authorize one run; a durable outbox
+//! retains reports and questions until the hub acknowledges their stable IDs.
+use crate::daemon::Request;
+use crate::herdr::{HerdrClient, HerdrError};
+use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteEvent {
+    pub id: String,
+    pub run_id: String,
+    pub emitted_ms: u64,
+    pub payload: RemotePayload,
+    #[serde(default)]
+    pub instance: Option<RemoteInstance>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteInstance {
+    pub pane_id: String,
+    pub terminal_id: String,
+    pub agent_session: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemotePayload {
+    Status {
+        message: String,
+    },
+    Tool {
+        request: Value,
+    },
+    Question {
+        question: Question,
+    },
+    Delivered {
+        question_id: String,
+    },
+    Wake {
+        question_id: String,
+        outcome: InputOutcome,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteAnswer {
+    pub run_id: String,
+    pub question_id: String,
+    pub answer: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Channel {
+    run: Run,
+    token: String,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Data {
+    #[serde(default)]
+    channels: BTreeMap<String, Channel>,
+    #[serde(default)]
+    questions: Vec<Question>,
+    #[serde(default)]
+    outbox: Vec<RemoteEvent>,
+}
+struct Durable {
+    path: PathBuf,
+    data: Data,
+}
+impl Durable {
+    fn open(path: PathBuf) -> Result<Self> {
+        let data = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).context("invalid execution-host MCP state")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut s = Self { path, data };
+        let interrupted: Vec<_> = s
+            .data
+            .questions
+            .iter()
+            .filter(|q| q.wake_outcome == Some(InputOutcome::Sending))
+            .map(|q| (q.run_id.clone(), q.id.clone()))
+            .collect();
+        if !interrupted.is_empty() {
+            s.edit(|d| {
+                for (run_id, id) in interrupted {
+                    d.questions
+                        .iter_mut()
+                        .find(|q| q.id == id)
+                        .unwrap()
+                        .wake_outcome = Some(InputOutcome::DeliveryUnknown);
+                    event(
+                        d,
+                        &run_id,
+                        RemotePayload::Wake {
+                            question_id: id,
+                            outcome: InputOutcome::DeliveryUnknown,
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        Ok(s)
+    }
+    fn save(&self) -> Result<()> {
+        private_json(&self.path, &self.data)
+    }
+    fn edit<T>(&mut self, f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
+        let old = self.data.clone();
+        let result = f(&mut self.data);
+        match result {
+            Ok(v) => match self.save() {
+                Ok(()) => Ok(v),
+                Err(e) => {
+                    self.data = old;
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                self.data = old;
+                Err(e)
+            }
+        }
+    }
+}
+fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(&serde_json::to_vec_pretty(value)?)?;
+    f.sync_all()?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+fn event(d: &mut Data, run: &str, payload: RemotePayload) {
+    d.outbox.push(RemoteEvent {
+        id: format!("event_{}", crate::random_hex(16)),
+        run_id: run.into(),
+        emitted_ms: crate::state::now_ms(),
+        payload,
+        instance: d.channels.get(run).and_then(|c| {
+            Some(RemoteInstance {
+                pane_id: c.run.pane_id.clone()?,
+                terminal_id: c.run.terminal_id.clone()?,
+                agent_session: c.run.agent_session.clone(),
+            })
+        }),
+    });
+}
+fn text(s: &str, limit: usize) -> Result<String> {
+    let s = s.trim();
+    ensure!(
+        !s.is_empty() && s.chars().count() <= limit,
+        "text must contain 1 to {limit} characters"
+    );
+    Ok(s.into())
+}
+fn question(d: &Data, run: &str, id: &str) -> Result<Question> {
+    d.questions
+        .iter()
+        .find(|q| q.id == id && q.run_id == run)
+        .cloned()
+        .context("unknown question for this run")
+}
+
+pub struct RemoteMcp {
+    store: Mutex<Durable>,
+    dir: PathBuf,
+    socket: PathBuf,
+    exe: PathBuf,
+    herdr: HerdrClient,
+    answered: tokio::sync::Notify,
+    waits: Mutex<BTreeMap<String, usize>>,
+    input: tokio::sync::Mutex<()>,
+}
+struct Waiting<'a> {
+    mcp: &'a RemoteMcp,
+    id: String,
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut w = self.mcp.waits.lock().unwrap();
+        if let Some(n) = w.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                w.remove(&self.id);
+            }
+        }
+    }
+}
+impl RemoteMcp {
+    pub fn open(dir: &Path, socket: &Path, herdr: HerdrClient) -> Result<Self> {
+        let dir = std::fs::canonicalize(dir)?;
+        Ok(Self {
+            store: Mutex::new(Durable::open(dir.join("agent-state.json"))?),
+            socket: std::fs::canonicalize(socket).unwrap_or(if socket.is_absolute() {
+                socket.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(socket)
+            }),
+            exe: std::env::current_exe()?,
+            dir,
+            herdr,
+            answered: tokio::sync::Notify::new(),
+            waits: Mutex::default(),
+            input: tokio::sync::Mutex::new(()),
+        })
+    }
+    pub fn prepare(&self, run: Run) -> Result<Vec<String>> {
+        ensure!(
+            run.id.starts_with("run_")
+                && run
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "invalid run ID"
+        );
+        ensure!(
+            run.cli == "claude" && run.herdr_session == self.herdr.session,
+            "unsupported remote CLI or execution session"
+        );
+        let token = self.store.lock().unwrap().edit(|d| {
+            if let Some(c) = d.channels.get(&run.id) {
+                ensure!(
+                    c.run.cli == run.cli
+                        && c.run.cwd == run.cwd
+                        && c.run.workstream_id == run.workstream_id
+                        && c.run.spoke_id == run.spoke_id
+                        && c.run.herdr_session == run.herdr_session
+                        && c.run.host == run.host
+                        && c.run.launch == run.launch,
+                    "run registration changed"
+                );
+                return Ok(c.token.clone());
+            }
+            let token = crate::random_hex(32);
+            d.channels.insert(
+                run.id.clone(),
+                Channel {
+                    run: run.clone(),
+                    token: token.clone(),
+                },
+            );
+            Ok(token)
+        })?;
+        crate::mcp::launch_args_scoped(
+            &self.dir.join("mcp"),
+            &self.exe,
+            &self.socket,
+            &run.id,
+            Some(&token),
+        )
+    }
+    /// Record the terminal before starting the CLI, so its first MCP report can
+    /// bind a conversation without permitting another pane to take over.
+    pub async fn bind_start(&self, run_id: &str, pane: &str) -> Result<()> {
+        let snapshot = self
+            .herdr
+            .panes()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let live = snapshot
+            .iter()
+            .find(|p| p.pane_id == pane)
+            .context("new run pane missing")?;
+        let terminal = live
+            .terminal_id
+            .clone()
+            .context("new run terminal missing")?;
+        self.store.lock().unwrap().edit(|d| {
+            let Some(c) = d.channels.get_mut(run_id) else {
+                return Ok(());
+            };
+            ensure!(
+                c.run.pane_id.as_deref().is_none_or(|p| p == pane)
+                    && c.run.terminal_id.as_ref().is_none_or(|t| t == &terminal),
+                "run terminal changed"
+            );
+            c.run.pane_id = Some(pane.into());
+            c.run.terminal_id = Some(terminal);
+            Ok(())
+        })
+    }
+    async fn capture(&self, run_id: &str) {
+        let run = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .channels
+            .get(run_id)
+            .map(|c| c.run.clone());
+        let Some(run) = run else { return };
+        let Ok(panes) = self.herdr.panes().await else {
+            return;
+        };
+        let Ok(live) = crate::verify::matching_instance(&run, &panes, &self.herdr.session) else {
+            return;
+        };
+        let session = live.agent_session.clone();
+        let _ = self.store.lock().unwrap().edit(|d| {
+            let c = d.channels.get_mut(run_id).context("run missing")?;
+            if c.run.pin_session(session) {
+                c.run.status = RunStatus::Running;
+            }
+            Ok(())
+        });
+    }
+    pub fn sync(&self, acks: &[String], answers: &[RemoteAnswer]) -> Result<Vec<RemoteEvent>> {
+        let events = self.store.lock().unwrap().edit(|d| {
+            for answer in answers {
+                let q = d
+                    .questions
+                    .iter_mut()
+                    .find(|q| q.id == answer.question_id && q.run_id == answer.run_id)
+                    .context("answer refers to an unknown remote question")?;
+                if let Some(existing) = &q.answer {
+                    ensure!(existing == &answer.answer, "answer changed");
+                    continue;
+                }
+                ensure!(
+                    q.choices.is_empty() || q.choices.contains(&answer.answer),
+                    "answer not in choices"
+                );
+                q.answer = Some(text(&answer.answer, 4000)?);
+                q.status = QuestionStatus::AnswerSaved;
+                q.answered_ms = Some(crate::state::now_ms());
+            }
+            d.outbox.retain(|e| !acks.contains(&e.id));
+            Ok(d.outbox.clone())
+        })?;
+        self.answered.notify_waiters();
+        Ok(events)
+    }
+    pub async fn agent(&self, token: &str, request: Request) -> Result<Value> {
+        let operation = serde_json::to_value(&request)?;
+        let name = operation
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        ensure!(
+            [
+                "report_status",
+                "ask_question",
+                "wait_answer",
+                "ack_delivery",
+                "report_artifact",
+                "report_push"
+            ]
+            .contains(&name),
+            "this capability does not authorize owner operations"
+        );
+        let run_id = operation
+            .get("run_id")
+            .and_then(Value::as_str)
+            .context("run-scoped operation has no run ID")?
+            .to_string();
+        let allowed = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .channels
+            .get(&run_id)
+            .is_some_and(|c| c.token == token);
+        ensure!(allowed, "invalid run capability");
+        match request {
+            Request::ReportStatus { message, .. } => {
+                self.capture(&run_id).await;
+                let message = text(&message, 4000)?;
+                self.store.lock().unwrap().edit(|d| {
+                    event(d, &run_id, RemotePayload::Status { message });
+                    Ok(())
+                })?;
+                Ok(json!({"ok":true,"queued":true}))
+            }
+            Request::AskQuestion {
+                text: raw, choices, ..
+            } => {
+                self.capture(&run_id).await;
+                let question_text = text(&raw, 4000)?;
+                ensure!(choices.len() <= 10, "too many choices");
+                let choices = choices
+                    .iter()
+                    .map(|s| text(s, 200))
+                    .collect::<Result<Vec<_>>>()?;
+                let q = Question {
+                    id: format!("q_{}", crate::random_hex(16)),
+                    run_id: run_id.clone(),
+                    text: question_text,
+                    choices,
+                    status: QuestionStatus::Waiting,
+                    answer: None,
+                    asked_ms: crate::state::now_ms(),
+                    answered_ms: None,
+                    wake_outcome: None,
+                };
+                self.store.lock().unwrap().edit(|d| {
+                    d.questions.push(q.clone());
+                    event(
+                        d,
+                        &run_id,
+                        RemotePayload::Question {
+                            question: q.clone(),
+                        },
+                    );
+                    Ok(())
+                })?;
+                Ok(json!({"ok":true,"question":q}))
+            }
+            Request::WaitAnswer {
+                question_id,
+                wait_ms,
+                ..
+            } => {
+                *self
+                    .waits
+                    .lock()
+                    .unwrap()
+                    .entry(question_id.clone())
+                    .or_default() += 1;
+                let _guard = Waiting {
+                    mcp: self,
+                    id: question_id.clone(),
+                };
+                let end =
+                    tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(3_600_000));
+                loop {
+                    let notified = self.answered.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let q = question(&self.store.lock().unwrap().data, &run_id, &question_id)?;
+                    if q.answer.is_some() || tokio::time::Instant::now() >= end {
+                        return Ok(json!({"ok":true,"question":q}));
+                    }
+                    tokio::select! {_=notified=>{},_=tokio::time::sleep_until(end)=>{}}
+                }
+            }
+            Request::AckDelivery { question_id, .. } => {
+                let q = self.store.lock().unwrap().edit(|d| {
+                    let q = question(d, &run_id, &question_id)?;
+                    ensure!(q.answer.is_some(), "question has no saved answer");
+                    if q.status != QuestionStatus::Delivered {
+                        let q = d
+                            .questions
+                            .iter_mut()
+                            .find(|q| q.id == question_id)
+                            .unwrap();
+                        q.status = QuestionStatus::Delivered;
+                        event(
+                            d,
+                            &run_id,
+                            RemotePayload::Delivered {
+                                question_id: question_id.clone(),
+                            },
+                        );
+                    }
+                    question(d, &run_id, &question_id)
+                })?;
+                Ok(json!({"ok":true,"question":q}))
+            }
+            _ => {
+                ensure!(
+                    ["report_artifact", "report_push"].contains(&name),
+                    "unsupported run operation"
+                );
+                ensure!(
+                    serde_json::to_vec(&operation)?.len() <= 65536,
+                    "report too large"
+                );
+                self.capture(&run_id).await;
+                self.store.lock().unwrap().edit(|d| {
+                    event(d, &run_id, RemotePayload::Tool { request: operation });
+                    Ok(())
+                })?;
+                Ok(json!({"ok":true,"queued":true}))
+            }
+        }
+    }
+    pub async fn prompt_run(&self, run_id: &str, pane: &str, prompt: &str) -> Result<()> {
+        let run = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .channels
+            .get(run_id)
+            .map(|c| c.run.clone())
+            .context("unknown remote run")?;
+        ensure!(
+            run.pane_id.as_deref() == Some(pane),
+            "prompt targets another pane"
+        );
+        let panes = self
+            .herdr
+            .panes()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let live = crate::verify::matching_instance(&run, &panes, &self.herdr.session)
+            .map_err(|e| anyhow::anyhow!(e.reason))?;
+        ensure!(
+            matches!(live.agent_status.as_deref(), Some("idle" | "done")),
+            "run is not verified idle"
+        );
+        self.herdr
+            .prompt(pane, prompt)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    async fn wake(&self) {
+        let _guard = self.input.lock().await;
+        let pending: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .questions
+            .iter()
+            .filter(|q| {
+                q.status == QuestionStatus::AnswerSaved
+                    && q.wake_outcome.is_none()
+                    && q.answered_ms
+                        .is_some_and(|at| crate::state::now_ms().saturating_sub(at) > 1000)
+            })
+            .cloned()
+            .collect();
+        for q in pending {
+            if self.waits.lock().unwrap().contains_key(&q.id) {
+                continue;
+            }
+            let run = self
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .channels
+                .get(&q.run_id)
+                .map(|c| c.run.clone());
+            let Some(run) = run else { continue };
+            if run.agent_session.is_none() {
+                continue;
+            }
+            let Ok(panes) = self.herdr.panes().await else {
+                continue;
+            };
+            let Ok(live) = crate::verify::matching_instance(&run, &panes, &self.herdr.session)
+            else {
+                continue;
+            };
+            if !matches!(live.agent_status.as_deref(), Some("idle" | "done")) {
+                continue;
+            }
+            if self
+                .store
+                .lock()
+                .unwrap()
+                .edit(|d| {
+                    let q = d
+                        .questions
+                        .iter_mut()
+                        .find(|x| x.id == q.id)
+                        .context("question missing")?;
+                    ensure!(q.wake_outcome.is_none(), "wake already attempted");
+                    q.wake_outcome = Some(InputOutcome::Sending);
+                    Ok(())
+                })
+                .is_err()
+            {
+                continue;
+            }
+            let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
+            let outcome = if self.herdr.prompt(&live.pane_id, &prompt).await.is_ok() {
+                InputOutcome::Submitted
+            } else {
+                InputOutcome::DeliveryUnknown
+            };
+            let _ = self.store.lock().unwrap().edit(|d| {
+                d.questions
+                    .iter_mut()
+                    .find(|x| x.id == q.id)
+                    .context("question missing")?
+                    .wake_outcome = Some(outcome);
+                event(
+                    d,
+                    &q.run_id,
+                    RemotePayload::Wake {
+                        question_id: q.id.clone(),
+                        outcome,
+                    },
+                );
+                Ok(())
+            });
+        }
+    }
+    pub fn start(self: &Arc<Self>) {
+        let mcp = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                mcp.wake().await;
+            }
+        });
+    }
+}
+impl From<anyhow::Error> for HerdrError {
+    fn from(e: anyhow::Error) -> Self {
+        Self {
+            kind: "remote_mcp".into(),
+            message: e.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn runs(dir: &Path) -> (Run, Run) {
+        let mut s = crate::state::Store::open(dir.join("hub.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        (
+            s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
+            s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
+        )
+    }
+    #[tokio::test]
+    async fn capabilities_scope_questions_and_owner_actions_and_outbox_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing-herdr", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(a.clone()).unwrap();
+        mcp.prepare(b.clone()).unwrap();
+        let ta = mcp.store.lock().unwrap().data.channels[&a.id].token.clone();
+        let tb = mcp.store.lock().unwrap().data.channels[&b.id].token.clone();
+        let q = mcp
+            .agent(
+                &ta,
+                Request::AskQuestion {
+                    run_id: a.id.clone(),
+                    text: "Which?".into(),
+                    choices: vec!["yes".into()],
+                },
+            )
+            .await
+            .unwrap();
+        let id = q["question"]["id"].as_str().unwrap().to_string();
+        assert!(mcp
+            .agent(
+                &ta,
+                Request::ReportStatus {
+                    run_id: b.id.clone(),
+                    message: "wrong run".into()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mcp
+            .agent(
+                &tb,
+                Request::WaitAnswer {
+                    run_id: b.id.clone(),
+                    question_id: id.clone(),
+                    wait_ms: 0
+                }
+            )
+            .await
+            .is_err());
+        assert!(mcp
+            .agent(
+                &ta,
+                Request::CreateProject {
+                    name: "not authorized".into()
+                }
+            )
+            .await
+            .is_err());
+        let event_id = mcp.sync(&[], &[]).unwrap()[0].id.clone();
+        drop(mcp);
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing-herdr", "demo"),
+        )
+        .unwrap();
+        assert_eq!(mcp.sync(&[], &[]).unwrap()[0].id, event_id);
+        assert!(mcp
+            .sync(
+                &[],
+                &[RemoteAnswer {
+                    run_id: b.id,
+                    question_id: id.clone(),
+                    answer: "yes".into()
+                }]
+            )
+            .is_err());
+        mcp.sync(
+            std::slice::from_ref(&event_id),
+            &[RemoteAnswer {
+                run_id: a.id.clone(),
+                question_id: id.clone(),
+                answer: "yes".into(),
+            }],
+        )
+        .unwrap();
+        let answer = mcp
+            .agent(
+                &ta,
+                Request::WaitAnswer {
+                    run_id: a.id.clone(),
+                    question_id: id.clone(),
+                    wait_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["question"]["answer"], "yes");
+        mcp.agent(
+            &ta,
+            Request::AckDelivery {
+                run_id: a.id.clone(),
+                question_id: id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        mcp.agent(
+            &ta,
+            Request::AckDelivery {
+                run_id: a.id,
+                question_id: id,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mcp.sync(&[], &[]).unwrap().len(), 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(dir.path().join("agent-state.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[tokio::test]
+    async fn failed_durable_report_is_not_acknowledged_or_left_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing-herdr", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let path = mcp.store.lock().unwrap().path.clone();
+        mcp.store.lock().unwrap().path = dir.path().join("missing-parent/state.json");
+        assert!(mcp
+            .agent(
+                &token,
+                Request::ReportStatus {
+                    run_id: run.id.clone(),
+                    message: "not saved".into()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mcp.store.lock().unwrap().data.outbox.is_empty());
+        mcp.store.lock().unwrap().path = path;
+        mcp.agent(
+            &token,
+            Request::ReportStatus {
+                run_id: run.id,
+                message: "saved".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mcp.sync(&[], &[]).unwrap().len(), 1);
+    }
+}

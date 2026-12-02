@@ -40,6 +40,16 @@ fn start_with(dir: &std::path::Path, session: &str, env: &[(&str, &str)]) -> Hub
 /// binds it, so another test's hub can take it first: when our child exits
 /// early, pick a new port and try again.
 fn start_bin(dir: &std::path::Path, session: &str, bin: &str, env: &[(&str, &str)]) -> Hub {
+    start_args(dir, session, bin, env, &[])
+}
+
+fn start_args(
+    dir: &std::path::Path,
+    session: &str,
+    bin: &str,
+    env: &[(&str, &str)],
+    extra: &[String],
+) -> Hub {
     for _ in 0..5 {
         let port = free_port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_drover"))
@@ -48,6 +58,7 @@ fn start_bin(dir: &std::path::Path, session: &str, bin: &str, env: &[(&str, &str
             .arg(dir)
             .args(["--herdr-session", session, "--herdr-bin", bin, "--listen"])
             .arg(format!("127.0.0.1:{port}"))
+            .args(extra)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -2061,13 +2072,16 @@ impl Drop for Spoke {
 }
 
 fn start_spoke(dir: &std::path::Path, env: &[(&str, &str)]) -> Spoke {
+    start_spoke_session(dir, env, "demo")
+}
+fn start_spoke_session(dir: &std::path::Path, env: &[(&str, &str)], session: &str) -> Spoke {
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("spoke.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_drover"))
         .envs(env.iter().copied())
         .args(["spoke", "--state-dir"])
         .arg(dir)
-        .args(["--herdr-session", "demo", "--herdr-bin", FAKE_HERDR])
+        .args(["--herdr-session", session, "--herdr-bin", FAKE_HERDR])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -2288,7 +2302,12 @@ fn an_unreachable_host_warns_once_per_outage_and_keeps_last_known_state() {
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
 
     // Dismissing clears the warning for this outage, and polling does not bring it back.
-    let (st, _) = post(&r.hub, &r.cookie, "/api/hosts/linux/dismiss", "");
+    let (st, _) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/hosts/linux/dismiss",
+        &serde_json::json!({"outage":outage}).to_string(),
+    );
     assert_eq!(st, 200);
     std::thread::sleep(Duration::from_millis(2500));
     let host = host_view(&r.hub, &r.cookie, "linux");
@@ -2379,11 +2398,10 @@ fn a_launch_whose_reply_is_lost_is_reconciled_without_a_second_launch() {
         "{run}"
     );
 
-    // Once Herdr shows Claude Code in that very pane, the run is confirmed running.
+    // A manually started Claude in that terminal is not our unrecorded start.
     std::fs::write(&r.panes, launched_snapshot()).unwrap();
-    wait_until("the run to be confirmed", || {
-        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
-    });
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(run_view(&r.hub, &r.cookie, &id)["status"], "unknown");
     // Throughout, exactly one tab was created and Claude was never started by a retry.
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
     assert_eq!(count(&r.spoke_log, "agent start"), 0);
@@ -2465,7 +2483,12 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
     assert_ne!(st, 200);
 
     // An explicit rebind trusts the new spoke.
-    let (st, _) = post(&r.hub, &r.cookie, "/api/hosts/linux/rebind", "");
+    let (st, _) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/hosts/linux/rebind",
+        &serde_json::json!({"spoke_id":host["spoke_id"]}).to_string(),
+    );
     assert_eq!(st, 200);
     wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
         h["state"] == "connected"
@@ -2512,4 +2535,270 @@ fn a_missing_spoke_is_reported_not_hidden() {
     let host = host_view(&h, &cookie, "linux");
     assert!(host["detail"].as_str().unwrap().contains("spoke"), "{host}");
     assert_eq!(host["warning"], true);
+}
+
+fn test_link(
+    spoke: &Spoke,
+    pinned: &str,
+    displayed: &str,
+    session: &str,
+    state: drover::host::HostState,
+) -> std::sync::Arc<drover::host::Link> {
+    use drover::host::*;
+    let cfg = RemoteConfig {
+        id: "linux".into(),
+        target: "fakehost".into(),
+        ssh_bin: FAKE_SSH.into(),
+        remote_drover: env!("CARGO_BIN_EXE_drover").into(),
+        spoke_socket: Some(spoke.socket.to_string_lossy().into_owned()),
+    };
+    let status = LinkStatus {
+        state,
+        detail: String::new(),
+        spoke_id: Some(displayed.into()),
+        herdr_session: Some(session.into()),
+        last_seen_ms: None,
+        down_since_ms: Some(1),
+        outage: 1,
+        dismissed_outage: None,
+    };
+    Link::new(
+        cfg,
+        Some(pinned.into()),
+        Some(status),
+        Box::new(|_| Ok(())),
+        Box::new(|_| Ok(())),
+    )
+}
+#[test]
+fn reconnect_checks_actual_server_session_before_transmitting_a_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let env = [("FAKE_HERDR_LOG", log.to_str().unwrap())];
+    let mut spoke = start_spoke(dir.path(), &env);
+    let pin = std::fs::read_to_string(dir.path().join("spoke-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let link = test_link(
+        &spoke,
+        &pin,
+        &pin,
+        "demo",
+        drover::host::HostState::Connected,
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert!(rt.block_on(link.ping()));
+    spoke.child.kill().unwrap();
+    spoke.child.wait().unwrap();
+    let _replacement = start_spoke_session(dir.path(), &env, "replacement-session");
+    let result = rt.block_on(drover::host::Herdr::Remote(link).focus_pane(
+        "w1:p9",
+        drover::host::RequestIdentity {
+            id: "focus",
+            spoke: Some(&pin),
+            session: "demo",
+        },
+    ));
+    assert!(result.is_err());
+    assert_eq!(count(&log, "agent focus"), 0);
+}
+
+#[test]
+fn rebind_does_not_trust_a_different_next_responder() {
+    let dir = tempfile::tempdir().unwrap();
+    let spoke = start_spoke(dir.path(), &[]);
+    let link = test_link(
+        &spoke,
+        "original-spoke",
+        "displayed-spoke",
+        "demo",
+        drover::host::HostState::IdentityMismatch,
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert!(rt.block_on(link.rebind("displayed-spoke")).is_err());
+    assert_eq!(link.pinned().as_deref(), Some("original-spoke"));
+}
+#[test]
+fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answers() {
+    let mut r = remote(&[]);
+    let mut snapshot = json(launched_snapshot());
+    snapshot["result"]["panes"][0]["agent_session"] = serde_json::json!("remote-conversation");
+    std::fs::write(&r.panes, snapshot.to_string()).unwrap();
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("remote ready", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+    let config = r._dir.path().join("spoke/mcp").join(format!("{id}.json"));
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "offline", |h| {
+        h["state"] == "unreachable"
+    });
+    let (error, message) = mcp.tool(
+        "drover_report_status",
+        serde_json::json!({"message":"offline status"}),
+    );
+    assert!(!error, "{message}");
+    assert!(message.contains("execution host"));
+    let (error, message) = mcp.tool(
+        "drover_ask_question",
+        serde_json::json!({"question":"Offline choice?","choices":["blue","red"],"wait_seconds":0}),
+    );
+    assert!(!error, "{message}");
+    assert!(message.contains("queued locally"));
+    assert!(questions(&r.hub, &r.cookie).as_array().unwrap().is_empty());
+    let data =
+        json(&std::fs::read_to_string(r._dir.path().join("spoke/agent-state.json")).unwrap());
+    let qid = data["questions"][0]["id"].as_str().unwrap().to_string();
+    let event_ids: Vec<_> = data["outbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    drop(mcp);
+    r.spoke.child.kill().unwrap();
+    r.spoke.child.wait().unwrap();
+    r.spoke = start_spoke(
+        &r._dir.path().join("spoke"),
+        &[
+            ("FAKE_HERDR_PANES", r.panes.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", r.spoke_log.to_str().unwrap()),
+        ],
+    );
+    let recovered =
+        json(&std::fs::read_to_string(r._dir.path().join("spoke/agent-state.json")).unwrap());
+    assert_eq!(recovered["questions"][0]["id"], qid);
+    assert_eq!(
+        recovered["outbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].clone())
+            .collect::<Vec<_>>(),
+        event_ids
+    );
+    std::fs::remove_file(&r.down).unwrap();
+    wait_until("question replay", || {
+        questions(&r.hub, &r.cookie)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["id"] == qid)
+    });
+    wait_until("status replay", || {
+        run_view(&r.hub, &r.cookie, &id)["reported_status"] == "offline status"
+    });
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(
+        questions(&r.hub, &r.cookie)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|q| q["id"] == qid)
+            .count(),
+        1
+    );
+    assert_eq!(
+        post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/questions/{qid}/answer"),
+            r#"{"answer":"blue"}"#
+        )
+        .0,
+        200
+    );
+    wait_until("verified remote wake", || {
+        count(&r.spoke_log, "agent prompt") == 1
+    });
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let (error, answer) = mcp.tool("drover_get_answer", serde_json::json!({"question_id":qid}));
+    assert!(!error && answer.contains("blue"), "{answer}");
+    wait_until("delivery replay", || {
+        questions(&r.hub, &r.cookie)[0]["status"] == "delivered"
+    });
+    assert_eq!(count(&r.spoke_log, "agent prompt"), 1);
+}
+
+#[test]
+fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let ws = workstream(&r.hub, &r.cookie);
+    let overview = get(&r.hub, &r.cookie, "/api/overview");
+    let pid = overview["projects"][0]["id"].as_str().unwrap();
+    let checkout = r._dir.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    assert_eq!(
+        post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/projects/{pid}/execution"),
+            &serde_json::json!({"default_host":"linux","checkouts":{"linux":checkout}}).to_string()
+        )
+        .0,
+        200
+    );
+    let (_, workflow) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/projects/{pid}/workflows"),
+        r#"{"name":"Remote review","instructions":"Read the remote checkout","cli":"claude","host":"linux"}"#,
+    );
+    let options =
+        serde_json::json!({"workflow_id":workflow["workflow"]["id"],"prompt":"Report findings"});
+    let (status, preview) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/workstreams/{ws}/preview"),
+        &options.to_string(),
+    );
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["preview"]["host"], "linux");
+    let body=serde_json::json!({"request_id":"remote-confirmation","options":options,"expected":preview["preview"]}).to_string();
+    let (status, run) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/workstreams/{ws}/workflow-runs"),
+        &body,
+    );
+    assert_eq!(status, 200, "{run}");
+    let id = run["run"]["id"].as_str().unwrap();
+    assert_eq!(run["run"]["host"], "linux");
+    wait_until("remote workflow prompt", || {
+        run_view(&r.hub, &r.cookie, id)["launch_prompt_outcome"] == "submitted"
+    });
+    let (_, again) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/workstreams/{ws}/workflow-runs"),
+        &body,
+    );
+    assert_eq!(again["run"]["id"], id);
+    assert_eq!(count(&r.spoke_log, "agent prompt"), 1);
+    assert_eq!(
+        count(&r._dir.path().join("hub-herdr.log"), "agent prompt"),
+        0
+    );
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "offline", |h| {
+        h["state"] == "unreachable"
+    });
+    assert_eq!(
+        post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/workstreams/{ws}/preview"),
+            &options.to_string()
+        )
+        .0,
+        400
+    );
 }

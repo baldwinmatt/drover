@@ -17,11 +17,31 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SpokeRequest {
+    Agent {
+        token: String,
+        request: Value,
+    },
+    PrepareRun {
+        run: Box<crate::state::Run>,
+    },
+    SyncAgents {
+        acks: Vec<String>,
+        answers: Vec<crate::remote_mcp::RemoteAnswer>,
+    },
+    PromptRun {
+        request_id: String,
+        run_id: String,
+        pane: String,
+        prompt: String,
+    },
+    CheckDirectory {
+        path: String,
+    },
     /// Identify this spoke.
     Hello,
     Panes,
@@ -124,6 +144,7 @@ pub struct Spoke {
     pub spoke_id: String,
     herdr: HerdrClient,
     journal: Mutex<Journal>,
+    pub remote_mcp: Arc<crate::remote_mcp::RemoteMcp>,
 }
 
 /// Load the spoke's persistent ID from `dir/spoke-id`, creating it once.
@@ -142,11 +163,19 @@ pub fn load_or_create_id(dir: &Path) -> Result<String> {
 
 impl Spoke {
     pub fn open(dir: &Path, herdr: HerdrClient) -> Result<Self> {
+        Self::open_with_socket(dir, herdr, &dir.join("spoke.sock"))
+    }
+    pub fn open_with_socket(dir: &Path, herdr: HerdrClient, socket: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         Ok(Self {
             spoke_id: load_or_create_id(dir)?,
-            herdr,
+            herdr: herdr.clone(),
             journal: Mutex::new(Journal::open(dir.join("journal.json"))?),
+            remote_mcp: Arc::new(crate::remote_mcp::RemoteMcp::open(
+                dir,
+                socket,
+                herdr.clone(),
+            )?),
         })
     }
 
@@ -195,6 +224,41 @@ impl Spoke {
 
     pub async fn handle(&self, req: SpokeRequest) -> SpokeReply {
         match req {
+            SpokeRequest::Agent { .. } => SpokeReply::err(HerdrError {
+                kind: "bad_request".into(),
+                message: "agent requests require the authenticated agent endpoint".into(),
+            }),
+            SpokeRequest::PrepareRun { run } => {
+                if run.spoke_id.as_deref() != Some(self.spoke_id.as_str()) {
+                    return SpokeReply::err(HerdrError {
+                        kind: "identity_mismatch".into(),
+                        message: "run belongs to another spoke".into(),
+                    });
+                }
+                SpokeReply::from(self.remote_mcp.prepare(*run).map_err(Into::into))
+            }
+            SpokeRequest::SyncAgents { acks, answers } => {
+                SpokeReply::from(self.remote_mcp.sync(&acks, &answers).map_err(Into::into))
+            }
+            SpokeRequest::CheckDirectory { path } => SpokeReply::ok(
+                json!({"exists":Path::new(&path).is_absolute()&&Path::new(&path).is_dir()}),
+            ),
+            SpokeRequest::PromptRun {
+                request_id,
+                run_id,
+                pane,
+                prompt,
+            } => {
+                self.once(&request_id, || async {
+                    SpokeReply::from(
+                        self.remote_mcp
+                            .prompt_run(&run_id, &pane, &prompt)
+                            .await
+                            .map_err(Into::into),
+                    )
+                })
+                .await
+            }
             SpokeRequest::Hello => SpokeReply::ok(json!({
                 "spoke_id": self.spoke_id,
                 "protocol": PROTOCOL,
@@ -224,17 +288,30 @@ impl Spoke {
                 ready_timeout_ms,
             } => {
                 self.once(&request_id, || async {
-                    SpokeReply::from(
-                        self.herdr
-                            .start_agent(
-                                &name,
-                                &kind,
-                                &pane,
-                                &args,
-                                Duration::from_millis(ready_timeout_ms),
-                            )
-                            .await,
-                    )
+                    if let Err(e) = self.remote_mcp.bind_start(&name, &pane).await {
+                        return SpokeReply::err(e.into());
+                    }
+                    let started = self
+                        .herdr
+                        .start_agent(
+                            &name,
+                            &kind,
+                            &pane,
+                            &args,
+                            Duration::from_millis(ready_timeout_ms),
+                        )
+                        .await;
+                    match started {
+                        Err(e) => SpokeReply::err(e),
+                        Ok(()) => {
+                            let observed = self.herdr.panes().await.ok().and_then(|panes| {
+                                panes.into_iter().find(|p| {
+                                    p.pane_id == pane && p.agent.as_deref() == Some(kind.as_str())
+                                })
+                            });
+                            SpokeReply::ok(serde_json::to_value(observed).unwrap_or(Value::Null))
+                        }
+                    }
                 })
                 .await
             }
@@ -302,6 +379,30 @@ async fn serve_conn(spoke: Arc<Spoke>, stream: UnixStream) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
+        if buf.len() as u64 > MAX_LINE {
+            let value = json!({"ok":false,"error":"request line too large"});
+            let mut out = serde_json::to_vec(&value)?;
+            out.push(b'\n');
+            w.write_all(&out).await?;
+            return Ok(());
+        }
+        if let Ok(SpokeRequest::Agent { token, request }) =
+            serde_json::from_slice::<SpokeRequest>(&buf)
+        {
+            let future = async {
+                let request = serde_json::from_value(request)?;
+                spoke.remote_mcp.agent(&token, request).await
+            };
+            let result: Result<Value> = tokio::select! {value=future=>value, _=async {loop {match r.fill_buf().await {Ok([])|Err(_)=>break,Ok(_)=>std::future::pending::<()>().await}}}=>return Ok(())};
+            let value = match result {
+                Ok(v) => v,
+                Err(e) => json!({"ok":false,"error":e.to_string()}),
+            };
+            let mut out = serde_json::to_vec(&value)?;
+            out.push(b'\n');
+            w.write_all(&out).await?;
+            continue;
+        }
         let reply = if buf.len() as u64 > MAX_LINE {
             SpokeReply::err(HerdrError {
                 kind: "bad_request".into(),
@@ -324,6 +425,7 @@ async fn serve_conn(spoke: Arc<Spoke>, stream: UnixStream) -> Result<()> {
 
 pub async fn serve(listener: UnixListener, spoke: Spoke) -> Result<()> {
     let spoke = Arc::new(spoke);
+    spoke.remote_mcp.start();
     loop {
         let (stream, _) = listener.accept().await?;
         let spoke = spoke.clone();
