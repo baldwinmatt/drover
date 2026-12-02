@@ -8,6 +8,9 @@ const MAX_NAME: usize = 200;
 const MAX_TEXT: usize = 4000;
 const MAX_CHOICES: usize = 10;
 
+/// Owned diagnostic retired atomically when the first task intent is saved.
+pub(crate) const FIRST_PROMPT_TIMEOUT: &str = "Workflow prompt was not sent: readiness deadline elapsed. Make the verified pane ready and restart the hub for guarded submission; do not enter the task manually.";
+
 /// Owner-set rank, highest first. Older state defaults to `next`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -910,6 +913,9 @@ impl Store {
             bail!("agent conversation changed before initial prompt");
         }
         run.launch_prompt_outcome = Some(InputOutcome::Sending);
+        if run.detail == FIRST_PROMPT_TIMEOUT {
+            run.detail = "Initial task submission recorded; see its delivery status.".into();
+        }
         if let Err(e) = self.save() {
             self.data.runs[index] = previous;
             return Err(e);

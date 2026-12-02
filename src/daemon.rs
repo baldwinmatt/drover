@@ -8,6 +8,7 @@ use crate::spoke::{tab_from, Outcome};
 use crate::state::LOCAL_HOST;
 use crate::state::{
     InputOutcome, Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream,
+    FIRST_PROMPT_TIMEOUT,
 };
 use crate::verify::{matching_instance, unchecked, verify, Verification};
 use anyhow::{Context, Result};
@@ -365,7 +366,6 @@ pub enum Response {
 
 /// How long Herdr gets to report the started agent as ready.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const FIRST_PROMPT_TIMEOUT: &str = "Workflow prompt was not sent: readiness deadline elapsed. Make the verified pane ready and restart the hub for guarded submission; do not enter the task manually.";
 /// How long a launch waits for the owner to answer the trust dialog.
 const TRUST_WAIT: Duration = Duration::from_secs(600);
 const TRUST_POLL: Duration = Duration::from_secs(1);
@@ -3155,6 +3155,8 @@ mod tests {
             let release = dir.path().join("release");
             let observed = dir.path().join("observed");
             let calls = dir.path().join("calls");
+            let prompt_observed = dir.path().join("prompt-observed");
+            let prompt_release = dir.path().join("prompt-release");
             std::fs::write(&script, format!(r#"#!/bin/sh
 if [ "$3 $4" = 'api snapshot' ]; then
  touch '{}'
@@ -3162,9 +3164,11 @@ if [ "$3 $4" = 'api snapshot' ]; then
  printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"claude","agent_session":"recorded","agent_status":"idle"}}]}}'
 else
  printf '%s\n' "$3 $4" >> '{}'
+ touch '{}'
+ while [ ! -f '{}' ]; do sleep 0.01; done
  printf '%s\n' '{{"result":{{}}}}'
 fi
-"#, observed.display(), release.display(), calls.display())).unwrap();
+"#, observed.display(), release.display(), calls.display(), prompt_observed.display(), prompt_release.display())).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut h = hub(dir.path());
             Arc::get_mut(&mut h).unwrap().herdr =
@@ -3248,6 +3252,36 @@ fi
                 HerdrClient::new(script.to_str().unwrap(), "none");
             restarted.resume_first_prompt(&id);
             tokio::time::timeout(Duration::from_secs(5), async {
+                while !prompt_observed.exists() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let sending_bytes = std::fs::read(dir.path().join("state.json")).unwrap();
+            let sending: crate::state::StateData = serde_json::from_slice(&sending_bytes).unwrap();
+            let row = sending.runs.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(row.launch_prompt_outcome, Some(InputOutcome::Sending));
+            assert!(
+                !row.detail.contains("restart"),
+                "Sending must retire timeout instructions durably"
+            );
+            assert!(!row.detail.contains("was not sent"));
+            // This exact durable Sending snapshot is what a killed hub leaves.
+            // Reopening it must show unknown delivery without stale guidance or replay.
+            let interrupted_dir = tempfile::tempdir().unwrap();
+            std::fs::write(interrupted_dir.path().join("state.json"), sending_bytes).unwrap();
+            let interrupted = hub(interrupted_dir.path());
+            let row = interrupted.recorded_run(&id).unwrap();
+            assert_eq!(
+                row.launch_prompt_outcome,
+                Some(InputOutcome::DeliveryUnknown)
+            );
+            assert!(!row.detail.contains("restart"));
+            interrupted.resume_first_prompt(&id);
+            assert!(interrupted.resuming_prompts.lock().unwrap().is_empty());
+            std::fs::write(&prompt_release, "reply").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
                 while restarted.recorded_run(&id).unwrap().launch_prompt_outcome
                     != Some(InputOutcome::Submitted)
                 {
@@ -3257,6 +3291,10 @@ fi
             .await
             .unwrap();
             let again = hub(dir.path());
+            assert!(
+                !again.recorded_run(&id).unwrap().detail.contains("restart"),
+                "Submitted must not retain timeout instructions"
+            );
             again.resume_first_prompt(&id);
             tokio::task::yield_now().await;
             assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
