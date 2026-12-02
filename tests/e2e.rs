@@ -3651,3 +3651,133 @@ fn remote_map_operations_claim_only_the_authoritative_spoke_checkout() {
         .unwrap()
         .contains("Drover claim: remote-map"));
 }
+
+#[test]
+fn map_lost_remote_launch_ack_retains_claim_and_never_duplicates_after_restart() {
+    let mut r = remote(&[("FAKE_HERDR_TAB_DELAY", "3")]);
+    wait_host(&r.hub, &r.cookie, "remote map host", |v| {
+        v["state"] == "connected"
+    });
+    let checkout = r._dir.path().join("map-checkout");
+    planning_fixture(&checkout);
+    let (p, w) = planning_project(&r.hub, &r.cookie, &checkout, "linux");
+    let map = register_synthetic_map(&r.hub, &r.cookie, &p, &w, "linux");
+    let expected = map_preview(&r.hub, &r.cookie, &map, 1);
+    let body = serde_json::json!({"request_id":"lost-map-reply","expected":expected}).to_string();
+    let (status, v) = post(&r.hub, &r.cookie, "/api/source-launches", &body);
+    assert_eq!(status, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_owned();
+    wait_until("map's first tab operation", || {
+        count(&r.spoke_log, "tab create") == 1
+    });
+    assert!(
+        std::fs::read_to_string(checkout.join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Drover claim: lost-map-reply")
+    );
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_until("uncertain map launch", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "unknown"
+    });
+    let (_, retry) = post(&r.hub, &r.cookie, "/api/source-launches", &body);
+    assert_eq!(retry["run"]["id"], id);
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+    r.hub = start_remote_hub(
+        &r._dir.path().join("hub"),
+        &r.spoke,
+        &[
+            ("FAKE_SSH_DOWN", r.down.to_str().unwrap()),
+            ("FAKE_SSH_PIDFILE", r.pids.to_str().unwrap()),
+        ],
+    );
+    r.cookie = login(&r.hub);
+    let (_, retry) = post(&r.hub, &r.cookie, "/api/source-launches", &body);
+    assert_eq!(retry["run"]["id"], id);
+    assert_eq!(retry["run"]["status"], "unknown");
+    std::thread::sleep(Duration::from_millis(3500));
+    std::fs::remove_file(&r.down).unwrap();
+    wait_host(&r.hub, &r.cookie, "map host reconnect", |v| {
+        v["state"] == "connected"
+    });
+    assert!(
+        std::fs::read_to_string(checkout.join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Status: claimed")
+    );
+    assert!(
+        std::fs::read_to_string(checkout.join("issues/04-ticket.md"))
+            .unwrap()
+            .contains("Status: claimed")
+    );
+    assert_eq!(count(&r.spoke_log, "tab create"), 1);
+    assert_eq!(count(&r.spoke_log, "agent start"), 0);
+}
+
+#[test]
+fn local_tracker_cli_and_hub_dispatch_use_the_same_atomic_claim() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let log = state.path().join("calls");
+    let h = start_with(
+        state.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let expected = map_preview(&h, &c, &map, 1);
+    let body = serde_json::json!({"request_id":"web-claim","expected":expected}).to_string();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let b = barrier.clone();
+    let checkout = root.path().to_path_buf();
+    let cli = std::thread::spawn(move || {
+        b.wait();
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["tracker", "claim", "--checkout"])
+            .arg(checkout)
+            .args([
+                "--map",
+                "map.md",
+                "--ticket",
+                "1",
+                "--token",
+                "external-claim",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    });
+    let b = barrier.clone();
+    let port = h.port;
+    let cookie = c.clone();
+    let web = std::thread::spawn(move || {
+        b.wait();
+        req(
+            port,
+            "POST",
+            "/api/source-launches",
+            &format!("127.0.0.1:{port}"),
+            Some(&cookie),
+            Some(&body),
+        )
+        .0
+    });
+    barrier.wait();
+    let cli_won = cli.join().unwrap();
+    let status = web.join().unwrap();
+    let text = std::fs::read_to_string(root.path().join("issues/01-ticket.md")).unwrap();
+    if cli_won {
+        assert!(text.contains("Drover claim: external-claim"));
+        assert_eq!(count(&log, "tab create"), 0);
+    } else {
+        assert!(text.contains("Drover claim: web-claim"));
+        assert_eq!(status, 200);
+        wait_until("web claim launch", || count(&log, "tab create") == 1);
+    }
+    assert!(text.contains("Status: claimed"));
+}
