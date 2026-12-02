@@ -403,9 +403,14 @@ async function refreshHistory() {
 }
 function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
+  const untracked = (P?.panes ?? []).filter(p => !D.runs.some(r =>
+    r.host === 'local' && r.herdr_session === P.herdr_session &&
+    ['running','launching','unknown'].includes(r.status) &&
+    r.pane_id === p.pane_id && r.terminal_id === p.terminal_id &&
+    (r.status !== 'running' || !r.agent_session || !p.agent_session || r.agent_session === p.agent_session)));
   const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
-    : P.panes.length ? P.panes.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
-    : '<div class="muted">The session is reachable but has no panes.</div>';
+    : untracked.length ? untracked.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
+    : '<div class="muted">No untracked panes in this session.</div>';
   return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0">${D.hosts.some(x => !x.local) ? `<select data-key="host" aria-label="Host">${D.hosts.map(x => `<option value="${esc(x.id)}" ${x.state === 'connected' ? '' : 'disabled'} ${(drafts.host || 'local') === x.id ? 'selected' : ''}>${esc(x.id)}${x.state === 'connected' ? '' : ' (' + esc(HSTATE[x.state] ?? x.state).toLowerCase() + ')'}</option>`).join('')}</select>` : ''}<input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select><button class="b primary">Launch agent</button></form></div>
    ${workflowLauncher(w)}

@@ -181,9 +181,16 @@ try {
   await page.click('#detail .item[data-run]:has([data-verification="verified"])');
   await page.waitForSelector('#detail [data-focus]', { visible: true });
   await click('Focus pane');
-  // Adopting the same pane again is refused with a visible reason.
+  // Tracked panes disappear from the adopt list. A stale rendered action
+  // still receives the same refusal and cannot create another run.
   await page.click('#detail .crumb a[data-sel^="ws:"]');
-  await page.waitForSelector('button[data-pane="w1:p1"]', { visible: true });
+  await page.waitForFunction(() => !document.querySelector('button[data-pane="w1:p1"]'));
+  assert.equal(await page.$('button[data-pane="w1:p1"]'), null);
+  await page.$eval('#detail', detail => {
+    const stale = document.createElement('button');
+    stale.dataset.pane = 'w1:p1'; stale.textContent = 'Stale adopt action';
+    detail.appendChild(stale);
+  });
   await page.$eval('button[data-pane="w1:p1"]', b => b.click()); // the 2s refresh may replace the node
   await page.waitForFunction(() => /Adopt refused: pane w1:p1 is already tracked/.test(document.getElementById('banner').innerText));
   assert.equal(await runCount(), 2);

@@ -649,10 +649,14 @@ impl Hub {
         let tracked = store.data.runs.iter().find(|r| {
             r.host == LOCAL_HOST
                 && r.herdr_session == self.herdr.session
-                && r.status == RunStatus::Running
+                && matches!(
+                    r.status,
+                    RunStatus::Running | RunStatus::Launching | RunStatus::Unknown
+                )
                 && r.pane_id.as_deref() == Some(pane_id)
                 && r.terminal_id == pane.terminal_id
-                && (r.agent_session.is_none()
+                && (r.status != RunStatus::Running
+                    || r.agent_session.is_none()
                     || pane.agent_session.is_none()
                     || r.agent_session == pane.agent_session)
         });

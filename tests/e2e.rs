@@ -5381,3 +5381,44 @@ fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
     assert!(recovered.status.success());
     assert!(!String::from_utf8_lossy(&recovered.stdout).contains("Erased project"));
 }
+
+#[test]
+fn adopting_a_pane_mid_launch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes.json");
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_START_DELAY", "4"),
+        ],
+    );
+    let c = login(&h);
+    let w = workstream(&h, &c);
+    let (status, run) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{w}/runs"),
+        r#"{"cwd":"/tmp"}"#,
+    );
+    assert_eq!(status, 200);
+    let id = run["run"]["id"].as_str().unwrap();
+    wait_until("agent start in flight", || count(&log, "agent start") == 1);
+    assert_eq!(run_view(&h, &c, id)["status"], "launching");
+    std::fs::write(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"launch-conversation","agent_status":"working","focused":false}]}"#).unwrap();
+    let (status, reply) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{w}/adopt"),
+        r#"{"pane_id":"w1:p9"}"#,
+    );
+    assert_eq!(status, 400, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("already tracked"));
+    assert_eq!(
+        get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
+        1
+    );
+}
