@@ -1104,6 +1104,21 @@ impl Store {
         next: Option<u64>,
         receipts: &[String],
     ) -> Result<()> {
+        if self
+            .data
+            .remote_sync_cursors
+            .get(binding)
+            .copied()
+            .unwrap_or(0)
+            == next.unwrap_or(0)
+            && receipts.iter().all(|id| {
+                self.data
+                    .remote_answer_receipts
+                    .contains(&format!("{binding}:{id}"))
+            })
+        {
+            return Ok(());
+        }
         let old = self.data.clone();
         self.data
             .remote_sync_cursors
@@ -1548,6 +1563,24 @@ mod tests {
             Store::open(&path).unwrap().question(&q.id).unwrap().status,
             QuestionStatus::Delivered
         );
+    }
+
+    #[test]
+    fn idle_remote_checkpoint_does_not_write_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut s = Store::open(&path).unwrap();
+        s.checkpoint_remote_sync("host:spoke", Some(7), &["q1".into()])
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        s.checkpoint_remote_sync("host:spoke", Some(7), &["q1".into()])
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(s
+            .checkpoint_remote_sync("host:spoke", Some(8), &[])
+            .is_err());
+        assert_eq!(s.data.remote_sync_cursors["host:spoke"], 7);
     }
 
     #[test]
