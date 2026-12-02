@@ -1,5 +1,6 @@
 // Two owner tabs must not erase each other's uncertain workflow confirmation.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -17,9 +18,9 @@ let browser;
 try {
  for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const a=await browser.newPage(),errors=[];a.on('pageerror',e=>errors.push(String(e)));
- await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await a.type('#token',readFileSync(join(dir,'auth-token'),'utf8').trim());await a.click('#login-form button');await a.waitForSelector('[data-workflow-preview]');
+ await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await loginWhenReady(a,readFileSync(join(dir,'auth-token'),'utf8').trim());await a.waitForSelector('[data-workflow-preview]');
  // B loads before A writes anything: this is the stale-array interleaving from review.
- const b=await browser.newPage();b.on('pageerror',e=>errors.push(String(e)));await b.goto(`http://127.0.0.1:${port}/#ws:wb`);await b.waitForSelector('[data-workflow-preview]');
+ const b=await browser.newPage();b.on('pageerror',e=>errors.push(String(e)));await b.goto(`http://127.0.0.1:${port}/#ws:wb`);await loginWhenReady(b,readFileSync(join(dir,'auth-token'),'utf8').trim());await b.waitForSelector('[data-workflow-preview]');
  const prepare=async(page,text)=>{await page.bringToFront();await page.$eval('[aria-label="Task prompt"]',(e,text)=>{e.value=text;e.dispatchEvent(new Event('input',{bubbles:true}));},text);await page.$eval('[data-workflow-preview] button',e=>e.click());await page.waitForSelector('[data-preview]');};
  await prepare(b,'Task B');await prepare(a,'Task A');
  let acceptedA=null;

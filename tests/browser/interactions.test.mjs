@@ -1,5 +1,6 @@
 // End-to-end owner controls with synthetic panes and real Chrome.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -21,7 +22,7 @@ let browser;const bridges=[];
 try{
  for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(String(e)));
- await page.goto(`http://127.0.0.1:${port}`);await page.type('#token',readFileSync(join(dir,'auth-token'),'utf8').trim());await page.click('#login-form button');await page.waitForSelector('#project-name',{visible:true});
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name',{visible:true});
  const recovered='#rail .qrow[data-sel="t:run_recovered"]';await page.waitForSelector(recovered);assert.match(await page.$eval(recovered,e=>e.innerText),/Delivery unknown/);await page.click(recovered);assert.match(await page.$eval('#detail',e=>e.innerText),/Delivery unknown/);assert.equal(await page.$$eval('[data-trust], [data-focus]',e=>e.length),0);
  for(let i=0;i<2;i++) { const duplicate=await page.evaluate(async()=>await(await fetch('/api/runs/run_recovered/trust',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:'trust_interrupted',allow:true})})).json());assert.equal(duplicate.run.trust_decision.outcome,'delivery_unknown');assert.equal(duplicate.run.trust_request_id,null);assert.deepEqual(duplicate.run.verification.controls,[]); }
  assert(!readFileSync(log,'utf8').includes('agent send-keys'),'recovered duplicate resent input');await page.reload();await page.waitForSelector(recovered);assert.match(await page.$eval('#detail',e=>e.innerText),/Delivery unknown/);

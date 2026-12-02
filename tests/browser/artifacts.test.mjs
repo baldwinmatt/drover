@@ -1,5 +1,6 @@
 // Real Chrome + a read-only synthetic GitHub API + real hub/MCP processes.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {mkdtempSync,readFileSync,existsSync,rmSync,unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -34,7 +35,7 @@ const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state
 const stop=async()=>{if(hub?.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}};
 try{
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage();const select=selector=>page.evaluate(sel=>{const element=document.querySelector(sel);if(!element)throw Error('missing element '+sel);element.click();},selector);const errors=[];page.on('pageerror',e=>errors.push(String(e)));
- const login=async()=>{await page.goto(`http://127.0.0.1:${port}/`);await page.waitForSelector('#token',{visible:true});await page.type('#token',readFileSync(join(dir,'auth-token'),'utf8').trim());await select('#login-form button');await page.waitForSelector('#project-name',{visible:true});};
+ const login=async()=>{await page.goto(`http://127.0.0.1:${port}/`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#project-name',{visible:true});};
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent===t);if(!b)throw Error("missing button "+t); b.click();},text);
  const api=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},path,body);
  await login();await page.type('#project-name','Artifacts demo');await select('#project-form button');await page.waitForSelector('#rail .proj');const project=await page.$eval('#rail .proj',e=>e.dataset.sel.slice(5));await select('#rail .proj');await page.type('[placeholder="New workstream name"]','implementation');await select('[data-newws] button');await page.waitForSelector('#rail .ws');const ws=await page.$eval('#rail .ws',e=>e.dataset.sel.slice(3));await select('#rail .ws');await page.type('[data-key="cwd"]',dir);await click('Launch agent');await page.waitForSelector('[data-run]');const run=await page.$eval('[data-run]',e=>e.dataset.run);await select(`[data-run="${run}"]`);await page.waitForSelector('[data-status="running"]',{timeout:15000});

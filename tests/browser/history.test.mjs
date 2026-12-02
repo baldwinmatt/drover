@@ -1,5 +1,6 @@
 // Real Chrome, real hub/MCP, synthetic Herdr: workstream ledger history.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,appendFileSync,rmSync,unlinkSync,mkdirSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
@@ -20,7 +21,7 @@ const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once
 try{
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const click=selector=>page.evaluate(s=>{const e=document.querySelector(s);if(!e)throw Error('missing '+s);e.click();},selector);
- const login=async hash=>{await page.goto(url+(hash||''));if(hash)await page.reload();await page.waitForSelector('#token',{visible:true});await page.type('#token',readFileSync(join(dir,'auth-token'),'utf8').trim());await click('#login-form button');await page.waitForSelector('#project-name',{visible:true});};
+ const login=async hash=>{await page.goto(url+(hash||''));if(hash)await page.reload();await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name',{visible:true});};
  const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(value.error);return value;},path,body);
  await login();await page.type('#project-name','History project');await click('#project-form button');await page.waitForSelector('#rail .proj');const project=await page.$eval('#rail .proj',e=>e.dataset.sel.slice(5));await click('#rail .proj');await page.type('[placeholder="New workstream name"]','History');await click('[data-newws] button');await page.waitForSelector('#rail .ws');const ws=await page.$eval('#rail .ws',e=>e.dataset.sel.slice(3));
  const other=(await api('/projects/'+project+'/workstreams',{name:'Other workstream'})).workstream.id;await api('/workstreams/'+other+'/priority',{priority:'parked'});await api('/workstreams/'+ws+'/priority',{priority:'now'});

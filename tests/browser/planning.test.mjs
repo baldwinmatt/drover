@@ -1,5 +1,6 @@
 // Real Chrome + real hub + synthetic tracker, documents and panes.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync,mkdirSync,chmodSync,symlinkSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
@@ -20,7 +21,7 @@ try{
  for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
- await page.goto(`http://127.0.0.1:${port}`);await page.type('#token',readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.click('#login-form button');await page.waitForSelector('#project-name',{visible:true});
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name',{visible:true});
  const api=async(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,{method:b===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(JSON.stringify(v));return v;},path,body);
  const waitForRunning=async()=>page.waitForSelector('#detail [data-status="running"]').catch(async e=>{console.error('planning launch did not reach running',await page.$eval('#banner',e=>e.innerText),((await api('/runs')).runs??[]).map(({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})=>({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})));throw e;});
  // A map and its owner decisions can be tracked before any workstream exists.

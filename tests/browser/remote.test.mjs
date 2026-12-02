@@ -2,6 +2,7 @@
 // headless Chrome: a real hub, a real spoke, the SSH relay through a fake ssh,
 // and the synthetic fake Herdr. Run `cargo build` first, then `npm test`.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
@@ -47,8 +48,7 @@ try {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.goto(`http://127.0.0.1:${port}/`);
-  await page.type('#token', token);
-  await page.click('#login-form button');
+  await loginWhenReady(page, token);
   await page.waitForSelector('#project-name', { visible: true });
   const click = (text) => page.evaluate((t) => [...document.querySelectorAll('button')].find(b => b.textContent === t).click(), text);
 

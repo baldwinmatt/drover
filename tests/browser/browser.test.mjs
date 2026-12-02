@@ -2,6 +2,7 @@
 // synthetic fake Herdr. Run `cargo build` first, then `npm ci && npm test`.
 // CHROME_PATH overrides the Chrome executable.
 import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
@@ -38,8 +39,7 @@ try {
   page.on('pageerror', e => errors.push(String(e)));
 
   await page.goto(`http://127.0.0.1:${port}/`);
-  await page.type('#token', token);
-  await page.click('#login-form button');
+  await loginWhenReady(page, token);
   await page.waitForSelector('#project-name', { visible: true });
 
   // Create a project and a workstream from the rail and project page.
