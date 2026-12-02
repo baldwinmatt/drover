@@ -1,6 +1,6 @@
 //! Private-text-free attributed outcomes, persisted independently in JSONL.
 use crate::state::{now_ms, StateData};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -606,11 +606,13 @@ fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
     file.rewind()?;
     let mut reader = BufReader::new(file);
     let mut result = vec![];
+    let mut line_number = 0;
     loop {
         let mut line = vec![];
         if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
+        line_number += 1;
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -619,7 +621,9 @@ fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
             // A crash may tear a UTF-8 code point in the final record. Decode
             // each complete record independently so prior outcomes survive.
             Err(_) if !line.ends_with(b"\n") => break,
-            Err(e) => return Err(e).context("invalid ledger entry"),
+            Err(e) => eprintln!(
+                "invalid ledger entry at line {line_number}: {e}; skipping and preserving"
+            ),
         }
     }
     Ok(result)
@@ -691,15 +695,25 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
 }
 
 pub fn delete(path: &Path, id: &str) -> Result<()> {
-    let events = read(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let source = regular(options, path)?;
+    let mut reader = BufReader::new(source);
     let tmp = path.with_extension(format!("jsonl.{}.tmp", crate::random_hex(12)));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     let mut file = regular(options, &tmp)?;
     let result = (|| -> Result<()> {
-        for event in events.iter().filter(|e| e.id != id) {
-            serde_json::to_writer(&mut file, event)?;
-            file.write_all(b"\n")?;
+        loop {
+            let mut line = vec![];
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| e.id == id) {
+                continue;
+            }
+            // Preserve every other byte, including undecodable complete lines.
+            file.write_all(&line)?;
         }
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -716,6 +730,36 @@ mod tests {
     use super::*;
     use crate::artifacts::{ArtifactReference, AttachmentScope};
     use crate::state::Store;
+    #[test]
+    fn malformed_complete_line_survives_flush_delete_history_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        for name in ["Two", "Three"] {
+            s.create_project(name).unwrap();
+        }
+        let path = s.ledger_path();
+        let bad = b"not JSON \xff\x00 preserve these bytes\r\n";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(bad)
+            .unwrap();
+        s.set_workstream_priority(&w.id, crate::state::Priority::Now)
+            .unwrap();
+        let events = s.ledger_events().unwrap();
+        assert!(events.iter().any(|e| e.kind == "priority_changed"));
+        let id = events[0].id.clone();
+        s.delete_ledger_event(&id).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.windows(bad.len()).any(|w| w == bad));
+        let history = crate::history::read(&path, &s.data.ledger_deleted, &p.id, &w.id);
+        assert_eq!(history.status, crate::history::HistoryStatus::Incomplete);
+        assert!(crate::recovery::recover(&path).unwrap().events > 0);
+    }
+
     #[test]
     fn adoption_is_one_attributed_adoption_event_not_a_launch() {
         let dir = tempfile::tempdir().unwrap();
@@ -769,9 +813,18 @@ mod tests {
             )
             .unwrap();
         assert!(!s.data.ledger_outbox.is_empty());
+        assert!(s
+            .data
+            .ledger_error
+            .as_deref()
+            .unwrap()
+            .contains("Ledger not recording"));
+        let saved: StateData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.ledger_error, s.data.ledger_error);
         drop(s);
         std::fs::remove_dir(&ledger).unwrap();
         let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.data.ledger_error, None);
         let events = s.ledger_events().unwrap();
         assert!(events.iter().any(|e| e.artifact_id.as_ref() == Some(&a.id)
             && e.reference.as_deref() == Some("https://docs.example.test/read")));

@@ -101,6 +101,7 @@
 </header>
 <div id="queue-toast" role="status" aria-live="polite"></div>
 <div id="banner" hidden role="alert"></div>
+<div id="ledger-warning" class="perr" hidden role="status"></div>
 <div class="body" id="shell" hidden data-m="list"><div id="rail" role="tree" aria-label="Work"></div><div id="detail"></div></div>
 <footer id="keys" hidden></footer>
 
@@ -624,6 +625,9 @@ async function refresh(force) {
   try {
     const [o, r, q, p, hs, a, planning] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning')]);
     const next = { planning:planning.planning, artifact_data:a.artifact_data, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
+    const ledgerWarning = $('ledger-warning');
+    ledgerWarning.textContent = o.ledger_error || '';
+    ledgerWarning.hidden = !o.ledger_error;
     const s = JSON.stringify(next);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();

@@ -29,7 +29,7 @@ pub fn recover(path: &Path) -> Result<Outline> {
 }
 fn outline(events: Vec<LedgerEvent>) -> Outline {
     let mut result = Outline {
-        limitation: "Best-effort outline from surviving valid ledger records. Names and references are historical evidence, not live identity. Missing state, sessions, answers and source files are not restored. An incomplete final record is skipped; malformed complete records fail recovery. No reference is fetched.",
+        limitation: "Best-effort outline from surviving valid ledger records. Names and references are historical evidence, not live identity. Missing state, sessions, answers and source files are not restored. An incomplete final record is skipped; malformed complete records are skipped with line-number diagnostics. No reference is fetched.",
         ..Outline::default()
     };
     let mut seen = BTreeSet::new();

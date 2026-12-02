@@ -301,6 +301,8 @@ pub enum Response {
     },
     Overview {
         ok: bool,
+        #[serde(default)]
+        ledger_error: Option<String>,
         herdr_session: String,
         projects: Vec<Project>,
         workstreams: Vec<Workstream>,
@@ -1705,6 +1707,7 @@ impl Hub {
                 let s = self.store.lock().unwrap();
                 Response::Overview {
                     ok: true,
+                    ledger_error: s.data.ledger_error.clone(),
                     herdr_session: self.herdr.session.clone(),
                     projects: s.data.projects.clone(),
                     workstreams: s.data.workstreams.clone(),

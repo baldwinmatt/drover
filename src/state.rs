@@ -225,6 +225,8 @@ pub struct HostOutage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
     #[serde(default)]
+    pub ledger_error: Option<String>,
+    #[serde(default)]
     pub planning: crate::planning::PlanningData,
     #[serde(default)]
     pub remote_answer_receipts: std::collections::BTreeSet<String>,
@@ -354,19 +356,11 @@ impl Store {
 
     /// State and its event outbox commit atomically. Ledger failure never loses an outcome.
     pub(crate) fn save(&mut self) -> Result<()> {
-        use std::io::Write;
         let old_pending = self.data.ledger_outbox.clone();
         self.data
             .ledger_outbox
             .extend(crate::ledger::changes(&self.committed, &self.data));
-        let result = (|| -> Result<()> {
-            let tmp = self.path.with_extension("json.tmp");
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
+        let result = self.write_state();
         if let Err(e) = result {
             self.data.ledger_outbox = old_pending;
             return Err(e);
@@ -375,19 +369,40 @@ impl Store {
         self.flush_ledger();
         Ok(())
     }
+    fn write_state(&self) -> Result<()> {
+        use std::io::Write;
+        let tmp = self.path.with_extension("json.tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
     fn flush_ledger(&mut self) {
-        if self.data.ledger_outbox.is_empty() {
+        if self.data.ledger_outbox.is_empty() && self.data.ledger_error.is_none() {
             return;
         }
-        if crate::ledger::flush(
+        let previous_error = self.data.ledger_error.clone();
+        match crate::ledger::flush(
             &self.ledger_path(),
             &self.data.ledger_outbox,
             &self.data.ledger_deleted,
-        )
-        .is_ok()
-        {
-            self.data.ledger_outbox.clear();
-            self.committed.ledger_outbox.clear();
+        ) {
+            Ok(()) => {
+                self.data.ledger_outbox.clear();
+                self.committed.ledger_outbox.clear();
+                self.data.ledger_error = None;
+            }
+            Err(e) => {
+                eprintln!("Ledger not recording: {e:#}");
+                self.data.ledger_error = Some(format!("Ledger not recording: {e:#}"));
+            }
+        }
+        if previous_error != self.data.ledger_error {
+            if let Err(e) = self.write_state() {
+                eprintln!("could not persist ledger recording status: {e:#}");
+            }
+            self.committed.ledger_error = self.data.ledger_error.clone();
         }
     }
     pub fn ledger_path(&self) -> PathBuf {
