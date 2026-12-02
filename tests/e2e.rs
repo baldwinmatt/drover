@@ -70,6 +70,16 @@ fn start_selection(
         if let Some(session) = session {
             command.args(["--herdr-session", session]);
         }
+        if env.iter().any(|(key, _)| *key == "TEST_UMASK_022") {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: umask is async-signal-safe and runs only in the child.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::umask(0o022);
+                    Ok(())
+                });
+            }
+        }
         let mut child = command
             .args(["--herdr-bin", bin, "--listen"])
             .arg(format!("127.0.0.1:{port}"))
@@ -5247,5 +5257,27 @@ fn second_hub_refusal_does_not_mutate_a_live_launch() {
     assert_eq!(
         std::fs::read(dir.path().join("ledger.jsonl")).unwrap(),
         ledger
+    );
+}
+
+#[test]
+fn state_files_are_private_under_umask_022() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("hub");
+    let h = start_with(&dir, "demo", &[("TEST_UMASK_022", "1")]);
+    let c = login(&h);
+    workstream(&h, &c);
+    assert_eq!(
+        std::fs::metadata(dir.join("state.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
     );
 }

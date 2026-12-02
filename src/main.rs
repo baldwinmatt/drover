@@ -257,7 +257,12 @@ async fn main() -> Result<()> {
             if herdr_session.trim().is_empty() {
                 bail!("--herdr-session must not be empty");
             }
-            std::fs::create_dir_all(&state_dir)?;
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&state_dir)?;
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
             let _state_lock = lock_hub_state(&state_dir)?;
             let socket = socket.unwrap_or_else(|| state_dir.join("hub.sock"));
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
