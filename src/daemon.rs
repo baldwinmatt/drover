@@ -2681,6 +2681,7 @@ impl Hub {
             .source_call(
                 &canonical_source,
                 crate::planning::SourceOperation::Resolve {
+                    location: authority.location.clone(),
                     checkout: canonical_source.checkout.clone(),
                     path: canonical_source.path.clone(),
                     ticket,

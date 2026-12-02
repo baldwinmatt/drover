@@ -4206,6 +4206,7 @@ fn timed_out_decision_worker_cannot_write_after_confirmed_no_write_refusal() {
     .snapshot
     .unwrap();
     let operation = SourceOperation::Resolve {
+        location: snapshot.location.clone(),
         checkout: checkout.clone(),
         path: "map.md".into(),
         ticket: 5,

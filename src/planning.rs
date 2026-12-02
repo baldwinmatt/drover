@@ -201,6 +201,7 @@ pub enum SourceOperation {
     Resolve {
         checkout: String,
         path: String,
+        location: String,
         ticket: u32,
         revision: String,
         request_id: String,
@@ -532,6 +533,12 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
     }
     let _lock = SourceLock::acquire(&map)?;
     let current = snapshot_at(checkout, path)?;
+    if let SourceOperation::Resolve { location, .. } = &op {
+        ensure!(
+            &current.location == location && map.to_str() == Some(location.as_str()),
+            "decision canonical source changed before writing"
+        );
+    }
     match &op {
         SourceOperation::ReadMap { .. } => {}
         SourceOperation::Claim {
@@ -1183,6 +1190,39 @@ mod tests {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
     #[test]
+    fn decision_retries_cannot_follow_a_retargeted_canonical_source_even_with_own_marker() {
+        let d = fixture();
+        let alias = d.path().join("alias.md");
+        std::os::unix::fs::symlink(d.path().join("map.md"), &alias).unwrap();
+        let op = SourceOperation::Resolve {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "alias.md".into(),
+            location: read(d.path()).location,
+            ticket: 5,
+            revision: read(d.path()).revision,
+            request_id: "original-source".into(),
+            answer: "Keep original source".into(),
+        };
+        execute_sync(op.clone()).unwrap();
+        let other = d.path().join("other");
+        std::fs::create_dir_all(other.join("issues")).unwrap();
+        std::fs::write(other.join("map.md"), "# Replacement map\n").unwrap();
+        std::fs::copy(
+            d.path().join("issues/05-ticket.md"),
+            other.join("issues/05-ticket.md"),
+        )
+        .unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(other.join("map.md"), &alias).unwrap();
+        let error = execute_sync(op).unwrap_err();
+        assert!(!error.is::<DecisionRefused>());
+        assert!(error.to_string().contains("canonical source changed"));
+        assert_eq!(
+            std::fs::read_to_string(other.join("map.md")).unwrap(),
+            "# Replacement map\n"
+        );
+    }
+    #[test]
     fn owner_decision_age_follows_frontier_eligibility_not_blocked_or_priority_age() {
         let d = fixture();
         let third = d.path().join("issues/03-ticket.md");
@@ -1281,11 +1321,12 @@ mod tests {
             let before_ticket = std::fs::read(&ticket).unwrap();
             let before_map = std::fs::read(&map).unwrap();
             let op = SourceOperation::Resolve {
+                location: read(d.path()).location,
                 checkout: d.path().to_str().unwrap().into(),
                 path: "map.md".into(),
                 ticket: 5,
                 revision: read(d.path()).revision,
-                request_id: "size".into(),
+                request_id: format!("size-{oversized_map}"),
                 answer: "a sufficiently long answer".into(),
             };
             assert!(execute_sync(op.clone())
@@ -1338,6 +1379,7 @@ mod tests {
         })
         .unwrap();
         let op = SourceOperation::Resolve {
+            location: read(d.path()).location,
             checkout: d.path().to_str().unwrap().into(),
             path: "map.md".into(),
             ticket: 5,
@@ -1513,6 +1555,7 @@ mod tests {
         .is_err());
         assert_eq!(read(d.path()).tickets[0].status, "open");
         let operation = SourceOperation::Resolve {
+            location: read(d.path()).location,
             checkout: checkout.clone(),
             path: "map.md".into(),
             ticket: 5,
