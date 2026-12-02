@@ -221,6 +221,13 @@ pub struct StateData {
     pub remote_sync_cursors: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     pub remote_event_ids: std::collections::BTreeSet<String>,
+
+    #[serde(default)]
+    pub artifact_data: crate::artifacts::ArtifactData,
+    #[serde(default)]
+    pub ledger_outbox: Vec<crate::ledger::LedgerEvent>,
+    #[serde(default)]
+    pub ledger_deleted: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub host_outages: std::collections::BTreeMap<String, HostOutage>,
     #[serde(default)]
@@ -239,6 +246,7 @@ pub struct StateData {
 
 pub struct Store {
     path: PathBuf,
+    committed: StateData,
     pub data: StateData,
 }
 
@@ -274,7 +282,12 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateData::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let mut store = Self { path, data };
+        let mut store = Self {
+            path,
+            committed: data.clone(),
+            data,
+        };
+        store.flush_ledger();
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = false;
         for r in &mut store.data.runs {
@@ -310,15 +323,62 @@ impl Store {
         Ok(store)
     }
 
-    /// Write atomically: temp file in the same directory, fsync, rename.
-    fn save(&self) -> Result<()> {
+    /// State and its event outbox commit atomically. Ledger failure never loses an outcome.
+    pub(crate) fn save(&mut self) -> Result<()> {
         use std::io::Write;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &self.path)?;
+        let old_pending = self.data.ledger_outbox.clone();
+        self.data
+            .ledger_outbox
+            .extend(crate::ledger::changes(&self.committed, &self.data));
+        let result = (|| -> Result<()> {
+            let tmp = self.path.with_extension("json.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.data.ledger_outbox = old_pending;
+            return Err(e);
+        }
+        self.committed = self.data.clone();
+        self.flush_ledger();
         Ok(())
+    }
+    fn flush_ledger(&mut self) {
+        if self.data.ledger_outbox.is_empty() {
+            return;
+        }
+        if crate::ledger::flush(
+            &self.ledger_path(),
+            &self.data.ledger_outbox,
+            &self.data.ledger_deleted,
+        )
+        .is_ok()
+        {
+            self.data.ledger_outbox.clear();
+            self.committed.ledger_outbox.clear();
+        }
+    }
+    pub fn ledger_path(&self) -> PathBuf {
+        self.path.with_file_name("ledger.jsonl")
+    }
+    pub fn ledger_events(&self) -> Result<Vec<crate::ledger::LedgerEvent>> {
+        crate::ledger::read(&self.ledger_path()).map(|mut events| {
+            events.retain(|e| !self.data.ledger_deleted.contains(&e.id));
+            events
+        })
+    }
+    pub fn delete_ledger_event(&mut self, id: &str) -> Result<()> {
+        let inserted = self.data.ledger_deleted.insert(id.into());
+        if let Err(e) = self.save() {
+            if inserted {
+                self.data.ledger_deleted.remove(id);
+            }
+            return Err(e);
+        }
+        crate::ledger::delete(&self.ledger_path(), id)
     }
 
     /// Register `id` at SSH `target`, keeping any identity already pinned.
@@ -586,24 +646,20 @@ impl Store {
         herdr_session: &str,
         pane: &crate::herdr::Pane,
     ) -> Result<Run> {
-        let mut run = self.create_run(
+        let mut run = self.build_run(
             workstream_id,
             cli,
             pane.cwd.as_deref().unwrap_or(""),
             herdr_session,
+            None,
         )?;
-        let update = |r: &mut Run| {
-            r.status = RunStatus::Running;
-            r.detail = "Adopted a running pane".into();
-            r.adopted = true;
-            r.pane_id = Some(pane.pane_id.clone());
-            r.terminal_id = pane.terminal_id.clone();
-            r.agent_session = pane.agent_session.clone();
-        };
-        update(&mut run);
-        // Persist in one step so a crash cannot leave a half-adopted `launching` run.
-        let id = run.id.clone();
-        self.update_run(&id, update)
+        run.status = RunStatus::Running;
+        run.detail = "Adopted a running pane".into();
+        run.adopted = true;
+        run.pane_id = Some(pane.pane_id.clone());
+        run.terminal_id = pane.terminal_id.clone();
+        run.agent_session = pane.agent_session.clone();
+        self.insert_run(run)
     }
 
     /// Mutate a run and persist. The change is kept in memory even if the

@@ -33,6 +33,14 @@ pub fn router(socket: PathBuf, token: String) -> Router {
     });
     let api = Router::new()
         .route("/overview", get(overview))
+        .route("/artifacts", get(artifacts))
+        .route("/artifacts/attach", post(attach_artifact))
+        .route("/attachments/:id/detach", post(detach_artifact))
+        .route("/artifact-attention/:id/ack", post(acknowledge_artifact))
+        .route("/projects/:id/github/watches", post(watch_repository))
+        .route("/github/refresh", post(refresh_github))
+        .route("/ledger", get(ledger))
+        .route("/ledger/:id/delete", post(delete_ledger_event))
         .route("/projects", post(create_project))
         .route("/projects/:id/execution", post(configure_project))
         .route("/projects/:id/workflows", post(save_workflow))
@@ -470,4 +478,73 @@ async fn dismiss_host_warning(
         },
     )
     .await
+}
+
+async fn artifacts(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Artifacts).await
+}
+#[derive(Deserialize)]
+struct AttachBody {
+    scope: crate::artifacts::AttachmentScope,
+    reference: Option<crate::artifacts::ArtifactReference>,
+    artifact_id: Option<String>,
+    group: Option<crate::artifacts::ArtifactGroup>,
+    #[serde(default)]
+    title: String,
+}
+async fn attach_artifact(State(app): State<Shared>, Json(b): Json<AttachBody>) -> Response {
+    forward(
+        &app,
+        Request::AttachArtifact {
+            scope: b.scope,
+            reference: b.reference,
+            artifact_id: b.artifact_id,
+            group: b.group,
+            title: b.title,
+        },
+    )
+    .await
+}
+async fn detach_artifact(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::DetachArtifact { attachment_id: id }).await
+}
+async fn acknowledge_artifact(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::AcknowledgeArtifact { attention_id: id }).await
+}
+#[derive(Deserialize)]
+struct WatchBody {
+    repository: String,
+    owner_login: String,
+    enabled: bool,
+}
+async fn watch_repository(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<WatchBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::WatchRepository {
+            project_id: id,
+            repository: b.repository,
+            owner_login: b.owner_login,
+            enabled: b.enabled,
+        },
+    )
+    .await
+}
+async fn refresh_github(State(app): State<Shared>) -> Response {
+    forward(&app, Request::RefreshGitHub).await
+}
+async fn ledger(State(app): State<Shared>) -> Response {
+    forward(
+        &app,
+        Request::Ledger {
+            workstream_id: None,
+        },
+    )
+    .await
+}
+async fn delete_ledger_event(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::DeleteLedgerEvent { event_id: id }).await
 }

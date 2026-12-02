@@ -22,6 +22,44 @@ use tokio::net::{UnixListener, UnixStream};
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Artifacts,
+    AttachArtifact {
+        scope: crate::artifacts::AttachmentScope,
+        reference: Option<crate::artifacts::ArtifactReference>,
+        artifact_id: Option<String>,
+        group: Option<crate::artifacts::ArtifactGroup>,
+        #[serde(default)]
+        title: String,
+    },
+    DetachArtifact {
+        attachment_id: String,
+    },
+    ReportArtifact {
+        run_id: String,
+        report_id: String,
+        reference: crate::artifacts::ArtifactReference,
+        group: Option<crate::artifacts::ArtifactGroup>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        handoff: bool,
+    },
+    AcknowledgeArtifact {
+        attention_id: String,
+    },
+    WatchRepository {
+        project_id: String,
+        repository: String,
+        owner_login: String,
+        enabled: bool,
+    },
+    RefreshGitHub,
+    Ledger {
+        workstream_id: Option<String>,
+    },
+    DeleteLedgerEvent {
+        event_id: String,
+    },
     Overview,
     CreateProject {
         name: String,
@@ -167,6 +205,21 @@ pub struct RunView {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    Artifacts {
+        ok: bool,
+        artifact_data: crate::artifacts::ArtifactData,
+    },
+    Artifact {
+        ok: bool,
+        artifact: crate::artifacts::Artifact,
+    },
+    Done {
+        ok: bool,
+    },
+    Ledger {
+        ok: bool,
+        events: Vec<crate::ledger::LedgerEvent>,
+    },
     Err {
         ok: bool,
         error: String,
@@ -261,6 +314,7 @@ struct Hub {
     answered: tokio::sync::Notify,
     interactions: tokio::sync::Mutex<()>,
     host_observations: tokio::sync::Mutex<()>,
+    github_observations: tokio::sync::Mutex<()>,
     active_waits: Mutex<HashMap<String, usize>>,
 }
 
@@ -351,6 +405,23 @@ impl Hub {
         }
     }
 
+
+    async fn refresh_github(&self) -> Result<()> {
+        let _observation = self.github_observations.lock().await;
+        let data = self.store.lock().unwrap().data.clone();
+        if data.artifact_data.watches.is_empty()
+            && !data.artifact_data.artifacts.iter().any(|a| {
+                matches!(
+                    a.identity,
+                    crate::artifacts::ArtifactIdentity::PullRequest { .. }
+                )
+            })
+        {
+            return Ok(());
+        }
+        let sync = crate::github::GitHub::configured()?.collect(&data).await;
+        self.store.lock().unwrap().apply_github(sync)
+    }
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
     fn launch(
@@ -1245,6 +1316,95 @@ impl Hub {
             error: e.to_string(),
         };
         match req {
+            Request::Artifacts => Response::Artifacts {
+                ok: true,
+                artifact_data: self.store.lock().unwrap().data.artifact_data.clone(),
+            },
+            Request::AttachArtifact {
+                scope,
+                reference,
+                artifact_id,
+                group,
+                title,
+            } => match self.store.lock().unwrap().attach_artifact(
+                scope,
+                reference,
+                artifact_id,
+                group,
+                &title,
+            ) {
+                Ok(artifact) => Response::Artifact { ok: true, artifact },
+                Err(e) => err(e),
+            },
+            Request::DetachArtifact { attachment_id } => {
+                match self.store.lock().unwrap().detach_artifact(&attachment_id) {
+                    Ok(()) => Response::Done { ok: true },
+                    Err(e) => err(e),
+                }
+            }
+            Request::ReportArtifact {
+                run_id,
+                report_id,
+                reference,
+                group,
+                title,
+                handoff,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .report_artifact(&run_id, &report_id, reference, group, &title, handoff)
+            {
+                Ok(artifact) => Response::Artifact { ok: true, artifact },
+                Err(e) => err(e),
+            },
+            Request::AcknowledgeArtifact { attention_id } => match self
+                .store
+                .lock()
+                .unwrap()
+                .acknowledge_artifact(&attention_id)
+            {
+                Ok(()) => Response::Done { ok: true },
+                Err(e) => err(e),
+            },
+            Request::WatchRepository {
+                project_id,
+                repository,
+                owner_login,
+                enabled,
+            } => match self.store.lock().unwrap().watch_repository(
+                &project_id,
+                &repository,
+                &owner_login,
+                enabled,
+            ) {
+                Ok(()) => Response::Done { ok: true },
+                Err(e) => err(e),
+            },
+            Request::RefreshGitHub => match self.refresh_github().await {
+                Ok(()) => Response::Artifacts {
+                    ok: true,
+                    artifact_data: self.store.lock().unwrap().data.artifact_data.clone(),
+                },
+                Err(e) => err(e),
+            },
+            Request::Ledger { workstream_id } => match self.store.lock().unwrap().ledger_events() {
+                Ok(mut events) => {
+                    events.retain(|e| {
+                        workstream_id
+                            .as_ref()
+                            .is_none_or(|id| e.workstream_id.as_ref() == Some(id))
+                    });
+                    Response::Ledger { ok: true, events }
+                }
+                Err(e) => err(e),
+            },
+            Request::DeleteLedgerEvent { event_id } => {
+                match self.store.lock().unwrap().delete_ledger_event(&event_id) {
+                    Ok(()) => Response::Done { ok: true },
+                    Err(e) => err(e),
+                }
+            }
             Request::Overview => {
                 let s = self.store.lock().unwrap();
                 Response::Overview {
@@ -1966,7 +2126,17 @@ pub async fn run(
         answered: tokio::sync::Notify::new(),
         interactions: tokio::sync::Mutex::new(()),
         host_observations: tokio::sync::Mutex::new(()),
+        github_observations: tokio::sync::Mutex::new(()),
         active_waits: Mutex::new(HashMap::new()),
+    });
+    let observing = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if observing.refresh_github().await.is_err() {
+                eprintln!("GitHub refresh unavailable; last-known observations retained");
+            }
+        }
     });
     let waking = hub.clone();
     tokio::spawn(async move {
@@ -2081,6 +2251,7 @@ mod tests {
             answered: tokio::sync::Notify::new(),
             interactions: tokio::sync::Mutex::new(()),
             host_observations: tokio::sync::Mutex::new(()),
+            github_observations: tokio::sync::Mutex::new(()),
             active_waits: Mutex::new(HashMap::new()),
         })
     }

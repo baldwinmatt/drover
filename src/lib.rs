@@ -1,10 +1,13 @@
 //! Drover hub: durable state, a Herdr observer, a Unix-socket daemon and a
 //! loopback HTTP service that talks to the daemon over that socket.
 
+pub mod artifacts;
 pub mod daemon;
+pub mod github;
 pub mod herdr;
 pub mod host;
 pub mod http;
+pub mod ledger;
 pub mod mcp;
 pub mod spoke;
 pub mod state;

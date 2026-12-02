@@ -22,7 +22,7 @@ const MAX_WAIT_SECS: u64 = 3600;
 pub const SERVER_NAME: &str = "drover";
 
 /// Guidance appended to the agent's system prompt at launch.
-pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
+pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
 
 struct Bridge {
     socket: PathBuf,
@@ -33,10 +33,20 @@ struct Bridge {
 fn tools() -> Value {
     json!([
         {
+            "name": "drover_report_artifact",
+            "description": "Report a document, PR or link. A new report reattaches a detached artifact. Reuse report_id only to retry the exact same report. Set handoff only when explicitly asking the owner to take over a PR.",
+            "inputSchema": {"type":"object","properties":{
+                "report_id":{"type":"string"},
+                "reference":{"type":"object","properties":{"kind":{"enum":["url","file"]},"url":{"type":"string"},"host":{"type":"string"},"path":{"type":"string"}},"required":["kind"]},
+                "group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}
+            },"required":["report_id","reference"]}
+        },
+        {
             "name": "drover_report_status",
             "description": "Report your current status to the owner in Drover.",
             "inputSchema": {"type": "object", "properties": {
-                "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."}
+                "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."},
+                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
             }, "required": ["message"]}
         },
         {
@@ -85,6 +95,24 @@ impl Bridge {
         }
     }
 
+    async fn artifact(&self, args: &Value) -> Result<Value> {
+        let reference =
+            serde_json::from_value(args.get("reference").cloned().unwrap_or(Value::Null))?;
+        let group = args
+            .get("group")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        self.daemon(Request::ReportArtifact {
+            run_id: self.run.clone(),
+            report_id: args["report_id"].as_str().unwrap_or("").into(),
+            reference,
+            group,
+            title: args["title"].as_str().unwrap_or("").into(),
+            handoff: args["handoff"].as_bool().unwrap_or(false),
+        })
+        .await
+    }
     async fn question(&self, req: Request) -> Result<Question> {
         let v = self.daemon(req).await?;
         Ok(serde_json::from_value(
@@ -108,21 +136,31 @@ impl Bridge {
                 .min(MAX_WAIT_SECS)
         };
         match name {
+            "drover_report_artifact" => {
+                let result = self.artifact(args).await?;
+                Ok((
+                    format!(
+                        "Artifact reported: {}",
+                        result["artifact"]["id"].as_str().unwrap_or("")
+                    ),
+                    None,
+                ))
+            }
             "drover_report_status" => {
                 self.daemon(Request::ReportStatus {
                     run_id: self.run.clone(),
                     message: str_arg("message"),
                 })
                 .await?;
-                Ok((
-                    if self.token.is_some() {
-                        "Saved on the execution host; forwarded to the owner when the hub connects."
-                    } else {
-                        "Status reported to the owner."
+                if let Some(artifacts) = args.get("artifacts") {
+                    for artifact in artifacts
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("artifacts must be an array"))?
+                    {
+                        self.artifact(artifact).await?;
                     }
-                    .into(),
-                    None,
-                ))
+                }
+                Ok(("Status and artifacts reported to the owner.".into(), None))
             }
             "drover_ask_question" => {
                 let choices = args

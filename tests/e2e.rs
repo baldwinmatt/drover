@@ -849,6 +849,7 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
     assert_eq!(
         names,
         [
+            "drover_report_artifact",
             "drover_report_status",
             "drover_ask_question",
             "drover_get_answer"

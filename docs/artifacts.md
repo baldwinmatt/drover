@@ -1,0 +1,50 @@
+# Artifacts and GitHub observation
+
+An artifact can attach to a project, a workstream, or both. Workstream artifacts are grouped as PRs, Docs and Links. **Detach** removes that attachment; the artifact, other attachments, reporting runs and history remain. You can attach a URL, a managed-host absolute path, or an existing artifact ID on the project or workstream page.
+
+A PR is identified by its case-insensitive GitHub repository and PR number. Other web artifacts use their URL. Files use host and resolved absolute path; local symlinks resolve before identity lookup. A remote file remains explicitly unverified until its host can verify it. Missing or inaccessible references stay visible. Embedded URL usernames and passwords are rejected.
+
+Agents can call `drover_report_artifact` or include an `artifacts` array in `drover_report_status`. Each entry uses this shape:
+
+```json
+{
+  "report_id": "unique-report-17",
+  "reference": {"kind": "url", "url": "https://github.com/example/project/pull/42"},
+  "title": "Implementation PR",
+  "handoff": true
+}
+```
+
+File references use `{"kind":"file","host":"local","path":"/absolute/path/design.md"}`. Optional `group` is `doc` or `link`; GitHub PRs are recognized automatically. A report automatically attaches to the reporting run's workstream and retains its provenance. Reuse a report ID only for an exact retry in that same run. Replaying an old report does not undo a later detach or create another handoff. A genuinely new report ID reattaches and can create a fresh handoff.
+
+An explicit PR handoff creates an owner acknowledgment item. Acknowledgment is durable and independent of GitHub merge/review state. Ordinary reports and manual attachments do not create attention. An agent handoff inherits its run workstream's priority. GitHub discovery items inherit the explicitly watched project's priority.
+
+## Read-only GitHub access
+
+Add a repository and your individual GitHub login on the project page. Drover searches only selected repositories for owner-authored PRs, individual review requests and reported PRs. Attached PRs outside the watch list are fetched individually without adding their repository to the watch list. The hub polls every 60 seconds; **Refresh GitHub** refreshes immediately. Provider failures retain last-known state and show access status.
+
+Public repositories work without a token, subject to GitHub rate limits. For private access, set `DROVER_GITHUB_TOKENS_FILE` before starting the hub. It names a private (0600) JSON file mapping lowercase resource-owner logins to fine-grained read-only tokens:
+
+```json
+{"example-org": "YOUR_FINE_GRAINED_TOKEN"}
+```
+
+Use a separate token for each GitHub resource owner and select only the needed repositories in GitHub. Pull request reads need Pull requests read permission; checks/status reads and branch protection/rules reads need the corresponding Checks, Commit statuses and Administration/metadata access. Drover makes only GET requests, never reviews, merges, comments or changes GitHub. Credentials are held in memory and are absent from state, responses, process arguments and ledger events. No token is forwarded to a test API or a redirect.
+
+The observer queues active direct review requests on first sync. Existing changes-requested reviews and required-check failures establish a baseline; a new review or a required check that recovers and fails again creates a new occurrence. Withdrawing a review request or recovering a check clears its occurrence. Acknowledgments remain cleared across refresh and restart. Required check names come from branch protection and branch rules; unavailable rule/check access is shown explicitly and does not manufacture check transitions.
+
+The implementation follows GitHub's [fine-grained token permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens), [pull requests](https://docs.github.com/en/rest/pulls/pulls), [review requests](https://docs.github.com/en/rest/pulls/review-requests), [reviews](https://docs.github.com/en/rest/pulls/reviews), and [branch rules](https://docs.github.com/en/rest/repos/rules) APIs. `DROVER_GITHUB_API_BASE` permits only the official API or a credential-free loopback HTTP fixture.
+
+## Durable state and ledger
+
+`state.json` owns artifact identity, attachment history, report IDs, current provider observations and owner acknowledgments. The queue and attachments restore from state without `ledger.jsonl`.
+
+`ledger.jsonl` contains one JSON event per line. Events have stable IDs, timestamps, actor, project/workstream/run/artifact IDs and safe references. Existing run launch/adoption/outcome, status report, question/answer/delivery, native decision, priority, attachment/report/handoff/acknowledgment and meaningful GitHub observation changes are recorded. The history timeline is a later slice.
+
+The state commit includes a durable event outbox. The ledger flush deduplicates IDs and repairs an interrupted final append. If ledger writing fails, owner state remains committed and pending events replay after storage recovers. Question/answer text, launch prompts, pane contents, document contents and token values are never copied to the ledger; URL query strings and fragments are removed from ledger references. Status reports produce an event reference rather than copying their text.
+
+Authenticated owners can inspect `/api/ledger` and explicitly remove a history entry with `POST /api/ledger/<event-id>/delete`. A durable tombstone prevents outbox replay from restoring a deleted entry. This removes the history entry, not its artifact or private run record.
+
+## Verification
+
+Run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, `cargo build`, then `npm ci --prefix tests/browser && npm test --prefix tests/browser`. The artifact Chrome suite uses a read-only synthetic GitHub API and checks report replay, scoped detach/reattach, identity reuse, recurring triggers, acknowledgments, provider failure and restart without the ledger. Rust tests cover atomic failures, local file aliases and credential/private-text exclusion.

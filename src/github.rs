@@ -1,0 +1,826 @@
+//! Read-only GitHub observations. Credentials never enter domain state or the ledger.
+use crate::artifacts::{repository, ArtifactIdentity, ArtifactReference, AttachmentScope};
+use crate::state::{now_ms, StateData, Store};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepositoryWatch {
+    pub project_id: String,
+    pub repository: String,
+    pub owner_login: String,
+    pub last_sync_ms: Option<u64>,
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullObservation {
+    pub state: String,
+    pub author: String,
+    pub head_sha: String,
+    pub requested_reviewers: BTreeSet<String>,
+    pub changes_requested_reviews: BTreeSet<String>,
+    pub failing_required_checks: BTreeSet<String>,
+    pub required_checks_known: bool,
+    #[serde(default)]
+    pub required_checks_baselined: bool,
+}
+#[derive(Clone)]
+pub struct ProjectTarget {
+    pub project_id: String,
+    pub owner_login: String,
+    pub discovered: bool,
+}
+pub struct PullUpdate {
+    pub repository: String,
+    pub number: u64,
+    pub title: String,
+    pub observation: Result<PullObservation, String>,
+    pub projects: Vec<ProjectTarget>,
+}
+pub struct SyncResult {
+    pub pulls: Vec<PullUpdate>,
+    pub watches: Vec<(String, String, Option<String>)>,
+}
+#[derive(Clone)]
+pub struct GitHub {
+    client: reqwest::Client,
+    base: String,
+    tokens: BTreeMap<String, String>,
+}
+impl GitHub {
+    pub fn configured() -> Result<Self> {
+        let base = std::env::var("DROVER_GITHUB_API_BASE")
+            .unwrap_or_else(|_| "https://api.github.com".into());
+        let url = url::Url::parse(&base)?;
+        anyhow::ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && ((url.scheme() == "https" && url.host_str() == Some("api.github.com"))
+                    || (url.scheme() == "http"
+                        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))),
+            "GitHub API must be api.github.com or an isolated loopback test server"
+        );
+        let tokens: BTreeMap<String, String> =
+            if let Ok(path) = std::env::var("DROVER_GITHUB_TOKENS_FILE") {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = std::fs::metadata(&path).context("cannot read GitHub token file")?;
+                anyhow::ensure!(
+                    meta.permissions().mode() & 0o077 == 0,
+                    "GitHub token file must be private (0600)"
+                );
+                let tokens = serde_json::from_slice(
+                    &std::fs::read(path).context("cannot read GitHub token file")?,
+                )
+                .context("invalid GitHub token file")?;
+                anyhow::ensure!(
+                    url.host_str() == Some("api.github.com"),
+                    "credentials cannot be sent to a test API"
+                );
+                tokens
+            } else {
+                BTreeMap::new()
+            };
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            base: base.trim_end_matches('/').into(),
+            tokens,
+        })
+    }
+    async fn get(&self, repository: &str, path: &str) -> Result<Value> {
+        let mut request = self
+            .client
+            .get(format!("{}{}", self.base, path))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "drover");
+        if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "GitHub returned HTTP {}",
+            response.status().as_u16()
+        );
+        response
+            .json()
+            .await
+            .context("GitHub returned invalid JSON")
+    }
+    async fn pages(&self, repository: &str, path: &str) -> Result<Vec<Value>> {
+        let mut all = vec![];
+        for page in 1..=100 {
+            let sep = if path.contains('?') { '&' } else { '?' };
+            let value = self
+                .get(repository, &format!("{path}{sep}per_page=100&page={page}"))
+                .await?;
+            let items = value
+                .as_array()
+                .context("GitHub list response was not an array")?;
+            all.extend(items.iter().cloned());
+            if items.len() < 100 {
+                return Ok(all);
+            }
+        }
+        bail!("GitHub result exceeds the observation page limit")
+    }
+    async fn member_pages(&self, repository: &str, path: &str, field: &str) -> Result<Vec<Value>> {
+        let mut all = vec![];
+        for page in 1..=100 {
+            let sep = if path.contains('?') { '&' } else { '?' };
+            let value = self
+                .get(repository, &format!("{path}{sep}per_page=100&page={page}"))
+                .await?;
+            let items = value[field]
+                .as_array()
+                .context("GitHub paged response was incomplete")?;
+            all.extend(items.iter().cloned());
+            if items.len() < 100 {
+                return Ok(all);
+            }
+        }
+        bail!("GitHub result exceeds the observation page limit")
+    }
+    async fn pull(&self, repository: &str, number: u64) -> Result<(String, PullObservation)> {
+        let path = format!("/repos/{repository}/pulls/{number}");
+        let pr = self.get(repository, &path).await?;
+        let author = pr["user"]["login"]
+            .as_str()
+            .context("PR author missing")?
+            .to_ascii_lowercase();
+        let sha = pr["head"]["sha"]
+            .as_str()
+            .context("PR head missing")?
+            .to_string();
+        anyhow::ensure!(
+            !sha.is_empty() && sha.chars().all(|c| c.is_ascii_alphanumeric()),
+            "invalid PR head"
+        );
+        let reviews = self.pages(repository, &format!("{path}/reviews")).await?;
+        let requested = pr["requested_reviewers"]
+            .as_array()
+            .context("PR reviewers missing")?
+            .iter()
+            .filter_map(|u| u["login"].as_str().map(str::to_ascii_lowercase))
+            .collect();
+        let changes = reviews
+            .iter()
+            .filter(|r| r["state"] == "CHANGES_REQUESTED" && r["submitted_at"].is_string())
+            .filter_map(|r| r["id"].as_u64().map(|id| id.to_string()))
+            .collect();
+        let branch = pr["base"]["ref"].as_str().context("PR base missing")?;
+        let encoded: String = url::form_urlencoded::byte_serialize(branch.as_bytes()).collect();
+        let protection = self
+            .get(
+                repository,
+                &format!(
+                    "/repos/{repository}/branches/{encoded}/protection/required_status_checks"
+                ),
+            )
+            .await;
+        let rules = self
+            .get(
+                repository,
+                &format!("/repos/{repository}/rules/branches/{encoded}"),
+            )
+            .await;
+        let mut names = BTreeSet::new();
+        let mut known = protection.is_ok() || rules.as_ref().is_ok_and(Value::is_array);
+        if let Ok(required) = protection {
+            names.extend(
+                required["contexts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(str::to_string)),
+            );
+            names.extend(
+                required["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["context"].as_str().map(str::to_string)),
+            );
+        }
+        if let Ok(rules) = rules {
+            for rule in rules
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["type"] == "required_status_checks")
+            {
+                names.extend(
+                    rule["parameters"]["required_status_checks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["context"].as_str().map(str::to_string)),
+                );
+            }
+        }
+        let mut failures = BTreeSet::new();
+        if known && !names.is_empty() {
+            let checks = self
+                .member_pages(
+                    repository,
+                    &format!("/repos/{repository}/commits/{sha}/check-runs?filter=latest"),
+                    "check_runs",
+                )
+                .await;
+            let statuses = self
+                .member_pages(
+                    repository,
+                    &format!("/repos/{repository}/commits/{sha}/status"),
+                    "statuses",
+                )
+                .await;
+            if let (Ok(checks), Ok(statuses)) = (checks, statuses) {
+                for c in checks {
+                    if let Some(name) = c["name"].as_str() {
+                        if names.contains(name)
+                            && matches!(
+                                c["conclusion"].as_str(),
+                                Some(
+                                    "failure"
+                                        | "timed_out"
+                                        | "cancelled"
+                                        | "action_required"
+                                        | "startup_failure"
+                                )
+                            )
+                        {
+                            failures.insert(name.to_string());
+                        }
+                    }
+                }
+                for c in statuses {
+                    if let Some(name) = c["context"].as_str() {
+                        if names.contains(name)
+                            && matches!(c["state"].as_str(), Some("failure" | "error"))
+                        {
+                            failures.insert(name.to_string());
+                        }
+                    }
+                }
+            } else {
+                known = false;
+            }
+        }
+        let state = if pr["merged_at"].is_string() {
+            "merged"
+        } else {
+            pr["state"].as_str().context("PR state missing")?
+        }
+        .to_string();
+        Ok((
+            pr["title"]
+                .as_str()
+                .unwrap_or("Pull request")
+                .chars()
+                .take(300)
+                .collect(),
+            PullObservation {
+                state,
+                author,
+                head_sha: sha,
+                requested_reviewers: requested,
+                changes_requested_reviews: changes,
+                failing_required_checks: failures,
+                required_checks_known: known,
+                required_checks_baselined: known,
+            },
+        ))
+    }
+    /// Fetch outside the Store lock. Only selected repos are searched; explicitly
+    /// attached PRs are individually fetched without implicitly watching a repo.
+    pub async fn collect(&self, data: &StateData) -> SyncResult {
+        let mut targets: BTreeMap<(String, u64), Vec<ProjectTarget>> = BTreeMap::new();
+        let mut watches = vec![];
+        for watch in &data.artifact_data.watches {
+            match self
+                .pages(
+                    &watch.repository,
+                    &format!("/repos/{}/pulls?state=open", watch.repository),
+                )
+                .await
+            {
+                Ok(pulls) => {
+                    for pull in pulls {
+                        let Some(number) = pull["number"].as_u64() else {
+                            continue;
+                        };
+                        let authored = pull["user"]["login"]
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&watch.owner_login));
+                        let requested = pull["requested_reviewers"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|u| {
+                                u["login"]
+                                    .as_str()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&watch.owner_login))
+                            });
+                        let reported = data.artifact_data.artifacts.iter().any(|a| matches!(&a.identity,ArtifactIdentity::PullRequest{repository,number:n} if repository==&watch.repository && *n==number) && !a.source_runs.is_empty() && data.artifact_data.attachments.iter().any(|x| x.artifact_id==a.id && x.scope.attribution(data).is_ok_and(|(p,_)|p==watch.project_id)));
+                        if authored || requested || reported {
+                            targets
+                                .entry((watch.repository.clone(), number))
+                                .or_default()
+                                .push(ProjectTarget {
+                                    project_id: watch.project_id.clone(),
+                                    owner_login: watch.owner_login.clone(),
+                                    discovered: true,
+                                });
+                        }
+                    }
+                    watches.push((watch.project_id.clone(), watch.repository.clone(), None));
+                }
+                Err(e) => watches.push((
+                    watch.project_id.clone(),
+                    watch.repository.clone(),
+                    Some(e.to_string()),
+                )),
+            }
+        }
+        for a in &data.artifact_data.artifacts {
+            if let ArtifactIdentity::PullRequest { repository, number } = &a.identity {
+                let target = targets.entry((repository.clone(), *number)).or_default();
+                for attach in data
+                    .artifact_data
+                    .attachments
+                    .iter()
+                    .filter(|x| x.artifact_id == a.id && x.active)
+                {
+                    if let Ok((project, _)) = attach.scope.attribution(data) {
+                        let owner = data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .find(|w| w.project_id == project && w.repository == *repository)
+                            .map(|w| w.owner_login.clone())
+                            .unwrap_or_default();
+                        if !target.iter().any(|t| t.project_id == project) {
+                            target.push(ProjectTarget {
+                                project_id: project,
+                                owner_login: owner,
+                                discovered: false,
+                            });
+                        }
+                    }
+                }
+                for attention in data
+                    .artifact_data
+                    .attention
+                    .iter()
+                    .filter(|item| item.artifact_id == a.id)
+                {
+                    if !target.iter().any(|t| t.project_id == attention.project_id) {
+                        let owner = data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .find(|w| {
+                                w.project_id == attention.project_id && w.repository == *repository
+                            })
+                            .map(|w| w.owner_login.clone())
+                            .unwrap_or_default();
+                        target.push(ProjectTarget {
+                            project_id: attention.project_id.clone(),
+                            owner_login: owner,
+                            discovered: false,
+                        });
+                    }
+                }
+            }
+        }
+        let mut pulls = vec![];
+        for ((repository, number), projects) in targets {
+            let result = self.pull(&repository, number).await;
+            let (title, observation) = match result {
+                Ok((t, o)) => (t, Ok(o)),
+                Err(e) => (String::new(), Err(e.to_string())),
+            };
+            pulls.push(PullUpdate {
+                repository,
+                number,
+                title,
+                observation,
+                projects,
+            });
+        }
+        SyncResult { pulls, watches }
+    }
+}
+impl Store {
+    pub fn watch_repository(
+        &mut self,
+        project_id: &str,
+        raw: &str,
+        owner_login: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        let repo = repository(raw)?;
+        anyhow::ensure!(
+            self.data.projects.iter().any(|p| p.id == project_id),
+            "unknown project"
+        );
+        anyhow::ensure!(
+            !owner_login.is_empty()
+                && owner_login.len() <= 100
+                && owner_login
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "provide the owner's GitHub login"
+        );
+        self.artifact_transaction(|s| {
+            s.data
+                .artifact_data
+                .watches
+                .retain(|w| !(w.project_id == project_id && w.repository == repo));
+            if enabled {
+                s.data.artifact_data.watches.push(RepositoryWatch {
+                    project_id: project_id.into(),
+                    repository: repo,
+                    owner_login: owner_login.to_ascii_lowercase(),
+                    last_sync_ms: None,
+                    error: None,
+                });
+            }
+            Ok(())
+        })
+    }
+    pub fn apply_github(&mut self, sync: SyncResult) -> Result<()> {
+        self.artifact_transaction(|s| {
+            let initial_watches: BTreeSet<_> = sync
+                .watches
+                .iter()
+                .filter(|(project, repo, error)| {
+                    error.is_none()
+                        && s.data.artifact_data.watches.iter().any(|w| {
+                            w.project_id == *project
+                                && w.repository == *repo
+                                && w.last_sync_ms.is_none()
+                        })
+                })
+                .map(|(p, r, _)| (p.clone(), r.clone()))
+                .collect();
+            let requested_watches: BTreeSet<_> = sync
+                .watches
+                .iter()
+                .map(|(p, r, _)| (p.clone(), r.clone()))
+                .collect();
+            for (project, repo, error) in sync.watches {
+                if let Some(w) = s
+                    .data
+                    .artifact_data
+                    .watches
+                    .iter_mut()
+                    .find(|w| w.project_id == project && w.repository == repo)
+                {
+                    w.last_sync_ms = Some(now_ms());
+                    w.error = error;
+                }
+            }
+            for update in sync.pulls {
+                let id = s.ensure_artifact(
+                    ArtifactReference::Url {
+                        url: format!(
+                            "https://github.com/{}/pull/{}",
+                            update.repository, update.number
+                        ),
+                    },
+                    None,
+                    &update.title,
+                )?;
+                let index = s
+                    .data
+                    .artifact_data
+                    .artifacts
+                    .iter()
+                    .position(|a| a.id == id)
+                    .unwrap();
+                let old = s.data.artifact_data.artifacts[index].github.clone();
+                let mut current = match update.observation {
+                    Ok(o) => o,
+                    Err(_) => {
+                        s.data.artifact_data.artifacts[index].access =
+                            "GitHub unverified or inaccessible".into();
+                        continue;
+                    }
+                };
+                current.required_checks_baselined |= old
+                    .as_ref()
+                    .is_some_and(|o| o.required_checks_baselined || o.required_checks_known);
+                if !current.required_checks_known {
+                    if let Some(old) = &old {
+                        current.failing_required_checks = old.failing_required_checks.clone();
+                    }
+                }
+                s.data.artifact_data.artifacts[index].title = update.title;
+                s.data.artifact_data.artifacts[index].access = if current.required_checks_known {
+                    "Verified"
+                } else {
+                    "PR verified; required checks unavailable"
+                }
+                .into();
+                for ProjectTarget {
+                    project_id: project,
+                    owner_login: owner,
+                    discovered,
+                } in update.projects
+                {
+                    if discovered
+                        && requested_watches.contains(&(project.clone(), update.repository.clone()))
+                        && !s
+                            .data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .any(|w| w.project_id == project && w.repository == update.repository)
+                    {
+                        continue;
+                    }
+                    // Discovery may attach to the selected project, but never alters its watch list.
+                    if discovered
+                        && !s.data.artifact_data.attachments.iter().any(|a| {
+                            a.artifact_id == id
+                                && a.scope == AttachmentScope::Project(project.clone())
+                        })
+                    {
+                        s.attach_record(&id, AttachmentScope::Project(project.clone()), "github")?;
+                    }
+                    let scope = None;
+                    let review_was = old
+                        .as_ref()
+                        .is_some_and(|o| o.requested_reviewers.contains(&owner));
+                    if current.state == "open"
+                        && current.requested_reviewers.contains(&owner)
+                        && (!review_was
+                            || !s.data.artifact_data.attention.iter().any(|a| {
+                                a.artifact_id == id
+                                    && a.project_id == project
+                                    && a.kind == "review_requested"
+                            }))
+                    {
+                        let occurrence = s
+                            .data
+                            .artifact_data
+                            .attention
+                            .iter()
+                            .filter(|a| {
+                                a.artifact_id == id
+                                    && a.kind == "review_requested"
+                                    && a.project_id == project
+                            })
+                            .count();
+                        s.attend(
+                            &id,
+                            &project,
+                            scope.clone(),
+                            None,
+                            "review_requested",
+                            &format!("review:{occurrence}"),
+                        );
+                    }
+                    for item in &mut s.data.artifact_data.attention {
+                        if item.artifact_id == id
+                            && item.project_id == project
+                            && item.kind == "review_requested"
+                            && (!current.requested_reviewers.contains(&owner)
+                                || current.state != "open")
+                        {
+                            item.active = false;
+                        }
+                    }
+                    if !initial_watches.contains(&(project.clone(), update.repository.clone()))
+                        && current.author.eq_ignore_ascii_case(&owner)
+                    {
+                        if let Some(old) = &old {
+                            for review in current
+                                .changes_requested_reviews
+                                .difference(&old.changes_requested_reviews)
+                            {
+                                s.attend(
+                                    &id,
+                                    &project,
+                                    scope.clone(),
+                                    None,
+                                    "changes_requested",
+                                    &format!("review:{review}"),
+                                );
+                            }
+                            if current.required_checks_known && old.required_checks_baselined {
+                                for check in current
+                                    .failing_required_checks
+                                    .difference(&old.failing_required_checks)
+                                {
+                                    let occurrence = s
+                                        .data
+                                        .artifact_data
+                                        .attention
+                                        .iter()
+                                        .filter(|a| {
+                                            a.artifact_id == id
+                                                && a.kind == "required_check"
+                                                && a.project_id == project
+                                        })
+                                        .count();
+                                    s.attend(
+                                        &id,
+                                        &project,
+                                        scope.clone(),
+                                        None,
+                                        "required_check",
+                                        &format!("{check}:{occurrence}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for item in &mut s.data.artifact_data.attention {
+                        if item.artifact_id == id
+                            && item.project_id == project
+                            && ((current.state != "open" && item.kind != "handoff")
+                                || (item.kind == "required_check"
+                                    && current.required_checks_known
+                                    && !current.failing_required_checks.iter().any(|name| {
+                                        item.source_key
+                                            .rsplit_once(':')
+                                            .is_some_and(|(check, _)| check == name)
+                                    })))
+                        {
+                            item.active = false;
+                        }
+                    }
+                }
+                s.data.artifact_data.artifacts[index].github = Some(current);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn snapshot(requested: bool, reviews: &[&str], failures: &[&str]) -> PullObservation {
+        PullObservation {
+            state: "open".into(),
+            author: "owner".into(),
+            head_sha: "abcd".into(),
+            requested_reviewers: if requested {
+                BTreeSet::from(["owner".into()])
+            } else {
+                BTreeSet::new()
+            },
+            changes_requested_reviews: reviews.iter().map(|s| s.to_string()).collect(),
+            failing_required_checks: failures.iter().map(|s| s.to_string()).collect(),
+            required_checks_known: true,
+            required_checks_baselined: true,
+        }
+    }
+    fn apply(s: &mut Store, project: &str, observation: Result<PullObservation, String>) {
+        s.apply_github(SyncResult {
+            pulls: vec![PullUpdate {
+                repository: "example/repo".into(),
+                number: 1,
+                title: "PR".into(),
+                observation,
+                projects: vec![ProjectTarget {
+                    project_id: project.into(),
+                    owner_login: "owner".into(),
+                    discovered: true,
+                }],
+            }],
+            watches: vec![],
+        })
+        .unwrap();
+    }
+    #[test]
+    fn check_baselines_survive_provider_failure_without_turning_first_observation_into_a_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let mut unknown = snapshot(false, &[], &[]);
+        unknown.required_checks_known = false;
+        unknown.required_checks_baselined = false;
+        apply(&mut s, &p.id, Ok(unknown.clone()));
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &["build"])));
+        assert!(s.data.artifact_data.attention.is_empty());
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &[])));
+        apply(&mut s, &p.id, Ok(unknown));
+        apply(
+            &mut s,
+            &p.id,
+            Ok(snapshot(false, &[], &["build", "build:slow"])),
+        );
+        assert_eq!(s.data.artifact_data.attention.len(), 2);
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &["build"])));
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .find(|a| a.source_key.starts_with("build:slow:"))
+            .is_some_and(|a| !a.active));
+    }
+    #[test]
+    fn first_sync_baselines_acknowledgments_persist_and_new_occurrences_reopen_attention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(true, &["10"], &["ci"])));
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+        let id = s.data.artifact_data.attention[0].id.clone();
+        s.acknowledge_artifact(&id).unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(true, &["10"], &["ci"])));
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert!(s.data.artifact_data.attention[0].acknowledged_ms.is_some());
+        apply(&mut s, &p.id, Ok(snapshot(false, &["10"], &[])));
+        apply(&mut s, &p.id, Ok(snapshot(true, &["10", "11"], &["ci"])));
+        assert_eq!(s.data.artifact_data.attention.len(), 4);
+        assert_eq!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .filter(|a| a.active && a.acknowledged_ms.is_none())
+                .count(),
+            3
+        );
+        let before = s.data.artifact_data.artifacts[0].github.clone();
+        apply(&mut s, &p.id, Err("HTTP 503".into()));
+        assert_eq!(s.data.artifact_data.artifacts[0].github, before);
+        assert!(s.data.artifact_data.artifacts[0]
+            .access
+            .contains("unverified"));
+    }
+    #[test]
+    fn observations_share_reported_pr_and_do_not_reattach_detached_scopes_or_clear_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let a = s
+            .report_artifact(
+                &r.id,
+                "handoff",
+                ArtifactReference::Url {
+                    url: "https://github.com/example/repo/pull/1".into(),
+                },
+                None,
+                "PR",
+                true,
+            )
+            .unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &[])));
+        assert_eq!(s.data.artifact_data.artifacts.len(), 1);
+        assert_eq!(s.data.artifact_data.artifacts[0].id, a.id);
+        let attachment = s
+            .data
+            .artifact_data
+            .attachments
+            .iter()
+            .find(|a| a.scope == AttachmentScope::Project(p.id.clone()))
+            .unwrap()
+            .id
+            .clone();
+        s.detach_artifact(&attachment).unwrap();
+        let mut closed = snapshot(false, &[], &[]);
+        closed.state = "merged".into();
+        apply(&mut s, &p.id, Ok(closed));
+        assert!(
+            !s.data
+                .artifact_data
+                .attachments
+                .iter()
+                .find(|a| a.id == attachment)
+                .unwrap()
+                .active
+        );
+        assert!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .find(|a| a.kind == "handoff")
+                .unwrap()
+                .active
+        );
+    }
+}
