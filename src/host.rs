@@ -166,6 +166,8 @@ pub struct Link {
     controls: tokio::sync::Mutex<()>,
     status_writes: Mutex<()>,
     diagnostic_ssh: bool,
+    #[cfg(test)]
+    checkpoint_reached: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
 
 #[derive(Debug)]
@@ -226,6 +228,8 @@ impl Link {
             controls: tokio::sync::Mutex::new(()),
             status_writes: Mutex::new(()),
             diagnostic_ssh: false,
+            #[cfg(test)]
+            checkpoint_reached: Mutex::new(None),
         })
     }
 
@@ -315,8 +319,8 @@ impl Link {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("spoke did not name its execution session"))?;
+        let _writer = self.connection_checkpoint(&conn);
         anyhow::ensure!(conn.is_live(), "spoke relay exited during rebind handshake");
-        let _writer = self.status_writes.lock().unwrap();
         let epoch = self
             .pinned
             .lock()
@@ -360,14 +364,36 @@ impl Link {
     }
     /// A reply proves transport health only for this still-live connection's
     /// current owner binding and selected observation. It grants no controls.
+    #[cfg(test)]
     fn observe_reply(&self, conn: &mut Conn) -> bool {
+        let _writer = self.connection_checkpoint(conn);
+        self.observe_reply_serial(conn)
+    }
+    // The child check and idle insertion belong to the same checkpoint as the
+    // observation. A queued reply cannot outlive its relay or replace a newer
+    // selected session between validation and caching.
+    fn cache_reply(&self, mut conn: Conn) {
+        let _writer = self.connection_checkpoint(&conn);
+        if self.observe_reply_serial(&mut conn) {
+            *self.idle.lock().unwrap() = Some(conn);
+        }
+    }
+    fn connection_checkpoint(&self, conn: &Conn) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        if let Some(send) = self.checkpoint_reached.lock().unwrap().as_ref() {
+            send.send(conn._child.id().unwrap()).unwrap();
+        }
+        #[cfg(not(test))]
+        let _ = conn;
+        self.status_writes.lock().unwrap()
+    }
+    fn observe_reply_serial(&self, conn: &mut Conn) -> bool {
         if !conn.is_live() {
             return false;
         }
         let Some(identity) = conn.identity.as_ref() else {
             return false;
         };
-        let _writer = self.status_writes.lock().unwrap();
         if !self.current_identity(identity) {
             return false;
         }
@@ -376,7 +402,8 @@ impl Link {
             if !Self::same_observation(&status, identity)
                 || status.state == HostState::IdentityMismatch
             {
-                return true;
+                identity.alive.store(false, Ordering::SeqCst);
+                return false;
             }
             if status.state == HostState::Connected {
                 status.last_seen_ms = Some(now_ms());
@@ -568,12 +595,12 @@ impl Link {
             .get("herdr_session")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let _writer = self.connection_checkpoint(&conn);
         if !conn.is_live() {
             return Err(CallErr::NotSent(
                 "spoke relay exited during handshake".into(),
             ));
         }
-        let _writer = self.status_writes.lock().unwrap();
         if self.pinned.lock().unwrap().epoch != epoch {
             return Err(CallErr::Obsolete(
                 "owner binding changed during handshake".into(),
@@ -675,15 +702,11 @@ impl Link {
         }
         match Self::roundtrip(&mut conn, req, timeout).await {
             Ok(r) if r.ok => {
-                if self.observe_reply(&mut conn) {
-                    *self.idle.lock().unwrap() = Some(conn);
-                }
+                self.cache_reply(conn);
                 Ok(r.data)
             }
             Ok(r) => {
-                if self.observe_reply(&mut conn) {
-                    *self.idle.lock().unwrap() = Some(conn);
-                }
+                self.cache_reply(conn);
                 Err(CallErr::Remote(r.error.unwrap_or(HerdrError {
                     kind: "unavailable".into(),
                     message: "the spoke reported a failure".into(),
@@ -1201,6 +1224,7 @@ done
         );
         assert_eq!(link.status().state, HostState::Unreachable);
         let mut old = link.connect().await.unwrap();
+        let mut original_epoch = link.connect().await.unwrap();
         peer.select("replacement", "new-session");
         link.mark_down_as(
             HostState::IdentityMismatch,
@@ -1208,7 +1232,7 @@ done
             Some("replacement"),
         );
         let mismatch = link.status();
-        assert!(link.observe_reply(&mut old));
+        assert!(!link.observe_reply(&mut old));
         assert_eq!(
             link.status(),
             mismatch,
@@ -1237,24 +1261,122 @@ done
         link.rebind("original").await.unwrap();
         link.mark_down(HostState::Unreachable, "new outage");
         let before = link.status();
-        assert!(!link.observe_reply(&mut old));
+        assert!(original_epoch.alive.load(Ordering::SeqCst));
+        assert!(!link.observe_reply(&mut original_epoch));
         assert_eq!(link.status(), before);
     }
     #[tokio::test]
     async fn other_session_replies_cannot_heal_the_selected_session_or_mismatch() {
         let peer = Peer::new();
         let link = peer.link();
-        let mut old = link.connect().await.unwrap();
+        let old = link.connect().await.unwrap();
         peer.select("original", "new-session");
-        let _new = link.connect().await.unwrap();
+        let new = link.connect().await.unwrap();
         link.mark_down(HostState::Unreachable, "new session outage");
         let before = link.status();
-        assert!(link.observe_reply(&mut old));
+        *link.idle.lock().unwrap() = Some(old);
+        assert!(
+            link.ping().await,
+            "the completed old operation still succeeds"
+        );
         assert_eq!(link.status(), before);
+        assert!(
+            link.idle.lock().unwrap().is_none(),
+            "old session is not cached"
+        );
+        assert!(
+            link.ping().await,
+            "a fresh selected-session handshake recovers"
+        );
+        assert_eq!(link.status().state, HostState::Connected);
+        assert_eq!(link.status().herdr_session.as_deref(), Some("new-session"));
+        let mut new = new;
         link.mark_down(HostState::IdentityMismatch, "unresolved identity warning");
         let before = link.status();
-        assert!(link.observe_reply(&mut old));
+        assert!(!link.observe_reply(&mut new));
+        assert!(!new.alive.load(Ordering::SeqCst));
         assert_eq!(link.status(), before);
+    }
+
+    #[tokio::test]
+    async fn queued_reply_connect_and_rebind_recheck_child_after_the_writer_gate() {
+        for operation in ["reply", "connect", "rebind"] {
+            let peer = Peer::new();
+            let link = if operation == "connect" {
+                Link::new(
+                    peer.config.clone(),
+                    None,
+                    None,
+                    Box::new(|_| Ok(())),
+                    Box::new(|_| Ok(())),
+                )
+            } else {
+                peer.link()
+            };
+            let conn = if operation == "reply" {
+                Some(link.connect().await.unwrap())
+            } else {
+                None
+            };
+            if operation == "rebind" {
+                peer.select("replacement", "new-session");
+                link.mark_down_as(
+                    HostState::IdentityMismatch,
+                    "replacement",
+                    Some("replacement"),
+                );
+            } else {
+                link.mark_down(HostState::Unreachable, "outage before queued checkpoint");
+            }
+            let before = link.status();
+            let pin = link.pinned();
+            let epoch = link.pinned.lock().unwrap().epoch;
+            let (send, recv) = std::sync::mpsc::channel();
+            *link.checkpoint_reached.lock().unwrap() = Some(send);
+            let writer = link.status_writes.lock().unwrap();
+            let worker_link = link.clone();
+            let worker = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        match operation {
+                            "reply" => {
+                                worker_link.cache_reply(conn.unwrap());
+                                worker_link.status().state == HostState::Connected
+                            }
+                            "connect" => worker_link.connect().await.is_ok(),
+                            "rebind" => worker_link.rebind("replacement").await.is_ok(),
+                            _ => unreachable!(),
+                        }
+                    })
+            });
+            // The checkpoint signal is emitted immediately before acquiring the
+            // held writer. Reap only this fixture's direct child before letting
+            // the observation proceed; no scheduler delay establishes ordering.
+            let pid = recv.recv_timeout(Duration::from_secs(5)).unwrap() as libc::pid_t;
+            unsafe {
+                assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+                let mut status = 0;
+                let waited = libc::waitpid(pid, &mut status, 0);
+                assert!(
+                    waited == pid
+                        || (waited == -1
+                            && std::io::Error::last_os_error().raw_os_error()
+                                == Some(libc::ECHILD))
+                );
+            }
+            drop(writer);
+            assert!(
+                !worker.join().unwrap(),
+                "{operation} cannot accept an exited relay"
+            );
+            assert_eq!(link.status(), before, "{operation} retains outage");
+            assert_eq!(link.pinned(), pin, "{operation} retains pin");
+            assert_eq!(link.pinned.lock().unwrap().epoch, epoch);
+            assert!(link.idle.lock().unwrap().is_none());
+        }
     }
 
     #[tokio::test]
@@ -1290,6 +1412,7 @@ done
         hello("original", "B");
         assert!(link.ping().await);
         let b = link.idle.lock().unwrap().take().unwrap();
+        let another_b = link.connect().await.unwrap();
         hello("original", "A");
         assert!(link.ping().await);
         let _a = link.idle.lock().unwrap().take().unwrap();
@@ -1313,6 +1436,11 @@ done
             question_id: "q".into(),
             answer: "private".into(),
         };
+        assert!(
+            link.idle.lock().unwrap().is_none(),
+            "completed B is retired"
+        );
+        *link.idle.lock().unwrap() = Some(another_b);
         // The concurrent A heartbeat cannot authorize an A batch on socket B.
         assert!(link
             .sync_agents(&expected_a, vec![], vec![private.clone()], 0)
