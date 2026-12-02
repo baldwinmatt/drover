@@ -5148,23 +5148,7 @@ fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_ident
 #[test]
 fn failed_starting_save_releases_claim_without_any_herdr_attempt() {
     let dir = tempfile::tempdir().unwrap();
-    let shim = dir.path().join("save-fault.so");
-    let mut cc = Command::new("cc");
-    cc.args(if cfg!(target_os = "macos") {
-        vec!["-dynamiclib"]
-    } else {
-        vec!["-shared", "-fPIC"]
-    });
-    assert!(cc
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/fail-starting-save.c"
-        ))
-        .arg("-o")
-        .arg(&shim)
-        .status()
-        .unwrap()
-        .success());
+    let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("armed");
     let log = dir.path().join("calls");
     let hub_dir = dir.path().join("hub");
@@ -5279,5 +5263,68 @@ fn state_files_are_private_under_umask_022() {
     assert_eq!(
         std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
+    );
+}
+
+fn filesystem_fault_shim(dir: &std::path::Path) -> std::path::PathBuf {
+    let shim = dir.join("save-fault.so");
+    let mut cc = Command::new("cc");
+    cc.args(if cfg!(target_os = "macos") {
+        vec!["-dynamiclib"]
+    } else {
+        vec!["-shared", "-fPIC"]
+    });
+    assert!(cc
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fail-starting-save.c"
+        ))
+        .arg("-o")
+        .arg(&shim)
+        .status()
+        .unwrap()
+        .success());
+    shim
+}
+
+#[test]
+fn state_and_ledger_sync_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let log = dir.path().join("directory-syncs");
+    let state = dir.path().join("hub");
+    let h = start_with(
+        &state,
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_DIR_SYNC_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let c = login(&h);
+    workstream(&h, &c);
+    let before = count(&log, "directory sync");
+    assert!(
+        before >= 3,
+        "state saves and first ledger creation must sync their parent; got {before}"
+    );
+    let id = get(&h, &c, "/api/ledger")["events"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        post(&h, &c, &format!("/api/ledger/{id}/delete"), "{}").0,
+        200
+    );
+    assert!(
+        count(&log, "directory sync") >= before + 2,
+        "state and ledger deletion renames must sync their parent"
     );
 }

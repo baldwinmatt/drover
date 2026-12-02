@@ -691,6 +691,9 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
     }
     file.sync_all()?;
     still_authoritative(&file, path)?;
+    // Repeat this on retries too: a previous attempt may have created the
+    // file and failed before its directory entry became durable.
+    crate::sync_parent(path)?;
     Ok(())
 }
 
@@ -717,6 +720,7 @@ pub fn delete(path: &Path, id: &str) -> Result<()> {
         }
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
+        crate::sync_parent(path)?;
         Ok(())
     })();
     if result.is_err() {

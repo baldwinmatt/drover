@@ -30,3 +30,14 @@ pub mod planning;
 
 pub mod doctor;
 pub mod recovery;
+
+/// Make a renamed or newly created directory entry durable.
+pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(())
+}

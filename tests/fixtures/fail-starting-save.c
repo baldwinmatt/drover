@@ -37,3 +37,48 @@ interpose_rename __attribute__((section("__DATA,__interpose"))) = { (const void 
 #else
 int rename(const char *from, const char *to) { return faulty_rename(from, to); }
 #endif
+
+#include <fcntl.h>
+#include <sys/stat.h>
+static int observed_fsync(int fd) {
+    const char *log = getenv("TEST_DIR_SYNC_LOG");
+    struct stat stat;
+    if (log && fstat(fd, &stat) == 0 && S_ISDIR(stat.st_mode)) {
+        int out = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (out >= 0) { write(out, "directory sync\n", 15); close(out); }
+    }
+#ifdef __APPLE__
+    return fsync(fd);
+#else
+    int (*real_fsync)(int) = dlsym(RTLD_NEXT, "fsync");
+    return real_fsync(fd);
+#endif
+}
+#ifdef __APPLE__
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_fsync __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_fsync, (const void *)fsync };
+#else
+int fsync(int fd) { return observed_fsync(fd); }
+#endif
+#ifdef __APPLE__
+#include <stdarg.h>
+static int observed_fcntl(int fd, int command, ...) {
+    if (command == F_FULLFSYNC) {
+        const char *log = getenv("TEST_DIR_SYNC_LOG");
+        struct stat stat;
+        if (log && fstat(fd, &stat) == 0 && S_ISDIR(stat.st_mode)) {
+            int out = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (out >= 0) { write(out, "directory sync\n", 15); close(out); }
+        }
+        return fcntl(fd, command);
+    }
+    if (command == F_GETFD || command == F_GETFL || command == F_GETOWN) return fcntl(fd, command);
+    va_list args;
+    va_start(args, command);
+    void *arg = va_arg(args, void *);
+    va_end(args);
+    return fcntl(fd, command, arg);
+}
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_fcntl __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_fcntl, (const void *)fcntl };
+#endif

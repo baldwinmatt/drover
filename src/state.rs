@@ -383,6 +383,7 @@ impl Store {
         f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
+        crate::sync_parent(&self.path)?;
         Ok(())
     }
     fn flush_ledger(&mut self) {
