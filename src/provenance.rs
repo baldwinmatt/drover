@@ -118,7 +118,8 @@ mod tests {
                     pending_required_checks: BTreeSet::new(),
                     required_checks_known: true,
                     check_access_error: false,
-                    required_checks_baselined: true,
+                    observable_required_checks: BTreeSet::new(),
+                    check_baseline: crate::github::CheckBaseline::default(),
                 }),
                 projects: vec![ProjectTarget {
                     project_id: project.into(),

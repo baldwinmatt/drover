@@ -19,6 +19,8 @@ pub struct RepositoryWatch {
     pub last_success_ms: Option<u64>,
     #[serde(default)]
     pub baselined_artifacts: BTreeSet<String>,
+    #[serde(default)]
+    pub check_baselines: BTreeMap<String, CheckBaseline>,
     pub error: Option<String>,
 }
 fn watch_id() -> String {
@@ -68,6 +70,40 @@ impl RequiredCheckIdentity {
         self.app_id.is_none() && status["context"].as_str() == Some(self.context.as_str())
     }
 }
+/// Only definitive results establish or advance a check's observable baseline.
+/// Watch state owns one of these for each PR, independent of shared observations.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckBaseline {
+    observed: BTreeSet<RequiredCheckIdentity>,
+    failing: BTreeSet<RequiredCheckIdentity>,
+}
+impl CheckBaseline {
+    fn advance(&mut self, current: &PullObservation) -> BTreeSet<RequiredCheckIdentity> {
+        if !current.required_checks_known {
+            return BTreeSet::new();
+        }
+        let required: BTreeSet<_> = current
+            .observable_required_checks
+            .union(&current.pending_required_checks)
+            .cloned()
+            .collect();
+        self.observed.retain(|check| required.contains(check));
+        self.failing.retain(|check| required.contains(check));
+        let mut new_failures = BTreeSet::new();
+        for check in &current.observable_required_checks {
+            if current.failing_required_checks.contains(check) {
+                if self.observed.contains(check) && !self.failing.contains(check) {
+                    new_failures.insert(check.clone());
+                }
+                self.failing.insert(check.clone());
+            } else {
+                self.failing.remove(check);
+            }
+            self.observed.insert(check.clone());
+        }
+        new_failures
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullObservation {
     pub state: String,
@@ -84,7 +120,9 @@ pub struct PullObservation {
     #[serde(default)]
     pub check_access_error: bool,
     #[serde(default)]
-    pub required_checks_baselined: bool,
+    pub observable_required_checks: BTreeSet<RequiredCheckIdentity>,
+    #[serde(default)]
+    pub check_baseline: CheckBaseline,
 }
 #[derive(Clone)]
 pub struct ProjectTarget {
@@ -332,10 +370,15 @@ impl GitHub {
                 changes_requested_reviews: changes,
                 approved_reviews: approvals,
                 failing_required_checks: failures,
-                pending_required_checks: pending,
+                pending_required_checks: pending.clone(),
                 required_checks_known: known,
                 check_access_error,
-                required_checks_baselined: known,
+                observable_required_checks: if known {
+                    required.difference(&pending).cloned().collect()
+                } else {
+                    BTreeSet::new()
+                },
+                check_baseline: CheckBaseline::default(),
             },
         ))
     }
@@ -670,6 +713,7 @@ impl Store {
                     last_sync_ms: None,
                     last_success_ms: None,
                     baselined_artifacts: BTreeSet::new(),
+                    check_baselines: BTreeMap::new(),
                     error: None,
                 });
             }
@@ -729,9 +773,12 @@ impl Store {
                         continue;
                     }
                 };
-                current.required_checks_baselined |= old
+                let mut shared_baseline = old
                     .as_ref()
-                    .is_some_and(|o| o.required_checks_baselined || o.required_checks_known);
+                    .map(|o| o.check_baseline.clone())
+                    .unwrap_or_default();
+                shared_baseline.advance(&current);
+                current.check_baseline = shared_baseline;
                 if !current.required_checks_known {
                     if let Some(old) = &old {
                         current.failing_required_checks = old.failing_required_checks.clone();
@@ -839,33 +886,61 @@ impl Store {
                                     &format!("review:{review}"),
                                 );
                             }
-                            if current.required_checks_known && old.required_checks_baselined {
-                                for check in current
-                                    .failing_required_checks
-                                    .difference(&old.failing_required_checks)
-                                {
-                                    let occurrence = s
-                                        .data
-                                        .artifact_data
-                                        .attention
-                                        .iter()
-                                        .filter(|a| {
-                                            a.artifact_id == id
-                                                && a.kind == "required_check"
-                                                && a.project_id == project
-                                        })
-                                        .count();
-                                    s.attend(
-                                        &id,
-                                        &project,
-                                        scope.clone(),
-                                        None,
-                                        "required_check",
-                                        &format!("{}:{occurrence}", check.key()),
-                                    );
-                                }
-                            }
                         }
+                    }
+                    let watch = watch_id.as_ref().and_then(|watch_id| {
+                        s.data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .find(|w| &w.id == watch_id)
+                    });
+                    let ready = watch.is_none_or(|w| w.last_success_ms.is_some());
+                    let mut check_baseline = match watch {
+                        Some(watch) => watch.check_baselines.get(&id).cloned().unwrap_or_default(),
+                        None => old
+                            .as_ref()
+                            .map(|o| o.check_baseline.clone())
+                            .unwrap_or_default(),
+                    };
+                    let failures = if ready {
+                        check_baseline.advance(&current)
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if current.state == "open" && current.author.eq_ignore_ascii_case(&owner) {
+                        for check in failures {
+                            let occurrence = s
+                                .data
+                                .artifact_data
+                                .attention
+                                .iter()
+                                .filter(|a| {
+                                    a.artifact_id == id
+                                        && a.kind == "required_check"
+                                        && a.project_id == project
+                                })
+                                .count();
+                            s.attend(
+                                &id,
+                                &project,
+                                scope.clone(),
+                                None,
+                                "required_check",
+                                &format!("{}:{occurrence}", check.key()),
+                            );
+                        }
+                    }
+                    if let Some(watch) = s
+                        .data
+                        .artifact_data
+                        .watches
+                        .iter_mut()
+                        .find(|w| Some(&w.id) == watch_id.as_ref() && ready)
+                    {
+                        watch
+                            .check_baselines
+                            .insert(id.clone(), check_baseline.clone());
                     }
                     if let Some(watch) =
                         s.data.artifact_data.watches.iter_mut().find(|w| {
@@ -879,8 +954,14 @@ impl Store {
                             && item.project_id == project
                             && ((current.state != "open" && item.kind != "handoff")
                                 || (item.kind == "required_check"
+                                    && item.provider_watch_id == watch_id
                                     && current.required_checks_known
-                                    && !current.failing_required_checks.iter().any(|name| {
+                                    && !current.pending_required_checks.iter().any(|name| {
+                                        item.source_key
+                                            .rsplit_once(':')
+                                            .is_some_and(|(check, _)| check == name.key())
+                                    })
+                                    && !check_baseline.failing.iter().any(|name| {
                                         item.source_key
                                             .rsplit_once(':')
                                             .is_some_and(|(check, _)| check == name.key())
@@ -923,7 +1004,15 @@ mod tests {
             pending_required_checks: BTreeSet::new(),
             required_checks_known: true,
             check_access_error: false,
-            required_checks_baselined: true,
+            observable_required_checks: ["build", "ci", "build:slow"]
+                .into_iter()
+                .chain(failures.iter().copied())
+                .map(|name| RequiredCheckIdentity {
+                    context: name.into(),
+                    app_id: None,
+                })
+                .collect(),
+            check_baseline: CheckBaseline::default(),
         }
     }
     fn apply(s: &mut Store, project: &str, observation: Result<PullObservation, String>) {
@@ -944,6 +1033,268 @@ mod tests {
         })
         .unwrap();
     }
+    fn check_view(a: Option<&str>, b: Option<&str>, policy_known: bool) -> PullObservation {
+        let required = BTreeSet::from([
+            RequiredCheckIdentity {
+                context: "A".into(),
+                app_id: Some(7),
+            },
+            RequiredCheckIdentity {
+                context: "B".into(),
+                app_id: Some(8),
+            },
+        ]);
+        let runs: Vec<_> = [("A",7,a),("B",8,b)].into_iter().filter_map(|(name,app,outcome)| outcome.map(|conclusion| serde_json::json!({"id":1,"name":name,"app":{"id":app},"status":if conclusion=="pending" {"in_progress"} else {"completed"},"conclusion":conclusion}))).collect();
+        let result = evaluate_checks(&required, &runs, &[]);
+        let mut v = snapshot(true, &[], &[]);
+        v.required_checks_known = policy_known;
+        v.failing_required_checks = if policy_known {
+            result.failures
+        } else {
+            BTreeSet::new()
+        };
+        v.pending_required_checks = if policy_known {
+            result.pending
+        } else {
+            BTreeSet::new()
+        };
+        v.observable_required_checks = if policy_known {
+            required
+                .difference(&v.pending_required_checks)
+                .cloned()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        v
+    }
+    #[test]
+    fn each_check_requires_a_definitive_baseline_across_partial_policy_and_api_failures() {
+        let b = RequiredCheckIdentity {
+            context: "B".into(),
+            app_id: Some(8),
+        };
+        for policy_known in [false, true] {
+            let mut baseline = CheckBaseline::default();
+            assert!(baseline
+                .advance(&check_view(Some("success"), None, policy_known))
+                .is_empty());
+            assert!(!baseline.observed.contains(&b));
+            // Readable policy is insufficient: pending/missing results cannot baseline B.
+            assert!(baseline
+                .advance(&check_view(Some("success"), Some("pending"), true))
+                .is_empty());
+            assert!(!baseline.observed.contains(&b));
+            assert!(baseline
+                .advance(&check_view(Some("success"), Some("failure"), true))
+                .is_empty());
+            assert!(baseline.observed.contains(&b));
+            assert!(baseline.failing.contains(&b));
+            assert!(baseline
+                .advance(&check_view(Some("success"), Some("pending"), true))
+                .is_empty());
+            assert!(baseline
+                .advance(&check_view(Some("success"), Some("failure"), true))
+                .is_empty());
+            assert!(baseline.advance(&check_view(None, None, false)).is_empty());
+            assert!(baseline.failing.contains(&b));
+            assert!(baseline
+                .advance(&check_view(Some("success"), Some("success"), true))
+                .is_empty());
+            assert_eq!(
+                baseline.advance(&check_view(Some("success"), Some("failure"), true)),
+                BTreeSet::from([b.clone()])
+            );
+            // Removing a requirement and later reintroducing it cannot inherit an old baseline.
+            let mut removed = check_view(Some("success"), None, true);
+            removed.pending_required_checks.clear();
+            baseline.advance(&removed);
+            assert!(!baseline.observed.contains(&b));
+            assert!(baseline
+                .advance(&check_view(Some("success"), Some("failure"), true))
+                .is_empty());
+        }
+        // Either API can be unavailable independently. A confirmed status failure
+        // still advances A while the app-bound B remains unobservable.
+        let a = RequiredCheckIdentity {
+            context: "A".into(),
+            app_id: None,
+        };
+        let required = BTreeSet::from([a.clone(), b.clone()]);
+        for (checks, statuses, observable) in [
+            (
+                None,
+                Some(vec![
+                    serde_json::json!({"id":1,"context":"A","state":"failure"}),
+                ]),
+                Some(a.clone()),
+            ),
+            (
+                Some(vec![
+                    serde_json::json!({"id":1,"name":"B","app":{"id":8},"conclusion":"failure"}),
+                ]),
+                None,
+                Some(b.clone()),
+            ),
+            (None, None, None),
+        ] {
+            let result =
+                evaluate_available_checks(&required, checks.as_deref(), statuses.as_deref());
+            let mut v = snapshot(false, &[], &[]);
+            v.observable_required_checks = required.difference(&result.pending).cloned().collect();
+            v.pending_required_checks = result.pending;
+            v.failing_required_checks = result.failures;
+            let mut baseline = CheckBaseline::default();
+            assert!(baseline.advance(&v).is_empty());
+            assert_eq!(baseline.observed, observable.into_iter().collect());
+        }
+    }
+    #[test]
+    fn watches_own_observable_check_baselines_for_shared_prs_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let other = s.create_project("Other").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        s.watch_repository(&other.id, "example/repo", "owner", true)
+            .unwrap();
+        let observe =
+            |s: &mut Store, project: &str, list_error: Option<&str>, view: PullObservation| {
+                let w = s
+                    .data
+                    .artifact_data
+                    .watches
+                    .iter()
+                    .find(|w| w.project_id == project)
+                    .unwrap()
+                    .clone();
+                s.apply_github(SyncResult {
+                    watches: vec![(w.identity(), list_error.map(str::to_string))],
+                    pulls: vec![PullUpdate {
+                        repository: "example/repo".into(),
+                        number: 1,
+                        title: "Shared PR".into(),
+                        observation: Ok(view),
+                        projects: vec![ProjectTarget {
+                            project_id: project.into(),
+                            owner_login: "owner".into(),
+                            discovered: true,
+                            watch_id: Some(w.id),
+                        }],
+                    }],
+                })
+                .unwrap();
+            };
+        let count = |s: &Store, project: &str, context: &str| {
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .filter(|item| {
+                    item.kind == "required_check"
+                        && item.project_id == project
+                        && item.source_key.starts_with(
+                            &RequiredCheckIdentity {
+                                context: context.into(),
+                                app_id: Some(if context == "A" { 7 } else { 8 }),
+                            }
+                            .key(),
+                        )
+                })
+                .count()
+        };
+        observe(
+            &mut s,
+            &other.id,
+            None,
+            check_view(Some("success"), Some("success"), true),
+        );
+        observe(
+            &mut s,
+            &other.id,
+            None,
+            check_view(Some("success"), Some("failure"), true),
+        );
+        assert_eq!(count(&s, &other.id, "B"), 1);
+        // Another watch has seen B fail; this new watch still cannot see B.
+        observe(
+            &mut s,
+            &p.id,
+            Some("list inaccessible"),
+            check_view(Some("success"), None, true),
+        );
+        observe(&mut s, &p.id, None, check_view(Some("success"), None, true));
+        observe(&mut s, &p.id, None, check_view(Some("failure"), None, true));
+        assert_eq!(count(&s, &p.id, "A"), 1);
+        assert_eq!(count(&s, &p.id, "B"), 0);
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        observe(
+            &mut s,
+            &other.id,
+            None,
+            check_view(Some("success"), Some("success"), true),
+        );
+        observe(
+            &mut s,
+            &p.id,
+            None,
+            check_view(Some("failure"), Some("failure"), true),
+        );
+        assert_eq!(count(&s, &p.id, "B"), 0); // B's first observable failure is its baseline.
+        observe(
+            &mut s,
+            &p.id,
+            None,
+            check_view(Some("failure"), Some("pending"), true),
+        );
+        observe(
+            &mut s,
+            &p.id,
+            None,
+            check_view(Some("failure"), Some("failure"), true),
+        );
+        assert_eq!(count(&s, &p.id, "A"), 1);
+        assert_eq!(count(&s, &p.id, "B"), 0);
+        observe(
+            &mut s,
+            &p.id,
+            None,
+            check_view(Some("success"), Some("success"), true),
+        );
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        observe(
+            &mut s,
+            &p.id,
+            None,
+            check_view(Some("failure"), Some("failure"), true),
+        );
+        assert_eq!(count(&s, &p.id, "A"), 2);
+        assert_eq!(count(&s, &p.id, "B"), 1);
+        // A new watch cannot inherit the old watch's observable check history.
+        s.watch_repository(&p.id, "example/repo", "owner", false)
+            .unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        observe(
+            &mut s,
+            &p.id,
+            None,
+            check_view(Some("failure"), Some("failure"), true),
+        );
+        assert_eq!(count(&s, &p.id, "A"), 2);
+        assert_eq!(count(&s, &p.id, "B"), 1);
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| a.kind == "required_check" && a.project_id == p.id)
+            .all(|a| !a.active));
+    }
     #[test]
     fn confirmed_checks_progress_independently_of_other_pending_producers() {
         let dir = tempfile::tempdir().unwrap();
@@ -962,6 +1313,7 @@ mod tests {
         let view = |checks: Vec<Value>| {
             let e = evaluate_checks(&required, &checks, &[]);
             let mut v = snapshot(false, &[], &[]);
+            v.observable_required_checks = required.difference(&e.pending).cloned().collect();
             v.failing_required_checks = e.failures;
             v.pending_required_checks = e.pending;
             v
@@ -1074,6 +1426,33 @@ mod tests {
                 .filter(|a| a.kind == "changes_requested")
                 .count(),
             1
+        );
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .all(|a| a.kind != "required_check"));
+        let mut recovered = snapshot(
+            true,
+            &["old-review", "historical-review", "new-review"],
+            &["build", "historical-check"],
+        );
+        recovered
+            .observable_required_checks
+            .insert(RequiredCheckIdentity {
+                context: "new-check".into(),
+                app_id: None,
+            });
+        sync(&mut s, None, Ok(recovered));
+        sync(
+            &mut s,
+            None,
+            Ok(snapshot(
+                true,
+                &["old-review", "historical-review", "new-review"],
+                &["build", "historical-check", "new-check"],
+            )),
         );
         assert_eq!(
             s.data
@@ -1289,7 +1668,7 @@ mod tests {
         let p = s.create_project("P").unwrap();
         let mut unknown = snapshot(false, &[], &[]);
         unknown.required_checks_known = false;
-        unknown.required_checks_baselined = false;
+        unknown.observable_required_checks.clear();
         apply(&mut s, &p.id, Ok(unknown.clone()));
         apply(&mut s, &p.id, Ok(snapshot(false, &[], &["build"])));
         assert!(s.data.artifact_data.attention.is_empty());
@@ -1416,6 +1795,8 @@ mod tests {
         let project = |checks: Vec<Value>| {
             let evaluation = evaluate_checks(&required, &checks, &[]);
             let mut view = snapshot(false, &[], &[]);
+            view.observable_required_checks =
+                required.difference(&evaluation.pending).cloned().collect();
             view.failing_required_checks = evaluation.failures;
             view.pending_required_checks = evaluation.pending;
             view
