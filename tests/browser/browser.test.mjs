@@ -54,19 +54,26 @@ try {
   await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true });
   await page.click('#rail [data-sel^="ws:"]');
   // Priority buttons, keys, boundaries, stable sorting and reload persistence.
-  const priority = value => page.waitForSelector(`#detail [data-priority="${value}"]`);
+  const priority = value => page.waitForFunction(v => document.querySelector(`#detail [data-priority="${v}"]`) && document.querySelector('#detail [data-priority-step][aria-disabled="false"]'), {}, value);
+  const focusedPriority = step => page.waitForFunction(s => document.activeElement.getAttribute('data-priority-step') === s && !document.activeElement.disabled, {}, step);
   await priority('next');
   await page.click('[aria-label="Raise workstream priority"]');
   await priority('now');
   assert.equal(await page.$eval('[aria-label="Raise workstream priority"]', b => b.disabled), true);
-  await page.evaluate(() => document.activeElement.blur());
+  await focusedPriority('1');
   await page.keyboard.press('-');
   await priority('next');
+  await focusedPriority('1');
+  // A server-side change triggers the normal live refresh while a priority button has focus.
+  await page.evaluate(async () => { await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Live refresh' }) }); });
+  await page.waitForFunction(() => [...document.querySelectorAll('#rail .proj')].some(p => p.textContent.includes('Live refresh')));
+  await focusedPriority('1');
   await page.keyboard.press('-');
   await priority('later');
   await page.keyboard.press('-');
   await priority('parked');
   assert.equal(await page.$eval('[aria-label="Lower workstream priority"]', b => b.disabled), true);
+  await focusedPriority('-1');
   await page.keyboard.press('+');
   await priority('later');
   await page.reload();
@@ -74,8 +81,19 @@ try {
   await page.click('#detail .crumb [data-sel^="proj:"]');
   await page.click('[aria-label="Raise project priority"]');
   await priority('now');
-  await page.evaluate(() => document.activeElement.blur());
+  await focusedPriority('1');
   await page.keyboard.press('-');
+  await priority('next');
+  await focusedPriority('1');
+  // Editable fields and modified keypresses keep their ordinary behavior.
+  await page.focus(wsField);
+  await page.keyboard.press('-');
+  assert.equal(await page.$eval(wsField, e => e.value), '-');
+  await page.$eval(wsField, e => { e.value = ''; e.dispatchEvent(new Event('input', { bubbles: true })); });
+  await page.focus('[aria-label="Lower project priority"]');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('-');
+  await page.keyboard.up('Control');
   await priority('next');
   await page.type(wsField, 'second');
   await page.click('[data-newws] button');
@@ -83,6 +101,12 @@ try {
   assert.deepEqual(await page.$$eval('#rail .row.ws .t', rows => rows.map(r => r.textContent)), ['second', 'feat']);
   // Select by visible label because priority sorting changes rail order.
   await page.evaluate(() => [...document.querySelectorAll('#rail .row.ws')].find(r => r.querySelector('.t').textContent === 'feat').click());
+  await priority('later');
+  // Priority shortcuts also apply when a link has focus, without activating the link.
+  await page.$eval('#detail .crumb a', a => { a.tabIndex = 0; a.focus(); });
+  await page.keyboard.press('+');
+  await priority('next');
+  await page.keyboard.press('-');
   await priority('later');
   const cwdInput = 'input[placeholder^="Absolute working"]';
   await page.waitForSelector(cwdInput, { visible: true });

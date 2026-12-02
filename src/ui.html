@@ -132,7 +132,7 @@ const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf
 let priorityBusy = false;
 function priorityControls(item, kind) {
   const rank = PRIORITIES.indexOf(item.priority);
-  return `<div class="actions" aria-label="Priority"><span>Priority: <strong data-priority="${esc(item.priority)}">${esc(item.priority)}</strong></span><button class="b" data-priority-step="-1" aria-label="Raise ${kind} priority" ${rank === 0 || priorityBusy ? 'disabled' : ''}>+</button><button class="b" data-priority-step="1" aria-label="Lower ${kind} priority" ${rank === PRIORITIES.length - 1 || priorityBusy ? 'disabled' : ''}>−</button></div>`;
+  return `<div class="actions" aria-label="Priority"><span>Priority: <strong data-priority="${esc(item.priority)}">${esc(item.priority)}</strong></span><button class="b" data-priority-step="-1" aria-label="Raise ${kind} priority" aria-disabled="${priorityBusy || rank === 0}" ${rank === 0 ? 'disabled' : ''}>+</button><button class="b" data-priority-step="1" aria-label="Lower ${kind} priority" aria-disabled="${priorityBusy || rank === PRIORITIES.length - 1}" ${rank === PRIORITIES.length - 1 ? 'disabled' : ''}>−</button></div>`;
 }
 async function changePriority(step) {
   const [kind, id] = sel.split(':'), item = kind === 'proj' ? proj(id) : kind === 'ws' ? wsOf(id) : null;
@@ -253,14 +253,14 @@ function detail() {
 // ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
 function render() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step'].map(n => a.dataset[n] != null && `[data-${n}="${CSS.escape(a.dataset[n])}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : '')).find(Boolean);
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
   rail(); detail();
   for (const i of document.querySelectorAll('[data-key]')) i.value = drafts[i.dataset.key] ?? '';
   $('rail').scrollTop = sr; $('detail').scrollTop = sd;
-  if (fsel) { const i = document.querySelector(fin + fsel); if (i) i.focus(); }
+  if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus(); }
   if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus(); try { i.setSelectionRange(...caret); } catch {} } }
 }
 // Expand the tree so the selected row is visible.
@@ -316,9 +316,10 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else { m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');
   if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }
-  if (/^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) || document.activeElement.isContentEditable || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
+  if ((e.key === '+' || e.key === '-') && /^(proj|ws):/.test(sel)) { e.preventDefault(); return changePriority(e.key === '+' ? -1 : 1); }
+  if (/^(BUTTON|A)$/.test(document.activeElement.tagName)) return;
   const rows = [...document.querySelectorAll('#rail [data-sel]')], i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
-  if (e.key === '+' || e.key === '-') { e.preventDefault(); return changePriority(e.key === '+' ? -1 : 1); }
   if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);
   else if (e.key === '/') { e.preventDefault(); $('filter').focus(); }
   else if (e.key === 'l' || (e.key === 'h' && open.has(k))) { e.key === 'l' ? open.add(k) : open.delete(k); render(); }
