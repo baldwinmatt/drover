@@ -4342,4 +4342,47 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
         .as_array()
         .unwrap()
         .is_empty());
+    // A destination-only edit during an outage must not remove the old canonical pin.
+    std::fs::rename(
+        root.path().join("map.md"),
+        root.path().join("temporarily-offline.md"),
+    )
+    .unwrap();
+    let (_, offline) = post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/maps"),
+        &serde_json::json!({"map_id":map,"host":"local","path":"alias.md","workstream_id":null})
+            .to_string(),
+    );
+    assert!(offline["map"]["unavailable"].is_string());
+    assert_eq!(
+        offline["map"]["location_binding"],
+        tracked["location_binding"]
+    );
+    let replacement = root.path().join("replacement-boundary");
+    std::fs::create_dir_all(replacement.join("issues")).unwrap();
+    std::fs::write(replacement.join("map.md"), "# Different source\n").unwrap();
+    for entry in std::fs::read_dir(root.path().join("issues")).unwrap() {
+        let file = entry.unwrap();
+        std::fs::copy(
+            file.path(),
+            replacement.join("issues").join(file.file_name()),
+        )
+        .unwrap();
+    }
+    std::fs::remove_file(root.path().join("alias.md")).unwrap();
+    std::os::unix::fs::symlink(replacement.join("map.md"), root.path().join("alias.md")).unwrap();
+    let (_, retarget) = post(&h, &c, &format!("/api/maps/{map}/refresh"), "{}");
+    assert!(
+        retarget["map"]["unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("another location"),
+        "{retarget}"
+    );
+    assert_eq!(
+        retarget["map"]["snapshot"]["location"],
+        tracked["snapshot"]["location"]
+    );
 }

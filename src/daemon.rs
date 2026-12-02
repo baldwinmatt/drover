@@ -2574,16 +2574,22 @@ impl Hub {
                     }
                     _ => m.source.checkout == source.checkout && m.source.path == source.path,
                 };
-                if m.source.host != source.host
+                let authority_changed = m.source.host != source.host
                     || m.source.spoke_id != source.spoke_id
-                    || !same_location
-                {
+                    || !same_location;
+                if authority_changed {
                     m.registration_revision = m
                         .registration_revision
                         .checked_add(1)
                         .context("map registration revision exhausted")?;
                 }
-                m.location_binding = observed.as_ref().ok().map(|s| s.location.clone());
+                if let Ok(next) = &observed {
+                    m.location_binding = Some(next.location.clone());
+                } else if authority_changed {
+                    m.location_binding = None;
+                }
+                // An unavailable read during a destination-only edit cannot
+                // unpin the original source or acknowledge a future alias retarget.
                 m.source = source.clone();
                 m.default_workstream_id = ws.map(str::to_owned);
                 m.unavailable = Some("source registration changed; refreshing".into());
