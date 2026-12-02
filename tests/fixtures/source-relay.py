@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Optional synthetic SSH fault: lose only a committed claim reply, or fail its hub save."""
-import json, os, pathlib, subprocess, sys
+"""Synthetic SSH faults: committed claim loss, failed hub save, held release acknowledgment."""
+import json, os, pathlib, subprocess, sys, time
 child = subprocess.Popen(['sh', '-c', 'exec ' + sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 try:
     for line in sys.stdin.buffer:
@@ -19,6 +19,15 @@ try:
                 pathlib.Path(os.environ['FAKE_SSH_DOWN']).touch()
                 break
             pathlib.Path(mode).mkdir()  # block exactly the hub's next atomic state save
+        hold_path = os.environ.get('FAKE_SSH_RELEASE_HOLD')
+        if (req.get('op') == 'source' and req.get('operation', {}).get('action') == 'release'
+                and json.loads(reply).get('ok') is True and hold_path):
+            hold = pathlib.Path(hold_path)
+            if hold.exists():
+                pathlib.Path(str(hold) + '.observed').write_text('successful source release reply held')
+                deadline = time.monotonic() + 12
+                while hold.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
         sys.stdout.buffer.write(reply)
         sys.stdout.buffer.flush()
 finally:

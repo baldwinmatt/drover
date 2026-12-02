@@ -3794,9 +3794,11 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
         let hub_dir = dir.path().join("hub");
         let trigger = dir.path().join("claim-fault");
         let down = dir.path().join("down");
+        let release_hold = dir.path().join("release-reply-hold");
         let env = [
             ("FAKE_SSH_CLAIM_FAULT", trigger.to_str().unwrap()),
             ("FAKE_SSH_DOWN", down.to_str().unwrap()),
+            ("FAKE_SSH_RELEASE_HOLD", release_hold.to_str().unwrap()),
         ];
         let mut h = start_remote_hub(&hub_dir, &spoke, &env);
         let mut c = login(&h);
@@ -3851,12 +3853,30 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
         if down.exists() {
             std::fs::remove_file(&down).unwrap();
         }
+        std::fs::write(&release_hold, "hold only the restart compensation reply").unwrap();
         h = start_remote_hub(&hub_dir, &spoke, &env);
         c = login(&h);
         wait_until("prelaunch claim compensated after restart", || {
             std::fs::read_to_string(root.join("issues/01-ticket.md"))
                 .unwrap()
                 .contains("Status: open")
+        });
+        wait_until("successful compensation reply held", || {
+            std::path::PathBuf::from(format!("{}.observed", release_hold.display())).exists()
+        });
+        // The source is already open, while the RPC acknowledgment (and hub
+        // phase commit) is intentionally held. File state alone is not readiness.
+        assert_eq!(
+            get(&h, &c, "/api/runs")["runs"][0]["source_stage"],
+            "preparing"
+        );
+        eprintln!("controlled recovery boundary: source_open=true release_reply_held=true hub_preparing=true");
+        std::fs::remove_file(&release_hold).unwrap();
+        wait_until("source and hub compensation both committed", || {
+            std::fs::read_to_string(root.join("issues/01-ticket.md"))
+                .unwrap()
+                .contains("Status: open")
+                && get(&h, &c, "/api/runs")["runs"][0]["source_stage"] == "released"
         });
         let (status, replay) = post(&h, &c, "/api/source-launches", &body);
         assert_eq!(status, 200, "{replay}");
