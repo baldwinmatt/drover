@@ -79,6 +79,20 @@ pub enum Request {
         #[serde(default)]
         title: String,
     },
+    SetArtifactType {
+        artifact_id: String,
+        owner_override: Option<crate::artifacts::ArtifactType>,
+    },
+    PreviewArtifactMap {
+        artifact_id: String,
+        project_id: String,
+    },
+    RegisterArtifactMap {
+        artifact_id: String,
+        project_id: String,
+        checkout: String,
+        path: String,
+    },
     DetachArtifact {
         attachment_id: String,
         expected_revision: u64,
@@ -91,6 +105,10 @@ pub enum Request {
         sha: Option<String>,
     },
     ReportArtifact {
+        #[serde(default, rename = "type")]
+        declared_type: Option<crate::artifacts::ArtifactType>,
+        #[serde(default)]
+        type_detection: Option<crate::artifacts::ArtifactDetection>,
         run_id: String,
         report_id: String,
         reference: crate::artifacts::ArtifactReference,
@@ -333,6 +351,13 @@ pub enum Response {
     Artifacts {
         ok: bool,
         artifact_data: crate::artifacts::ArtifactData,
+    },
+    ArtifactMapPreview {
+        ok: bool,
+        project_id: String,
+        host: String,
+        checkout: String,
+        path: String,
     },
     Artifact {
         ok: bool,
@@ -1951,6 +1976,43 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::PreviewArtifactMap {
+                artifact_id,
+                project_id,
+            } => match self.artifact_map_location(&artifact_id, &project_id).await {
+                Ok((host, checkout, path)) => Response::ArtifactMapPreview {
+                    ok: true,
+                    project_id,
+                    host,
+                    checkout,
+                    path,
+                },
+                Err(e) => err(e),
+            },
+            Request::SetArtifactType {
+                artifact_id,
+                owner_override,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .set_artifact_type(&artifact_id, owner_override)
+            {
+                Ok(artifact) => Response::Artifact { ok: true, artifact },
+                Err(e) => err(e),
+            },
+            Request::RegisterArtifactMap {
+                artifact_id,
+                project_id,
+                checkout,
+                path,
+            } => match self
+                .register_artifact_map(&artifact_id, &project_id, &checkout, &path)
+                .await
+            {
+                Ok(map) => Response::Map { ok: true, map },
+                Err(e) => err(e),
+            },
             Request::DetachArtifact {
                 attachment_id,
                 expected_revision,
@@ -1991,6 +2053,8 @@ impl Hub {
                 group,
                 title,
                 handoff,
+                declared_type,
+                type_detection: _,
             } => {
                 if matches!(
                     &reference,
@@ -2000,16 +2064,40 @@ impl Hub {
                         "local agent reports cannot supply execution-host file observations"
                     ));
                 }
+                let detection = match &reference {
+                    crate::artifacts::ArtifactReference::File { host, .. } if host == "local" => {
+                        None
+                    }
+                    crate::artifacts::ArtifactReference::File { host, path } => {
+                        let result = match self.source_binding(host, String::new(), path.clone()) {
+                            Ok(source) => self
+                                .source_call(
+                                    &source,
+                                    crate::planning::SourceOperation::InspectArtifact {
+                                        path: path.clone(),
+                                    },
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.artifact_detection),
+                            Err(_) => None,
+                        };
+                        result.map(|mut d| {d.host=host.clone(); if d.path!=*path {d.verified=false;d.reason="Source identity differs from the reported path; verification unavailable".into();} d})
+                    }
+                    crate::artifacts::ArtifactReference::ExecutionFile { .. } => None,
+                    _ => None,
+                };
                 let prepared = match self.prepare_artifact(reference, group).await {
                     Ok(prepared) => prepared,
                     Err(e) => return err(e),
                 };
-                match self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .report_prepared_artifact(&run_id, &report_id, &title, handoff, prepared)
-                {
+                match self.store.lock().unwrap().report_prepared_artifact(
+                    &run_id,
+                    &report_id,
+                    &title,
+                    handoff,
+                    prepared.with_types(declared_type, detection),
+                ) {
                     Ok(artifact) => Response::Artifact { ok: true, artifact },
                     Err(e) => err(e),
                 }
@@ -3267,6 +3355,137 @@ impl Hub {
             .or_default()
             .clone()
     }
+    async fn artifact_map_location(
+        &self,
+        artifact: &str,
+        project: &str,
+    ) -> Result<(String, String, String)> {
+        let (host, path, checkout) = {
+            let s = self.store.lock().unwrap();
+            let id = s
+                .canonical_artifact_id(artifact)
+                .context("unknown artifact")?;
+            let a = s
+                .data
+                .artifact_data
+                .artifacts
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap();
+            anyhow::ensure!(
+                a.classification.effective() == crate::artifacts::ArtifactType::Map,
+                "artifact is not classified as a map"
+            );
+            let crate::artifacts::ArtifactIdentity::File { host, path } = &a.identity else {
+                anyhow::bail!("artifact file identity is not verified")
+            };
+            let checkout = s
+                .data
+                .projects
+                .iter()
+                .find(|p| p.id == project)
+                .context("unknown project")?
+                .checkouts
+                .get(host)
+                .context("configure project checkout on this host first")?
+                .clone();
+            (host.clone(), path.clone(), checkout)
+        };
+        let source = self.source_binding(&host, checkout.clone(), path.clone())?;
+        let reply = self
+            .source_call(
+                &source,
+                crate::planning::SourceOperation::LocateArtifact {
+                    checkout: checkout.clone(),
+                    path,
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        Ok((
+            host,
+            checkout,
+            reply
+                .artifact_path
+                .context("source did not resolve an artifact path")?,
+        ))
+    }
+    async fn register_artifact_map(
+        &self,
+        artifact: &str,
+        project: &str,
+        expected_checkout: &str,
+        relative: &str,
+    ) -> Result<crate::planning::TrackedMap> {
+        let (resolved_host, resolved_checkout, resolved_path) =
+            self.artifact_map_location(artifact, project).await?;
+        anyhow::ensure!(
+            resolved_checkout == expected_checkout && resolved_path == relative,
+            "artifact or checkout changed; review registration again"
+        );
+        let (host, absolute, checkout, ws) = {
+            let s = self.store.lock().unwrap();
+            let id = s
+                .canonical_artifact_id(artifact)
+                .context("unknown artifact")?;
+            let a = s
+                .data
+                .artifact_data
+                .artifacts
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap();
+            anyhow::ensure!(
+                a.classification.effective() == crate::artifacts::ArtifactType::Map,
+                "artifact is not classified as a map"
+            );
+            let crate::artifacts::ArtifactIdentity::File { host, path } = &a.identity else {
+                anyhow::bail!("map file identity is unverified")
+            };
+            let checkout = s
+                .data
+                .projects
+                .iter()
+                .find(|p| p.id == project)
+                .context("unknown project")?
+                .checkouts
+                .get(host)
+                .context("configure project checkout on this host first")?
+                .clone();
+            anyhow::ensure!(
+                checkout == expected_checkout,
+                "checkout changed; review registration again"
+            );
+            crate::planning::relative(relative)?;
+            anyhow::ensure!(
+                host == &resolved_host,
+                "artifact host changed; review registration again"
+            );
+            let attached = s.data.artifact_data.attachments.iter().any(|x| {
+                x.artifact_id == id
+                    && x.active
+                    && x.scope
+                        .attribution(&s.data)
+                        .is_ok_and(|(p, _)| p == project)
+            });
+            anyhow::ensure!(attached, "artifact is not attached to this project");
+            (
+                host.clone(),
+                path.clone(),
+                checkout,
+                s.data.planning.project_workstreams.get(project).cloned(),
+            )
+        };
+        self.register_map_checked(
+            None,
+            project,
+            &host,
+            relative,
+            ws.as_deref(),
+            Some((&checkout, &absolute)),
+        )
+        .await
+    }
     async fn register_map(
         &self,
         map_id: Option<String>,
@@ -3275,12 +3494,24 @@ impl Hub {
         path: &str,
         ws: Option<&str>,
     ) -> Result<crate::planning::TrackedMap> {
+        self.register_map_checked(map_id, project, host, path, ws, None)
+            .await
+    }
+    async fn register_map_checked(
+        &self,
+        map_id: Option<String>,
+        project: &str,
+        host: &str,
+        path: &str,
+        ws: Option<&str>,
+        expected: Option<(&str, &str)>,
+    ) -> Result<crate::planning::TrackedMap> {
         let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
         crate::planning::valid_id(&id)?;
         let observation = self.observation_lock(&id);
         let result = {
             let _observation = observation.lock().await;
-            self.register_map_locked(id.clone(), project, host, path, ws)
+            self.register_map_locked(id.clone(), project, host, path, ws, expected)
                 .await
         };
         drop(observation);
@@ -3302,6 +3533,7 @@ impl Hub {
         host: &str,
         path: &str,
         ws: Option<&str>,
+        expected: Option<(&str, &str)>,
     ) -> Result<crate::planning::TrackedMap> {
         crate::planning::relative(path)?;
         let checkout = {
@@ -3332,6 +3564,32 @@ impl Hub {
             .await
             .map_err(|e| anyhow::anyhow!(e.message))
             .and_then(|r| r.snapshot.context("source returned no map"));
+        if let Some((checkout, path)) = expected {
+            anyhow::ensure!(
+                source.checkout == checkout,
+                "checkout changed; review registration again"
+            );
+            anyhow::ensure!(
+                observed.as_ref().is_ok_and(|s| s.location == path),
+                "artifact source changed or is unavailable; registration refused"
+            );
+            if let Some(map) = self
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .planning
+                .maps
+                .iter()
+                .find(|m| {
+                    crate::planning::same_source_host(&m.source, &source)
+                        && m.source.checkout == source.checkout
+                        && m.location_binding.as_deref() == Some(path)
+                })
+            {
+                return Ok(map.clone());
+            }
+        }
         self.store.lock().unwrap().planning_edit(|data| {
             // An observed canonical retarget is not an owner-selected location
             // update. Only a changed selector (or an initial, unpinned source)
@@ -3883,6 +4141,8 @@ mod tests {
         };
         let result = hub
             .handle(Request::ReportArtifact {
+                declared_type: None,
+                type_detection: None,
                 run_id: run.id,
                 report_id: "spoof".into(),
                 reference: crate::artifacts::ArtifactReference::ExecutionFile {

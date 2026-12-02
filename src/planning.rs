@@ -193,6 +193,13 @@ pub struct SourcePreview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SourceOperation {
+    InspectArtifact {
+        path: String,
+    },
+    LocateArtifact {
+        checkout: String,
+        path: String,
+    },
     ReadMap {
         checkout: String,
         path: String,
@@ -225,6 +232,10 @@ pub enum SourceOperation {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceReply {
+    #[serde(default)]
+    pub artifact_detection: Option<crate::artifacts::ArtifactDetection>,
+    #[serde(default)]
+    pub artifact_path: Option<String>,
     pub snapshot: Option<MapSnapshot>,
     pub readable: bool,
 }
@@ -688,6 +699,8 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
     let path = canonical_relative;
     if matches!(op, SourceOperation::ReadMap { .. }) {
         return Ok(SourceReply {
+            artifact_detection: None,
+            artifact_path: None,
             snapshot: Some(snapshot_at(checkout, path)?),
             readable: true,
         });
@@ -727,6 +740,8 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 .context("ticket no longer exists")?;
             if t.status == "claimed" && t.claim.as_deref() == Some(token) {
                 return Ok(SourceReply {
+                    artifact_detection: None,
+                    artifact_path: None,
                     snapshot: Some(current),
                     readable: true,
                 });
@@ -766,6 +781,8 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             }
             let Some(t) = current.tickets.iter().find(|t| t.number == *ticket) else {
                 return Ok(SourceReply {
+                    artifact_path: None,
+                    artifact_detection: None,
                     snapshot: Some(current),
                     readable: true,
                 });
@@ -903,11 +920,47 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
         _ => unreachable!(),
     }
     Ok(SourceReply {
+        artifact_detection: None,
+        artifact_path: None,
         snapshot: Some(snapshot_at(checkout, path)?),
         readable: true,
     })
 }
 pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
+    if let SourceOperation::InspectArtifact { path } = op {
+        return tokio::task::spawn_blocking(move || {
+            Ok(SourceReply {
+                artifact_path: None,
+                artifact_detection: Some(crate::artifacts::detect_file("local", &path)),
+                snapshot: None,
+                readable: true,
+            })
+        })
+        .await?;
+    }
+
+    if let SourceOperation::LocateArtifact { checkout, path } = op {
+        return tokio::task::spawn_blocking(move || -> Result<SourceReply> {
+            let root = std::fs::canonicalize(checkout).context("project checkout unavailable")?;
+            let absolute = std::fs::canonicalize(path).context("artifact source unavailable")?;
+            let relative = absolute
+                .strip_prefix(&root)
+                .context("artifact is outside this project checkout")?
+                .to_str()
+                .context("artifact path is not UTF-8")?
+                .to_owned();
+            self::relative(&relative)?;
+            read_text(&absolute)?;
+            Ok(SourceReply {
+                artifact_detection: None,
+                artifact_path: Some(relative),
+                snapshot: None,
+                readable: true,
+            })
+        })
+        .await?;
+    }
+
     if let SourceOperation::CheckDocument { reference } = op {
         match reference {
             DocumentReference::File { path, .. } => {
@@ -942,12 +995,16 @@ pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
                 // Authentication and connected-document access belong to the selected
                 // agent. An anonymous hub GET cannot establish its permissions.
                 return Ok(SourceReply {
+                    artifact_detection: None,
+                    artifact_path: None,
                     snapshot: None,
                     readable: false,
                 });
             }
         }
         return Ok(SourceReply {
+            artifact_detection: None,
+            artifact_path: None,
             snapshot: None,
             readable: true,
         });

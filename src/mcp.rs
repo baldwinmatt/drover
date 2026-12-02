@@ -43,7 +43,7 @@ fn tools() -> Value {
             "inputSchema": {"type":"object","properties":{
                 "report_id":{"type":"string"},
                 "reference":{"type":"object","properties":{"kind":{"enum":["url","file"]},"url":{"type":"string"},"host":{"type":"string"},"path":{"type":"string"}},"required":["kind"]},
-                "group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}
+                "type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}
             },"required":["report_id","reference"]}
         },
         {
@@ -52,7 +52,7 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."},
                 "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion."},
-                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
+                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
             }, "required": ["message"]}
         },
         {
@@ -130,6 +130,12 @@ impl Bridge {
             handoff,
         )?;
         Ok(Request::ReportArtifact {
+            declared_type: args
+                .get("type")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
+            type_detection: None,
             run_id: self.run.clone(),
             report_id,
             reference,

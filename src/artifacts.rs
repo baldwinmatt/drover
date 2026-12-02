@@ -106,10 +106,95 @@ pub struct Artifact {
     pub id: String,
     pub identity: ArtifactIdentity,
     pub group: ArtifactGroup,
+    #[serde(default)]
+    pub classification: ArtifactClassification,
     pub title: String,
     pub access: String,
     pub source_runs: BTreeSet<String>,
     pub github: Option<crate::github::PullObservation>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactType {
+    Doc,
+    Map,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactClassification {
+    pub declared: Option<ArtifactType>,
+    pub detected: Option<ArtifactDetection>,
+    pub owner_override: Option<ArtifactType>,
+}
+impl ArtifactClassification {
+    pub fn effective(&self) -> ArtifactType {
+        self.owner_override
+            .or_else(|| {
+                self.detected
+                    .as_ref()
+                    .filter(|d| d.verified)
+                    .map(|d| d.artifact_type)
+            })
+            .unwrap_or(ArtifactType::Doc)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactDetection {
+    pub artifact_type: ArtifactType,
+    pub verified: bool,
+    pub host: String,
+    pub path: String,
+    pub observed_ms: u64,
+    pub reason: String,
+}
+/// Bounded, read-only execution-host observation. Failure is metadata, never an attachment error.
+pub fn detect_file(host: &str, raw: &str) -> ArtifactDetection {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let read = || -> Result<(String, ArtifactType)> {
+        let path = std::fs::canonicalize(absolute_path(raw)?).context("source unavailable")?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "source is not a regular file");
+        let mut text = String::new();
+        Read::by_ref(&mut file)
+            .take(65537)
+            .read_to_string(&mut text)?;
+        anyhow::ensure!(text.len() <= 65536, "source exceeds 64 KiB");
+        let parts: Vec<_> = path.components().collect();
+        let location = parts
+            .windows(3)
+            .any(|w| w[0].as_os_str() == ".scratch" && w[2].as_os_str() == "map.md")
+            && path.parent().is_some_and(|p| p.join("issues").is_dir());
+        let marked = text.lines().any(|l| l.trim() == "Label: wayfinder:map");
+        Ok((
+            path.to_string_lossy().into_owned(),
+            if location || marked {
+                ArtifactType::Map
+            } else {
+                ArtifactType::Doc
+            },
+        ))
+    };
+    match read() {
+        Ok((path, artifact_type)) => ArtifactDetection {
+            artifact_type,
+            verified: true,
+            host: host.into(),
+            path,
+            observed_ms: now_ms(),
+            reason: "Verified source content and map location".into(),
+        },
+        Err(_) => ArtifactDetection {
+            artifact_type: ArtifactType::Doc,
+            verified: false,
+            host: host.into(),
+            path: raw.into(),
+            observed_ms: now_ms(),
+            reason: "Source could not be verified on its execution host".into(),
+        },
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +215,8 @@ pub struct Attachment {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactReport {
+    #[serde(default)]
+    pub declared_type: Option<ArtifactType>,
     #[serde(default)]
     pub reference: Option<ArtifactReference>,
     #[serde(default)]
@@ -432,6 +519,8 @@ pub fn identify(
 /// Filesystem observations prepared before taking the Store lock. Applying an
 /// artifact uses only these observations, including provisional alias recovery.
 pub(crate) struct PreparedArtifact {
+    declared_type: Option<ArtifactType>,
+    detection: Option<ArtifactDetection>,
     reference: ArtifactReference,
     group: Option<ArtifactGroup>,
     resolutions: Vec<ArtifactResolution>,
@@ -442,6 +531,18 @@ struct ArtifactResolution {
     result: std::result::Result<(ArtifactIdentity, ArtifactGroup, String), String>,
 }
 impl PreparedArtifact {
+    pub(crate) fn with_types(
+        mut self,
+        declared_type: Option<ArtifactType>,
+        detection: Option<ArtifactDetection>,
+    ) -> Self {
+        self.declared_type = declared_type;
+        if detection.is_some() {
+            self.detection = detection;
+        }
+        self
+    }
+
     pub(crate) fn read(
         data: &ArtifactData,
         reference: ArtifactReference,
@@ -490,7 +591,15 @@ impl PreparedArtifact {
             group,
             result: Ok(primary),
         });
+        let detection = match &reference {
+            ArtifactReference::File { host, path } if host == "local" => {
+                Some(detect_file(host, path))
+            }
+            _ => None,
+        };
         let prepared = Self {
+            declared_type: None,
+            detection,
             reference,
             group,
             resolutions,
@@ -590,6 +699,15 @@ impl Store {
             .iter_mut()
             .find(|a| a.id == winner)
             .unwrap();
+        if target.classification.owner_override.is_none() {
+            target.classification.owner_override = removed.classification.owner_override;
+        }
+        if target.classification.declared.is_none() {
+            target.classification.declared = removed.classification.declared;
+        }
+        if target.classification.detected.is_none() {
+            target.classification.detected = removed.classification.detected;
+        }
         target.source_runs.extend(removed.source_runs);
         target.references.extend(removed.references);
         target.aliases.extend(removed.aliases);
@@ -656,6 +774,7 @@ impl Store {
     ) -> Result<String> {
         let reference = prepared.reference.clone();
         let (identity, group, access) = prepared.resolve(&reference, prepared.group)?;
+        let local_detection = prepared.detection.clone();
         let unresolved = matches!(identity, ArtifactIdentity::UnresolvedFile { .. });
         let mut candidates = vec![];
         for artifact in &self.data.artifact_data.artifacts {
@@ -726,6 +845,9 @@ impl Store {
                     }
                 }
             }
+            if let Some(detection) = local_detection {
+                artifact.classification.detected = Some(detection);
+            }
             return Ok(id);
         }
         let title = if title.trim().is_empty() {
@@ -742,6 +864,10 @@ impl Store {
             access,
             source_runs: BTreeSet::new(),
             github: None,
+            classification: ArtifactClassification {
+                detected: local_detection,
+                ..Default::default()
+            },
             references: BTreeSet::from([reference]),
             aliases: BTreeSet::new(),
         });
@@ -824,6 +950,57 @@ impl Store {
                 .clone())
         })
     }
+    pub(crate) fn classify_artifact(
+        &mut self,
+        id: &str,
+        declared: Option<ArtifactType>,
+        detection: Option<ArtifactDetection>,
+    ) -> Result<()> {
+        let a = self
+            .data
+            .artifact_data
+            .artifacts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .context("unknown artifact")?;
+        if declared.is_some() {
+            a.classification.declared = declared;
+        }
+        if let Some(mut d) = detection {
+            if let ArtifactIdentity::File { host, path }
+            | ArtifactIdentity::UnresolvedFile { host, path } = &a.identity
+            {
+                if host != &d.host || (d.verified && path != &d.path) {
+                    d.host = host.clone();
+                    d.path = path.clone();
+                    d.verified = false;
+                    d.artifact_type = ArtifactType::Doc;
+                    d.reason =
+                        "Source identity changed during classification; type unverified".into();
+                }
+                a.classification.detected = Some(d);
+            }
+        }
+        Ok(())
+    }
+    pub fn set_artifact_type(
+        &mut self,
+        id: &str,
+        owner_override: Option<ArtifactType>,
+    ) -> Result<Artifact> {
+        self.artifact_transaction(|s| {
+            let id = s.canonical_artifact_id(id).context("unknown artifact")?;
+            let a = s
+                .data
+                .artifact_data
+                .artifacts
+                .iter_mut()
+                .find(|a| a.id == id)
+                .unwrap();
+            a.classification.owner_override = owner_override;
+            Ok(a.clone())
+        })
+    }
     pub fn detach_artifact(&mut self, attachment_id: &str, expected_revision: u64) -> Result<()> {
         self.artifact_transaction(|s| {
             let a = s
@@ -861,6 +1038,22 @@ impl Store {
         let prepared = PreparedArtifact::read(&self.data.artifact_data, reference, group)?;
         self.report_prepared_artifact(run_id, report_id, title, handoff, prepared)
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_typed_artifact(
+        &mut self,
+        run_id: &str,
+        report_id: &str,
+        reference: ArtifactReference,
+        group: Option<ArtifactGroup>,
+        title: &str,
+        handoff: bool,
+        declared_type: Option<ArtifactType>,
+        detection: Option<ArtifactDetection>,
+    ) -> Result<Artifact> {
+        let prepared = PreparedArtifact::read(&self.data.artifact_data, reference, group)?
+            .with_types(declared_type, detection);
+        self.report_prepared_artifact(run_id, report_id, title, handoff, prepared)
+    }
     pub(crate) fn report_prepared_artifact(
         &mut self,
         run_id: &str,
@@ -869,6 +1062,8 @@ impl Store {
         handoff: bool,
         prepared: PreparedArtifact,
     ) -> Result<Artifact> {
+        let declared_type = prepared.declared_type;
+        let detection = prepared.detection.clone();
         let reference = prepared.reference.clone();
         let report_id = clean(report_id, 200, "report ID")?;
         let report_title = if title.trim().is_empty() {
@@ -949,10 +1144,12 @@ impl Store {
                                 .is_some_and(|old| old.same_reference(&reference))))
                         && report.handoff == handoff
                         && report.title == report_title
-                        && report.group == report_group,
+                        && report.group == report_group
+                        && report.declared_type == declared_type,
                     "report ID already belongs to another report"
                 );
                 let id = s.ensure_prepared_artifact(&prepared, title)?;
+                s.classify_artifact(&id, declared_type, detection.clone())?;
                 anyhow::ensure!(
                     s.canonical_artifact_id(&report.artifact_id).as_deref() == Some(id.as_str()),
                     "report reference changed identity"
@@ -967,6 +1164,7 @@ impl Store {
                     .clone());
             }
             let id = s.ensure_prepared_artifact(&prepared, title)?;
+            s.classify_artifact(&id, declared_type, detection.clone())?;
             let artifact = s
                 .data
                 .artifact_data
@@ -982,6 +1180,7 @@ impl Store {
             let artifact = artifact.clone();
             s.attach_record(&id, scope, &format!("run:{run_id}"))?;
             s.data.artifact_data.reports.push(ArtifactReport {
+                declared_type,
                 reference: Some(reference),
                 identity: Some(artifact.identity.clone()),
                 title: report_title,
@@ -1147,6 +1346,187 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verified_types_override_declarations_and_owner_corrections_survive_reports_and_restart() {
+        let (dir, mut s, _, _, run) = setup();
+        let path = dir.path().join("marked.md");
+        std::fs::write(&path, "# Map\nLabel: wayfinder:map\n").unwrap();
+        let reference = ArtifactReference::File {
+            host: "local".into(),
+            path: path.to_string_lossy().into(),
+        };
+        let map = s
+            .report_typed_artifact(
+                &run,
+                "map",
+                reference.clone(),
+                None,
+                "Map",
+                false,
+                Some(ArtifactType::Doc),
+                None,
+            )
+            .unwrap();
+        assert_eq!(map.classification.declared, Some(ArtifactType::Doc));
+        assert_eq!(map.classification.effective(), ArtifactType::Map);
+        s.set_artifact_type(&map.id, Some(ArtifactType::Doc))
+            .unwrap();
+        let again = s
+            .report_typed_artifact(
+                &run,
+                "map2",
+                reference.clone(),
+                None,
+                "Map",
+                false,
+                Some(ArtifactType::Map),
+                None,
+            )
+            .unwrap();
+        assert_eq!(again.id, map.id);
+        assert_eq!(again.classification.effective(), ArtifactType::Doc);
+        assert_eq!(s.data.artifact_data.artifacts.len(), 1);
+        assert_eq!(s.data.artifact_data.attachments.len(), 1);
+        assert!(s.data.planning.maps.is_empty());
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        assert_eq!(
+            s.data.artifact_data.artifacts[0]
+                .classification
+                .owner_override,
+            Some(ArtifactType::Doc)
+        );
+        let automatic = s.set_artifact_type(&map.id, None).unwrap();
+        assert_eq!(automatic.classification.effective(), ArtifactType::Map);
+        assert!(s
+            .report_typed_artifact(
+                &run,
+                "map",
+                reference,
+                None,
+                "Map",
+                false,
+                Some(ArtifactType::Map),
+                None
+            )
+            .is_err());
+    }
+    #[test]
+    fn source_detection_is_bounded_and_never_reads_another_hosts_file() {
+        let (dir, mut s, _, _, run) = setup();
+        let folder = dir.path().join(".scratch/effort");
+        std::fs::create_dir_all(folder.join("issues")).unwrap();
+        let path = folder.join("map.md");
+        std::fs::write(&path, "# A map\n").unwrap();
+        assert_eq!(
+            detect_file("local", path.to_str().unwrap()).artifact_type,
+            ArtifactType::Map
+        );
+        let remote = s
+            .report_typed_artifact(
+                &run,
+                "remote",
+                ArtifactReference::File {
+                    host: "linux".into(),
+                    path: path.to_string_lossy().into(),
+                },
+                None,
+                "Remote",
+                false,
+                Some(ArtifactType::Map),
+                None,
+            )
+            .unwrap();
+        assert_eq!(remote.classification.effective(), ArtifactType::Doc);
+        assert!(remote.classification.detected.is_none());
+        let missing = dir.path().join("missing.md");
+        let unverified = s
+            .report_typed_artifact(
+                &run,
+                "missing",
+                ArtifactReference::File {
+                    host: "local".into(),
+                    path: missing.to_string_lossy().into(),
+                },
+                None,
+                "Missing",
+                false,
+                Some(ArtifactType::Map),
+                None,
+            )
+            .unwrap();
+        assert!(!unverified.classification.detected.unwrap().verified);
+        assert_eq!(s.data.artifact_data.attachments.len(), 2);
+        let fifo = dir.path().join("fifo.md");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(!detect_file("local", fifo.to_str().unwrap()).verified);
+        std::fs::write(&path, vec![b'a'; 65537]).unwrap();
+        assert!(!detect_file("local", path.to_str().unwrap()).verified);
+    }
+    #[test]
+    fn a_changed_detection_identity_does_not_block_a_remote_attachment() {
+        let (_dir, mut s, _, _, run) = setup();
+        s.data.runs.iter_mut().find(|r| r.id == run).unwrap().host = "linux".into();
+        let a = s
+            .report_typed_artifact(
+                &run,
+                "changed",
+                ArtifactReference::ExecutionFile {
+                    host: "linux".into(),
+                    path: "/checkout/alias.md".into(),
+                    resolved_path: Some("/checkout/new.md".into()),
+                    access: "Available".into(),
+                },
+                None,
+                "Changed",
+                false,
+                Some(ArtifactType::Map),
+                Some(ArtifactDetection {
+                    artifact_type: ArtifactType::Map,
+                    verified: true,
+                    host: "linux".into(),
+                    path: "/checkout/old.md".into(),
+                    observed_ms: now_ms(),
+                    reason: "Verified".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(a.classification.effective(), ArtifactType::Doc);
+        assert!(!a.classification.detected.unwrap().verified);
+        assert_eq!(s.data.artifact_data.attachments.len(), 1);
+    }
+    #[test]
+    fn type_edit_failure_restores_memory_and_shared_attachments() {
+        let (dir, mut s, p, _, run) = setup();
+        let path = dir.path().join("map.md");
+        std::fs::write(&path, "Label: wayfinder:map\n").unwrap();
+        let a = s
+            .report_artifact(
+                &run,
+                "a",
+                ArtifactReference::File {
+                    host: "local".into(),
+                    path: path.to_string_lossy().into(),
+                },
+                None,
+                "Map",
+                false,
+            )
+            .unwrap();
+        s.attach_artifact(
+            AttachmentScope::Project(p),
+            None,
+            Some(a.id.clone()),
+            None,
+            "",
+        )
+        .unwrap();
+        let before = s.data.artifact_data.clone();
+        std::fs::remove_file(dir.path().join("state.json")).unwrap();
+        std::fs::create_dir(dir.path().join("state.json")).unwrap();
+        assert!(s.set_artifact_type(&a.id, Some(ArtifactType::Doc)).is_err());
+        assert_eq!(s.data.artifact_data, before);
+    }
     #[test]
     fn identities_share_prs_and_resolve_local_file_aliases_without_merging_hosts() {
         let (a, _, _) = identify(pr(), None).unwrap();

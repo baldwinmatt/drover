@@ -21,6 +21,12 @@ A report automatically attaches to the reporting run's workstream and retains it
 
 An explicit PR handoff creates an owner acknowledgment item. Acknowledgment is durable and independent of GitHub merge/review state. Ordinary reports and manual attachments do not create attention. An agent handoff inherits its run workstream's priority. GitHub discovery items inherit the explicitly watched project's priority.
 
+## Map types and registration
+
+Reports may add `"type":"map"` (or `"doc"`) alongside the existing group. Drover verifies file content and location on the source host: a `Label: wayfinder:map` line, or `.scratch/<effort>/map.md` beside an `issues/` directory, identifies a map. Verified detection wins over the declaration. Unreadable or unavailable sources still attach as generic Docs with a possible-map hint when declared as a map. Detection never reads remote paths from the hub filesystem.
+
+Use the artifact's **Artifact type** picker to choose a sticky owner override; **Automatic** clears it. Recognized files show **Tracked map** when already registered. Otherwise **Register as tracked map** previews the source host, checkout and relative path for confirmation. The source and configured checkout are checked again at confirmation. Reporting, correcting a type and registering a map never start an agent or claim a ticket. Shared attachments retain the same artifact and classification.
+
 ## Read-only GitHub access
 
 Add a repository and your individual GitHub login on the project page. Drover searches only selected repositories for owner-authored PRs, individual review requests and reported PRs. Attached PRs outside the watch list are fetched individually without adding their repository to the watch list. The hub polls every 60 seconds; **Refresh GitHub** refreshes immediately. Provider failures retain last-known state and show access status.

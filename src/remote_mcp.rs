@@ -483,10 +483,14 @@ impl RemoteMcp {
             }
         }
         if let Request::ReportArtifact {
-            reference, group, ..
+            reference,
+            group,
+            type_detection,
+            ..
         } = &mut request
         {
             use crate::artifacts::{ArtifactIdentity, ArtifactReference};
+            *type_detection = None;
             match reference {
                 ArtifactReference::File { host, path } => {
                     let run_host = self.store.lock().unwrap().data.channels[&run_id]
@@ -498,6 +502,7 @@ impl RemoteMcp {
                         "artifact file belongs to another execution host"
                     );
                     let original = path.clone();
+                    *type_detection = Some(crate::artifacts::detect_file(&run_host, &original));
                     let (identity, _, access) = crate::artifacts::identify(
                         ArtifactReference::File {
                             host: "local".into(),
@@ -935,6 +940,8 @@ mod tests {
         std::fs::write(&b, "B").unwrap();
         std::os::unix::fs::symlink(&a, &alias).unwrap();
         let request = || Request::ReportArtifact {
+            declared_type: None,
+            type_detection: None,
             run_id: run.id.clone(),
             report_id: "doc".into(),
             reference: ArtifactReference::File {
@@ -1169,10 +1176,12 @@ mod tests {
             .token
             .clone();
         let file = spoke_dir.path().join("private-doc.md");
-        std::fs::write(&file, "PRIVATE_DOCUMENT").unwrap();
+        std::fs::write(&file, "PRIVATE_DOCUMENT\nLabel: wayfinder:map\n").unwrap();
         let alias = spoke_dir.path().join("alias.md");
         std::os::unix::fs::symlink(&file, &alias).unwrap();
         let doc = Request::ReportArtifact {
+            declared_type: Some(crate::artifacts::ArtifactType::Doc),
+            type_detection: None,
             run_id: run.id.clone(),
             report_id: "doc-1".into(),
             reference: ArtifactReference::File {
@@ -1184,6 +1193,8 @@ mod tests {
             handoff: false,
         };
         let pr = Request::ReportArtifact {
+            declared_type: None,
+            type_detection: None,
             run_id: run.id.clone(),
             report_id: "pr-1".into(),
             reference: ArtifactReference::Url {
@@ -1281,6 +1292,18 @@ mod tests {
             }
         );
         assert_eq!(file_artifact.access, "Available");
+        assert_eq!(
+            file_artifact.classification.effective(),
+            crate::artifacts::ArtifactType::Map
+        );
+        assert_eq!(
+            file_artifact.classification.declared,
+            Some(crate::artifacts::ArtifactType::Doc)
+        );
+        assert_eq!(
+            file_artifact.classification.detected.as_ref().unwrap().host,
+            "linux"
+        );
         let handoff = hub.data.artifact_data.attention[0].clone();
         hub.acknowledge_artifact(&handoff.id).unwrap();
         let attached = hub

@@ -1848,6 +1848,8 @@ impl Store {
                         .insert(format!("{spoke}:{}", event.id));
                     return match request {
                         crate::daemon::Request::ReportArtifact {
+                            declared_type,
+                            type_detection,
                             run_id,
                             report_id,
                             reference,
@@ -1866,8 +1868,15 @@ impl Store {
                                 ),
                                 "execution-host file report must be normalized on its host"
                             );
-                            self.report_artifact(
-                                &run_id, &report_id, reference, group, &title, handoff,
+                            self.report_typed_artifact(
+                                &run_id,
+                                &report_id,
+                                reference,
+                                group,
+                                &title,
+                                handoff,
+                                declared_type,
+                                type_detection,
                             )
                             .map(|_| ())
                         }

@@ -303,10 +303,18 @@ function qcard(q, withRun) {
   return h + '</div>';
 }
 function artifactOf(id) { return D.artifact_data?.artifacts.find(a=>a.id===id || a.aliases?.includes(id)); }
+function artifactType(a) {const c=a.classification??{};return c.owner_override??(c.detected?.verified?c.detected.artifact_type:'doc');}
+function artifactMap(a) {return D.planning?.maps.find(m=>m.source.host===a.identity.host && m.location_binding===a.identity.path);}
+function artifactProject(a,attachment) {if(attachment)return attachment.scope.kind==='project'?attachment.scope.id:wsOf(attachment.scope.id)?.project_id;return a.source_runs.map(runOf).find(Boolean)?.project_id??(D.artifact_data?.attachments??[]).filter(x=>x.active&&x.artifact_id===a.id).map(x=>x.scope.kind==='project'?x.scope.id:wsOf(x.scope.id)?.project_id).find(Boolean);}
+function artifactTypeControls(a,attachment) {
+ if(a.group==='pr')return '';
+ const c=a.classification??{},type=artifactType(a),tracked=type==='map'&&artifactMap(a),project=artifactProject(a,attachment),possible=!c.detected?.verified&&c.declared==='map';
+ return `<p data-artifact-type="${esc(type)}">${tracked?'Tracked map':type==='map'?'Map':'Doc'}${possible?' · Possible map — source unverified':''}${c.owner_override?' · Owner type override':''}</p>${c.detected?`<p class="muted" data-artifact-detection>${esc(c.detected.reason)} · ${ago(c.detected.observed_ms)}</p>`:''}<form data-artifact-type-form="${esc(a.id)}"><label>Artifact type<select data-key="artifact-type:${esc(a.id)}" data-default="${esc(c.owner_override??'auto')}"><option value="auto">Automatic</option><option value="doc">Doc</option><option value="map">Map</option></select></label><button class="b">Save type</button></form>${tracked?lnk('map:'+tracked.id,'Tracked map'):type==='map'&&project&&a.identity.kind==='file'?`<button class="b" data-register-artifact-map="${esc(a.id)}" data-project="${esc(project)}">Register as tracked map</button>`:type==='map'?'<p class="muted">Registration needs a verified file attached to a project with a configured checkout.</p>':''}`;
+}
 function artifactCard(a, attachment) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;
-  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,runName(runOf(id))) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')).join(', ')}</p>` : ''}${attachment && a.group==='doc' ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
+  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${artifactTypeControls(a,attachment)}${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,runName(runOf(id))) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')).join(', ')}</p>` : ''}${attachment && a.group==='doc' ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
 }
 function artifactPanel(scope) {
   const key=scope.kind+':'+scope.id, attachments=(D.artifact_data?.attachments ?? []).filter(a=>a.active && a.scope.kind===scope.kind && a.scope.id===scope.id);
@@ -721,6 +729,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-check-source]'))) return checkSource(t.dataset.checkSource);
   if((t=c('[data-retry-source]'))) return confirmSource(readSourcePending(t.dataset.retrySource),true);
   if((t=c('[data-dismiss-host]:not([data-remote])'))) return act(()=>post('/host-warning/dismiss',{outage_id:t.dataset.dismissHost}),'Dismiss refused');
+  if((t=c('[data-register-artifact-map]'))) {const id=t.dataset.registerArtifactMap,project_id=t.dataset.project;return act(async()=>{const preview=await post('/artifacts/'+encodeURIComponent(id)+'/map-preview',{project_id});if(!confirm(`Register this file as a tracked map?\nHost: ${preview.host}\nCheckout: ${preview.checkout}\nPath: ${preview.path}\nThis does not start an agent or claim a ticket.`))return;const result=await post('/artifacts/'+encodeURIComponent(id)+'/register-map',{project_id,checkout:preview.checkout,path:preview.path});go('map:'+result.map.id);},'Map registration refused');}
   if((t=c('[data-detach-artifact]'))) return act(()=>post('/attachments/'+encodeURIComponent(t.dataset.detachArtifact)+'/detach',{revision:Number(t.dataset.attachmentRevision)}),'Detach refused');
   if((t=c('[data-ack-artifact]'))) return act(()=>post('/artifact-attention/'+encodeURIComponent(t.dataset.ackArtifact)+'/ack',{}),'Acknowledgment refused');
   if(c('[data-refresh-github]')) return act(()=>post('/github/refresh',{}),'GitHub refresh refused');
@@ -753,6 +762,7 @@ document.addEventListener('submit', (e) => {
   if(f.dataset.sourcePreview) return previewSourceForm(f);
 
   const read = key => f.querySelector(`[data-key="${CSS.escape(key)}"]`).value;
+  if((t=f.dataset.artifactTypeForm))return act(()=>post('/artifacts/'+encodeURIComponent(t)+'/type',{owner_override:read('artifact-type:'+t)==='auto'?null:read('artifact-type:'+t)}),'Type change refused');
   if((t=f.dataset.attachArtifact)) { const [kind,...rest]=t.split(':'),id=rest.join(':'),raw=read('artifact-ref:'+t),reference=/^https?:\/\//.test(raw) ? {kind:'url',url:raw} : {kind:'file',host:read('artifact-host:'+t)||'local',path:raw};return act(()=>post('/artifacts/attach',{scope:{kind,id},reference,group:read('artifact-group:'+t),title:read('artifact-title:'+t)}),'Attach refused'); }
   if((t=f.dataset.attachExisting)) {const [kind,...rest]=t.split(':');return act(()=>post('/artifacts/attach',{scope:{kind,id:rest.join(':')},artifact_id:read('artifact-existing:'+t)}),'Attach refused');}
   if((t=f.dataset.watchRepository)) return act(()=>post('/projects/'+encodeURIComponent(t)+'/github/watches',{repository:read('github-repo:'+t),owner_login:read('github-owner:'+t),enabled:true}),'Watch refused');

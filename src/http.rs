@@ -47,6 +47,9 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/source-launches/:id", get(source_launch_status))
         .route("/artifacts", get(artifacts))
         .route("/artifacts/attach", post(attach_artifact))
+        .route("/artifacts/:id/type", post(set_artifact_type))
+        .route("/artifacts/:id/register-map", post(register_artifact_map))
+        .route("/artifacts/:id/map-preview", post(preview_artifact_map))
         .route("/attachments/:id/detach", post(detach_artifact))
         .route("/artifact-attention/:id/ack", post(acknowledge_artifact))
         .route("/projects/:id/github/watches", post(watch_repository))
@@ -651,6 +654,64 @@ async fn attach_artifact(State(app): State<Shared>, Json(b): Json<AttachBody>) -
             artifact_id: b.artifact_id,
             group: b.group,
             title: b.title,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct ArtifactTypeBody {
+    owner_override: Option<crate::artifacts::ArtifactType>,
+}
+async fn set_artifact_type(
+    State(app): State<Shared>,
+    Path(artifact_id): Path<String>,
+    Json(b): Json<ArtifactTypeBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::SetArtifactType {
+            artifact_id,
+            owner_override: b.owner_override,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct ArtifactMapPreviewBody {
+    project_id: String,
+}
+async fn preview_artifact_map(
+    State(app): State<Shared>,
+    Path(artifact_id): Path<String>,
+    Json(b): Json<ArtifactMapPreviewBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::PreviewArtifactMap {
+            artifact_id,
+            project_id: b.project_id,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct ArtifactMapBody {
+    project_id: String,
+    checkout: String,
+    path: String,
+}
+async fn register_artifact_map(
+    State(app): State<Shared>,
+    Path(artifact_id): Path<String>,
+    Json(b): Json<ArtifactMapBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::RegisterArtifactMap {
+            artifact_id,
+            project_id: b.project_id,
+            checkout: b.checkout,
+            path: b.path,
         },
     )
     .await
