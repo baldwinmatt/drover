@@ -2229,6 +2229,98 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
     assert_eq!(get(&hub, &cookie, "/api/overview")["ok"], true);
 }
 
+#[test]
+fn fifo_ledger_keeps_owner_controls_and_restart_responsive_without_losing_events() {
+    fn bounded(hub: &Hub, cookie: &str, method: &str, path: &str, body: &str) -> serde_json::Value {
+        let mut socket = TcpStream::connect(("127.0.0.1", hub.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(socket,"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",hub.port,body.len()).unwrap();
+        let mut response = String::new();
+        socket
+            .read_to_string(&mut response)
+            .expect("owner action blocked on nonregular ledger");
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{response}");
+        json(body)
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = start(dir.path(), "demo");
+    let cookie = login(&hub);
+    let (_, project) = post(&hub, &cookie, "/api/projects", r#"{"name":"FIFO history"}"#);
+    let (_, ws) = post(
+        &hub,
+        &cookie,
+        &format!(
+            "/api/projects/{}/workstreams",
+            project["project"]["id"].as_str().unwrap()
+        ),
+        r#"{"name":"Owner controls"}"#,
+    );
+    let id = ws["workstream"]["id"].as_str().unwrap();
+    let ledger = dir.path().join("ledger.jsonl");
+    std::fs::remove_file(&ledger).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&ledger)
+        .status()
+        .unwrap()
+        .success());
+    bounded(
+        &hub,
+        &cookie,
+        "POST",
+        &format!("/api/workstreams/{id}/priority"),
+        r#"{"priority":"now"}"#,
+    );
+    assert_eq!(
+        bounded(&hub, &cookie, "GET", "/api/overview", "")["workstreams"][0]["priority"],
+        "now"
+    );
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(state["ledger_outbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "priority_changed"));
+    hub.child.kill().unwrap();
+    hub.child.wait().unwrap();
+    let mut hub = start(dir.path(), "demo");
+    let cookie = login(&hub);
+    assert_eq!(
+        bounded(&hub, &cookie, "GET", "/api/overview", "")["workstreams"][0]["priority"],
+        "now"
+    );
+    assert_eq!(
+        bounded(
+            &hub,
+            &cookie,
+            "GET",
+            &format!("/api/workstreams/{id}/history"),
+            ""
+        )["history"]["status"],
+        "unavailable"
+    );
+    hub.child.kill().unwrap();
+    hub.child.wait().unwrap();
+    std::fs::remove_file(&ledger).unwrap();
+    let hub = start(dir.path(), "demo");
+    let cookie = login(&hub);
+    let history = bounded(
+        &hub,
+        &cookie,
+        "GET",
+        &format!("/api/workstreams/{id}/history"),
+        "",
+    );
+    assert!(history["history"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["label"] == "Priority changed to now"));
+}
+
 fn host_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
     get(h, cookie, "/api/hosts")["hosts"]
         .as_array()

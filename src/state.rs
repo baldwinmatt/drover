@@ -249,6 +249,7 @@ pub struct StateData {
 pub struct Store {
     path: PathBuf,
     committed: StateData,
+    history_deleted: std::sync::Arc<std::collections::BTreeSet<String>>,
     pub data: StateData,
 }
 
@@ -287,6 +288,7 @@ impl Store {
         let mut store = Self {
             path,
             committed: data.clone(),
+            history_deleted: std::sync::Arc::new(data.ledger_deleted.clone()),
             data,
         };
         store.flush_ledger();
@@ -372,6 +374,9 @@ impl Store {
             events
         })
     }
+    pub(crate) fn history_deletions(&self) -> std::sync::Arc<std::collections::BTreeSet<String>> {
+        self.history_deleted.clone()
+    }
     pub fn delete_ledger_event(&mut self, id: &str) -> Result<()> {
         let inserted = self.data.ledger_deleted.insert(id.into());
         if let Err(e) = self.save() {
@@ -379,6 +384,9 @@ impl Store {
                 self.data.ledger_deleted.remove(id);
             }
             return Err(e);
+        }
+        if inserted {
+            self.history_deleted = std::sync::Arc::new(self.data.ledger_deleted.clone());
         }
         crate::ledger::delete(&self.ledger_path(), id)
     }

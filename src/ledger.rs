@@ -3,7 +3,8 @@ use crate::state::{now_ms, StateData};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -479,36 +480,59 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
     out
 }
 
-pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e.into()),
-    };
+/// Inspect the descriptor after a nonblocking open; checking the path first is racy.
+fn regular(mut options: std::fs::OpenOptions, path: &Path) -> Result<std::fs::File> {
+    let file = options
+        .custom_flags(libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "ledger is not a regular file");
+    Ok(file)
+}
+
+fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
+    file.rewind()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
     let mut result = vec![];
+    let lines = text.lines().count();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str(line) {
             Ok(event) => result.push(event),
-            Err(_) if !text.ends_with('\n') && index + 1 == text.lines().count() => {}
+            Err(_) if !text.ends_with('\n') && index + 1 == lines => {}
             Err(e) => return Err(e).context("invalid ledger entry"),
         }
     }
     Ok(result)
 }
-fn repair_tail(path: &Path) -> Result<()> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+
+pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let mut file = match regular(options, path) {
+        Ok(file) => file,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(vec![])
+        }
+        Err(e) => return Err(e),
     };
+    read_open(&mut file)
+}
+
+fn repair_tail(file: &mut std::fs::File) -> Result<()> {
+    file.rewind()?;
+    let mut bytes = vec![];
+    file.read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.ends_with(b"\n") {
         return Ok(());
     }
     let begin = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
     if serde_json::from_slice::<LedgerEvent>(&bytes[begin..]).is_ok() {
         file.write_all(b"\n")?;
     } else {
@@ -517,15 +541,26 @@ fn repair_tail(path: &Path) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-/// The state outbox is committed before this best-effort append. Replay is ID-deduped.
+
+fn still_authoritative(file: &std::fs::File, path: &Path) -> Result<()> {
+    let opened = file.metadata()?;
+    let current = std::fs::metadata(path)?;
+    anyhow::ensure!(
+        current.is_file() && opened.dev() == current.dev() && opened.ino() == current.ino(),
+        "ledger path changed during persistence; pending events are retained"
+    );
+    Ok(())
+}
+/// The same verified descriptor is used for repair, dedupe and append. A broken
+/// ledger path leaves the state outbox intact instead of blocking owner actions.
 pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -> Result<()> {
-    repair_tail(path)?;
-    let existing = read(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    let mut file = regular(options, path)?;
+    still_authoritative(&file, path)?;
+    repair_tail(&mut file)?;
+    let existing = read_open(&mut file)?;
     let mut ids: BTreeSet<_> = existing.iter().map(|e| e.id.clone()).collect();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
     for event in pending {
         if deleted.contains(&event.id) || !ids.insert(event.id.clone()) {
             continue;
@@ -535,19 +570,29 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
         file.write_all(&line)?;
     }
     file.sync_all()?;
+    still_authoritative(&file, path)?;
     Ok(())
 }
+
 pub fn delete(path: &Path, id: &str) -> Result<()> {
     let events = read(path)?;
-    let tmp = path.with_extension("jsonl.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    for event in events.iter().filter(|e| e.id != id) {
-        serde_json::to_writer(&mut file, event)?;
-        file.write_all(b"\n")?;
+    let tmp = path.with_extension(format!("jsonl.{}.tmp", crate::random_hex(12)));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = regular(options, &tmp)?;
+    let result = (|| -> Result<()> {
+        for event in events.iter().filter(|e| e.id != id) {
+            serde_json::to_writer(&mut file, event)?;
+            file.write_all(b"\n")?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]

@@ -67,6 +67,10 @@ pub enum Request {
     },
     WorkstreamHistory {
         workstream_id: String,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        report_day: Option<u64>,
     },
     DeleteLedgerEvent {
         event_id: String,
@@ -335,6 +339,7 @@ struct Hub {
     host_observations: tokio::sync::Mutex<()>,
     github_observations: tokio::sync::Mutex<()>,
     active_waits: Mutex<HashMap<String, usize>>,
+    history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
 }
 
 struct AnswerWait<'a> {
@@ -1433,7 +1438,11 @@ impl Hub {
                 },
                 Err(e) => err(e),
             },
-            Request::WorkstreamHistory { workstream_id } => {
+            Request::WorkstreamHistory {
+                workstream_id,
+                cursor,
+                report_day,
+            } => {
                 let source = {
                     let store = self.store.lock().unwrap();
                     store
@@ -1444,16 +1453,29 @@ impl Hub {
                         .map(|w| {
                             (
                                 store.ledger_path(),
-                                store.data.ledger_deleted.clone(),
+                                store.history_deletions(),
                                 w.project_id.clone(),
                             )
                         })
                 };
                 match source {
-                    Some((path, deleted, project_id)) => Response::WorkstreamHistory {
-                        ok: true,
-                        history: crate::history::read(&path, &deleted, &project_id, &workstream_id),
-                    },
+                    Some((path, deleted, project_id)) => {
+                        let source = crate::history::Source {
+                            path,
+                            deleted,
+                            project_id,
+                            workstream_id,
+                        };
+                        let mut reader = self.history_reader.clone().lock_owned().await;
+                        match tokio::task::spawn_blocking(move || {
+                            reader.page(source, cursor.as_deref(), report_day)
+                        })
+                        .await
+                        {
+                            Ok(history) => Response::WorkstreamHistory { ok: true, history },
+                            Err(_) => err(anyhow::anyhow!("history worker unavailable")),
+                        }
+                    }
                     None => err(anyhow::anyhow!("unknown workstream {workstream_id}")),
                 }
             }
@@ -2156,6 +2178,7 @@ pub async fn run(
         host_observations: tokio::sync::Mutex::new(()),
         github_observations: tokio::sync::Mutex::new(()),
         active_waits: Mutex::new(HashMap::new()),
+        history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
     });
     let observing = hub.clone();
     tokio::spawn(async move {
@@ -2281,7 +2304,67 @@ mod tests {
             host_observations: tokio::sync::Mutex::new(()),
             github_observations: tokio::sync::Mutex::new(()),
             active_waits: Mutex::new(HashMap::new()),
+            history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_history_scan_does_not_block_live_owner_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let ws = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            store.create_workstream(&p.id, "W").unwrap().id
+        };
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let blocked = gate.clone();
+        hub.history_reader.lock().await.on_scan_for_test(move || {
+            if let Some(entered) = entered.lock().unwrap().take() {
+                entered.send(()).ok();
+            }
+            let (lock, notify) = &*blocked;
+            drop(
+                notify
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(3), |released| {
+                        !*released
+                    })
+                    .unwrap(),
+            );
+        });
+        let started = std::time::Instant::now();
+        let reading = hub.clone();
+        let history = tokio::spawn(async move {
+            reading
+                .handle(Request::WorkstreamHistory {
+                    workstream_id: ws,
+                    cursor: None,
+                    report_day: None,
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("history worker did not start")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "history scan blocked the async runtime"
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), hub.handle(Request::Overview))
+                .await
+                .unwrap(),
+            Response::Overview { ok: true, .. }
+        ));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(matches!(
+            history.await.unwrap(),
+            Response::WorkstreamHistory { ok: true, .. }
+        ));
     }
 
     #[tokio::test]

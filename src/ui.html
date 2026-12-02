@@ -123,6 +123,7 @@ const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(bo
 let historyView = { workstream_id: null, history: null };
 let historyGeneration = 0;
 const historyRequests = new Map();
+let historyPage = {workstream_id:null,cursor:null,previous:[],report_day:null,parent:null};
 let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [] };
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '', host: 'local' };
@@ -327,42 +328,67 @@ function workflowLauncher(w) {
 function historyPanel(w) {
   const link = (selection,label) => `<a class="lnk" href="#${esc(selection)}" data-sel="${esc(selection)}">${esc(label)}</a>`;
   const value = historyView.workstream_id === w.id ? historyView.history : null;
+  const nav = historyPage.workstream_id === w.id ? historyPage : {cursor:null,previous:[],report_day:null};
   let body = '<p class="muted">Loading history…</p>';
   if(value) {
     const warning = value.message ? `<p class="perr" role="status">${esc(value.message)}</p>` : '';
-    body = warning + (value.entries.length ? `<ol class="history-list">${value.entries.map(e => {
+    const navigation = `<div class="actions">${nav.previous.length ? '<button class="b" data-history-action="newer">Newer entries</button>' : ''}${value.next_cursor ? `<button class="b" data-history-action="older" data-history-cursor="${esc(value.next_cursor)}">Older entries</button>` : ''}${value.reset_required || nav.cursor ? '<button class="b" data-history-action="latest">Reload latest history</button>' : ''}${nav.report_day != null ? '<button class="b" data-history-action="timeline">Back to history</button>' : ''}</div>`;
+    body = warning + navigation + (value.entries.length ? `<ol class="history-list">${value.entries.map(e => {
       const date = new Date(e.at_ms), validDate = Number.isFinite(date.getTime()), stamp = validDate ? date.toISOString() : '';
       const label = e.report_count == null ? e.label : `${e.report_count} ${e.report_count === 1 ? 'report' : 'reports'} · ${validDate ? stamp.slice(0,10)+' (UTC)' : 'date unavailable'}`;
       const links = [...e.run_ids.map(id => runOf(id) ? link('run:'+id,id) : esc(id)), ...e.artifact_ids.map(id => artifactOf(id) ? link('artifact:'+id,artifactOf(id).title || id) : esc(id))];
-      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p></li>`;
+      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p>${e.report_day == null ? '' : `<button class="b" data-history-action="reports" data-history-day="${e.report_day}">Show all ${e.report_count} reports</button>`}</li>`;
     }).join('')}</ol>` : '<p class="muted">No recorded history for this workstream.</p>');
   }
-  return `<section data-workstream-history="${esc(w.id)}"><h3>History</h3>${body}</section>`;
+  return `<section data-workstream-history="${esc(w.id)}"><h3 tabindex="-1" data-history-title>History${nav.report_day == null ? '' : ' · reports'}</h3>${body}</section>`;
+}
+function historyFocusSelector(element) {
+  if(!element?.closest?.('[data-workstream-history]')) return null;
+  if(element.hasAttribute('data-history-title')) return '[data-history-title]';
+  const attribute = element.hasAttribute('data-sel') ? 'data-sel' : element.hasAttribute('data-history-action') ? 'data-history-action' : null;
+  if(!attribute) return null;
+  const entry = element.closest('[data-history-entry]');
+  return (entry ? `[data-history-entry="${CSS.escape(entry.dataset.historyEntry)}"] ` : '') + `[${attribute}="${CSS.escape(element.getAttribute(attribute))}"]`;
+}
+function updateHistorySection(id) {
+  const section = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"]`);
+  if(!section) return;
+  const active = section.contains(document.activeElement) ? historyFocusSelector(document.activeElement) : null;
+  const scroll = $('detail').scrollTop;
+  section.outerHTML = historyPanel(wsOf(id));
+  $('detail').scrollTop = scroll;
+  if(active) {
+    const next = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"]`);
+    (next.querySelector(active) || next.querySelector('[data-history-title]')).focus({preventScroll:true});
+  }
+}
+function navigateHistory(button) {
+  const [kind,...rest] = sel.split(':'), id = rest.join(':');
+  if(kind !== 'ws' || !wsOf(id) || historyPage.workstream_id !== id) return;
+  const action = button.dataset.historyAction;
+  if(action === 'older') { historyPage.previous.push(historyPage.cursor); historyPage.cursor = button.dataset.historyCursor; }
+  else if(action === 'newer') historyPage.cursor = historyPage.previous.pop() ?? null;
+  else if(action === 'reports') { historyPage = {...historyPage,cursor:null,previous:[],report_day:Number(button.dataset.historyDay),parent:{cursor:historyPage.cursor,previous:[...historyPage.previous]}}; }
+  else if(action === 'timeline') { const parent = historyPage.parent; historyPage = {workstream_id:id,cursor:parent?.cursor ?? null,previous:parent?.previous ?? [],report_day:null,parent:null}; }
+  else historyPage = {workstream_id:id,cursor:null,previous:[],report_day:null,parent:null};
+  historyGeneration++;historyView = {workstream_id:id,history:null};updateHistorySection(id);void refreshHistory();
 }
 async function refreshHistory() {
   const [kind,...rest] = sel.split(':'), id = rest.join(':');
   if(kind !== 'ws' || !wsOf(id)) return;
-  if(historyRequests.has(id)) return;
+  if(historyPage.workstream_id !== id) historyPage = {workstream_id:id,cursor:null,previous:[],report_day:null,parent:null};
+  const nav = {...historyPage}, requestKey = JSON.stringify([id,nav.cursor,nav.report_day]);
+  if(historyRequests.has(requestKey)) return;
   const generation = historyGeneration, request = {};
-  historyRequests.set(id,request);
+  historyRequests.set(requestKey,request);
+  const query = new URLSearchParams();if(nav.cursor)query.set('cursor',nav.cursor);if(nav.report_day != null)query.set('report_day',String(nav.report_day));
   let value;
-  try { value = (await api('/workstreams/'+encodeURIComponent(id)+'/history')).history; }
+  try { value = (await api('/workstreams/'+encodeURIComponent(id)+'/history'+(query.size ? '?'+query : ''))).history; }
   catch(err) { if(err.message === 'not authenticated') return; value = {status:'unavailable',message:'History could not be loaded. Current workstream state is still available.',entries:[]}; }
-  finally { if(historyRequests.get(id) === request) historyRequests.delete(id); }
+  finally { if(historyRequests.get(requestKey) === request) historyRequests.delete(requestKey); }
   if(generation !== historyGeneration || sel !== 'ws:'+id) return;
   if(historyView.workstream_id !== id || JSON.stringify(historyView.history) !== JSON.stringify(value)) {
-    historyView = {workstream_id:id,history:value};
-    const section = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"]`);
-    if(section) {
-      const active = section.contains(document.activeElement) ? document.activeElement.dataset.sel : null;
-      const scroll = $('detail').scrollTop;
-      section.outerHTML = historyPanel(wsOf(id));
-      $('detail').scrollTop = scroll;
-      if(active) {
-        const next = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"] [data-sel="${CSS.escape(active)}"]`);
-        if(next) next.focus({preventScroll:true});
-      }
-    }
+    historyView = {workstream_id:id,history:value};updateHistorySection(id);
   }
 }
 function wsPanel(w) {
@@ -435,13 +461,15 @@ function detail() {
 function render() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
   const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
   rail(); detail();
   for (const i of document.querySelectorAll('[data-key]')) i.value = valueOf(i.dataset.key, i.dataset.default ?? (i.dataset.key === 'cli' ? 'claude' : ''));
   $('rail').scrollTop = sr; $('detail').scrollTop = sd;
-  if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus(); }
+  if(historyFocus) { const section = document.querySelector(`[data-workstream-history="${CSS.escape(historyScope)}"]`);(section?.querySelector(historyFocus) || section?.querySelector('[data-history-title]'))?.focus({preventScroll:true}); }
+  else if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus(); }
   if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus(); try { i.setSelectionRange(...caret); } catch {} } }
 }
 // Expand the tree so the selected row is visible.
@@ -483,6 +511,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-retry-confirmation]'))) return confirmWorkflow(pendingConfirmation(t.dataset.retryConfirmation),true);
   if((t=c('[data-reconcile-launch]'))) return reconcileWorkflow(t.dataset.reconcileLaunch);
   if ((t = c('[data-confirm-launch]'))) return confirmWorkflow(launchPreview);
+  if ((t = c('[data-history-action]'))) { e.preventDefault(); return navigateHistory(t); }
   if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }

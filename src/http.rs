@@ -2,7 +2,7 @@
 //! hub daemon over its Unix socket. It holds no durable state of its own.
 
 use crate::daemon::{call, Request};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -561,8 +561,25 @@ async fn ledger(State(app): State<Shared>) -> Response {
     )
     .await
 }
-async fn workstream_history(State(app): State<Shared>, Path(id): Path<String>) -> Response {
-    forward(&app, Request::WorkstreamHistory { workstream_id: id }).await
+#[derive(Deserialize)]
+struct HistoryQuery {
+    cursor: Option<String>,
+    report_day: Option<u64>,
+}
+async fn workstream_history(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    forward(
+        &app,
+        Request::WorkstreamHistory {
+            workstream_id: id,
+            cursor: query.cursor,
+            report_day: query.report_day,
+        },
+    )
+    .await
 }
 async fn delete_ledger_event(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::DeleteLedgerEvent { event_id: id }).await
