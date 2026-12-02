@@ -2147,6 +2147,88 @@ fn get(h: &Hub, cookie: &str, path: &str) -> serde_json::Value {
     json(&b)
 }
 
+#[test]
+fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_health() {
+    use drover::ledger::LedgerEvent;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("History project").unwrap();
+    let ws = store.create_workstream(&project.id, "History").unwrap();
+    let other = store.create_workstream(&project.id, "Other").unwrap();
+    drop(store);
+    let entry = |id: &str, workstream: &str, kind: &str, at_ms: u64| LedgerEvent {
+        id: id.into(),
+        at_ms,
+        kind: kind.into(),
+        actor: "PRIVATE_ACTOR".into(),
+        project_id: Some(project.id.clone()),
+        project_name: Some("History project".into()),
+        workstream_id: Some(workstream.into()),
+        workstream_name: None,
+        run_id: Some("run_historical".into()),
+        artifact_id: Some("artifact_historical".into()),
+        reference: Some("PRIVATE_REFERENCE".into()),
+        outcome: Some("PRIVATE_QUESTION_AND_ANSWER".into()),
+        push: None,
+    };
+    let ledger = dir.path().join("ledger.jsonl");
+    let entries = [
+        entry("asked", &ws.id, "question_asked", 1),
+        entry("report1", &ws.id, "status_reported", 2),
+        entry("report2", &ws.id, "artifact_reported", 3),
+        entry("answered", &ws.id, "question_answered", 4),
+        entry("OTHER_WORKSTREAM", &other.id, "question_answered", 999),
+    ];
+    std::fs::write(
+        &ledger,
+        entries
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut hub = start(dir.path(), "demo");
+    let host = format!("127.0.0.1:{}", hub.port);
+    let path = format!("/api/workstreams/{}/history", ws.id);
+    assert_eq!(req(hub.port, "GET", &path, &host, None, None).0, 401);
+    let cookie = login(&hub);
+    let value = get(&hub, &cookie, &path);
+    assert_eq!(value["history"]["status"], "ready");
+    let history = value["history"]["entries"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["label"], "Agent question answered");
+    assert_eq!(history[1]["report_count"], 2);
+    assert_eq!(history[2]["label"], "Agent question asked");
+    assert!(!value.to_string().contains("PRIVATE"));
+    assert!(!value.to_string().contains("OTHER_WORKSTREAM"));
+    assert_eq!(
+        get(&hub, &cookie, "/api/workstreams/unknown/history")["ok"],
+        false
+    );
+    hub.child.kill().unwrap();
+    hub.child.wait().unwrap();
+    let hub = start(dir.path(), "demo");
+    let cookie = login(&hub);
+    assert_eq!(get(&hub, &cookie, &path), value);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&ledger)
+        .unwrap()
+        .write_all(b"{\"unfinished\":")
+        .unwrap();
+    let partial = get(&hub, &cookie, &path);
+    assert_eq!(partial["history"]["status"], "incomplete");
+    assert_eq!(partial["history"]["entries"], value["history"]["entries"]);
+    std::fs::remove_file(&ledger).unwrap();
+    assert_eq!(get(&hub, &cookie, &path)["history"]["status"], "missing");
+    std::fs::create_dir(&ledger).unwrap();
+    assert_eq!(
+        get(&hub, &cookie, &path)["history"]["status"],
+        "unavailable"
+    );
+    assert_eq!(get(&hub, &cookie, "/api/overview")["ok"], true);
+}
+
 fn host_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
     get(h, cookie, "/api/hosts")["hosts"]
         .as_array()

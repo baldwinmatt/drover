@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod daemon;
 pub mod github;
 pub mod herdr;
+pub mod history;
 pub mod host;
 pub mod http;
 pub mod ledger;

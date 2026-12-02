@@ -45,6 +45,7 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/projects/:id/execution", post(configure_project))
         .route("/projects/:id/workflows", post(save_workflow))
         .route("/workstreams/:id/preview", post(preview_workflow))
+        .route("/workstreams/:id/history", get(workstream_history))
         .route("/workstreams/:id/workflow-runs", post(launch_workflow))
         .route("/workflow-launches/:id", get(workflow_launch_status))
         .route("/projects/:id/priority", post(set_project_priority))
@@ -559,6 +560,9 @@ async fn ledger(State(app): State<Shared>) -> Response {
         },
     )
     .await
+}
+async fn workstream_history(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::WorkstreamHistory { workstream_id: id }).await
 }
 async fn delete_ledger_event(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::DeleteLedgerEvent { event_id: id }).await

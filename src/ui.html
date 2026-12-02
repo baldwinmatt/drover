@@ -52,6 +52,7 @@
   .newproj { display: flex; gap: 6px; padding: 12px; } .newproj input { min-width: 0; }
 
   h2 { font-size: 20px; margin: 0 0 2px; letter-spacing: -.02em; } h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 22px 0 8px; font-weight: 600; }
+  .history-list { list-style: none; padding: 0; }
   .crumb { color: var(--muted); margin-bottom: 14px; } a.lnk { cursor: pointer; text-decoration: underline dotted; color: inherit; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; margin-bottom: 10px; }
   .card.urgent { border-left: 4px solid var(--bad); } .card.warn { border-left: 4px solid var(--warn); } .card.info { border-left: 4px solid var(--info); }
@@ -119,6 +120,9 @@ async function api(path, opts = {}) {
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
 
 // ---- state --------------------------------------------------------------------
+let historyView = { workstream_id: null, history: null };
+let historyGeneration = 0;
+const historyRequests = new Map();
 let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [] };
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '', host: 'local' };
@@ -320,6 +324,47 @@ function workflowLauncher(w) {
   return `<h3>Launch from workflow</h3><form class="card" data-workflow-preview="${esc(w.id)}"><label>Workstream<select data-key="${key}workstream" data-default="${esc(w.id)}" aria-label="Launch workstream">${D.workstreams.filter(x=>x.project_id===w.project_id).map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></label><label>Workflow<select data-key="${key}workflow" data-default="${esc(o.workflow_id)}" aria-label="Workflow">${fs.map(f=>`<option value="${esc(f.id)}">${esc(f.name)} · revision ${f.revision}</option>`).join('')}</select></label>${field(key+'host','Host override (optional)')}${field(key+'cli','CLI override (optional)')}${field(key+'model','Model override (empty uses CLI default)', f?.model ?? '')}${field(key+'instructions','Launch instructions', f?.instructions ?? '', 'textarea')}${field(key+'prompt','Task prompt','','textarea')}<button class="b">Preview launch</button></form>
   ${launchPreview?.origin_id===w.id ? `<div class="card" data-preview><h3>Review launch</h3><p>Workstream: ${esc(wsOf(launchPreview.expected.workstream_id)?.name ?? launchPreview.expected.workstream_id)}</p><p>${esc(launchPreview.expected.workflow_name)} · revision ${launchPreview.expected.workflow_revision} · ${esc(launchPreview.expected.host)} · ${esc(launchPreview.expected.cli)} · ${esc(launchPreview.expected.model ?? 'CLI default')}</p><p class="mono">${esc(launchPreview.expected.cwd)}</p><pre style="white-space:pre-wrap">${esc(launchPreview.expected.final_prompt)}</pre><button class="b primary" data-confirm-launch="${esc(w.id)}" ${launchConfirmBusy ? 'disabled' : ''}>Confirm launch</button></div>` : ''}`;
 }
+function historyPanel(w) {
+  const link = (selection,label) => `<a class="lnk" href="#${esc(selection)}" data-sel="${esc(selection)}">${esc(label)}</a>`;
+  const value = historyView.workstream_id === w.id ? historyView.history : null;
+  let body = '<p class="muted">Loading history…</p>';
+  if(value) {
+    const warning = value.message ? `<p class="perr" role="status">${esc(value.message)}</p>` : '';
+    body = warning + (value.entries.length ? `<ol class="history-list">${value.entries.map(e => {
+      const date = new Date(e.at_ms), validDate = Number.isFinite(date.getTime()), stamp = validDate ? date.toISOString() : '';
+      const label = e.report_count == null ? e.label : `${e.report_count} ${e.report_count === 1 ? 'report' : 'reports'} · ${validDate ? stamp.slice(0,10)+' (UTC)' : 'date unavailable'}`;
+      const links = [...e.run_ids.map(id => runOf(id) ? link('run:'+id,id) : esc(id)), ...e.artifact_ids.map(id => artifactOf(id) ? link('artifact:'+id,artifactOf(id).title || id) : esc(id))];
+      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p></li>`;
+    }).join('')}</ol>` : '<p class="muted">No recorded history for this workstream.</p>');
+  }
+  return `<section data-workstream-history="${esc(w.id)}"><h3>History</h3>${body}</section>`;
+}
+async function refreshHistory() {
+  const [kind,...rest] = sel.split(':'), id = rest.join(':');
+  if(kind !== 'ws' || !wsOf(id)) return;
+  if(historyRequests.has(id)) return;
+  const generation = historyGeneration, request = {};
+  historyRequests.set(id,request);
+  let value;
+  try { value = (await api('/workstreams/'+encodeURIComponent(id)+'/history')).history; }
+  catch(err) { if(err.message === 'not authenticated') return; value = {status:'unavailable',message:'History could not be loaded. Current workstream state is still available.',entries:[]}; }
+  finally { if(historyRequests.get(id) === request) historyRequests.delete(id); }
+  if(generation !== historyGeneration || sel !== 'ws:'+id) return;
+  if(historyView.workstream_id !== id || JSON.stringify(historyView.history) !== JSON.stringify(value)) {
+    historyView = {workstream_id:id,history:value};
+    const section = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"]`);
+    if(section) {
+      const active = section.contains(document.activeElement) ? document.activeElement.dataset.sel : null;
+      const scroll = $('detail').scrollTop;
+      section.outerHTML = historyPanel(wsOf(id));
+      $('detail').scrollTop = scroll;
+      if(active) {
+        const next = document.querySelector(`[data-workstream-history="${CSS.escape(id)}"] [data-sel="${CSS.escape(active)}"]`);
+        if(next) next.focus({preventScroll:true});
+      }
+    }
+  }
+}
 function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
   const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
@@ -330,6 +375,7 @@ function wsPanel(w) {
    ${workflowLauncher(w)}
    <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
    ${artifactPanel({kind:'workstream',id:w.id})}
+   ${historyPanel(w)}
    <h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
 }
 function projPanel(p) {
@@ -374,6 +420,7 @@ function detail() {
   else if (t === 't') { const n = needs().find(x => x.id === sel); h = n ? needPanel(n) : runOf(id) ? runPanel(runOf(id)) : ''; }
   else if (t === 'h' && hostOf(id)) h = hostPanel(hostOf(id));
   else if(t==='artifact-attention') {const n=allNeeds().find(n=>n.id===sel);h=n ? needPanel(n) : '<p>This attention item is cleared.</p>';}
+  else if (t === 'artifact' && artifactOf(id)) h = `<h2>Artifact</h2>${artifactCard(artifactOf(id),null)}`;
   else if (t === 'run' && runOf(id)) h = runPanel(runOf(id));
   else if (t === 'ws' && wsOf(id)) h = wsPanel(wsOf(id));
   else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
@@ -403,7 +450,7 @@ function expandFor(s) {
   if (t === 'run' && runOf(id)) { open.add(runOf(id).workstream_id); const w = wsOf(runOf(id).workstream_id); if (w) open.add(w.project_id); }
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
 }
-const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); };
+const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
 
 // ---- data ---------------------------------------------------------------------
 async function refresh(force) {
@@ -416,6 +463,7 @@ async function refresh(force) {
     if (force || s !== sig) { sig = s; D = next; render(); }
     $('session').classList.toggle('bad', !!p.error);
     if (hubDown) { hubDown = false; banner(''); }
+    void refreshHistory();
   } catch (err) { if (err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } }
 }
 async function act(fn, refusal) {

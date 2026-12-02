@@ -48,3 +48,5 @@ cargo build && (cd tests/browser && npm ci && npm test)   # headless Chrome UI t
 The browser test uses the synthetic fake Herdr, so it needs only Chrome (`CHROME_PATH` overrides the lookup). CI runs both on every push to `main` and every pull request.
 
 Artifacts, read-only GitHub observation and ledger behavior are documented in [Artifacts](docs/artifacts.md).
+
+Each workstream shows its recorded history, newest first, with links to runs and artifacts. Agent status, artifact and push reports are grouped into one count per UTC day. History reads only `ledger.jsonl`; it never copies question or answer text. A missing, incomplete or unreadable ledger is shown explicitly without disabling current workstream controls.

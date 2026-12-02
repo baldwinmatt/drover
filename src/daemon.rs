@@ -65,6 +65,9 @@ pub enum Request {
     Ledger {
         workstream_id: Option<String>,
     },
+    WorkstreamHistory {
+        workstream_id: String,
+    },
     DeleteLedgerEvent {
         event_id: String,
     },
@@ -231,6 +234,10 @@ pub enum Response {
     Ledger {
         ok: bool,
         events: Vec<crate::ledger::LedgerEvent>,
+    },
+    WorkstreamHistory {
+        ok: bool,
+        history: crate::history::WorkstreamHistory,
     },
     Err {
         ok: bool,
@@ -1426,6 +1433,30 @@ impl Hub {
                 },
                 Err(e) => err(e),
             },
+            Request::WorkstreamHistory { workstream_id } => {
+                let source = {
+                    let store = self.store.lock().unwrap();
+                    store
+                        .data
+                        .workstreams
+                        .iter()
+                        .find(|w| w.id == workstream_id)
+                        .map(|w| {
+                            (
+                                store.ledger_path(),
+                                store.data.ledger_deleted.clone(),
+                                w.project_id.clone(),
+                            )
+                        })
+                };
+                match source {
+                    Some((path, deleted, project_id)) => Response::WorkstreamHistory {
+                        ok: true,
+                        history: crate::history::read(&path, &deleted, &project_id, &workstream_id),
+                    },
+                    None => err(anyhow::anyhow!("unknown workstream {workstream_id}")),
+                }
+            }
             Request::Ledger { workstream_id } => match self.store.lock().unwrap().ledger_events() {
                 Ok(mut events) => {
                     events.retain(|e| {
