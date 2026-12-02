@@ -258,8 +258,7 @@ async fn main() -> Result<()> {
                 bail!("--herdr-session must not be empty");
             }
             std::fs::create_dir_all(&state_dir)?;
-            let token = load_or_create_token(&state_dir.join("auth-token"))?;
-            let store = state::Store::open(state::state_path(&state_dir))?;
+            let _state_lock = lock_hub_state(&state_dir)?;
             let socket = socket.unwrap_or_else(|| state_dir.join("hub.sock"));
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
 
@@ -268,6 +267,8 @@ async fn main() -> Result<()> {
             let tcp = tokio::net::TcpListener::bind(listen)
                 .await
                 .with_context(|| format!("binding {listen}"))?;
+            let token = load_or_create_token(&state_dir.join("auth-token"))?;
+            let store = state::Store::open(state::state_path(&state_dir))?;
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,
                 socket: std::fs::canonicalize(&socket)?,
@@ -314,4 +315,26 @@ fn load_or_create_token(path: &std::path::Path) -> Result<String> {
         .open(path)?;
     writeln!(f, "{token}")?;
     Ok(token)
+}
+
+/// Keep this descriptor alive for the entire hub lifetime, including startup.
+fn lock_hub_state(dir: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("hub.lock"))?;
+    // SAFETY: flock operates only on the valid descriptor owned above.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!(
+            "a hub daemon is already using {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(file)
 }

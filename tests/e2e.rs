@@ -5198,3 +5198,54 @@ fn failed_starting_save_releases_claim_without_any_herdr_attempt() {
     assert_eq!(count(&log, "tab create"), 0);
     assert_eq!(count(&log, "agent start"), 0);
 }
+
+#[test]
+fn second_hub_refusal_does_not_mutate_a_live_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_TAB_DELAY", "10"),
+        ],
+    );
+    let c = login(&h);
+    let w = workstream(&h, &c);
+    let (status, run) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{w}/runs"),
+        r#"{"cwd":"/tmp"}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(run["run"]["status"], "launching");
+    wait_until("launching tab", || count(&log, "tab create") == 1);
+    let state = std::fs::read(dir.path().join("state.json")).unwrap();
+    let ledger = std::fs::read(dir.path().join("ledger.jsonl")).unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["hub", "--state-dir"])
+        .arg(dir.path())
+        .args([
+            "--listen",
+            &format!("127.0.0.1:{}", free_port()),
+            "--herdr-session",
+            "demo",
+            "--herdr-bin",
+            FAKE_HERDR,
+        ])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("already"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(std::fs::read(dir.path().join("state.json")).unwrap(), state);
+    assert_eq!(
+        std::fs::read(dir.path().join("ledger.jsonl")).unwrap(),
+        ledger
+    );
+}
