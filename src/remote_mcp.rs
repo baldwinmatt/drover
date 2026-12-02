@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteEvent {
+    #[serde(default)]
+    pub sequence: u64,
     pub id: String,
     pub run_id: String,
     pub emitted_ms: u64,
@@ -52,6 +54,18 @@ pub struct RemoteAnswer {
     pub question_id: String,
     pub answer: String,
 }
+/// A page stays comfortably below the spoke's one MiB frame limit, even
+/// with JSON escaping and reply envelopes. No accepted event exceeds half a page.
+pub const SYNC_BYTES: usize = 256 * 1024;
+pub const SYNC_ITEMS: usize = 32;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteSync {
+    pub events: Vec<RemoteEvent>,
+    pub answer_receipts: Vec<String>,
+    pub next: Option<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Channel {
     run: Run,
@@ -61,6 +75,8 @@ struct Channel {
 struct Data {
     #[serde(default)]
     channels: BTreeMap<String, Channel>,
+    #[serde(default)]
+    next_sequence: u64,
     #[serde(default)]
     questions: Vec<Question>,
     #[serde(default)]
@@ -72,11 +88,19 @@ struct Durable {
 }
 impl Durable {
     fn open(path: PathBuf) -> Result<Self> {
-        let data = match std::fs::read(&path) {
+        let mut data: Data = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).context("invalid execution-host MCP state")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
             Err(e) => return Err(e.into()),
         };
+        // Older protocol states predate sequence cursors. Preserve order and IDs.
+        for e in &mut data.outbox {
+            if e.sequence == 0 {
+                data.next_sequence += 1;
+                e.sequence = data.next_sequence;
+            }
+            data.next_sequence = data.next_sequence.max(e.sequence);
+        }
         let mut s = Self { path, data };
         let interrupted: Vec<_> = s
             .data
@@ -108,6 +132,12 @@ impl Durable {
         Ok(s)
     }
     fn save(&self) -> Result<()> {
+        for event in &self.data.outbox {
+            ensure!(
+                serde_json::to_vec(event)?.len() <= SYNC_BYTES / 2,
+                "remote event exceeds replay page limit"
+            );
+        }
         private_json(&self.path, &self.data)
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
@@ -145,7 +175,9 @@ fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 fn event(d: &mut Data, run: &str, payload: RemotePayload) {
+    d.next_sequence += 1;
     d.outbox.push(RemoteEvent {
+        sequence: d.next_sequence,
         id: format!("event_{}", crate::random_hex(16)),
         run_id: run.into(),
         emitted_ms: crate::state::now_ms(),
@@ -318,7 +350,20 @@ impl RemoteMcp {
             Ok(())
         });
     }
-    pub fn sync(&self, acks: &[String], answers: &[RemoteAnswer]) -> Result<Vec<RemoteEvent>> {
+    pub fn sync(
+        &self,
+        acks: &[String],
+        answers: &[RemoteAnswer],
+        after: u64,
+    ) -> Result<RemoteSync> {
+        ensure!(
+            acks.len() <= SYNC_ITEMS && answers.len() <= SYNC_ITEMS,
+            "sync batch exceeds item limit"
+        );
+        ensure!(
+            serde_json::to_vec(&(acks, answers))?.len() <= SYNC_BYTES,
+            "sync batch exceeds byte limit"
+        );
         let events = self.store.lock().unwrap().edit(|d| {
             for answer in answers {
                 let q = d
@@ -339,7 +384,25 @@ impl RemoteMcp {
                 q.answered_ms = Some(crate::state::now_ms());
             }
             d.outbox.retain(|e| !acks.contains(&e.id));
-            Ok(d.outbox.clone())
+            let mut result = RemoteSync {
+                answer_receipts: answers.iter().map(|a| a.question_id.clone()).collect(),
+                ..RemoteSync::default()
+            };
+            for event in d.outbox.iter().filter(|e| e.sequence > after) {
+                result.events.push(event.clone());
+                if result.events.len() > SYNC_ITEMS
+                    || serde_json::to_vec(&result)?.len() > SYNC_BYTES
+                {
+                    result.events.pop();
+                    result.next = result.events.last().map(|e| e.sequence);
+                    ensure!(
+                        result.next.is_some(),
+                        "remote event exceeds replay frame limit"
+                    );
+                    break;
+                }
+            }
+            Ok(result)
         })?;
         self.answered.notify_waiters();
         Ok(events)
@@ -637,6 +700,151 @@ mod tests {
         )
     }
     #[tokio::test]
+    async fn bounded_replay_keeps_large_backlogs_and_receipts_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let open = || {
+            RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("spoke.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap()
+        };
+        let mcp = open();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let first = mcp
+            .agent(
+                &token,
+                Request::AskQuestion {
+                    run_id: run.id.clone(),
+                    text: "seed".into(),
+                    choices: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let q: Question = serde_json::from_value(first["question"].clone()).unwrap();
+        // More than one MiB in both directions, including an event the hub
+        // cannot import. Cursor paging must retain it without starving the rest.
+        mcp.store
+            .lock()
+            .unwrap()
+            .edit(|d| {
+                d.outbox.clear();
+                d.questions.clear();
+                for n in 0..300 {
+                    let mut q = q.clone();
+                    q.id = format!("question_{n}");
+                    d.questions.push(q);
+                    event(
+                        d,
+                        &run.id,
+                        RemotePayload::Status {
+                            message: "x".repeat(4000),
+                        },
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        let answers: Vec<_> = (0..300)
+            .map(|n| RemoteAnswer {
+                run_id: run.id.clone(),
+                question_id: format!("question_{n}"),
+                answer: "a".repeat(4000),
+            })
+            .collect();
+        assert!(serde_json::to_vec(&answers).unwrap().len() > 1 << 20);
+        assert!(mcp.sync(&[], &answers, 0).is_err());
+        let mut receipts = std::collections::BTreeSet::new();
+        for batch in answers.chunks(SYNC_ITEMS) {
+            let result = mcp.sync(&[], batch, 0).unwrap();
+            assert!(serde_json::to_vec(&result).unwrap().len() <= SYNC_BYTES);
+            receipts.extend(result.answer_receipts);
+        }
+        assert_eq!(receipts.len(), 300);
+        let mut cursor = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut retained = None;
+        loop {
+            let result = mcp.sync(&[], &[], cursor).unwrap();
+            assert!(serde_json::to_vec(&result).unwrap().len() <= SYNC_BYTES);
+            let mut acks = vec![];
+            for e in result.events {
+                assert!(seen.insert(e.id.clone()));
+                if retained.is_none() {
+                    retained = Some(e.id);
+                } else {
+                    acks.push(e.id);
+                }
+            }
+            mcp.sync(&acks, &[], cursor).unwrap();
+            match result.next {
+                Some(next) => {
+                    assert!(next > cursor);
+                    cursor = next;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 300);
+        drop(mcp);
+        let mcp = open();
+        assert_eq!(
+            mcp.sync(&[], &[], 0).unwrap().events[0].id,
+            retained.unwrap()
+        );
+        assert!(mcp
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .questions
+            .iter()
+            .all(|q| q.answer.as_deref() == Some("a".repeat(4000).as_str())));
+        let next = mcp
+            .agent(
+                &token,
+                Request::AskQuestion {
+                    run_id: run.id.clone(),
+                    text: "next question".into(),
+                    choices: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let id = next["question"]["id"].as_str().unwrap();
+        let receipt = mcp
+            .sync(
+                &[],
+                &[RemoteAnswer {
+                    run_id: run.id.clone(),
+                    question_id: id.into(),
+                    answer: "next answer".into(),
+                }],
+                0,
+            )
+            .unwrap();
+        assert_eq!(receipt.answer_receipts, vec![id]);
+        let result = mcp
+            .agent(
+                &token,
+                Request::WaitAnswer {
+                    run_id: run.id,
+                    question_id: id.into(),
+                    wait_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["question"]["answer"], "next answer");
+    }
+
+    #[tokio::test]
     async fn capabilities_scope_questions_and_owner_actions_and_outbox_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = runs(dir.path());
@@ -692,7 +900,7 @@ mod tests {
             )
             .await
             .is_err());
-        let event_id = mcp.sync(&[], &[]).unwrap()[0].id.clone();
+        let event_id = mcp.sync(&[], &[], 0).unwrap().events[0].id.clone();
         drop(mcp);
         let mcp = RemoteMcp::open(
             dir.path(),
@@ -700,7 +908,7 @@ mod tests {
             HerdrClient::new("missing-herdr", "demo"),
         )
         .unwrap();
-        assert_eq!(mcp.sync(&[], &[]).unwrap()[0].id, event_id);
+        assert_eq!(mcp.sync(&[], &[], 0).unwrap().events[0].id, event_id);
         assert!(mcp
             .sync(
                 &[],
@@ -708,7 +916,8 @@ mod tests {
                     run_id: b.id,
                     question_id: id.clone(),
                     answer: "yes".into()
-                }]
+                }],
+                0
             )
             .is_err());
         mcp.sync(
@@ -718,6 +927,7 @@ mod tests {
                 question_id: id.clone(),
                 answer: "yes".into(),
             }],
+            0,
         )
         .unwrap();
         let answer = mcp
@@ -750,7 +960,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(mcp.sync(&[], &[]).unwrap().len(), 1);
+        assert_eq!(mcp.sync(&[], &[], 0).unwrap().events.len(), 1);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(dir.path().join("agent-state.json"))
@@ -798,6 +1008,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(mcp.sync(&[], &[]).unwrap().len(), 1);
+        assert_eq!(mcp.sync(&[], &[], 0).unwrap().events.len(), 1);
     }
 }

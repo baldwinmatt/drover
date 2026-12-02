@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -30,6 +30,8 @@ pub enum SpokeRequest {
         run: Box<crate::state::Run>,
     },
     SyncAgents {
+        #[serde(default)]
+        after: u64,
         acks: Vec<String>,
         answers: Vec<crate::remote_mcp::RemoteAnswer>,
     },
@@ -237,9 +239,15 @@ impl Spoke {
                 }
                 SpokeReply::from(self.remote_mcp.prepare(*run).map_err(Into::into))
             }
-            SpokeRequest::SyncAgents { acks, answers } => {
-                SpokeReply::from(self.remote_mcp.sync(&acks, &answers).map_err(Into::into))
-            }
+            SpokeRequest::SyncAgents {
+                acks,
+                answers,
+                after,
+            } => SpokeReply::from(
+                self.remote_mcp
+                    .sync(&acks, &answers, after)
+                    .map_err(Into::into),
+            ),
             SpokeRequest::CheckDirectory { path } => SpokeReply::ok(
                 json!({"exists":Path::new(&path).is_absolute()&&Path::new(&path).is_dir()}),
             ),

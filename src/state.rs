@@ -216,6 +216,10 @@ pub struct HostOutage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
     #[serde(default)]
+    pub remote_answer_receipts: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub remote_sync_cursors: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
     pub remote_event_ids: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub host_outages: std::collections::BTreeMap<String, HostOutage>,
@@ -943,6 +947,25 @@ pub fn state_path(dir: &Path) -> PathBuf {
 }
 
 impl Store {
+    pub(crate) fn checkpoint_remote_sync(
+        &mut self,
+        binding: &str,
+        next: Option<u64>,
+        receipts: &[String],
+    ) -> Result<()> {
+        let old = self.data.clone();
+        self.data
+            .remote_sync_cursors
+            .insert(binding.into(), next.unwrap_or(0));
+        self.data
+            .remote_answer_receipts
+            .extend(receipts.iter().map(|id| format!("{binding}:{id}")));
+        if let Err(e) = self.save() {
+            self.data = old;
+            return Err(e);
+        }
+        Ok(())
+    }
     pub(crate) fn remote_event_seen(&self, spoke: &str, id: &str) -> bool {
         self.data
             .remote_event_ids

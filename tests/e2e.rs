@@ -2727,6 +2727,152 @@ fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answer
 }
 
 #[test]
+fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
+    let mut r = remote(&[]);
+    let mut snapshot = json(launched_snapshot());
+    snapshot["result"]["panes"][0]["agent_session"] = serde_json::json!("remote-conversation");
+    std::fs::write(&r.panes, snapshot.to_string()).unwrap();
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, launched) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let id = launched["run"]["id"].as_str().unwrap().to_string();
+    wait_until("ready", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+    let ready_run = run_view(&r.hub, &r.cookie, &id);
+    let base = r._dir.path().to_path_buf();
+    let config = base.join("spoke/mcp").join(format!("{id}.json"));
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let (error, message) = mcp.tool(
+        "drover_ask_question",
+        serde_json::json!({"question":"Seed synthetic history?","wait_seconds":0}),
+    );
+    assert!(!error, "{message}");
+    wait_until("seed import", || {
+        !questions(&r.hub, &r.cookie).as_array().unwrap().is_empty()
+    });
+    drop(mcp);
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+    r.spoke.child.kill().unwrap();
+    r.spoke.child.wait().unwrap();
+    cut_relays(&r.pids);
+    // Seed durable synthetic history while both processes are stopped. More
+    // than one MiB of saved answers and unacknowledged events must cross the
+    // same real hub/spoke protocol without exceeding any individual frame.
+    let remote_path = base.join("spoke/agent-state.json");
+    let hub_path = base.join("hub/state.json");
+    let mut remote = json(&std::fs::read_to_string(&remote_path).unwrap());
+    let mut hub = json(&std::fs::read_to_string(&hub_path).unwrap());
+    let template = remote["questions"][0].clone();
+    let history: Vec<_> = (0..300)
+        .map(|n| {
+            let mut q = template.clone();
+            q["id"] = serde_json::json!(format!("history_{n}"));
+            q["answer"] = serde_json::json!("a".repeat(4000));
+            q["status"] = serde_json::json!("delivered");
+            q["wake_outcome"] = serde_json::json!("submitted");
+            q
+        })
+        .collect();
+    assert!(serde_json::to_vec(&history).unwrap().len() > 1 << 20);
+    remote["questions"] = serde_json::json!(history);
+    hub["questions"] = remote["questions"].clone();
+    hub["remote_answer_receipts"] = serde_json::json!([]);
+    hub["remote_sync_cursors"] = serde_json::json!({});
+    let mut events = vec![
+        serde_json::json!({"id":"retained-unknown","sequence":1,"run_id":"unknown-run","emitted_ms":1,"payload":{"kind":"status","message":"retain me"},"instance":null}),
+    ];
+    for n in 0..300 {
+        events.push(serde_json::json!({"id":format!("backlog_{n}"),"sequence":n+2,"run_id":id,"emitted_ms":n+2,"payload":{"kind":"status","message":format!("backlog {n} {}", "x".repeat(3900))},"instance":{"pane_id":"w1:p9","terminal_id":ready_run["terminal_id"],"agent_session":"remote-conversation"}}));
+    }
+    assert!(serde_json::to_vec(&events).unwrap().len() > 1 << 20);
+    remote["outbox"] = serde_json::json!(events);
+    remote["next_sequence"] = serde_json::json!(301);
+    std::fs::write(&remote_path, remote.to_string()).unwrap();
+    std::fs::write(&hub_path, hub.to_string()).unwrap();
+    r.spoke = start_spoke(
+        &base.join("spoke"),
+        &[
+            ("FAKE_HERDR_PANES", r.panes.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", r.spoke_log.to_str().unwrap()),
+        ],
+    );
+    let start_hub = |spoke: &Spoke| {
+        start_remote_hub(
+            &base.join("hub"),
+            spoke,
+            &[
+                ("FAKE_SSH_DOWN", r.down.to_str().unwrap()),
+                ("FAKE_SSH_PIDFILE", r.pids.to_str().unwrap()),
+            ],
+        )
+    };
+    r.hub = start_hub(&r.spoke);
+    r.cookie = login(&r.hub);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let state = json(&std::fs::read_to_string(&hub_path).unwrap());
+        if state["remote_answer_receipts"].as_array().unwrap().len() == 300
+            && run_view(&r.hub, &r.cookie, &id)["reported_status"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("backlog 299 ")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "bounded history replay failed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(questions(&r.hub, &r.cookie).as_array().unwrap().len(), 300);
+    let pending = json(&std::fs::read_to_string(&remote_path).unwrap());
+    assert!(pending["outbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "retained-unknown"));
+    // Receipt retirement survives a hub restart, and a later question still
+    // imports, receives its new owner answer, and acknowledges delivery.
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+    r.hub = start_hub(&r.spoke);
+    r.cookie = login(&r.hub);
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let (error, message) = mcp.tool("drover_ask_question", serde_json::json!({"question":"After cumulative history?","choices":["blue"],"wait_seconds":0}));
+    assert!(!error, "{message}");
+    wait_until("new question after history", || {
+        questions(&r.hub, &r.cookie).as_array().unwrap().len() == 301
+    });
+    let qs = questions(&r.hub, &r.cookie);
+    let q = qs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["text"] == "After cumulative history?")
+        .unwrap();
+    let qid = q["id"].as_str().unwrap();
+    assert_eq!(
+        post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/questions/{qid}/answer"),
+            r#"{"answer":"blue"}"#
+        )
+        .0,
+        200
+    );
+    wait_until("new receipt after history", || {
+        json(&std::fs::read_to_string(&hub_path).unwrap())["remote_answer_receipts"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 301
+    });
+    let (error, result) = mcp.tool("drover_get_answer", serde_json::json!({"question_id":qid}));
+    assert!(!error && result.contains("blue"), "{result}");
+}
+
+#[test]
 fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
     let r = remote(&[]);
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");

@@ -18,6 +18,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_FRAME: u64 = 1 << 20;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -108,7 +109,14 @@ pub struct LinkStatus {
     pub dismissed_outage: Option<u64>,
 }
 
+#[derive(Clone)]
+struct ConnectionIdentity {
+    spoke: String,
+    session: String,
+}
+
 struct Conn {
+    identity: Option<ConnectionIdentity>,
     _child: Child,
     stdin: ChildStdin,
     out: BufReader<ChildStdout>,
@@ -256,6 +264,10 @@ impl Link {
             .ok_or_else(|| anyhow::anyhow!("spoke did not name its execution session"))?;
         (self.save_pin)(Some(expected_spoke))?;
         *self.pinned.lock().unwrap() = Some(expected_spoke.into());
+        conn.identity = Some(ConnectionIdentity {
+            spoke: expected_spoke.into(),
+            session: session.into(),
+        });
         self.mark_ok(expected_spoke, Some(session));
         *self.idle.lock().unwrap() = Some(conn);
         Ok(())
@@ -337,6 +349,7 @@ impl Link {
             });
         }
         Ok(Conn {
+            identity: None,
             _child: child,
             stdin,
             out,
@@ -355,8 +368,17 @@ impl Link {
         let io = async {
             conn.stdin.write_all(&line).await?;
             conn.stdin.flush().await?;
-            let mut reply = String::new();
-            let n = conn.out.read_line(&mut reply).await?;
+            let mut reply = Vec::new();
+            let n = (&mut conn.out)
+                .take(MAX_FRAME + 1)
+                .read_until(b'\n', &mut reply)
+                .await?;
+            if reply.len() as u64 > MAX_FRAME {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "spoke reply exceeds frame limit",
+                ));
+            }
             if n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
             }
@@ -376,7 +398,7 @@ impl Link {
             }
             Ok(Ok(r)) => r,
         };
-        serde_json::from_str(&reply).map_err(|e| format!("spoke sent invalid JSON: {e}"))
+        serde_json::from_slice(&reply).map_err(|e| format!("spoke sent invalid JSON: {e}"))
     }
 
     /// Open a connection and check the spoke's identity.
@@ -430,6 +452,10 @@ impl Link {
                 *self.pinned.lock().unwrap() = Some(spoke_id.clone());
             }
         }
+        conn.identity = Some(ConnectionIdentity {
+            spoke: spoke_id.clone(),
+            session: session.clone().unwrap(),
+        });
         self.mark_ok(&spoke_id, session.as_deref());
         Ok(conn)
     }
@@ -441,6 +467,15 @@ impl Link {
         timeout: Duration,
         expected_session: Option<&str>,
     ) -> Result<Value, CallErr> {
+        if serde_json::to_vec(req)
+            .map_err(|e| CallErr::NotSent(e.to_string()))?
+            .len() as u64
+            >= MAX_FRAME
+        {
+            return Err(CallErr::NotSent(
+                "spoke request exceeds frame limit; no bytes sent".into(),
+            ));
+        }
         let taken = self.idle.lock().unwrap().take();
         let mut conn = match taken {
             // A mutating call must not be the one to find a dead connection:
@@ -454,7 +489,7 @@ impl Link {
                             && hello.data.get("spoke_id").and_then(Value::as_str)
                                 == self.pinned().as_deref()
                             && hello.data.get("herdr_session").and_then(Value::as_str)
-                                == self.status().herdr_session.as_deref() =>
+                                == c.identity.as_ref().map(|i| i.session.as_str()) =>
                     {
                         c
                     }
@@ -473,8 +508,14 @@ impl Link {
             Some(c) => c,
             None => self.connect().await?,
         };
-        if expected_session
-            .is_some_and(|expected| self.status().herdr_session.as_deref() != Some(expected))
+        // Status is a UI observation shared by concurrent sockets. Only this
+        // socket's handshake can authorize the bytes about to be transmitted.
+        let identity = conn
+            .identity
+            .as_ref()
+            .ok_or_else(|| CallErr::NotSent("connection has no verified identity".into()))?;
+        if self.pinned().as_deref() != Some(identity.spoke.as_str())
+            || expected_session.is_some_and(|expected| identity.session != expected)
         {
             return Err(CallErr::NotSent(
                 "the execution session changed before control; no control was sent".into(),
@@ -559,20 +600,19 @@ impl Link {
 
     pub async fn sync_agents(
         &self,
+        identity: &RequestIdentity<'_>,
         acks: Vec<String>,
         answers: Vec<crate::remote_mcp::RemoteAnswer>,
-    ) -> Result<Vec<crate::remote_mcp::RemoteEvent>, HerdrError> {
-        let status = self.status();
-        let pin = self.pinned();
-        let identity = RequestIdentity {
-            id: "agent-sync",
-            spoke: pin.as_deref(),
-            session: status.herdr_session.as_deref().unwrap_or_default(),
-        };
+        after: u64,
+    ) -> Result<crate::remote_mcp::RemoteSync, HerdrError> {
         let value = self
             .bound_call(
-                SpokeRequest::SyncAgents { acks, answers },
-                &identity,
+                SpokeRequest::SyncAgents {
+                    acks,
+                    answers,
+                    after,
+                },
+                identity,
                 CALL_TIMEOUT,
             )
             .await?;
@@ -833,6 +873,90 @@ mod tests {
             spoke_socket: None,
         }
     }
+    #[tokio::test]
+    async fn interleaved_sockets_and_rebind_never_retarget_private_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hello_path = dir.path().join("hello");
+        let log = dir.path().join("received");
+        let script = dir.path().join("ssh");
+        std::fs::write(&script, format!(r#"#!/bin/sh
+hello=$(cat '{}')
+while IFS= read -r line; do
+ case "$line" in
+ *'"op":"hello"'*) printf '%s\n' "$hello" ;;
+ *) printf '%s\n' "$line" >> '{}'; printf '%s\n' '{{"ok":true,"data":{{"events":[],"answer_receipts":[],"next":null}}}}' ;;
+ esac
+done
+"#, hello_path.display(), log.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hello = |spoke: &str, session: &str| {
+            std::fs::write(&hello_path, serde_json::json!({"ok":true,"data":{"protocol":crate::spoke::PROTOCOL,"spoke_id":spoke,"herdr_session":session}}).to_string()).unwrap();
+        };
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(
+            cfg,
+            Some("original".into()),
+            None,
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        // Socket B stays open while a second socket's heartbeat observes A.
+        hello("original", "B");
+        assert!(link.ping().await);
+        let b = link.idle.lock().unwrap().take().unwrap();
+        hello("original", "A");
+        assert!(link.ping().await);
+        let _a = link.idle.lock().unwrap().take().unwrap();
+        assert_eq!(link.status().herdr_session.as_deref(), Some("A"));
+        *link.idle.lock().unwrap() = Some(b);
+        let expected_b = RequestIdentity {
+            id: "selected",
+            spoke: Some("original"),
+            session: "B",
+        };
+        // B is authorized by B's handshake even though the display now says A.
+        link.sync_agents(&expected_b, vec![], vec![], 0)
+            .await
+            .unwrap();
+        let expected_a = RequestIdentity {
+            session: "A",
+            ..expected_b
+        };
+        let private = crate::remote_mcp::RemoteAnswer {
+            run_id: "run".into(),
+            question_id: "q".into(),
+            answer: "private".into(),
+        };
+        // The concurrent A heartbeat cannot authorize an A batch on socket B.
+        assert!(link
+            .sync_agents(&expected_a, vec![], vec![private.clone()], 0)
+            .await
+            .is_err());
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("private"));
+        // Owner rebind occurs after selection but before private transmission.
+        hello("replacement", "A");
+        link.mark_down_as(
+            HostState::IdentityMismatch,
+            "replacement",
+            Some("replacement"),
+        );
+        link.rebind("replacement").await.unwrap();
+        assert!(link
+            .sync_agents(&expected_a, vec![], vec![private], 0)
+            .await
+            .is_err());
+        // An acknowledgment selected for the old spoke is equally immutable.
+        assert!(link
+            .sync_agents(&expected_a, vec!["old-event-private".into()], vec![], 0)
+            .await
+            .is_err());
+        let received = std::fs::read_to_string(&log).unwrap();
+        assert!(!received.contains("private"));
+        assert_eq!(received.lines().count(), 1);
+    }
+
     #[test]
     fn status_persistence_callback_can_read_status_without_lock_inversion() {
         let slot: Arc<Mutex<std::sync::Weak<Link>>> = Arc::default();

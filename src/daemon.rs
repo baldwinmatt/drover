@@ -1642,30 +1642,63 @@ impl Hub {
         let Some(session) = link.status().herdr_session else {
             return;
         };
-        let answers = {
-            let store = self.store.lock().unwrap();
-            store
-                .data
-                .questions
-                .iter()
-                .filter_map(|q| {
-                    let answer = q.answer.clone()?;
-                    let run = store.data.runs.iter().find(|r| {
-                        r.id == q.run_id
-                            && r.host == host
-                            && r.spoke_id.as_deref() == Some(spoke.as_str())
-                            && r.herdr_session == session
-                    })?;
-                    Some(crate::remote_mcp::RemoteAnswer {
-                        run_id: run.id.clone(),
-                        question_id: q.id.clone(),
-                        answer,
-                    })
-                })
-                .collect()
+        // Bind the selection, private answer transmit, and event acknowledgment
+        // to this exact registered spoke/session. Rebinding cannot retarget a batch.
+        let identity = crate::host::RequestIdentity {
+            id: "agent-sync",
+            spoke: Some(&spoke),
+            session: &session,
         };
-        let events = match link.sync_agents(Vec::new(), answers).await {
-            Ok(events) => events,
+        let binding = format!("{spoke}:{session}");
+        let (answers, after) = {
+            let store = self.store.lock().unwrap();
+            let mut answers = Vec::new();
+            for q in &store.data.questions {
+                if store
+                    .data
+                    .remote_answer_receipts
+                    .contains(&format!("{binding}:{}", q.id))
+                {
+                    continue;
+                }
+                let Some(answer) = q.answer.clone() else {
+                    continue;
+                };
+                let run = store.data.runs.iter().find(|r| {
+                    r.id == q.run_id
+                        && r.host == host
+                        && r.spoke_id.as_deref() == Some(spoke.as_str())
+                        && r.herdr_session == session
+                });
+                let Some(run) = run else { continue };
+                answers.push(crate::remote_mcp::RemoteAnswer {
+                    run_id: run.id.clone(),
+                    question_id: q.id.clone(),
+                    answer,
+                });
+                if answers.len() > crate::remote_mcp::SYNC_ITEMS
+                    || serde_json::to_vec(&answers).unwrap().len()
+                        > crate::remote_mcp::SYNC_BYTES / 2
+                {
+                    answers.pop();
+                    break;
+                }
+            }
+            (
+                answers,
+                store
+                    .data
+                    .remote_sync_cursors
+                    .get(&binding)
+                    .copied()
+                    .unwrap_or(0),
+            )
+        };
+        let page = match link
+            .sync_agents(&identity, Vec::new(), answers, after)
+            .await
+        {
+            Ok(page) => page,
             Err(e) => {
                 eprintln!(
                     "could not sync execution-host MCP for {host}: {}",
@@ -1675,7 +1708,7 @@ impl Hub {
             }
         };
         let mut acks = Vec::new();
-        for event in events {
+        for event in page.events {
             let result = if let crate::remote_mcp::RemotePayload::Tool { request } = &event.payload
             {
                 let allowed = request
@@ -1730,8 +1763,17 @@ impl Hub {
                 }
             }
         }
+        // Only retire saved answers after the spoke durably receipts them.
+        if let Err(e) = self.store.lock().unwrap().checkpoint_remote_sync(
+            &binding,
+            page.next,
+            &page.answer_receipts,
+        ) {
+            eprintln!("remote MCP receipt checkpoint pending for {host}: {e:#}");
+            return;
+        }
         if !acks.is_empty() {
-            if let Err(e) = link.sync_agents(acks, Vec::new()).await {
+            if let Err(e) = link.sync_agents(&identity, acks, Vec::new(), after).await {
                 eprintln!(
                     "remote MCP acknowledgment pending for {host}: {}",
                     e.message
