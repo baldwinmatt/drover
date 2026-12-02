@@ -2,14 +2,15 @@
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
-import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync,mkdirSync,chmodSync,symlinkSync} from 'node:fs';
+import {existsSync,realpathSync,mkdtempSync,readFileSync,writeFileSync,rmSync,mkdirSync,chmodSync,symlinkSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
+import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=mkdtempSync('/private/tmp/d24-ui-'), checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
+const dir=mkdtempSync(join(realpathSync(tmpdir()),'d24-ui-')), checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
 writeFileSync(join(checkout,'map.md'),'# Browser map\n\n## Decisions so far\n');
 for(const [number,status,extra] of [[1,'open',''],[2,'open',''],[3,'open','Blocked by: 1\n'],[4,'claimed',''],[5,'open','Owner decision: yes\n']])writeFileSync(join(checkout,`issues/0${number}-ticket.md`),`# Ticket ${number}\nType: build\nStatus: ${status}\n${extra}\n## Demo\nSynthetic task only.\n`);
 const document=join(checkout,'proposal.md');writeFileSync(document,'# Release color\nThe old prose proposes blue.\n\n## Open comment thread\nOwner (open): blue is superseded; use green.\n');
