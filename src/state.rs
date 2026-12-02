@@ -1146,16 +1146,26 @@ impl Store {
     }
 
     fn migrate_slugs(&mut self) -> bool {
+        // v1.0 appended records in creation order but stored no timestamp.
+        // Zero is the serde default for those records, not proof of a tie.
+        // Preserve their insertion order; only recorded timestamps use ID ties.
         let mut projects: Vec<_> = self
             .data
             .projects
             .iter()
-            .filter(|p| p.slug.is_empty())
-            .map(|p| (p.created_ms, p.id.clone()))
+            .enumerate()
+            .filter(|(_, p)| p.slug.is_empty())
+            .map(|(index, p)| {
+                (
+                    p.created_ms,
+                    if p.created_ms == 0 { index } else { 0 },
+                    p.id.clone(),
+                )
+            })
             .collect();
         projects.sort();
         let mut changed = false;
-        for (_, id) in projects {
+        for (_, _, id) in projects {
             let i = self.data.projects.iter().position(|p| p.id == id).unwrap();
             self.data.projects[i].slug = allocate_slug(
                 &self.data.projects[i].name,
@@ -1170,11 +1180,18 @@ impl Store {
             .data
             .workstreams
             .iter()
-            .filter(|w| w.slug.is_empty())
-            .map(|w| (w.created_ms, w.id.clone()))
+            .enumerate()
+            .filter(|(_, w)| w.slug.is_empty())
+            .map(|(index, w)| {
+                (
+                    w.created_ms,
+                    if w.created_ms == 0 { index } else { 0 },
+                    w.id.clone(),
+                )
+            })
             .collect();
         streams.sort();
-        for (_, id) in streams {
+        for (_, _, id) in streams {
             let i = self
                 .data
                 .workstreams
@@ -1867,7 +1884,7 @@ mod slug_tests {
         let path = dir.path().join("state.json");
         std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
             "projects":[{"id":"p2","name":"Café !","created_ms":2},{"id":"p1","name":"Café !","created_ms":1}],
-            "workstreams":[{"id":"w2","project_id":"p1","name":"!!!"},{"id":"w1","project_id":"p1","name":"!!!"}]
+            "workstreams":[{"id":"w2","project_id":"p1","name":"!!!","created_ms":1},{"id":"w1","project_id":"p1","name":"!!!","created_ms":1}]
         })).unwrap()).unwrap();
         let store = Store::open(&path).unwrap();
         assert_eq!(store.data.projects[0].slug, "cafe-2");
@@ -1882,6 +1899,49 @@ mod slug_tests {
         let reopened = Store::open(&path).unwrap();
         assert_eq!(store.data.projects, reopened.data.projects);
         assert_eq!(saved, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn legacy_records_without_timestamps_keep_insertion_order_through_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        // Actual v1.0 shape: neither creation timestamps nor slugs existed.
+        // Random IDs intentionally sort opposite to durable insertion order.
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "projects":[{"id":"prj_z","name":"Café"},{"id":"prj_a","name":"Café"}],
+                "workstreams":[
+                    {"id":"ws_z","project_id":"prj_z","name":"Task"},
+                    {"id":"ws_a","project_id":"prj_z","name":"Task"},
+                    {"id":"ws_other","project_id":"prj_a","name":"Task"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let migrated = Store::open(&path).unwrap();
+        assert_eq!(migrated.resolve_project("cafe").unwrap().id, "prj_z");
+        assert_eq!(migrated.resolve_project("cafe-2").unwrap().id, "prj_a");
+        assert_eq!(migrated.resolve_workstream("cafe/task").unwrap().id, "ws_z");
+        assert_eq!(
+            migrated.resolve_workstream("cafe/task-2").unwrap().id,
+            "ws_a"
+        );
+        assert_eq!(
+            migrated.resolve_workstream("cafe-2/task").unwrap().id,
+            "ws_other"
+        );
+        let saved = std::fs::read(&path).unwrap();
+        let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(migrated.data.projects, reopened.data.projects);
+        assert_eq!(migrated.data.workstreams, reopened.data.workstreams);
+        assert_eq!(saved, std::fs::read(&path).unwrap());
+        assert_eq!(reopened.create_project("Café").unwrap().slug, "cafe-3");
+        assert_eq!(
+            reopened.create_workstream("prj_z", "Task").unwrap().slug,
+            "task-3"
+        );
     }
 
     #[test]
