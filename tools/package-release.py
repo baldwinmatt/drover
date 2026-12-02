@@ -62,7 +62,7 @@ def licenses(source, destination, target):
         folder = destination / (package['name'] + '-' + package['version'])
         texts = []
         for path in sorted(crate.rglob('*')):
-            if path.is_file() and path.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE')):
+            if path.is_file() and path.name.upper().startswith(('LICENSE', 'LICENCE', 'COPYING', 'COPYRIGHT', 'NOTICE')):
                 relative = path.relative_to(crate)
                 (folder / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, folder / relative)
@@ -108,6 +108,7 @@ def extract(tar, destination):
             target = pathlib.Path(member.linkname)
             if target.is_absolute() or not (path.parent / target).resolve().is_relative_to(destination.resolve()):
                 raise RuntimeError('Source link escapes archive')
+            path.parent.mkdir(parents=True, exist_ok=True)
             links.append((path, member.linkname))
         elif member.isdir():
             path.mkdir(parents=True, exist_ok=True)
@@ -117,10 +118,12 @@ def extract(tar, destination):
                 shutil.copyfileobj(source, output)
             path.chmod(0o755 if member.mode & 0o111 else 0o644)
     for path, target in links:
-        path.parent.mkdir(parents=True, exist_ok=True)
         if not path.parent.resolve().is_relative_to(destination.resolve()):
             raise RuntimeError('Source link parent escapes archive')
         path.symlink_to(target)
+    for path, _ in links:
+        if not path.resolve().is_relative_to(destination.resolve()):
+            raise RuntimeError("Resolved source link escapes archive")
 
 
 def main():
@@ -152,6 +155,15 @@ def main():
             raw = subprocess.check_output(['git', 'archive', revision], cwd=repo)
             with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
                 extract(tar, source)
+        identity_file = source / 'release-source.json'
+        if args.source_archive:
+            identity = json.loads(identity_file.read_text())
+            if identity.get('revision') != revision or identity.get('format') != 1:
+                raise RuntimeError('Source archive revision does not match requested commit')
+        else:
+            if identity_file.exists():
+                raise RuntimeError('Reserved release-source.json is already present in Git tree')
+            identity_file.write_text(json.dumps({'format': 1, 'revision': revision}, indent=2) + '\n')
         toolchain = run('rustc', '--version', '--verbose', cwd=source)
         target = next(line.split(': ', 1)[1] for line in toolchain.splitlines() if line.startswith('host: '))
         # Never package current dirty files, scratch state or credentials.
@@ -164,22 +176,24 @@ def main():
             shutil.copyfile(args.source_archive, src_archive)
         else:
             archive(source, src_archive)
+        build_dir = pathlib.Path(temp) / 'target'
         cargo_home = pathlib.Path(os.environ.get('CARGO_HOME', pathlib.Path.home() / '.cargo')).resolve()
         build_env = dict(os.environ)
-        build_env['RUSTFLAGS'] = f'--remap-path-prefix={source}=/drover/source --remap-path-prefix={cargo_home}=/drover/cargo'
-        build_env['CFLAGS'] = f'-ffile-prefix-map={source}=/drover/source -ffile-prefix-map={cargo_home}=/drover/cargo'
-        subprocess.check_call(['cargo', 'build', '--release', '--locked', '--offline', '--target', target], cwd=source, env=build_env)
+        build_env.pop('CARGO_TARGET_DIR', None)
+        build_env['RUSTFLAGS'] = f'--remap-path-prefix={temp}=/drover/build --remap-path-prefix={source}=/drover/source --remap-path-prefix={cargo_home}=/drover/cargo'
+        build_env['CFLAGS'] = f'-ffile-prefix-map={temp}=/drover/build -ffile-prefix-map={source}=/drover/source -ffile-prefix-map={cargo_home}=/drover/cargo'
+        subprocess.check_call(['cargo', 'build', '--release', '--locked', '--offline', '--target', target, '--target-dir', str(build_dir)], cwd=source, env=build_env)
         stage = pathlib.Path(temp) / 'package'
         stage.mkdir()
-        shutil.copyfile(source / 'target' / target / 'release/drover', stage / 'drover')
+        shutil.copyfile(build_dir / target / 'release/drover', stage / 'drover')
         (stage / 'drover').chmod(0o755)
         for name in ['LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md']:
             shutil.copyfile(source / name, stage / name)
         shutil.copytree(source / 'docs', stage / 'docs')
         count = licenses(source, stage / 'licenses', target)
         manifest = {'revision': revision, 'target': target, 'rustc': toolchain,
-                    'build': 'cargo build --release --locked --offline --target ' + target,
-                    'path_remapping': 'source -> /drover/source; Cargo home -> /drover/cargo (Rust and C)',
+                    'build': 'cargo build --release --locked --offline --target ' + target + ' --target-dir <temporary>/target',
+                    'path_remapping': 'source -> /drover/source; temporary build -> /drover/build; Cargo home -> /drover/cargo (Rust and C)',
                     'source_archive_sha256': sha(src_archive), 'binary_sha256': sha(stage / 'drover'),
                     'dependency_notice_count': count, 'owner_provenance_signoff': 'pending; local candidate only'}
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

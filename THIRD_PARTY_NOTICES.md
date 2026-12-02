@@ -2,7 +2,7 @@
 
 Drover's own code and documentation use Apache-2.0; see LICENSE. The dependencies below retain their upstream terms. This inventory records upstream license expressions verbatim, including conjunctions and alternatives; it does not replace their license or notice texts.
 
-The Cargo inventory is the union of the locked macOS (`aarch64-apple-darwin`) and Linux (`aarch64-unknown-linux-gnu`) dependency metadata, including build and test dependencies, so it is broader than any one binary's linked dependencies. It was generated against Cargo.lock SHA-256 `d4ac9f418eb2b6ffeb987eed117bcaeeb1e877d59ca0618e2359815e8d2f10da`. Release packaging includes the relevant crates' upstream LICENSE, COPYING, NOTICE and declared license-file contents in its dependency-license directory. Check the archive's manifest for the actual packaged files.
+The Cargo inventory is the union of the locked macOS (`aarch64-apple-darwin`) and Linux (`aarch64-unknown-linux-gnu`) dependency metadata, including build and test dependencies, so it is broader than any one binary's linked dependencies. It was generated against Cargo.lock SHA-256 `d4ac9f418eb2b6ffeb987eed117bcaeeb1e877d59ca0618e2359815e8d2f10da`. Release packaging includes the relevant crates' upstream LICENSE/LICENCE, COPYING, COPYRIGHT, NOTICE and declared license-file contents in its dependency-license directory. Check the archive's manifest for the actual packaged files.
 
 Herdr, Claude Code, Codex, OpenCode, Google Chrome and Node.js are separately installed tools. They are not redistributed in Drover's binaries or source archive. No third-party image, font or other visual asset is embedded in the tracked Drover tree at this inventory's base.
 

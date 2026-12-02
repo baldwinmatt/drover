@@ -4668,7 +4668,7 @@ fn doctor_reports_missing_dependencies_checkouts_and_mcp_connections_without_wri
         "herdr connection",
         "claude session integration",
         "checkout /nonexistent-checkout",
-        "MCP hub connection",
+        "MCP hub socket",
         "MCP run scope",
     ] {
         assert_eq!(check(name)["ok"], false, "{name}");
@@ -4703,4 +4703,151 @@ fn recover_cli_needs_only_surviving_ledger_and_never_creates_daemon_state() {
     );
     assert_eq!(std::fs::read(&ledger).unwrap(), before);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+fn doctor_output(args: &[&str]) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--herdr-bin",
+            FAKE_HERDR,
+            "--herdr-session",
+            "demo",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+fn diagnostic<'a>(checks: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == name)
+        .unwrap()
+}
+
+#[test]
+fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, launched_snapshot()).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let failed_cwd = dir.path().join("no-tab");
+    std::fs::create_dir(&failed_cwd).unwrap();
+    let (_, failed) = launch(&h, &cookie, &ws, failed_cwd.to_str().unwrap());
+    assert_eq!(failed["run"]["status"], "failed");
+    let socket = dir.path().join("hub.sock");
+    let failed_checks = doctor_output(&[
+        "--socket",
+        socket.to_str().unwrap(),
+        "--run",
+        failed["run"]["id"].as_str().unwrap(),
+    ]);
+    assert_eq!(diagnostic(&failed_checks, "MCP hub socket")["ok"], true);
+    assert_eq!(diagnostic(&failed_checks, "MCP stdio protocol")["ok"], true);
+    assert_eq!(diagnostic(&failed_checks, "MCP run scope")["ok"], false);
+    assert_eq!(
+        diagnostic(&failed_checks, "MCP run report evidence")["ok"],
+        false
+    );
+    let (_, running) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = running["run"]["id"].as_str().unwrap();
+    let args = ["--socket", socket.to_str().unwrap(), "--run", run];
+    assert_eq!(
+        diagnostic(&doctor_output(&args), "MCP run report evidence")["ok"],
+        false
+    );
+    let cfg = dir.path().join("mcp").join(format!("{run}.json"));
+    let mut bridge = McpClient::from_config(cfg.to_str().unwrap());
+    assert!(
+        !bridge
+            .tool(
+                "drover_report_status",
+                serde_json::json!({"message":"synthetic report evidence"})
+            )
+            .0
+    );
+    let checks = doctor_output(&args);
+    let evidence = diagnostic(&checks, "MCP run report evidence");
+    assert_eq!(evidence["ok"], true);
+    assert!(evidence["detail"].as_str().unwrap().contains("last-known"));
+    assert!(evidence["detail"]
+        .as_str()
+        .unwrap()
+        .contains("current CLI attachment remains unverified"));
+}
+
+#[test]
+fn doctor_rejects_a_listable_checkout_that_cannot_be_traversed() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let checkout = dir.path().join("list-only");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    command
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--herdr-bin",
+            "/nonexistent-herdr",
+            "--checkout",
+        ])
+        .arg(&checkout);
+    if unsafe { libc::geteuid() } == 0 {
+        command.uid(65534).gid(65534);
+    }
+    let output = command.output().unwrap();
+    std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let checks: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        diagnostic(&checks, &format!("checkout {}", checkout.display()))["ok"],
+        false
+    );
+}
+
+#[test]
+fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let spoke = start_spoke(&dir.path().join("spoke"), &[]);
+    let log = dir.path().join("ssh-args");
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--herdr-bin",
+            FAKE_HERDR,
+            "--herdr-session",
+            "demo",
+            "--host",
+            "fakehost",
+            "--ssh-bin",
+            FAKE_SSH,
+            "--remote-drover",
+            env!("CARGO_BIN_EXE_drover"),
+            "--spoke-socket",
+        ])
+        .arg(&spoke.socket)
+        .env("FAKE_SSH_LOG", &log)
+        .output()
+        .unwrap();
+    let checks: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(diagnostic(&checks, "SSH spoke connection")["ok"], true);
+    let args = std::fs::read_to_string(log).unwrap();
+    assert!(args.contains("-o StrictHostKeyChecking=yes"));
+    assert!(args.contains("-o UpdateHostKeys=no"));
+    assert!(!dir.path().join("known_hosts").exists());
 }

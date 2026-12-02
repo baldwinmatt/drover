@@ -18,7 +18,9 @@ const target=process.env.DROVER_ACCEPTANCE_SSH_TARGET,ssh=process.env.DROVER_ACC
 const remoteBin=process.env.DROVER_ACCEPTANCE_REMOTE_BIN??'drover';
 assert(target && /^[a-zA-Z0-9_./~@:=+,-]+$/.test(target)&&!target.startsWith('-'),'explicit safe SSH target required');
 assert(/^[a-zA-Z0-9_./~@:=+,-]+$/.test(remoteBin)&&!remoteBin.startsWith('-'),'safe remote binary required');
-const remoteSession=session+'-linux',remoteCheckout='/tmp/'+session+'-checkout',remoteState='/tmp/'+session+'-spoke';
+const remoteCheckout=process.env.DROVER_ACCEPTANCE_REMOTE_CHECKOUT;
+assert(remoteCheckout?.startsWith('/')&&/^[a-zA-Z0-9_./-]+$/.test(remoteCheckout),'explicit pretrusted synthetic checkout required');
+const remoteSession=session+'-linux',remoteFixture=remoteCheckout+'/'+session,remoteMap=session+'/map.md',remoteState='/tmp/'+session+'-spoke';
 const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
 const remote=(...args)=>execFileSync(ssh,['-o','BatchMode=yes',target,args.map(quote).join(' ')],{encoding:'utf8',timeout:20000});
 const script=input=>execFileSync(ssh,['-o','BatchMode=yes',target,'sh'],{input,encoding:'utf8',timeout:20000});
@@ -27,8 +29,9 @@ const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1'
 let server,hub,browser;const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const herdr=(...args)=>execFileSync('herdr',['--session',session,...args],{encoding:'utf8',timeout:15000});
 try{
- remote('mkdir','-p',remoteCheckout,remoteState);
- execFileSync(ssh,['-o','BatchMode=yes',target,'tar','xf','-','-C',remoteCheckout],{input:execFileSync('tar',['cf','-','-C',checkout,'.'],{env:{...process.env,COPYFILE_DISABLE:'1'}}),timeout:20000});
+ assert.equal(remote('cat',remoteCheckout+'/.drover-acceptance-synthetic').trim(),'synthetic-only','checkout must be explicitly marked synthetic-only');
+ remote('mkdir','-p',remoteFixture,remoteState);
+ execFileSync(ssh,['-o','BatchMode=yes',target,'tar','xf','-','-C',remoteFixture],{input:execFileSync('tar',['cf','-','-C',checkout,'.'],{env:{...process.env,COPYFILE_DISABLE:'1'}}),timeout:20000});
  script(`nohup herdr --session ${remoteSession} server >${remoteState}/herdr.log 2>&1 </dev/null &\n`);
  for(let i=0;;i++){try{remoteHerdr('api','snapshot');break;}catch{}assert(i<100,'remote named Herdr startup');await pause(100);}
  remoteHerdr('workspace','create','--cwd',remoteCheckout,'--label','Drover mixed-host synthetic demo','--no-focus');
@@ -48,22 +51,16 @@ echo $! >${remoteState}/owned-spoke.pid
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button absent: '+t);b.click();},text);
  if(!linuxLocal) for(let i=0;;i++){const h=(await api('/hosts')).hosts.find(h=>h.id==='linux');if(h?.state==='connected'){assert.equal(h.herdr_session,remoteSession);break;}assert(i<100,'SSH spoke not connected');await pause(200);}
  const p=(await api('/projects' ,{name:'Live planning fixture'})).project.id,w=(await api('/projects/'+p+'/workstreams',{name:'Map and document demo'})).workstream.id;
- await api('/projects/'+p+'/execution',{default_host:linuxLocal?'local':'linux',checkouts:linuxLocal?{local:remoteCheckout}:{linux:remoteCheckout}});const map=(await api('/projects/'+p+'/maps',{host:linuxLocal?'local':'linux',path:'map.md',workstream_id:w})).map.id;
+ await api('/projects/'+p+'/execution',{default_host:linuxLocal?'local':'linux',checkouts:linuxLocal?{local:remoteCheckout}:{linux:remoteCheckout}});const map=(await api('/projects/'+p+'/maps',{host:linuxLocal?'local':'linux',path:remoteMap,workstream_id:w})).map.id;
  await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${p}"]`);await page.click(`#rail [data-sel="proj:${p}"]`);await page.waitForSelector(`#rail [data-sel="map:${map}"]`);await page.click(`#rail [data-sel="map:${map}"]`);
  const first='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(first);await page.$eval(first,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');await click('Claim and dispatch');await page.waitForSelector('#detail [data-status]',{timeout:20000});
  const waitRun=async predicate=>{for(let i=0;i<180;i++){const runs=(await api('/runs')).runs,run=runs.at(-1);if(run?.awaiting_owner==='trust_folder'&&!run.trust_request_id){
- const observed=JSON.parse(remoteHerdr('api','snapshot')).result.snapshot;
- assert(observed.tabs.some(t=>t.label==='claude '+run.id),'owned remote run label missing');
- const screen=remoteHerdr('agent','read',run.pane_id,'--source','recent-unwrapped','--lines','40');
- if(!(screen.includes(remoteCheckout)&&screen.includes('No, exit')&&screen.includes('Yes, I trust this folder'))) { await pause(200); continue; }
- if(/❯\s*No, exit/.test(screen))remoteHerdr('agent','send-keys',run.pane_id,'down','enter');
- else if(/❯\s*Yes, I trust this folder/.test(screen))remoteHerdr('agent','send-keys',run.pane_id,'enter');
- else throw Error('unrecognized remote trust selection');
+ throw Error('Native startup approval is not addressable by Drover. Pretrust this explicitly synthetic checkout through the owner-operated pane, then rerun; no approval keys were sent.');
  }if(run?.trust_request_id){await page.evaluate(id=>{const b=document.querySelector('[data-trust="'+id+'"][data-allow="true"]');if(b)b.click();},run.id);}if(run&&predicate(run))return run;if(run?.status==='failed')throw Error(run.detail);await pause(1000);}throw Error('run wait timed out');};
  const mapRun=await waitRun(r=>r.reported_status?.includes('map_fixture_ready'));
  await page.waitForSelector('#questions [data-status="waiting"]',{timeout:60000});assert.match(await page.$eval('#questions',e=>e.innerText),/Which synthetic map option/);await pause(5000);await click('green');
- await waitRun(r=>r.id===mapRun.id&&r.reported_status?.includes('map_received_green'));assert.match(remote('cat',remoteCheckout+'/issues/01-agent-ask.md'),/Status: claimed/);assert.match(remote('cat',remoteCheckout+'/issues/04-external.md'),/Status: claimed/);
- await api('/artifacts/attach',{scope:{kind:'workstream',id:w},reference:{kind:'file',host:linuxLocal?'local':'linux',path:remoteCheckout+'/proposal.md'},group:'doc',title:'Release proposal with open comment'});
+ await waitRun(r=>r.id===mapRun.id&&r.reported_status?.includes('map_received_green'));assert.match(remote('cat',remoteFixture+'/issues/01-agent-ask.md'),/Status: claimed/);assert.match(remote('cat',remoteFixture+'/issues/04-external.md'),/Status: claimed/);
+ await api('/artifacts/attach',{scope:{kind:'workstream',id:w},reference:{kind:'file',host:linuxLocal?'local':'linux',path:remoteFixture+'/proposal.md'},group:'doc',title:'Release proposal with open comment'});
  await page.click(`#rail [data-sel="ws:${w}"]`);await page.waitForSelector('[data-read-document]');await page.click('[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');await click('Confirm document launch');
  const docRun=await waitRun(r=>r.source_preview?.source.kind==='document'&&r.reported_status?.startsWith('Ready for instructions:'));
  assert.match(docRun.reported_status,/green/i);assert.match(docRun.reported_status,/comment|supersed|obsolete|blue/i);
@@ -71,7 +68,7 @@ echo $! >${remoteState}/owned-spoke.pid
  await api('/questions/'+q.id+'/answer',{answer:q.choices.length?q.choices[0]:'The synthetic demo is complete. Stop without changing files.'});
  for(let i=0;;i++){const delivered=(await api('/questions')).questions.find(x=>x.id===q.id);if(delivered?.status==='delivered')break;assert(i<100,'document direction was not delivered');await pause(100);}
  await page.screenshot({path:dir+'/browser.png',fullPage:true});
- writeFileSync(dir+'/result.json',JSON.stringify({candidate:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),session,remoteSession,remoteCheckout,remoteState,state,checkout,topology:linuxLocal?'Linux single-host':'macOS hub/Linux spoke',remote_approval_mode:linuxLocal?'verified local trust controls or Open pane fallback':'Open pane fallback via explicitly named test Herdr session',authenticated_remote_conversation:true,map_id:map,map_run:mapRun.id,document_run:docRun.id,document_summary:docRun.reported_status,question:q.text,real_claude:true,real_herdr:true},null,2));
+ writeFileSync(dir+'/result.json',JSON.stringify({candidate:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),session,remoteSession,remoteCheckout,remoteFixture,remoteState,state,checkout,topology:linuxLocal?'Linux single-host':'macOS hub/Linux spoke',remote_approval_mode:linuxLocal?'verified local trust controls only':'owner-pretrusted synthetic checkout; unaddressable approvals stop fixture',authenticated_remote_conversation:true,map_id:map,map_run:mapRun.id,document_run:docRun.id,document_summary:docRun.reported_status,question:q.text,real_claude:true,real_herdr:true},null,2));
  console.log('EVIDENCE',dir);
  console.log('REAL PLANNING DEMO PASSED: browser map claim/dispatch and structured answer; actual document TLDR reflects open green comment and asks direction');
 }finally{await browser?.close();hub?.kill();if(!linuxLocal)try{herdr('server','stop');}catch{}server?.kill();try{remoteHerdr('server','stop');}catch{}

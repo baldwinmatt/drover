@@ -138,6 +138,7 @@ pub struct Link {
     save_status: StatusSaver,
     controls: tokio::sync::Mutex<()>,
     status_writes: Mutex<()>,
+    diagnostic_ssh: bool,
 }
 
 enum CallErr {
@@ -188,7 +189,16 @@ impl Link {
             save_status,
             controls: tokio::sync::Mutex::new(()),
             status_writes: Mutex::new(()),
+            diagnostic_ssh: false,
         })
+    }
+
+    /// A read-only setup probe must never enroll/update SSH host keys, even
+    /// when the owner's normal SSH configuration permits those mutations.
+    pub fn diagnostic(cfg: RemoteConfig) -> Arc<Self> {
+        let mut link = Self::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        Arc::get_mut(&mut link).unwrap().diagnostic_ssh = true;
+        link
     }
 
     pub fn status(&self) -> LinkStatus {
@@ -310,6 +320,9 @@ impl Link {
 
     async fn spawn(&self) -> Result<Conn, String> {
         let mut cmd = Command::new(&self.cfg.ssh_bin);
+        if self.diagnostic_ssh {
+            cmd.args(["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no"]);
+        }
         cmd.args([
             "-T",
             "-o",

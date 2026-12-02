@@ -34,7 +34,7 @@ Check a launched local run's MCP prerequisites with the socket and run ID from t
 drover doctor --cli claude --socket /short/private/drover-state/hub.sock --run run_EXAMPLE
 ```
 
-Doctor checks the installed stdio MCP handshake/catalog and hub socket independently. It does not invoke agent tools or prove that a particular CLI approved its generated MCP configuration. A missing run, disconnected socket or absent integration receives a named remedy. Use the generated per-run config; an adopted pane has no Drover MCP bridge.
+Doctor checks stdio catalog and hub-socket prerequisites independently. With --run it requires a running verified launched run and records the last-known run-scoped MCP report timestamp. A failed launch or a run that has never reported receives an unverified-connection remedy. Even a prior report does not prove that the CLI remains attached now; ask the agent to report status to confirm current communication. Doctor does not invoke agent tools or acknowledge answers. A missing run, disconnected socket or absent integration receives a named remedy. Use the generated per-run config; an adopted pane has no Drover MCP bridge.
 
 ## macOS hub and Linux execution host
 

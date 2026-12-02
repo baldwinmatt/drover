@@ -29,6 +29,7 @@ cargo test --locked
 cargo build --locked
 npm ci --prefix tests/browser
 npm test --prefix tests/browser
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools -p 'test_*.py'
 ```
 
 The nine Chrome suites exercise synthetic local/SSH endpoints, adapters, priority, workflow overrides, map claim-before-launch and lost-reply reconciliation, document comments/direction, private history and state-only acknowledgment recovery. These fixtures supplement actual upstream CLI acceptance; they do not establish support for untested native protocols.
@@ -38,10 +39,12 @@ Opt-in actual upstream CLI fixtures create only new named Herdr sessions and syn
 ```sh
 node tests/acceptance/local.mjs                 # all three installed local CLIs
 # Optional single CLI: node tests/acceptance/local.mjs claude
-DROVER_ACCEPTANCE_SSH_TARGET=user@linux-host node tests/acceptance/mixed.mjs
+DROVER_ACCEPTANCE_REMOTE_CHECKOUT=/absolute/pretrusted-synthetic-checkout DROVER_ACCEPTANCE_SSH_TARGET=user@linux-host node tests/acceptance/mixed.mjs
 # Linux single-host hub, accessed by the macOS browser through SSH:
-DROVER_ACCEPTANCE_LINUX_LOCAL=1 DROVER_ACCEPTANCE_SSH_TARGET=user@linux-host node tests/acceptance/mixed.mjs
+DROVER_ACCEPTANCE_LINUX_LOCAL=1 DROVER_ACCEPTANCE_REMOTE_CHECKOUT=/absolute/pretrusted-synthetic-checkout DROVER_ACCEPTANCE_SSH_TARGET=user@linux-host node tests/acceptance/mixed.mjs
 ```
+
+Before the SSH fixture, create a dedicated synthetic checkout on the execution host and complete its CLI trust prompt yourself through the pane. Mark that directory with a `.drover-acceptance-synthetic` file containing `synthetic-only`, and provide its absolute path with `DROVER_ACCEPTANCE_REMOTE_CHECKOUT`. The fixture writes only a new uniquely named child directory there. It sends no approval keys: an unaddressable startup approval stops the fixture for an operator step.
 
 The SSH fixture uses an existing authenticated host; it installs nothing and retains upstream account files. Set `DROVER_ACCEPTANCE_SSH_BIN` for an SSH wrapper and `DROVER_ACCEPTANCE_REMOTE_BIN` for the candidate's remote absolute path. Both fixtures print a synthetic evidence directory and stop only the sessions/processes they created. The local fixture removes everything except `state.json` before each restart, then verifies native conversation continuity, reconstructed questions, attachments and delayed wake. Its separate ledger-only directory contains no state, tickets or scratch files.
 
@@ -51,7 +54,7 @@ After committing a reviewed candidate, prepare native archives locally with Pyth
 python3 tools/package-release.py --revision COMMIT_SHA --out /tmp/drover-candidate-macos
 ```
 
-The packager uses only that committed tree, builds with the pinned Rust version and Cargo.lock offline, bundles full dependency legal texts and SQLite's source dedication, and records target, commit, toolchain, source/binary hashes and dependency inventory. The output directory must be new. Source archive timestamps/ownership/order are normalized; the build recipe is pinned and reproducible from cached dependencies, but byte-identical native binaries across different toolchain installations/build paths are not promised.
+The packager uses only that committed tree, builds with the pinned Rust version and Cargo.lock offline, bundles full dependency legal texts (LICENSE/LICENCE, COPYING, COPYRIGHT and NOTICE) and SQLite's source dedication, and records target, commit, toolchain, source/binary hashes and dependency inventory. The verified source archive carries `release-source.json` with its commit; importing it under another revision is rejected. The build uses an explicit private temporary target directory regardless of inherited `CARGO_TARGET_DIR`. The output directory must be new. Source archive timestamps/ownership/order are normalized; the build recipe is pinned and reproducible from cached dependencies, but byte-identical native binaries across different toolchain installations/build paths are not promised.
 
 Copy the prepared source archive to a native Linux host and verify its recorded SHA256. From its extracted source, build/package without importing Git history:
 

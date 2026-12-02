@@ -3,7 +3,7 @@ use crate::state::{now_ms, StateData};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::{Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -604,17 +604,21 @@ fn regular(mut options: std::fs::OpenOptions, path: &Path) -> Result<std::fs::Fi
 
 fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
     file.rewind()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    let mut reader = BufReader::new(file);
     let mut result = vec![];
-    let lines = text.lines().count();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
+    loop {
+        let mut line = vec![];
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_str(line) {
+        match serde_json::from_slice(&line) {
             Ok(event) => result.push(event),
-            Err(_) if !text.ends_with('\n') && index + 1 == lines => {}
+            // A crash may tear a UTF-8 code point in the final record. Decode
+            // each complete record independently so prior outcomes survive.
+            Err(_) if !line.ends_with(b"\n") => break,
             Err(e) => return Err(e).context("invalid ledger entry"),
         }
     }

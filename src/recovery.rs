@@ -69,6 +69,22 @@ fn public_reference(value: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn published_pr_survives_a_torn_multibyte_final_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let valid = serde_json::json!({"id":"pr","at_ms":1,"kind":"artifact_reported","actor":"agent","project_id":"p","project_name":"Synthetic","workstream_id":"w","workstream_name":"Released","run_id":"run","artifact_id":"a","reference":"https://github.com/example/synthetic/pull/1","outcome":null});
+        let mut bytes = format!("{valid}\n{{\"actor\":\"").into_bytes();
+        bytes.push(0xc3); // first half of UTF-8 é, interrupted before completion
+        std::fs::write(&path, &bytes).unwrap();
+        let result = recover(&path).unwrap();
+        assert_eq!(result.events, 1);
+        assert!(result.projects["p"]
+            .references
+            .contains("https://github.com/example/synthetic/pull/1"));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
     fn ledger_alone_recovers_scoped_published_work_without_private_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.jsonl");

@@ -130,12 +130,15 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         Err(_) => check("herdr connection", false, "Start the selected Herdr instance; check --herdr-session. No fallback was attempted"),
     });
     for path in o.checkout {
-        let valid = path.is_absolute() && path.is_dir() && std::fs::read_dir(&path).is_ok();
+        let valid = path.is_absolute()
+            && path.is_dir()
+            && std::fs::read_dir(&path).is_ok()
+            && std::fs::metadata(path.join(".")).is_ok();
         checks.push(check(
             format!("checkout {}", path.display()),
             valid,
             if valid {
-                "Readable absolute directory"
+                "Readable and traversable absolute directory"
             } else {
                 "Create/fix the checkout on its execution host and configure that absolute path"
             },
@@ -151,22 +154,34 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             Ok(Ok(v)) if v["ok"] == true => Some(v),
             _ => None,
         };
-        checks.push(check("MCP hub connection", runs.is_some(), if runs.is_some() {
+        checks.push(check("MCP hub socket", runs.is_some(), if runs.is_some() {
             "Hub socket responds; use the per-run generated MCP config on this host"
         } else { "Start the hub and use the socket in the generated MCP config. Remote runs use their execution-host spoke socket" }));
         if let Some(id) = o.run {
-            let found = runs.as_ref().is_some_and(|v| {
-                v["runs"].as_array().is_some_and(|rs| {
-                    rs.iter()
-                        .any(|r| r["id"] == id && r["host"] == "local" && r["adopted"] == false)
-                })
+            let run = runs
+                .as_ref()
+                .and_then(|v| v["runs"].as_array())
+                .and_then(|rs| rs.iter().find(|r| r["id"] == id));
+            let available = run.is_some_and(|r| {
+                r["host"] == "local"
+                    && r["adopted"] == false
+                    && r["status"] == "running"
+                    && r["verification"]["state"] == "verified"
             });
-            checks.push(check("MCP run scope", found, if found { "Local launched run exists" } else { "Use a launched local run ID and its hub socket; adopted panes have no Drover MCP bridge" }));
+            checks.push(check("MCP run scope", available,
+                if available { "Verified running local launched run; scope prerequisite is available" }
+                else { "MCP connectivity is unverified. Use a running, verified local launched run and its hub socket; failed/startup runs and adopted panes cannot establish a connected MCP client" }));
+            let reported = available
+                .then(|| run.unwrap()["reported_ms"].as_u64())
+                .flatten();
+            checks.push(check("MCP run report evidence", reported.is_some(),
+                reported.map(|at| format!("Run reported through its scoped MCP at Unix ms {at}. This is last-known communication; current CLI attachment remains unverified"))
+                    .unwrap_or_else(|| "MCP connectivity is unverified: no usable run-scoped report evidence. Check the generated per-run MCP configuration and ask this agent to call drover_report_status; a generic catalog probe does not prove client connectivity".into())));
         }
     }
     // Check the actual installed binary's stdio handshake/catalog without
     // invoking any tool or writing a run. Connection is checked above separately.
-    checks.push(check("MCP stdio protocol", mcp_probe().await.is_ok(), "Read-only initialize/tools-list probe; add --socket and --run to diagnose the run's hub connection"));
+    checks.push(check("MCP stdio protocol", mcp_probe().await.is_ok(), "Read-only initialize/tools-list prerequisite probe only; this does not establish any agent client connection"));
     if let Some(target) = o.host {
         let cfg = RemoteConfig {
             id: "doctor".into(),
@@ -176,7 +191,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             spoke_socket: o.spoke_socket,
         };
         let valid = cfg.validate().is_ok();
-        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        let link = Link::diagnostic(cfg);
         let ok = valid && link.ping().await;
         checks.push(check("SSH spoke connection", ok, if ok {
             "SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID"
