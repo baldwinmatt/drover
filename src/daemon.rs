@@ -1060,8 +1060,11 @@ impl Hub {
         if run.status != RunStatus::Running
             || run.launch.is_none()
             || run.launch_prompt_outcome.is_some()
-            || run.agent_session.is_none()
         {
+            return;
+        }
+        if let Some(reason) = self.first_prompt_recovery_decline(&run) {
+            self.set(id, |r| r.detail = format!("Workflow prompt was not sent: guarded recovery declined: {reason}. Start a new verified run for this task."));
             return;
         }
         if !self.resuming_prompts.lock().unwrap().insert(id.into()) {
@@ -1074,6 +1077,26 @@ impl Hub {
         tokio::spawn(async move {
             task.hub.submit_workflow_prompt(&task.id).await;
         });
+    }
+
+    fn first_prompt_recovery_decline(&self, run: &Run) -> Option<String> {
+        if run.agent_session.is_none() {
+            return Some("no recorded agent conversation".into());
+        }
+        match self.endpoint_for_run(run) {
+            Err(e) => Some(format!("{e:#}")),
+            Ok(endpoint) if endpoint.session() != run.herdr_session => {
+                Some("the recorded Herdr session is not configured".into())
+            }
+            Ok(_) => None,
+        }
+    }
+
+    fn first_prompt_timeout_detail(&self, run: &Run) -> String {
+        match self.first_prompt_recovery_decline(run) {
+            None => FIRST_PROMPT_TIMEOUT.into(),
+            Some(reason) => format!("Workflow prompt was not sent: readiness deadline elapsed; guarded recovery is unavailable: {reason}. Start a new verified run for this task."),
+        }
     }
 
     async fn submit_workflow_prompt(&self, id: &str) {
@@ -1093,8 +1116,15 @@ impl Hub {
             if run.status != RunStatus::Running || run.launch_prompt_outcome.is_some() {
                 return;
             }
-            let Ok(endpoint) = self.endpoint_for_run(&run) else {
-                return;
+            let endpoint = match self.endpoint_for_run(&run) {
+                Ok(endpoint) => endpoint,
+                Err(e) => {
+                    self.set(id, |r| {
+                        r.detail =
+                            format!("Workflow prompt was not sent: endpoint unavailable: {e:#}")
+                    });
+                    return;
+                }
             };
             if let Ok(panes) = self.host_panes(&run.host).await {
                 if !verify(&run, &panes, &endpoint.session())
@@ -1114,7 +1144,7 @@ impl Hub {
                                 if tokio::time::Instant::now() >= deadline {
                                     if let Err(e) = store.update_run(id, |r| {
                                         if r.launch_prompt_outcome.is_none() {
-                                            r.detail = FIRST_PROMPT_TIMEOUT.into();
+                                            r.detail = self.first_prompt_timeout_detail(&run);
                                         }
                                     }) {
                                         eprintln!("could not save initial task timeout: {e:#}");
@@ -1149,7 +1179,7 @@ impl Hub {
             if tokio::time::Instant::now() >= deadline {
                 self.set(id, |r| {
                     if r.launch_prompt_outcome.is_none() {
-                        r.detail = FIRST_PROMPT_TIMEOUT.into();
+                        r.detail = self.first_prompt_timeout_detail(&run);
                     }
                 });
                 return;
@@ -3126,6 +3156,78 @@ mod tests {
             resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    fn unsent_workflow(hub: &Hub) -> String {
+        let mut store = hub.store.lock().unwrap();
+        let p = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&p.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "none").unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.launch = Some(crate::workflow::EffectiveLaunch {
+                    workstream_id: ws.id,
+                    workflow_id: "frozen".into(),
+                    workflow_revision: 1,
+                    workflow_name: "F".into(),
+                    host: LOCAL_HOST.into(),
+                    cwd: r.cwd.clone(),
+                    cli: r.cli.clone(),
+                    model: None,
+                    instructions: String::new(),
+                    prompt: "task".into(),
+                    final_prompt: "task".into(),
+                });
+            })
+            .unwrap();
+        run.id
+    }
+
+    #[tokio::test]
+    async fn first_prompt_timeout_without_conversation_does_not_offer_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let id = unsent_workflow(&h);
+        h.submit_workflow_prompt_before(&id, tokio::time::Instant::now())
+            .await;
+        let run = h.recorded_run(&id).unwrap();
+        assert!(run.detail.contains("deadline"));
+        assert!(!run.detail.contains("restart"), "{}", run.detail);
+        assert!(run.detail.contains("no recorded agent conversation"));
+    }
+
+    #[tokio::test]
+    async fn first_prompt_declined_resume_and_endpoint_are_diagnosed() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let id = unsent_workflow(&h);
+        h.resume_first_prompt(&id);
+        assert!(h
+            .recorded_run(&id)
+            .unwrap()
+            .detail
+            .contains("no recorded agent conversation"));
+        h.set(&id, |r| {
+            r.agent_session = Some("recorded".into());
+            r.host = "unconfigured".into();
+            r.detail.clear();
+        });
+        h.resume_first_prompt(&id);
+        assert!(h
+            .recorded_run(&id)
+            .unwrap()
+            .detail
+            .starts_with("Workflow prompt was not sent:"));
+        h.set(&id, |r| r.detail.clear());
+        h.submit_workflow_prompt_before(&id, tokio::time::Instant::now())
+            .await;
+        assert!(h
+            .recorded_run(&id)
+            .unwrap()
+            .detail
+            .starts_with("Workflow prompt was not sent:"));
+        assert!(h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
