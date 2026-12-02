@@ -299,7 +299,14 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                             run: Some(&r.id),
                             artifact,
                         },
-                        Some(status.clone()),
+                        Some(
+                            if status.starts_with("Ready for instructions:") {
+                                "read"
+                            } else {
+                                "unreadable"
+                            }
+                            .into(),
+                        ),
                     ));
                 }
             }
@@ -788,6 +795,79 @@ mod tests {
         for id in ["event_missing", "reports:123"] {
             assert!(s.delete_ledger_event(id).is_err());
             assert!(!s.data.ledger_deleted.contains(id));
+        }
+    }
+
+    #[test]
+    fn document_read_ledger_outcomes_never_copy_private_agent_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        s.configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), "/tmp".into())].into(),
+        )
+        .unwrap();
+        s.planning_edit(|d| {
+            d.planning
+                .project_workstreams
+                .insert(p.id.clone(), w.id.clone());
+            Ok(())
+        })
+        .unwrap();
+        let a = s
+            .attach_artifact(
+                AttachmentScope::Workstream(w.id.clone()),
+                Some(ArtifactReference::Url {
+                    url: "https://example.test/doc".into(),
+                }),
+                None,
+                Some(crate::artifacts::ArtifactGroup::Doc),
+                "Doc",
+            )
+            .unwrap();
+        let attachment = s
+            .data
+            .artifact_data
+            .attachments
+            .iter()
+            .find(|v| v.artifact_id == a.id)
+            .unwrap();
+        let preview = crate::planning::preview(
+            &s.data,
+            &crate::planning::SourceRequest::Document {
+                attachment_id: attachment.id.clone(),
+            },
+            &crate::planning::SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        let (run, _) = s
+            .create_source_run("private-document", &preview, "demo")
+            .unwrap();
+        for (text, outcome) in [
+            ("Ready for instructions: PRIVATE_SUMMARY", "read"),
+            ("Couldn't read document: PRIVATE_ERROR", "unreadable"),
+        ] {
+            s.report_status(&run.id, text).unwrap();
+            let bytes = std::fs::read_to_string(s.ledger_path()).unwrap();
+            assert!(!bytes.contains("PRIVATE_"));
+            let events = s.ledger_events().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "document_read")
+                    .unwrap()
+                    .outcome
+                    .as_deref(),
+                Some(outcome)
+            );
+            let reopened = Store::open(&path).unwrap();
+            assert_eq!(reopened.data.runs[0].reported_status.as_deref(), Some(text));
         }
     }
 
