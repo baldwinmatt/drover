@@ -1,5 +1,5 @@
-// Filesystem fault boundary for the source-launch e2e regression. Fail exactly
-// the rename containing a Starting intent, without adding production failpoints.
+// Filesystem fault boundaries for e2e regressions. Interposition keeps fault
+// injection out of production code. macOS sync_all uses F_FULLFSYNC.
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,13 +42,20 @@ int rename(const char *from, const char *to) { return faulty_rename(from, to); }
 
 #include <fcntl.h>
 #include <sys/stat.h>
-static int observed_fsync(int fd) {
+static int directory_sync(int fd) {
+    struct stat status;
+    if (fstat(fd, &status) != 0 || !S_ISDIR(status.st_mode)) return 0;
     const char *log = getenv("TEST_DIR_SYNC_LOG");
-    struct stat stat;
-    if (log && fstat(fd, &stat) == 0 && S_ISDIR(stat.st_mode)) {
+    if (log) {
         int out = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (out >= 0) { write(out, "directory sync\n", 15); close(out); }
     }
+    const char *armed = getenv("TEST_FAIL_DIR_SYNC");
+    if (armed && access(armed, F_OK) == 0) { errno = EIO; return -1; }
+    return 0;
+}
+static int observed_fsync(int fd) {
+    if (directory_sync(fd) != 0) return -1;
 #ifdef __APPLE__
     return fsync(fd);
 #else
@@ -66,12 +73,7 @@ int fsync(int fd) { return observed_fsync(fd); }
 #include <stdarg.h>
 static int observed_fcntl(int fd, int command, ...) {
     if (command == F_FULLFSYNC) {
-        const char *log = getenv("TEST_DIR_SYNC_LOG");
-        struct stat stat;
-        if (log && fstat(fd, &stat) == 0 && S_ISDIR(stat.st_mode)) {
-            int out = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
-            if (out >= 0) { write(out, "directory sync\n", 15); close(out); }
-        }
+        if (directory_sync(fd) != 0) return -1;
         return fcntl(fd, command);
     }
     if (command == F_GETFD || command == F_GETFL || command == F_GETOWN) return fcntl(fd, command);

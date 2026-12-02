@@ -5422,3 +5422,56 @@ fn adopting_a_pane_mid_launch_is_refused() {
         1
     );
 }
+
+#[test]
+fn directory_sync_failure_rolls_back_priority_and_retry_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let armed = dir.path().join("directory-fault");
+    let state = dir.path().join("hub");
+    let env = [
+        (
+            if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
+            } else {
+                "LD_PRELOAD"
+            },
+            shim.to_str().unwrap(),
+        ),
+        ("TEST_FAIL_DIR_SYNC", armed.to_str().unwrap()),
+    ];
+    let mut h = start_with(&state, "demo", &env);
+    let c = login(&h);
+    let w = workstream(&h, &c);
+    std::fs::write(&armed, "fail directory syncs").unwrap();
+    let (status, _) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{w}/priority"),
+        r#"{"priority":"now"}"#,
+    );
+    assert_eq!(status, 400);
+    assert_eq!(
+        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
+        "next"
+    );
+    std::fs::remove_file(&armed).unwrap();
+    assert_eq!(
+        post(
+            &h,
+            &c,
+            &format!("/api/workstreams/{w}/priority"),
+            r#"{"priority":"now"}"#
+        )
+        .0,
+        200
+    );
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    h = start_with(&state, "demo", &env);
+    let c = login(&h);
+    assert_eq!(
+        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
+        "now"
+    );
+}
