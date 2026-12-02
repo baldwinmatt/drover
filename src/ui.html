@@ -135,17 +135,29 @@ function banner(msg) { $('banner').textContent = msg; $('banner').hidden = !msg;
 const PRIORITIES = ['now', 'next', 'later', 'parked'];
 const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
 let priorityBusy = false, launchPreview = null, launchConfirmBusy = false, previewGeneration = 0;
-let pendingConfirmations = [];
-try { pendingConfirmations = JSON.parse(localStorage.getItem('drover.pendingConfirmations') || '[]'); if(!Array.isArray(pendingConfirmations)) pendingConfirmations=[]; } catch {}
-const savePending = () => localStorage.setItem('drover.pendingConfirmations', JSON.stringify(pendingConfirmations));
-const clearPending = id => { pendingConfirmations=pendingConfirmations.filter(p=>p.request_id!==id);savePending(); };
+// One key per confirmation: a tab must never rewrite another tab's registry.
+const pendingPrefix = 'drover.pendingConfirmation:';
+const pendingKey = id => pendingPrefix + id;
+function pendingConfirmation(id) {
+  try { const value=JSON.parse(localStorage.getItem(pendingKey(id)) || 'null');return value?.request_id===id ? value : null; } catch { return null; }
+}
+function pendingConfirmations() {
+  return Object.keys(localStorage).filter(key=>key.startsWith(pendingPrefix)).map(key=>pendingConfirmation(key.slice(pendingPrefix.length))).filter(Boolean);
+}
+const savePending = pending => localStorage.setItem(pendingKey(pending.request_id),JSON.stringify(pending));
+const clearPending = id => localStorage.removeItem(pendingKey(id));
+// Preserve uncertain confirmations written by the earlier shared-array format.
+try {
+  const legacy=JSON.parse(localStorage.getItem('drover.pendingConfirmations') || '[]');
+  if(Array.isArray(legacy)) {for(const pending of legacy) if(pending?.request_id && !pendingConfirmation(pending.request_id)) savePending(pending);localStorage.removeItem('drover.pendingConfirmations');}
+} catch {}
+window.addEventListener('storage',event=>{if(event.key===null || event.key.startsWith(pendingPrefix)) render();});
 async function confirmWorkflow(preview, retry = false) {
   if (!preview || preview.origin_id !== sel.slice(3) || launchConfirmBusy) return;
-  const existing=pendingConfirmations.find(p=>p.request_id===preview.request_id);
-  if(retry ? !existing?.checked_missing || !existing.options || !existing.expected : pendingConfirmations.some(p=>p.origin_id===preview.origin_id)) return;
+  const existing=pendingConfirmation(preview.request_id);
+  if(retry ? !existing?.checked_missing || !existing.options || !existing.expected : pendingConfirmations().some(p=>p.origin_id===preview.origin_id)) return;
   launchConfirmBusy=true;
-  if(!retry) pendingConfirmations.push({...preview,checked_missing:false}); else existing.checked_missing=false;
-  savePending();render();
+  savePending({...existing,...preview,checked_missing:false});render();
   try {
     const result=await post(`/workstreams/${encodeURIComponent(preview.workstream_id)}/workflow-runs`, {request_id:preview.request_id,options:preview.options,expected:preview.expected});
     if(!result?.run?.id) throw new Error('The launch response was incomplete');
@@ -161,7 +173,7 @@ async function reconcileWorkflow(requestId) {
   try {
     const result=await api('/workflow-launches/'+encodeURIComponent(requestId));
     if(result.run) {clearPending(requestId);launchPreview=null;await refresh(true);go('run:'+result.run.id);banner('');}
-    else { const pending=pendingConfirmations.find(p=>p.request_id===requestId);if(pending) pending.checked_missing=true;savePending();render();banner('No accepted run is recorded. Review the frozen settings before retrying this same confirmation.'); }
+    else { const pending=pendingConfirmation(requestId);if(pending) savePending({...pending,checked_missing:true});render();banner('No accepted run is recorded. Review the frozen settings before retrying this same confirmation.'); }
   } catch(error) {banner('Cannot check the launch outcome: '+error.message);}
 }
 const valueOf = (key, fallback = '') => Object.hasOwn(drafts, key) ? drafts[key] : fallback;
@@ -279,7 +291,7 @@ function launchOptions(w) {
 function workflowLauncher(w) {
   const fs=D.workflows.filter(f=>f.project_id===w.project_id), key='launch:'+w.id+':';
   if(!fs.length) return `<p class="muted">Create workflows and configure the checkout on ${lnk('proj:'+w.project_id,'the project')} to launch reusable tasks.</p>`;
-  const pending=pendingConfirmations.find(p=>p.origin_id===w.id);
+  const pending=pendingConfirmations().find(p=>p.origin_id===w.id);
   if(pending) return `<div class="card warn" data-pending-launch><h3>Launch outcome unknown</h3><p>The confirmation may have been accepted. Check its recorded run before starting another launch.</p>${pending.expected ? `<h3>Approved launch</h3><p>Workstream: ${esc(wsOf(pending.expected.workstream_id)?.name ?? pending.expected.workstream_id)} · ${esc(pending.expected.workflow_name)} · revision ${pending.expected.workflow_revision}</p><p>${esc(pending.expected.host)} · ${esc(pending.expected.cli)} · ${esc(pending.expected.model ?? 'CLI default')}</p><p class="mono">${esc(pending.expected.cwd)}</p><pre style="white-space:pre-wrap" data-approved-prompt>${esc(pending.expected.final_prompt)}</pre>` : ''}<button class="b" data-reconcile-launch="${esc(pending.request_id)}">Check accepted run</button>${pending.checked_missing && pending.options && pending.expected ? `<p>No accepted run is recorded. Retrying uses this same confirmation and frozen settings; an already accepted run will be returned without launching another.</p><button class="b" data-retry-confirmation="${esc(pending.request_id)}" ${launchConfirmBusy ? 'disabled' : ''}>Retry this confirmation</button>` : ''}</div>`;
   const o=launchOptions(w), f=fs.find(f=>f.id===o.workflow_id);
   return `<h3>Launch from workflow</h3><form class="card" data-workflow-preview="${esc(w.id)}"><label>Workstream<select data-key="${key}workstream" data-default="${esc(w.id)}" aria-label="Launch workstream">${D.workstreams.filter(x=>x.project_id===w.project_id).map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></label><label>Workflow<select data-key="${key}workflow" data-default="${esc(o.workflow_id)}" aria-label="Workflow">${fs.map(f=>`<option value="${esc(f.id)}">${esc(f.name)} · revision ${f.revision}</option>`).join('')}</select></label>${field(key+'host','Host override (optional)')}${field(key+'cli','CLI override (optional)')}${field(key+'model','Model override (empty uses CLI default)', f?.model ?? '')}${field(key+'instructions','Launch instructions', f?.instructions ?? '', 'textarea')}${field(key+'prompt','Task prompt','','textarea')}<button class="b">Preview launch</button></form>
@@ -375,7 +387,7 @@ document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
   if((t=c('[data-dismiss-host]'))) return act(()=>post('/host-warning/dismiss',{outage_id:t.dataset.dismissHost}),'Dismiss refused');
-  if((t=c('[data-retry-confirmation]'))) return confirmWorkflow(pendingConfirmations.find(p=>p.request_id===t.dataset.retryConfirmation),true);
+  if((t=c('[data-retry-confirmation]'))) return confirmWorkflow(pendingConfirmation(t.dataset.retryConfirmation),true);
   if((t=c('[data-reconcile-launch]'))) return reconcileWorkflow(t.dataset.reconcileLaunch);
   if ((t = c('[data-confirm-launch]'))) return confirmWorkflow(launchPreview);
   if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
