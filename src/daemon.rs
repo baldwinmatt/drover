@@ -32,7 +32,7 @@ pub enum Request {
         project_id: String,
         host: String,
         path: String,
-        workstream_id: String,
+        workstream_id: Option<String>,
     },
     RefreshMap {
         map_id: String,
@@ -1416,7 +1416,7 @@ impl Hub {
                 path,
                 workstream_id,
             } => match self
-                .register_map(map_id, &project_id, &host, &path, &workstream_id)
+                .register_map(map_id, &project_id, &host, &path, workstream_id.as_deref())
                 .await
             {
                 Ok(map) => Response::Map { ok: true, map },
@@ -2493,7 +2493,7 @@ impl Hub {
         project: &str,
         host: &str,
         path: &str,
-        ws: &str,
+        ws: Option<&str>,
     ) -> Result<crate::planning::TrackedMap> {
         let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
         let observation = self.observation_lock(&id);
@@ -2501,7 +2501,9 @@ impl Hub {
         crate::planning::relative(path)?;
         let checkout = {
             let store = self.store.lock().unwrap();
-            crate::planning::check_workstream(&store.data, project, ws)?;
+            if let Some(ws) = ws {
+                crate::planning::check_workstream(&store.data, project, ws)?;
+            }
             store
                 .data
                 .projects
@@ -2542,7 +2544,7 @@ impl Hub {
                 );
                 m.location_binding = observed.as_ref().ok().map(|s| s.location.clone());
                 m.source = source.clone();
-                m.default_workstream_id = ws.into();
+                m.default_workstream_id = ws.map(str::to_owned);
                 m.unavailable = Some("source registration changed; refreshing".into());
             } else {
                 anyhow::ensure!(
@@ -2553,7 +2555,7 @@ impl Hub {
                     id: id.clone(),
                     project_id: project.into(),
                     source: source.clone(),
-                    default_workstream_id: ws.into(),
+                    default_workstream_id: ws.map(str::to_owned),
                     snapshot: None,
                     unavailable: Some("source has not been verified".into()),
                     last_checked_ms: 0,
@@ -2654,7 +2656,12 @@ impl Hub {
         if let crate::planning::SourceRequest::Map { map_id, .. } = request {
             self.refresh_map(map_id).await?;
         }
-        let preview = crate::planning::preview(&self.store.lock().unwrap().data, request, options)?;
+        let preview = crate::planning::preview(
+            &self.store.lock().unwrap().data,
+            request,
+            options,
+            &self.herdr.session,
+        )?;
         self.verify_workflow_host(&preview.settings).await?;
         if let crate::planning::RunSource::Document { reference, .. } = &preview.source {
             let binding =
@@ -2699,6 +2706,12 @@ impl Hub {
             );
             return Ok(run);
         }
+        // A new execution must retain its previewed selector; accepted IDs only reconcile.
+        anyhow::ensure!(
+            expected.execution_session.as_deref()
+                == Some(self.herdr_for(&expected.settings.host)?.session().as_str()),
+            "execution session changed after preview"
+        );
         anyhow::ensure!(
             self.source_preview(&expected.request, &expected.options)
                 .await?
@@ -2994,11 +3007,11 @@ mod tests {
             std::fs::write(dir.path().join(name).join("map.md"), "# Fixture\n").unwrap();
         }
         let first = hub
-            .register_map(None, &p, "local", "first/map.md", &w)
+            .register_map(None, &p, "local", "first/map.md", Some(&w))
             .await
             .unwrap();
         let second = hub
-            .register_map(None, &p, "local", "second/map.md", &w)
+            .register_map(None, &p, "local", "second/map.md", Some(&w))
             .await
             .unwrap();
         // Hold the same gate used by an in-flight source read through its observation.

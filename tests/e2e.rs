@@ -3898,3 +3898,201 @@ fn one_authoritative_map_cannot_be_registered_in_two_projects_or_via_alias() {
     );
     assert_eq!(status, 200, "{v}");
 }
+
+#[test]
+fn delayed_cross_process_claim_cannot_reverse_completed_release_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let snapshot = drover::planning::execute_sync(drover::planning::SourceOperation::ReadMap {
+        checkout: root.path().to_str().unwrap().into(),
+        path: "map.md".into(),
+    })
+    .unwrap()
+    .snapshot
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    runtime.spawn_blocking(move || {
+        started_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+    });
+    started_rx.recv().unwrap();
+    let source = drover::host::Herdr::Local(drover::herdr::HerdrClient::new("unused", "demo"));
+    let timed_out = runtime
+        .block_on(source.source_operation(
+            drover::host::RequestIdentity {
+                id: "delayed",
+                spoke: None,
+                session: "demo",
+            },
+            drover::planning::SourceOperation::Claim {
+                checkout: root.path().to_str().unwrap().into(),
+                path: "map.md".into(),
+                ticket: 1,
+                revision: snapshot.revision,
+                token: "cancelled-worker".into(),
+            },
+        ))
+        .unwrap_err();
+    assert_eq!(timed_out.kind, "timeout");
+    // The timeout drops the JoinHandle while its Claim remains queued. A different
+    // process completes compensation before that blocking worker can execute.
+    let release = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "tracker",
+            "release",
+            "--checkout",
+            root.path().to_str().unwrap(),
+            "--map",
+            "map.md",
+            "--ticket",
+            "1",
+            "--token",
+            "cancelled-worker",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        release.status.success(),
+        "{}",
+        String::from_utf8_lossy(&release.stderr)
+    );
+    resume_tx.send(()).unwrap();
+    runtime.shutdown_timeout(Duration::from_secs(3));
+    let replay = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "tracker",
+            "claim",
+            "--checkout",
+            root.path().to_str().unwrap(),
+            "--map",
+            "map.md",
+            "--ticket",
+            "1",
+            "--token",
+            "cancelled-worker",
+        ])
+        .output()
+        .unwrap();
+    assert!(!replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("cancelled"));
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Status: open")
+    );
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/04-ticket.md"))
+            .unwrap()
+            .contains("Status: claimed")
+    );
+}
+
+#[test]
+fn project_map_and_owner_decisions_work_without_a_destination_workstream() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (_, p) = post(&h, &c, "/api/projects", r#"{"name":"No destination yet"}"#);
+    let p = p["project"]["id"].as_str().unwrap();
+    post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/execution"),
+        &serde_json::json!({"default_host":"local","checkouts":{"local":root.path()}}).to_string(),
+    );
+    let (status, v) = post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/maps"),
+        r#"{"host":"local","path":"map.md"}"#,
+    );
+    assert_eq!(status, 200, "{v}");
+    assert!(v["map"]["default_workstream_id"].is_null());
+    let map = v["map"]["id"].as_str().unwrap();
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/preview",
+        &serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":1},"options":{}})
+            .to_string(),
+    );
+    assert_eq!(status, 400, "{v}");
+    let revision =
+        get(&h, &c, "/api/planning")["planning"]["maps"][0]["snapshot"]["revision"].clone();
+    let (status,v)=post(&h,&c,&format!("/api/maps/{map}/decisions/5"),&serde_json::json!({"revision":revision,"request_id":"no-destination","answer":"Use green"}).to_string());
+    assert_eq!(status, 200, "{v}");
+    let (_, w) = post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/workstreams"),
+        r#"{"name":"Later destination"}"#,
+    );
+    let (status,v)=post(&h,&c,"/api/source-launches/preview",&serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":1},"options":{"workstream_id":w["workstream"]["id"]}}).to_string());
+    assert_eq!(status, 200, "{v}");
+}
+#[test]
+fn local_source_confirmations_and_replays_are_bound_to_actual_herdr_selector() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let document = root.path().join("README");
+    std::fs::write(&document, "Document prose").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let mut h = start(state.path(), "original");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let map_expected = map_preview(&h, &c, &map, 1);
+    post(&h,&c,"/api/artifacts/attach",&serde_json::json!({"scope":{"kind":"workstream","id":w},"reference":{"kind":"file","host":"local","path":document},"group":"doc","title":"Readme"}).to_string());
+    let attachment = get(&h, &c, "/api/artifacts")["artifact_data"]["attachments"][0]["id"].clone();
+    let (_, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/preview",
+        &serde_json::json!({"request":{"kind":"document","attachment_id":attachment},"options":{}})
+            .to_string(),
+    );
+    let doc_expected = v["source_preview"].clone();
+    assert_eq!(map_expected["execution_session"], "original");
+    assert_eq!(doc_expected["execution_session"], "original");
+    let body =
+        serde_json::json!({"request_id":"existing-document","expected":doc_expected}).to_string();
+    let (status, v) = post(&h, &c, "/api/source-launches", &body);
+    assert_eq!(status, 200, "{v}");
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    h = start(state.path(), "replacement");
+    let c = login(&h);
+    for (id, expected) in [("old-map", map_expected), ("old-doc", doc_expected.clone())] {
+        let (status, v) = post(
+            &h,
+            &c,
+            "/api/source-launches",
+            &serde_json::json!({"request_id":id,"expected":expected}).to_string(),
+        );
+        assert_eq!(status, 400, "{v}");
+    }
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Status: open")
+    );
+    assert_eq!(
+        get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
+        1
+    );
+    let (status, replay) = post(&h, &c, "/api/source-launches", &body);
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["run"]["herdr_session"], "original");
+    assert_eq!(
+        get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
+        1
+    );
+}

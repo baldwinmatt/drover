@@ -1,6 +1,6 @@
 # Maps and document runs
 
-Configure a project's checkout on its execution host, create a workstream, then register a checkout-relative `map.md` on the project page. The map appears beneath the project. The registered host and checkout are authoritative; copies elsewhere are ignored. Use **Update authoritative map location** to change that source without changing the map ID.
+Configure a project's checkout on its execution host, optionally choose a default workstream, then register a checkout-relative `map.md` on the project page. The map appears beneath the project. The registered host and checkout are authoritative; copies elsewhere are ignored. Use **Update authoritative map location** to change that source without changing the map ID.
 
 The map's sibling `issues/` directory contains numbered Markdown tickets. Metadata precedes the first `##` section:
 
@@ -12,7 +12,7 @@ Blocked by: 01, 02
 Owner decision: yes
 ```
 
-`Type` accepts `build`, `task`, `research`, `prototype`, or `grilling`. `Status` is `open`, `claimed`, or `resolved`. `Blocked by` is optional. Add `Owner decision: yes` only when the ticket explicitly needs the owner; it then enters **Needs you** at the project's priority once its blockers are resolved. Ordinary progress remains on the map. Recording a decision writes its Answer and a context link in the map. Retries preserve the first decision.
+`Type` accepts `build`, `task`, `research`, `prototype`, or `grilling`. `Status` is `open`, `claimed`, or `resolved`. `Blocked by` is optional. Add `Owner decision: yes` only when the ticket explicitly needs the owner; it then enters **Needs you** at the project's priority once its blockers are resolved. Ordinary progress remains on the map. Recording a decision writes its Answer and a context link in the map. The browser retains the original answer/request ID until both writes are confirmed, including across reload or a lost reply. Retry the saved decision to complete a partial write without duplicating its Answer or link. Map registration and decisions do not require a workstream; dispatch requires an explicit destination or a map default.
 
 The map refreshes periodically and has a **Refresh map** button. Failed or invalid reads retain the last valid snapshot and timestamp, mark it unavailable, and disable dispatch. Removed ticket numbers are reserved; title and filename changes keep the same number's identity. The resolved map location is pinned too; changing a source alias requires an explicit registration update.
 
@@ -32,7 +32,7 @@ drover tracker claim --checkout /absolute/checkout --map .scratch/feature/map.md
 drover tracker release --checkout /absolute/checkout --map .scratch/feature/map.md --ticket 3 --token unique-dispatch-id
 ```
 
-Claim writers must use this operation so the map's advisory lock serializes them. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released.
+Claim writers must use this operation so the map's advisory lock serializes them. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released. Release also writes a durable per-token cancellation beside the map under the same lock, so a late timed-out claim worker cannot reacquire it. Preserve these cancellation files while a worker could remain in flight.
 
 ## Documents
 

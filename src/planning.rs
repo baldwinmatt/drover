@@ -31,7 +31,7 @@ pub struct TrackedMap {
     pub id: String,
     pub project_id: String,
     pub source: MapSource,
-    pub default_workstream_id: String,
+    pub default_workstream_id: Option<String>,
     pub snapshot: Option<MapSnapshot>,
     pub unavailable: Option<String>,
     pub last_checked_ms: u64,
@@ -485,6 +485,11 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             ..
         } => {
             valid_id(token)?;
+            ensure!(
+                !map.with_extension(format!("md.drover-cancelled.{token}"))
+                    .exists(),
+                "claim token was cancelled; it cannot be acquired again"
+            );
             let t = current
                 .tickets
                 .iter()
@@ -509,6 +514,25 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
         }
         SourceOperation::Release { ticket, token, .. } => {
             valid_id(token)?;
+            // A timed-out worker may still reach Claim later. The cancellation
+            // precedes observing/releasing the ticket and is durable under the
+            // same lock, so that worker can never reverse this compensation.
+            let cancelled = map.with_extension(format!("md.drover-cancelled.{token}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&cancelled)
+            {
+                Ok(mut file) => {
+                    file.write_all(b"cancelled\n")?;
+                    file.sync_all()?;
+                    File::open(map.parent().unwrap())?.sync_all()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
             let t = current
                 .tickets
                 .iter()
@@ -831,7 +855,7 @@ impl Store {
                             }
                         }
                         for t in &mut next.tickets {
-                            if t.owner_decision && t.status == "open" {
+                            if t.owner_decision && t.status == "open" && t.reason.as_deref() == Some("needs owner decision") {
                                 t.decision_since_ms = old
                                     .tickets
                                     .iter()
@@ -839,6 +863,7 @@ impl Store {
                                         o.number == t.number
                                             && o.owner_decision
                                             && o.status == "open"
+                                            && o.reason.as_deref() == Some("needs owner decision")
                                     })
                                     .and_then(|o| o.decision_since_ms)
                                     .or(Some(now_ms()));
@@ -846,7 +871,7 @@ impl Store {
                         }
                     } else {
                         for t in &mut next.tickets {
-                            if t.owner_decision && t.status == "open" {
+                            if t.owner_decision && t.status == "open" && t.reason.as_deref() == Some("needs owner decision") {
                                 t.decision_since_ms = Some(now_ms());
                             }
                         }
@@ -865,6 +890,7 @@ pub fn preview(
     data: &StateData,
     request: &SourceRequest,
     options: &SourceOptions,
+    local_session: &str,
 ) -> Result<SourcePreview> {
     let (project, ws, host, source, prompt, label) = match request {
         SourceRequest::Map { map_id, ticket } => {
@@ -891,7 +917,8 @@ pub fn preview(
             let ws = options
                 .workstream_id
                 .clone()
-                .unwrap_or_else(|| m.default_workstream_id.clone());
+                .or_else(|| m.default_workstream_id.clone())
+                .context("choose a destination workstream before dispatching")?;
             let path = snapshot.location.clone();
             let mut canonical_source = m.source.clone();
             canonical_source.checkout = snapshot.checkout.clone();
@@ -981,9 +1008,13 @@ pub fn preview(
     }
     let binding = data.hosts.iter().find(|h| h.id == settings.host);
     let execution_spoke_id = binding.and_then(|h| h.spoke_id.clone());
-    let execution_session = binding
-        .and_then(|h| h.link_status.as_ref())
-        .and_then(|s| s.herdr_session.clone());
+    let execution_session = if settings.host == "local" {
+        Some(local_session.into())
+    } else {
+        binding
+            .and_then(|h| h.link_status.as_ref())
+            .and_then(|s| s.herdr_session.clone())
+    };
     if settings.host != "local" {
         ensure!(
             execution_spoke_id.is_some() && execution_session.is_some(),
@@ -1021,15 +1052,12 @@ impl Store {
             return Ok((run.clone(), false));
         }
         ensure!(
-            preview(&self.data, &expected.request, &expected.options)? == *expected,
-            "source launch settings changed; preview again"
+            expected.execution_session.as_deref() == Some(session),
+            "execution session changed after preview"
         );
         ensure!(
-            expected
-                .execution_session
-                .as_deref()
-                .is_none_or(|s| s == session),
-            "execution session changed after preview"
+            preview(&self.data, &expected.request, &expected.options, session)? == *expected,
+            "source launch settings changed; preview again"
         );
         let l = &expected.settings;
         let mut run = self.build_run(&l.workstream_id, &l.cli, &l.cwd, session, Some(l.clone()))?;
@@ -1067,6 +1095,86 @@ mod tests {
     }
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
+    }
+    #[test]
+    fn owner_decision_age_follows_frontier_eligibility_not_blocked_or_priority_age() {
+        let d = fixture();
+        let third = d.path().join("issues/03-ticket.md");
+        let body = std::fs::read_to_string(&third)
+            .unwrap()
+            .replace("Blocked by: 1", "Blocked by: 1\nOwner decision: yes");
+        std::fs::write(&third, body).unwrap();
+        let mut store = Store::open(d.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        store.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id.clone(),
+            source: source.clone(),
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            location_binding: None,
+        });
+        let first = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(first.snapshot.unwrap().tickets[2]
+            .decision_since_ms
+            .is_none());
+        store.data.planning.maps[0]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .tickets[4]
+            .decision_since_ms = Some(1);
+        let one = d.path().join("issues/01-ticket.md");
+        let open = std::fs::read_to_string(&one).unwrap();
+        std::fs::write(&one, open.replace("Status: open", "Status: resolved")).unwrap();
+        let eligible = store
+            .observe_map("m", &source, Ok(read(d.path())))
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let age = eligible.tickets[2].decision_since_ms.unwrap();
+        assert!(age > eligible.tickets[4].decision_since_ms.unwrap());
+        store
+            .set_project_priority(&p.id, crate::state::Priority::Parked)
+            .unwrap();
+        assert_eq!(
+            store
+                .observe_map("m", &source, Ok(read(d.path())))
+                .unwrap()
+                .snapshot
+                .unwrap()
+                .tickets[2]
+                .decision_since_ms,
+            Some(age)
+        );
+        std::fs::write(&one, &open).unwrap();
+        assert!(store
+            .observe_map("m", &source, Ok(read(d.path())))
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .tickets[2]
+            .decision_since_ms
+            .is_none());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&one, open.replace("Status: open", "Status: resolved")).unwrap();
+        let renewed = store
+            .observe_map("m", &source, Ok(read(d.path())))
+            .unwrap()
+            .snapshot
+            .unwrap();
+        assert!(renewed.tickets[2].decision_since_ms.unwrap() > age);
+        assert_eq!(renewed.tickets[4].decision_since_ms, Some(1));
     }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
@@ -1348,7 +1456,7 @@ mod tests {
             id: "m".into(),
             project_id: p.id,
             source: source.clone(),
-            default_workstream_id: w.id,
+            default_workstream_id: Some(w.id),
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
@@ -1406,7 +1514,7 @@ mod tests {
             id: "m".into(),
             project_id: p.id,
             source: source.clone(),
-            default_workstream_id: w.id,
+            default_workstream_id: Some(w.id),
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
@@ -1421,6 +1529,7 @@ mod tests {
                 ticket: 1,
             },
             &SourceOptions::default(),
+            "demo",
         )
         .unwrap();
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
@@ -1487,7 +1596,7 @@ mod tests {
             id: "m".into(),
             project_id: p.id,
             source: registration.clone(),
-            default_workstream_id: w.id,
+            default_workstream_id: Some(w.id),
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
@@ -1508,6 +1617,7 @@ mod tests {
                 ticket: 1,
             },
             &SourceOptions::default(),
+            "demo",
         )
         .unwrap();
         if let RunSource::Map { source, .. } = &preview.source {

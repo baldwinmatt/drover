@@ -619,7 +619,7 @@ struct MapBody {
     map_id: Option<String>,
     host: String,
     path: String,
-    workstream_id: String,
+    workstream_id: Option<String>,
 }
 async fn register_map(
     State(app): State<Shared>,
