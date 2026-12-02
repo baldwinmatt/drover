@@ -2209,7 +2209,27 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
     hub.child.wait().unwrap();
     let hub = start(dir.path(), "demo");
     let cookie = login(&hub);
-    assert_eq!(get(&hub, &cookie, &path), value);
+    let mut restarted = get(&hub, &cookie, &path);
+    let mut expected = value.clone();
+    fn strip_cursors(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.retain(|key, _| !key.ends_with("_cursor"));
+                for value in fields.values_mut() {
+                    strip_cursors(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    strip_cursors(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_cursors(&mut restarted);
+    strip_cursors(&mut expected);
+    assert_eq!(restarted, expected);
     std::fs::OpenOptions::new()
         .append(true)
         .open(&ledger)
@@ -2218,7 +2238,11 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
         .unwrap();
     let partial = get(&hub, &cookie, &path);
     assert_eq!(partial["history"]["status"], "incomplete");
-    assert_eq!(partial["history"]["entries"], value["history"]["entries"]);
+    let mut partial_entries = partial["history"]["entries"].clone();
+    let mut expected_entries = value["history"]["entries"].clone();
+    strip_cursors(&mut partial_entries);
+    strip_cursors(&mut expected_entries);
+    assert_eq!(partial_entries, expected_entries);
     std::fs::remove_file(&ledger).unwrap();
     assert_eq!(get(&hub, &cookie, &path)["history"]["status"], "missing");
     std::fs::create_dir(&ledger).unwrap();

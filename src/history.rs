@@ -4,9 +4,11 @@ use crate::ledger::LedgerEvent;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const DAY_MS: u64 = 86_400_000;
@@ -31,6 +33,7 @@ pub struct WorkstreamHistory {
     pub status: HistoryStatus,
     pub message: Option<String>,
     pub entries: Vec<HistoryEntry>,
+    pub current_cursor: Option<String>,
     pub next_cursor: Option<String>,
     pub report_day: Option<u64>,
     pub reset_required: bool,
@@ -41,6 +44,7 @@ pub struct HistoryEntry {
     pub id: String,
     pub at_ms: u64,
     pub label: String,
+    pub report_cursor: Option<String>,
     pub report_count: Option<usize>,
     pub report_day: Option<u64>,
     pub run_ids: BTreeSet<String>,
@@ -77,6 +81,8 @@ impl Stamp {
 struct Snapshot {
     source: Source,
     stamp: Stamp,
+    validated: Stamp,
+    fingerprint: ring::digest::Digest,
     token: String,
     db: Connection,
     incomplete: bool,
@@ -116,7 +122,7 @@ impl Reader {
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(true).custom_flags(libc::O_NONBLOCK);
-        let file=match options.open(&source.path) {
+        let mut file=match options.open(&source.path) {
             Ok(file)=>file,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound => return status(HistoryStatus::Missing,"History is unavailable because the ledger is missing. Current workstream state is still available.",report_day),
             Err(_)=>return unavailable(report_day),
@@ -148,11 +154,15 @@ impl Reader {
                 && s.source.project_id == source.project_id
                 && s.source.workstream_id == source.workstream_id
                 && Arc::ptr_eq(&s.source.deleted, &source.deleted)
-                && s.stamp == stamp
+                && (parsed.is_some() || s.stamp == stamp)
                 && parsed.as_ref().is_none_or(|c| c.snapshot == s.token)
         });
         let snapshot = if let Some(index) = found {
-            self.snapshots.remove(index).unwrap()
+            let mut snapshot = self.snapshots.remove(index).unwrap();
+            if parsed.is_some() && !snapshot.accept_append(&mut file, &stamp).unwrap_or(false) {
+                return changed(report_day);
+            }
+            snapshot
         } else {
             if parsed.is_some() {
                 return changed(report_day);
@@ -184,6 +194,7 @@ fn status(kind: HistoryStatus, message: &str, report_day: Option<u64>) -> Workst
         status: kind,
         message: Some(message.into()),
         entries: vec![],
+        current_cursor: None,
         next_cursor: None,
         report_day,
         reset_required: false,
@@ -237,6 +248,27 @@ fn record(reader: &mut impl BufRead) -> std::io::Result<Option<(Vec<u8>, bool)>>
 fn id_valid(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
+/// Hash raw bytes while scanning, retaining no private source text in the index.
+struct Fingerprinted<R> {
+    inner: R,
+    hash: ring::digest::Context,
+}
+impl<R> Fingerprinted<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hash: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+}
+impl<R: Read> Read for Fingerprinted<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(bytes)?;
+        self.hash.update(&bytes[..count]);
+        Ok(count)
+    }
+}
+
 fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Option<Snapshot>> {
     // SQLite's empty filename creates a private delete-on-close temporary DB.
     // Disk spill is enabled, and mapping/page memory are explicitly bounded.
@@ -244,11 +276,12 @@ fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Op
     db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
       CREATE TABLE events(id TEXT PRIMARY KEY,at_ms INTEGER NOT NULL,position INTEGER NOT NULL,label TEXT NOT NULL,report INTEGER NOT NULL,day INTEGER NOT NULL,run_id TEXT,artifact_id TEXT);")?;
     let mut incomplete = false;
+    let fingerprint;
     let transaction = db.transaction()?;
     {
         let mut insert =
             transaction.prepare("INSERT OR IGNORE INTO events VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
-        let mut reader = BufReader::new((&file).take(stamp.length));
+        let mut reader = BufReader::new(Fingerprinted::new((&file).take(stamp.length)));
         let mut position = 0i64;
         while let Some((line, oversized)) = record(&mut reader)? {
             position = position
@@ -301,6 +334,7 @@ fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Op
                 event.artifact_id
             ])?;
         }
+        fingerprint = reader.into_inner().hash.finish();
     }
     transaction.commit()?;
     db.execute_batch("CREATE INDEX report_order ON events(report,day,at_ms DESC,position DESC);
@@ -316,13 +350,50 @@ fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Op
     }
     Ok(Some(Snapshot {
         source,
+        validated: stamp.clone(),
         stamp,
+        fingerprint,
         token: crate::random_hex(16),
         db,
         incomplete,
     }))
 }
 impl Snapshot {
+    /// A cursor stays on its immutable snapshot across pure appends. A changed
+    /// signature needs exact prefix proof; unchanged signatures reuse that proof.
+    fn accept_append(&mut self, file: &mut std::fs::File, current: &Stamp) -> anyhow::Result<bool> {
+        if &self.validated == current {
+            return Ok(true);
+        }
+        if current.dev != self.stamp.dev
+            || current.inode != self.stamp.inode
+            || current.length <= self.validated.length
+        {
+            return Ok(false);
+        }
+        file.rewind()?;
+        let mut prefix = Fingerprinted::new(file.take(self.stamp.length));
+        let bytes = std::io::copy(&mut prefix, &mut std::io::sink())?;
+        let same = bytes == self.stamp.length
+            && prefix.hash.finish().as_ref() == self.fingerprint.as_ref();
+        let same_file = Stamp::of(&prefix.inner.get_ref().metadata()?) == *current;
+        let same_path =
+            std::fs::metadata(&self.source.path).is_ok_and(|m| Stamp::of(&m) == *current);
+        if same && same_file && same_path {
+            self.validated = current.clone();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn cursor(&self, report_day: Option<u64>, offset: usize) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(&Cursor {
+            snapshot: self.token.clone(),
+            project: self.source.project_id.clone(),
+            workstream: self.source.workstream_id.clone(),
+            report_day,
+            offset,
+        })?)
+    }
     fn links(&self, day: u64, column: &str) -> anyhow::Result<BTreeSet<String>> {
         let sql=format!("SELECT DISTINCT {column} FROM events WHERE report=1 AND day=?1 AND {column} IS NOT NULL ORDER BY {column} LIMIT {SUMMARY_LINKS}");
         let mut statement = self.db.prepare(&sql)?;
@@ -341,6 +412,7 @@ impl Snapshot {
                 id: row.get(0)?,
                 at_ms: row.get(1)?,
                 label: row.get(3)?,
+                report_cursor: None,
                 report_count: row.get(5)?,
                 report_day: day,
                 run_ids: row.get::<_, Option<String>>(6)?.into_iter().collect(),
@@ -348,7 +420,7 @@ impl Snapshot {
             })
         })?;
         let mut entries = vec![];
-        let mut bytes = 1024usize;
+        let mut bytes = 4096usize;
         let mut more = false;
         for row in rows {
             let mut entry = row?;
@@ -357,6 +429,7 @@ impl Snapshot {
                 break;
             }
             if let Some(day) = entry.report_day {
+                entry.report_cursor = Some(self.cursor(Some(day), 0)?);
                 entry.run_ids = self.links(day, "run_id")?;
                 entry.artifact_ids = self.links(day, "artifact_id")?;
             }
@@ -369,21 +442,16 @@ impl Snapshot {
             entries.push(entry);
         }
         let next_cursor = if more {
-            Some(serde_json::to_string(&Cursor {
-                snapshot: self.token.clone(),
-                project: self.source.project_id.clone(),
-                workstream: self.source.workstream_id.clone(),
-                report_day,
-                offset: offset + entries.len(),
-            })?)
+            Some(self.cursor(report_day, offset + entries.len())?)
         } else {
             None
         };
-        Ok(WorkstreamHistory {status:if self.incomplete{HistoryStatus::Incomplete}else{HistoryStatus::Ready},message:self.incomplete.then(||"Some ledger entries could not be read. Showing the complete readable history entries.".into()),entries,next_cursor,report_day,reset_required:false})
+        Ok(WorkstreamHistory {status:if self.incomplete{HistoryStatus::Incomplete}else{HistoryStatus::Ready},message:self.incomplete.then(||"Some ledger entries could not be read. Showing the complete readable history entries.".into()),entries,current_cursor:Some(self.cursor(report_day, offset)?),next_cursor,report_day,reset_required:false})
     }
 }
 
-/// Blocking convenience used by small standalone consumers and regressions.
+/// Blocking convenience for projection regressions.
+#[cfg(test)]
 pub fn read(
     path: &Path,
     deleted: &BTreeSet<String>,
@@ -677,6 +745,94 @@ mod tests {
     }
 
     #[test]
+    fn paginated_snapshot_survives_related_and_unrelated_appends() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        write_events(
+            &path,
+            (0..310).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+        );
+        let source = source(&path, "w");
+        let mut reader = Reader::default();
+        let first = reader.page(source.clone(), None, None);
+        let cursor = first.next_cursor.unwrap();
+        let before = reader.page(source.clone(), Some(&cursor), None);
+        for workstream in ["other", "w"] {
+            let mut appended = event("new", "run_adopted", 999);
+            appended.workstream_id = Some(workstream.into());
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            serde_json::to_writer(&mut file, &appended).unwrap();
+            file.write_all(b"\n").unwrap();
+            for _ in 0..6 {
+                assert_eq!(reader.page(source.clone(), Some(&cursor), None), before);
+            }
+            let third = reader.page(source.clone(), before.next_cursor.as_deref(), None);
+            assert_eq!(third.status, HistoryStatus::Ready);
+            assert_eq!(third.entries[0].id, "entry109");
+        }
+        assert_eq!(
+            reader.scans, 1,
+            "pinned-page polls must not rebuild or evict their snapshot"
+        );
+        assert_eq!(reader.snapshots.len(), 1);
+        assert_eq!(reader.page(source, None, None).entries[0].id, "new");
+    }
+
+    #[test]
+    fn snapshot_prefix_proof_handles_partial_tails_and_repair() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        write_events(
+            &path,
+            (0..110).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+        );
+        let base = std::fs::read(&path).unwrap();
+        let mut tail = event("completed", "question_asked", 999);
+        tail.actor = "é".into();
+        let serialized = serde_json::to_vec(&tail).unwrap();
+        let cut = serialized
+            .windows(2)
+            .position(|bytes| bytes == [0xc3, 0xa9])
+            .unwrap()
+            + 1;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&serialized[..cut]).unwrap();
+        let source = source(&path, "w");
+        let mut reader = Reader::default();
+        let first = reader.page(source.clone(), None, None);
+        assert_eq!(first.status, HistoryStatus::Incomplete);
+        let cursor = first.next_cursor.unwrap();
+        let before = reader.page(source.clone(), Some(&cursor), None);
+        file.write_all(&serialized[cut..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        assert_eq!(reader.page(source.clone(), Some(&cursor), None), before);
+        assert_eq!(
+            reader.page(source.clone(), None, None).status,
+            HistoryStatus::Ready
+        );
+        std::fs::write(&path, [base.as_slice(), b"{bad-tail"].concat()).unwrap();
+        let torn = reader.page(source.clone(), None, None).next_cursor.unwrap();
+        crate::ledger::flush(
+            &path,
+            &[event("repair", "run_adopted", 1000)],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(
+            reader.page(source, Some(&torn), None).reset_required,
+            "repair rewrites the saved prefix even when the final file grows"
+        );
+    }
+
+    #[test]
     fn cursors_are_scoped_and_reset_on_changes_or_bounded_cache_eviction() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
@@ -712,10 +868,9 @@ mod tests {
             .unwrap();
         serde_json::to_writer(&mut file, &event("new", "run_adopted", 999)).unwrap();
         file.write_all(b"\n").unwrap();
-        assert!(
-            reader
-                .page(source.clone(), Some(&cursor), None)
-                .reset_required
+        assert_eq!(
+            reader.page(source.clone(), Some(&cursor), None).status,
+            HistoryStatus::Ready
         );
         assert_eq!(reader.page(source.clone(), None, None).entries[0].id, "new");
         assert_eq!(reader.scans, 2);

@@ -337,7 +337,7 @@ function historyPanel(w) {
       const date = new Date(e.at_ms), validDate = Number.isFinite(date.getTime()), stamp = validDate ? date.toISOString() : '';
       const label = e.report_count == null ? e.label : `${e.report_count} ${e.report_count === 1 ? 'report' : 'reports'} · ${validDate ? stamp.slice(0,10)+' (UTC)' : 'date unavailable'}`;
       const links = [...e.run_ids.map(id => runOf(id) ? link('run:'+id,id) : esc(id)), ...e.artifact_ids.map(id => artifactOf(id) ? link('artifact:'+id,artifactOf(id).title || id) : esc(id))];
-      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p>${e.report_day == null ? '' : `<button class="b" data-history-action="reports" data-history-day="${e.report_day}">Show all ${e.report_count} reports</button>`}</li>`;
+      return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p>${e.report_day == null ? '' : `<button class="b" data-history-action="reports" data-history-day="${e.report_day}" data-history-cursor="${esc(e.report_cursor)}">Show all ${e.report_count} reports</button>`}</li>`;
     }).join('')}</ol>` : '<p class="muted">No recorded history for this workstream.</p>');
   }
   return `<section data-workstream-history="${esc(w.id)}"><h3 tabindex="-1" data-history-title>History${nav.report_day == null ? '' : ' · reports'}</h3>${body}</section>`;
@@ -366,9 +366,9 @@ function navigateHistory(button) {
   const [kind,...rest] = sel.split(':'), id = rest.join(':');
   if(kind !== 'ws' || !wsOf(id) || historyPage.workstream_id !== id) return;
   const action = button.dataset.historyAction;
-  if(action === 'older') { historyPage.previous.push(historyPage.cursor); historyPage.cursor = button.dataset.historyCursor; }
+  if(action === 'older') { historyPage.previous.push(historyView.history?.current_cursor ?? historyPage.cursor); historyPage.cursor = button.dataset.historyCursor; }
   else if(action === 'newer') historyPage.cursor = historyPage.previous.pop() ?? null;
-  else if(action === 'reports') { historyPage = {...historyPage,cursor:null,previous:[],report_day:Number(button.dataset.historyDay),parent:{cursor:historyPage.cursor,previous:[...historyPage.previous]}}; }
+  else if(action === 'reports') { historyPage = {...historyPage,cursor:button.dataset.historyCursor,previous:[],report_day:Number(button.dataset.historyDay),parent:{cursor:historyView.history?.current_cursor ?? historyPage.cursor,previous:[...historyPage.previous]}}; }
   else if(action === 'timeline') { const parent = historyPage.parent; historyPage = {workstream_id:id,cursor:parent?.cursor ?? null,previous:parent?.previous ?? [],report_day:null,parent:null}; }
   else historyPage = {workstream_id:id,cursor:null,previous:[],report_day:null,parent:null};
   historyGeneration++;historyView = {workstream_id:id,history:null};updateHistorySection(id);void refreshHistory();
