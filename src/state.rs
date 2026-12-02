@@ -218,16 +218,28 @@ impl Store {
         let mut store = Self { path, data };
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = false;
-        for r in store
-            .data
-            .runs
-            .iter_mut()
-            .filter(|r| r.status == RunStatus::Launching)
-        {
-            r.status = RunStatus::Unknown;
-            r.awaiting_owner = None;
-            r.detail = "Launch outcome unknown: the hub stopped while launching".into();
-            dirty = true;
+        for r in &mut store.data.runs {
+            if r.status == RunStatus::Launching {
+                r.status = RunStatus::Unknown;
+                r.awaiting_owner = None;
+                r.detail = "Launch outcome unknown: the hub stopped while launching".into();
+                dirty = true;
+            }
+            if let Some(decision) = &mut r.trust_decision {
+                if matches!(
+                    decision.outcome,
+                    InputOutcome::Sending | InputOutcome::Submitted
+                ) {
+                    decision.outcome = InputOutcome::DeliveryUnknown;
+                    dirty = true;
+                }
+            }
+        }
+        for q in &mut store.data.questions {
+            if q.wake_outcome == Some(InputOutcome::Sending) {
+                q.wake_outcome = Some(InputOutcome::DeliveryUnknown);
+                dirty = true;
+            }
         }
         if dirty {
             store.save()?;
@@ -613,6 +625,47 @@ mod tests {
         assert!(run.pin_session(None));
         assert!(!run.pin_session(Some("replacement".into())));
         assert_eq!(run.agent_session.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn interrupted_native_input_recovers_as_unknown_without_losing_its_request_id() {
+        for outcome in [InputOutcome::Sending, InputOutcome::Submitted] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = state_path(dir.path());
+            let mut store = Store::open(&path).unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+            store
+                .update_run(&run.id, |r| r.awaiting_owner = Some("trust_folder".into()))
+                .unwrap();
+            store
+                .begin_trust_decision(&run.id, "interrupted-request", true)
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.trust_decision.as_mut().unwrap().outcome = outcome
+                })
+                .unwrap();
+            let q = store.ask_question(&run.id, "Which?", &[]).unwrap();
+            store
+                .set_wake_outcome(&q.id, InputOutcome::Sending)
+                .unwrap();
+            drop(store);
+            for _ in 0..2 {
+                let store = Store::open(&path).unwrap();
+                let r = &store.data.runs[0];
+                assert_eq!(r.status, RunStatus::Unknown);
+                assert!(r.awaiting_owner.is_none());
+                let decision = r.trust_decision.as_ref().unwrap();
+                assert_eq!(decision.request_id, "interrupted-request");
+                assert_eq!(decision.outcome, InputOutcome::DeliveryUnknown);
+                assert_eq!(
+                    store.question(&q.id).unwrap().wake_outcome,
+                    Some(InputOutcome::DeliveryUnknown)
+                );
+            }
+        }
     }
 
     #[test]
