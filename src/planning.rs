@@ -936,7 +936,7 @@ impl Store {
             match result {
                 Ok(mut next) => {
                     if m.location_binding.as_ref().is_some_and(|bound| bound != &next.location) {
-                        m.unavailable = Some("authoritative source resolved to another location; explicitly update its registration".into());
+                        m.unavailable = Some(format!("authoritative source resolved to another location ({}); the original location remains pinned. Choose the new checkout-relative source path to explicitly update its registration", next.location));
                         return Ok(m.clone());
                     }
                     m.location_binding = Some(next.location.clone());

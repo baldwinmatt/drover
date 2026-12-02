@@ -2551,13 +2551,32 @@ impl Hub {
             .map_err(|e| anyhow::anyhow!(e.message))
             .and_then(|r| r.snapshot.context("source returned no map"));
         self.store.lock().unwrap().planning_edit(|data| {
+            // An observed canonical retarget is not an owner-selected location
+            // update. Only a changed selector (or an initial, unpinned source)
+            // can establish a different authority here; destination edits cannot.
+            let accepts_location = data
+                .planning
+                .maps
+                .iter()
+                .find(|m| m.id == id)
+                .is_none_or(|m| {
+                    m.location_binding.is_none()
+                        || m.source.host != source.host
+                        || m.source.spoke_id != source.spoke_id
+                        || m.source.checkout != source.checkout
+                        || m.source.path != source.path
+                });
             anyhow::ensure!(
                 !data.planning.maps.iter().any(|m| m.id != id
                     && crate::planning::same_source_host(&m.source, &source)
                     && ((m.source.checkout == source.checkout && m.source.path == path)
-                        || observed.as_ref().ok().is_some_and(
-                            |next| m.location_binding.as_ref() == Some(&next.location)
-                        ))),
+                        || (accepts_location
+                            && observed
+                                .as_ref()
+                                .ok()
+                                .is_some_and(
+                                    |next| m.location_binding.as_ref() == Some(&next.location)
+                                )))),
                 "authoritative map source is already registered"
             );
             if let Some(m) = data.planning.maps.iter_mut().find(|m| m.id == id) {
@@ -2574,19 +2593,22 @@ impl Hub {
                     }
                     _ => m.source.checkout == source.checkout && m.source.path == source.path,
                 };
-                let authority_changed = m.source.host != source.host
-                    || m.source.spoke_id != source.spoke_id
-                    || !same_location;
+                let authority_changed = accepts_location
+                    && (m.source.host != source.host
+                        || m.source.spoke_id != source.spoke_id
+                        || !same_location);
                 if authority_changed {
                     m.registration_revision = m
                         .registration_revision
                         .checked_add(1)
                         .context("map registration revision exhausted")?;
                 }
-                if let Ok(next) = &observed {
-                    m.location_binding = Some(next.location.clone());
-                } else if authority_changed {
-                    m.location_binding = None;
+                if accepts_location {
+                    if let Ok(next) = &observed {
+                        m.location_binding = Some(next.location.clone());
+                    } else if authority_changed {
+                        m.location_binding = None;
+                    }
                 }
                 // An unavailable read during a destination-only edit cannot
                 // unpin the original source or acknowledge a future alias retarget.

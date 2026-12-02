@@ -4386,3 +4386,248 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
         tracked["snapshot"]["location"]
     );
 }
+
+#[test]
+fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    planning_fixture(&a);
+    planning_fixture(&b);
+    std::fs::write(b.join("map.md"), "# Readable replacement\n").unwrap();
+    let alias = root.path().join("alias.md");
+    std::os::unix::fs::symlink(a.join("map.md"), &alias).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let endpoint = format!("/api/projects/{p}/maps");
+    let (_, registered) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"host":"local","path":"alias.md","workstream_id":w}).to_string(),
+    );
+    let initial = registered["map"].clone();
+    let map = initial["id"].as_str().unwrap();
+    assert!(initial["unavailable"].is_null(), "{registered}");
+    // Leave a genuine partial decision on A before its alias moves to readable B.
+    let decision = serde_json::json!({"authority":decision_authority(&initial),"revision":initial["snapshot"]["revision"],"request_id":"return-to-original","answer":"Complete only the original source"});
+    std::fs::write(a.join("map.md.drover-lock"), "").unwrap();
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (_, partial) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &decision.to_string(),
+    );
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(partial["outcome"]["kind"], "uncertain", "{partial}");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(b.join("map.md"), &alias).unwrap();
+    // The submitted selector is unchanged. Editing a destination is not consent to B.
+    let (_, changed) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"map_id":map,"host":"local","path":"alias.md","workstream_id":null})
+            .to_string(),
+    );
+    assert_eq!(
+        changed["map"]["location_binding"], initial["location_binding"],
+        "{changed}"
+    );
+    assert_eq!(
+        changed["map"]["registration_revision"],
+        initial["registration_revision"]
+    );
+    assert!(changed["map"]["unavailable"].is_string());
+    assert_eq!(
+        changed["map"]["snapshot"]["location"],
+        initial["snapshot"]["location"]
+    );
+    assert!(changed["map"]["default_workstream_id"].is_null());
+    let (status,_)=post(&h,&c,"/api/source-launches/preview",&serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":1},"options":{"workstream_id":w}}).to_string());
+    assert_eq!(status, 400);
+    let (_, blocked) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &decision.to_string(),
+    );
+    assert_eq!(blocked["outcome"]["kind"], "uncertain");
+    assert!(!std::fs::read_to_string(b.join("issues/05-ticket.md"))
+        .unwrap()
+        .contains("## Answer"));
+    // Returning to A recovers the original claim/decision identity without a new generation.
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(a.join("map.md"), &alias).unwrap();
+    let (_, returned) = post(&h, &c, &format!("/api/maps/{map}/refresh"), "{}");
+    assert!(returned["map"]["unavailable"].is_null());
+    assert_eq!(
+        returned["map"]["registration_revision"],
+        initial["registration_revision"]
+    );
+    let (_, complete) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &decision.to_string(),
+    );
+    assert_eq!(complete["outcome"]["kind"], "committed", "{complete}");
+    assert_eq!(
+        std::fs::read_to_string(a.join("issues/05-ticket.md"))
+            .unwrap()
+            .matches("Complete only the original source")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("map.md"))
+            .unwrap()
+            .matches("Complete only the original source")
+            .count(),
+        1
+    );
+    // An explicitly selected B path is a real location update, retaining map identity.
+    let (_, explicit) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"map_id":map,"host":"local","path":"b/map.md","workstream_id":w})
+            .to_string(),
+    );
+    assert!(explicit["map"]["unavailable"].is_null(), "{explicit}");
+    assert_eq!(explicit["map"]["id"], initial["id"]);
+    assert_eq!(
+        explicit["map"]["registration_revision"].as_u64(),
+        Some(initial["registration_revision"].as_u64().unwrap() + 1)
+    );
+    assert_ne!(
+        explicit["map"]["location_binding"],
+        initial["location_binding"]
+    );
+    std::os::unix::fs::symlink(b.join("map.md"), root.path().join("b-alias.md")).unwrap();
+    let (_, same) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"map_id":map,"host":"local","path":"b-alias.md","workstream_id":null})
+            .to_string(),
+    );
+    assert!(same["map"]["unavailable"].is_null());
+    assert_eq!(
+        same["map"]["registration_revision"],
+        explicit["map"]["registration_revision"]
+    );
+    assert!(get(&h, &c, "/api/runs")["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(std::fs::read_to_string(b.join("issues/01-ticket.md"))
+        .unwrap()
+        .contains("Status: open"));
+}
+
+#[test]
+fn initially_unreadable_unpinned_map_can_bind_on_first_successful_read() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let endpoint = format!("/api/projects/{p}/maps");
+    let (_, first) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"host":"local","path":"map.md","workstream_id":w}).to_string(),
+    );
+    let map = first["map"]["id"].as_str().unwrap();
+    assert!(first["map"]["location_binding"].is_null());
+    assert!(first["map"]["unavailable"].is_string());
+    planning_fixture(root.path());
+    let (_, readable) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"map_id":map,"host":"local","path":"map.md","workstream_id":null})
+            .to_string(),
+    );
+    assert!(readable["map"]["unavailable"].is_null(), "{readable}");
+    assert!(readable["map"]["location_binding"].is_string());
+    assert_eq!(
+        readable["map"]["registration_revision"],
+        first["map"]["registration_revision"]
+    );
+}
+
+#[test]
+fn retargeted_metadata_edit_preserves_ownership_and_explicit_relocation_checks_uniqueness() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    planning_fixture(&a);
+    planning_fixture(&b);
+    let alias = root.path().join("alias.md");
+    std::os::unix::fs::symlink(a.join("map.md"), &alias).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let endpoint = format!("/api/projects/{p}/maps");
+    let (_, first) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"host":"local","path":"alias.md","workstream_id":w}).to_string(),
+    );
+    let map = first["map"]["id"].as_str().unwrap();
+    let (other, other_w) = planning_project(&h, &c, &b, "local");
+    let other_map = register_synthetic_map(&h, &c, &other, &other_w, "local");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(b.join("map.md"), &alias).unwrap();
+    let (status, metadata) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"map_id":map,"host":"local","path":"alias.md","workstream_id":null})
+            .to_string(),
+    );
+    assert_eq!(status, 200, "{metadata}");
+    assert!(metadata["map"]["unavailable"].is_string());
+    assert_eq!(
+        metadata["map"]["location_binding"],
+        first["map"]["location_binding"]
+    );
+    assert_eq!(
+        metadata["map"]["registration_revision"],
+        first["map"]["registration_revision"]
+    );
+    assert!(metadata["map"]["default_workstream_id"].is_null());
+    let (status, _) = post(
+        &h,
+        &c,
+        &endpoint,
+        &serde_json::json!({"map_id":map,"host":"local","path":"b/map.md","workstream_id":w})
+            .to_string(),
+    );
+    assert_eq!(status, 400);
+    let data = get(&h, &c, "/api/planning");
+    let still_owned = data["planning"]["maps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == other_map)
+        .unwrap();
+    assert!(still_owned["unavailable"].is_null());
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(a.join("map.md"), &alias).unwrap();
+    let (_, returned) = post(&h, &c, &format!("/api/maps/{map}/refresh"), "{}");
+    assert!(returned["map"]["unavailable"].is_null());
+    assert_eq!(
+        returned["map"]["registration_revision"],
+        first["map"]["registration_revision"]
+    );
+}
