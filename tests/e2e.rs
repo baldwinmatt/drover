@@ -50,13 +50,28 @@ fn start_args(
     env: &[(&str, &str)],
     extra: &[String],
 ) -> Hub {
+    start_selection(dir, Some(session), bin, env, extra)
+}
+
+fn start_selection(
+    dir: &std::path::Path,
+    session: Option<&str>,
+    bin: &str,
+    env: &[(&str, &str)],
+    extra: &[String],
+) -> Hub {
     for _ in 0..5 {
         let port = free_port();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_drover"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+        command
             .envs(env.iter().copied())
             .args(["hub", "--state-dir"])
-            .arg(dir)
-            .args(["--herdr-session", session, "--herdr-bin", bin, "--listen"])
+            .arg(dir);
+        if let Some(session) = session {
+            command.args(["--herdr-session", session]);
+        }
+        let mut child = command
+            .args(["--herdr-bin", bin, "--listen"])
             .arg(format!("127.0.0.1:{port}"))
             .args(extra)
             .stdout(Stdio::null())
@@ -2075,13 +2090,25 @@ fn start_spoke(dir: &std::path::Path, env: &[(&str, &str)]) -> Spoke {
     start_spoke_session(dir, env, "demo")
 }
 fn start_spoke_session(dir: &std::path::Path, env: &[(&str, &str)], session: &str) -> Spoke {
+    start_spoke_selection(dir, env, Some(session))
+}
+fn start_spoke_selection(
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+    session: Option<&str>,
+) -> Spoke {
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("spoke.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_drover"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    command
         .envs(env.iter().copied())
         .args(["spoke", "--state-dir"])
-        .arg(dir)
-        .args(["--herdr-session", session, "--herdr-bin", FAKE_HERDR])
+        .arg(dir);
+    if let Some(session) = session {
+        command.args(["--herdr-session", session]);
+    }
+    let child = command
+        .args(["--herdr-bin", FAKE_HERDR])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -2945,6 +2972,123 @@ fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
             &options.to_string()
         )
         .0,
+        400
+    );
+}
+
+#[test]
+fn normal_session_default_survives_restart_and_never_falls_back_from_an_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let env = [
+        ("FAKE_HERDR_ALLOW_SESSION", "default"),
+        ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ("HERDR_SESSION", "inherited-other-session"),
+        ("HERDR_SOCKET_PATH", "/not-the-configured-endpoint"),
+    ];
+    let hub = start_selection(dir.path(), None, FAKE_HERDR, &env, &[]);
+    let cookie = login(&hub);
+    assert_eq!(get(&hub, &cookie, "/api/panes")["herdr_session"], "default");
+    let ws = workstream(&hub, &cookie);
+    let (st, adopted) = post(
+        &hub,
+        &cookie,
+        &format!("/api/workstreams/{ws}/adopt"),
+        r#"{"pane_id":"w1:p1"}"#,
+    );
+    assert_eq!(st, 200, "{adopted}");
+    let id = adopted["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        run_view(&hub, &cookie, id)["verification"]["state"],
+        "verified"
+    );
+    drop(hub);
+
+    let hub = start_selection(dir.path(), None, FAKE_HERDR, &env, &[]);
+    let cookie = login(&hub);
+    assert_eq!(run_view(&hub, &cookie, id)["herdr_session"], "default");
+    assert_eq!(
+        post(&hub, &cookie, &format!("/api/runs/{id}/focus"), "").0,
+        200
+    );
+    drop(hub);
+
+    // Both selectors expose identical synthetic pane/terminal/conversation IDs.
+    // The explicitly different server selection must still refuse old controls.
+    let hub = start_selection(dir.path(), Some("demo"), FAKE_HERDR, &env, &[]);
+    let cookie = login(&hub);
+    assert_eq!(
+        run_view(&hub, &cookie, id)["verification"]["state"],
+        "unverified"
+    );
+    let before = count(&log, "agent focus");
+    assert_eq!(
+        post(&hub, &cookie, &format!("/api/runs/{id}/focus"), "").0,
+        400
+    );
+    assert_eq!(count(&log, "agent focus"), before);
+    drop(hub);
+
+    let missing = start_selection(dir.path(), Some("unavailable-named"), FAKE_HERDR, &env, &[]);
+    let cookie = login(&missing);
+    assert_eq!(
+        get(&missing, &cookie, "/api/panes")["error"]["kind"],
+        "unavailable"
+    );
+    drop(missing);
+
+    // An unavailable normal endpoint is also visible, rather than choosing demo.
+    let unavailable = start_selection(dir.path(), None, FAKE_HERDR, &[], &[]);
+    let cookie = login(&unavailable);
+    assert_eq!(
+        get(&unavailable, &cookie, "/api/panes")["error"]["kind"],
+        "unavailable"
+    );
+}
+
+#[test]
+fn spoke_without_session_flag_uses_normal_endpoint_and_preserves_session_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let spoke_dir = dir.path().join("spoke");
+    let hub_dir = dir.path().join("hub");
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"normal-remote","agent_status":"idle"}]}).to_string()).unwrap();
+    let env = [
+        ("FAKE_HERDR_ALLOW_SESSION", "default"),
+        ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+    ];
+    let spoke = start_spoke_selection(&spoke_dir, &env, None);
+    let hub = start_remote_hub(&hub_dir, &spoke, &env);
+    let cookie = login(&hub);
+    wait_host(&hub, &cookie, "normal spoke", |v| v["state"] == "connected");
+    assert_eq!(
+        host_view(&hub, &cookie, "linux")["herdr_session"],
+        "default"
+    );
+    let ws = workstream(&hub, &cookie);
+    let (st, launched) = remote_launch(&hub, &cookie, &ws, "/work");
+    assert_eq!(st, 200, "{launched}");
+    let id = launched["run"]["id"].as_str().unwrap();
+    wait_until("normal remote run", || {
+        run_view(&hub, &cookie, id)["status"] == "running"
+    });
+    assert_eq!(run_view(&hub, &cookie, id)["herdr_session"], "default");
+    drop(hub);
+    drop(spoke);
+
+    // Same durable spoke, different selected Herdr server with matching live IDs.
+    let spoke = start_spoke_session(&spoke_dir, &env, "demo");
+    let hub = start_remote_hub(&hub_dir, &spoke, &env);
+    let cookie = login(&hub);
+    wait_host(&hub, &cookie, "changed named session", |v| {
+        v["state"] == "connected" && v["herdr_session"] == "demo"
+    });
+    assert_eq!(
+        run_view(&hub, &cookie, id)["verification"]["state"],
+        "unverified"
+    );
+    assert_eq!(
+        post(&hub, &cookie, &format!("/api/runs/{id}/focus"), "").0,
         400
     );
 }

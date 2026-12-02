@@ -1,5 +1,6 @@
 //! Read-only view of a Herdr session through the public CLI:
-//! `herdr --session <name> api snapshot`.
+//! `herdr --session <name> api snapshot`. Herdr's reserved `default` selector
+//! addresses the host's normal (unnamed) instance, not a named session.
 //!
 //! Herdr's docs do not publish the snapshot's field-by-field schema, so the
 //! parser reads only fields documented on pane records (`pane_id`,
@@ -154,6 +155,8 @@ impl HerdrClient {
     }
 
     /// Run `herdr --session <session> <args>`; return stdout on success.
+    /// Herdr explicitly maps `--session default` to its normal endpoint. Using
+    /// that selector also prevents inherited pane targeting from redirecting us.
     async fn exec(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, HerdrError> {
         let label = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let mut cmd = Command::new(&self.bin);

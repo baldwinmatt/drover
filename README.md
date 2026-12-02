@@ -4,13 +4,13 @@ See local Herdr panes, launch Claude Code, Codex or OpenCode runs, adopt running
 
 ```sh
 cargo build
-herdr --session drover-demo server &          # or any running named session
-herdr --session drover-demo workspace create --label demo
-./target/debug/drover hub --herdr-session drover-demo   # prints URL and login token
+herdr                         # open your normal Herdr instance
+# In another terminal:
+./target/debug/drover hub       # prints URL and login token
 ```
 
-Open the printed URL, sign in with the token, create a project and workstream. `--herdr-session` is required;
-Drover never falls back to another session. State lives in `<state-dir>/state.json` (default `./drover-data`).
+Open the printed URL, sign in with the token, create a project and workstream. Hub and spoke use the host's normal Herdr instance by default; no dedicated named session is needed. Herdr must already be running.
+Use `--herdr-session <name>` to target an existing named session. An unavailable override never falls back to another session. State lives in `<state-dir>/state.json` (default `./drover-data`).
 Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir path is long.
 
 Launch: in the UI, enter an absolute working directory on a workstream, select the installed CLI and press **Launch agent**. Each launch has isolated MCP settings; shared CLI and checkout configuration are not edited.
@@ -25,7 +25,18 @@ Priority: select a project or workstream and use the **+** / **−** buttons (or
 
 Workflows: configure the project checkout and default host, save a reusable workflow, then preview and confirm a launch from a workstream. Each run retains the workflow revision and effective settings. See [workflows and the attention queue](docs/workflows.md).
 
-Remote hosts: on the remote host run `drover spoke --herdr-session <name>` (state in `~/.drover/spoke`, with a persistent spoke ID and a journal of what it did). On the hub add `--host linux=user@linux-box` (repeatable; also `--ssh-bin`, `--remote-drover`, `--spoke-socket`). The hub runs `ssh <target> drover relay` as a byte pipe to the spoke's Unix socket, binds the host to the spoke ID it first sees, and refuses control if a different spoke answers until you press **Trust the new spoke**. SSH must work non-interactively (`BatchMode`). The **Hosts** section of the rail lists each host and its state; the launch form gains a host picker. An unreachable host raises one **Needs you** item with the number of affected runs; **Dismiss warning** clears it for that outage and a reconnect ends the outage. Its runs keep their last-known state with controls off. A launch whose reply was lost is `unknown`, never retried: after reconnecting the hub reads the spoke's journal and Herdr's live state to settle it. Remote runs have no Drover MCP server yet.
+Remote hosts: on the remote host start its normal Herdr instance, then run `drover spoke` (state in `~/.drover/spoke`, with a persistent spoke ID and a journal of what it did). On the hub add `--host linux=user@linux-box` (repeatable; also `--ssh-bin`, `--remote-drover`, `--spoke-socket`). The hub runs `ssh <target> drover relay` as a byte pipe to the spoke's Unix socket, binds the host to the spoke ID it first sees, and refuses control if a different spoke answers until you press **Trust the new spoke**. SSH must work non-interactively (`BatchMode`). The **Hosts** section of the rail lists each host and its state; the launch form gains a host picker. An unreachable host raises one **Needs you** item with the number of affected runs; **Dismiss warning** clears it for that outage and a reconnect ends the outage. Its runs keep their last-known state with controls off. A launch whose reply was lost is `unknown`, never retried: after reconnecting the hub reads the spoke's journal and Herdr's live state to settle it. Remote Claude runs receive scoped Drover MCP with durable offline replay; see [managed execution hosts](docs/spoke.md).
+
+For an isolated named-session demo, keep the override explicit on both commands:
+
+```sh
+herdr --session drover-demo server &
+herdr --session drover-demo workspace create --label demo
+./target/debug/drover hub --herdr-session drover-demo
+# Remote named-session override: drover spoke --herdr-session remote-demo
+```
+
+Drover records the selected session with each run. Restarting with the same selection preserves its identity; changing the selection leaves controls disabled for runs belonging to the previous session. Inherited Herdr pane targeting does not redirect Drover's configured selection.
 
 ## Tests
 

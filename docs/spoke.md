@@ -1,6 +1,6 @@
 # Managed execution hosts
 
-Install Drover, Herdr and Claude Code on the remote host. Start an explicitly named Herdr session and run `drover spoke --herdr-session <name>`. The spoke stores its identity, operation journal and private MCP state in `~/.drover/spoke` unless `--state-dir` is supplied. Use a private state directory for each spoke.
+Install Drover, Herdr and Claude Code on the remote host. Start the host's normal Herdr instance and run `drover spoke`; neither command needs a named-session override. For an isolated demo or an existing named session, use `herdr --session <name> server` and `drover spoke --herdr-session <name>` instead. An unavailable named override never falls back to the normal instance. The spoke stores its identity, operation journal and private MCP state in `~/.drover/spoke` unless `--state-dir` is supplied. Use a private state directory for each spoke.
 
 Configure noninteractive SSH, then start the hub with `--host linux=user@linux-box`. The hub runs `ssh <target> drover relay`; `--remote-drover` selects the remote executable and `--spoke-socket` its socket. SSH host-key checking remains enabled through the owner's SSH configuration. The protocol version and persistent spoke ID are checked before control. A run also retains its original Herdr session and spoke ID. Rebinding a logical host never grants an older run control of a replacement spoke.
 

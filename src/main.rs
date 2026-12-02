@@ -21,8 +21,8 @@ enum Cmd {
         /// Unix socket paths are limited to roughly 100 bytes.
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// Herdr session to observe. Required: Drover never guesses a session.
-        #[arg(long)]
+        /// Herdr session override (default: the host's normal Herdr instance).
+        #[arg(long, default_value = "default")]
         herdr_session: String,
         /// Herdr executable.
         #[arg(long, default_value = "herdr")]
@@ -53,8 +53,8 @@ enum Cmd {
         /// Unix socket path (default: <state-dir>/spoke.sock).
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// Herdr session on this host. Required: Drover never guesses a session.
-        #[arg(long)]
+        /// Herdr session override (default: the host's normal Herdr instance).
+        #[arg(long, default_value = "default")]
         herdr_session: String,
         #[arg(long, default_value = "herdr")]
         herdr_bin: String,
