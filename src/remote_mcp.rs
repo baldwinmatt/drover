@@ -374,7 +374,9 @@ impl RemoteMcp {
                     .find(|q| q.id == answer.question_id && q.run_id == answer.run_id)
                     .context("answer refers to an unknown remote question")?;
                 if let Some(existing) = &q.answer {
-                    ensure!(existing == &answer.answer, "answer changed");
+                    if existing != &answer.answer {
+                        eprintln!("conflicting answer for already-answered remote question {}; keeping saved answer and receipting replay", q.id);
+                    }
                     continue;
                 }
                 ensure!(
@@ -795,6 +797,65 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn conflicting_receipted_answer_does_not_block_sync_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let mut ids = vec![];
+        for text in ["First?", "Second?"] {
+            let result = mcp
+                .agent(
+                    &token,
+                    Request::AskQuestion {
+                        run_id: run.id.clone(),
+                        text: text.into(),
+                        choices: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(result["question"]["id"].as_str().unwrap().to_owned());
+        }
+        let answer = |index: usize, text: &str| RemoteAnswer {
+            run_id: run.id.clone(),
+            question_id: ids[index].clone(),
+            answer: text.into(),
+        };
+        mcp.sync(&[], &[answer(0, "A")], 0).unwrap();
+        let events = mcp.sync(&[], &[], 0).unwrap().events;
+        let acks: Vec<_> = events.iter().map(|e| e.id.clone()).collect();
+        let result = mcp
+            .sync(&acks, &[answer(0, "B"), answer(1, "C")], 0)
+            .unwrap();
+        assert_eq!(result.answer_receipts, ids);
+        assert!(result.events.is_empty());
+        for (index, expected) in ["A", "C"].iter().enumerate() {
+            let result = mcp
+                .agent(
+                    &token,
+                    Request::WaitAnswer {
+                        run_id: run.id.clone(),
+                        question_id: ids[index].clone(),
+                        wait_ms: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["question"]["answer"], *expected);
+        }
+        assert!(mcp.sync(&[], &[], 0).unwrap().events.is_empty());
+    }
+
     #[tokio::test]
     async fn invalid_offline_reports_never_change_durable_state_or_outbox() {
         let dir = tempfile::tempdir().unwrap();
