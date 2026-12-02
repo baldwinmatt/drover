@@ -1762,7 +1762,7 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
         &h,
         &cookie,
         &launch_path,
-        &serde_json::json!({"options":options,"expected":p1["preview"]}).to_string(),
+        &serde_json::json!({"request_id":"confirm-first","options":options,"expected":p1["preview"]}).to_string(),
     );
     assert_eq!(first["run"]["launch"]["workflow_revision"], 1);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1788,7 +1788,7 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
             &h,
             &cookie,
             &launch_path,
-            &serde_json::json!({"options":options,"expected":p1["preview"]}).to_string()
+            &serde_json::json!({"request_id":"confirm-stale","options":options,"expected":p1["preview"]}).to_string()
         )
         .0,
         400,
@@ -1803,9 +1803,20 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
         &h,
         &cookie,
         &launch_path,
-        &serde_json::json!({"options":options,"expected":p2["preview"]}).to_string(),
+        &serde_json::json!({"request_id":"confirm-second","options":options,"expected":p2["preview"]}).to_string(),
     );
     assert_eq!(st, 200, "{second}");
+    let (_, repeated) = post(&h,&cookie,&launch_path,&serde_json::json!({"request_id":"confirm-first","options":options,"expected":p1["preview"]}).to_string());
+    assert_eq!(repeated["run"]["id"], first["run"]["id"]);
+    assert_eq!(post(&h,&cookie,&launch_path,&serde_json::json!({"request_id":"confirm-first","options":options,"expected":p2["preview"]}).to_string()).0,400);
+    let (_, other) = post(
+        &h,
+        &cookie,
+        &format!("/api/projects/{pid}/workstreams"),
+        r#"{"name":"Other"}"#,
+    );
+    let other_id = other["workstream"]["id"].as_str().unwrap();
+    assert_eq!(post(&h,&cookie,&format!("/api/workstreams/{other_id}/workflow-runs"),&serde_json::json!({"request_id":"tampered-workstream","options":options,"expected":p2["preview"]}).to_string()).0,400);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(&log)
         .unwrap_or_default()
@@ -1843,6 +1854,8 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
     drop(h);
     h = start(dir.path(), "demo");
     let cookie = login(&h);
+    let (_,repeated_after_restart)=post(&h,&cookie,&launch_path,&serde_json::json!({"request_id":"confirm-first","options":options,"expected":p1["preview"]}).to_string());
+    assert_eq!(repeated_after_restart["run"]["id"], first["run"]["id"]);
     let id = first["run"]["id"].as_str().unwrap();
     let first_after = run_view(&h, &cookie, id);
     assert_eq!(first_after["launch"]["workflow_revision"], 1);
@@ -1902,7 +1915,7 @@ fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
         &h,
         &cookie,
         &format!("/api/workstreams/{}/workflow-runs", ws.id),
-        &serde_json::json!({"options":options,"expected":expected}).to_string(),
+        &serde_json::json!({"request_id":"uncertain-initial","options":options,"expected":expected}).to_string(),
     );
     assert_eq!(st, 200, "{r}");
     let id = r["run"]["id"].as_str().unwrap();

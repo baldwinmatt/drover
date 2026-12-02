@@ -39,6 +39,8 @@ pub struct LaunchOptions {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EffectiveLaunch {
+    #[serde(default)]
+    pub workstream_id: String,
     pub workflow_id: String,
     pub workflow_revision: u64,
     pub workflow_name: String,
@@ -49,6 +51,27 @@ pub struct EffectiveLaunch {
     pub instructions: String,
     pub prompt: String,
     pub final_prompt: String,
+}
+
+impl LaunchOptions {
+    /// Compare an idempotent retry to the frozen request without re-reading an edited template.
+    pub fn agrees_with(&self, expected: &EffectiveLaunch) -> bool {
+        self.workflow_id == expected.workflow_id
+            && self.prompt.trim() == expected.prompt
+            && self.host.as_ref().is_none_or(|h| h == &expected.host)
+            && self.cli.as_ref().is_none_or(|c| c == &expected.cli)
+            && self.model.as_ref().is_none_or(|m| {
+                if m.is_empty() {
+                    expected.model.is_none()
+                } else {
+                    expected.model.as_ref() == Some(m)
+                }
+            })
+            && self
+                .instructions
+                .as_ref()
+                .is_none_or(|i| i.trim() == expected.instructions)
+    }
 }
 
 pub fn supported_cli(cli: &str) -> Result<()> {
@@ -174,6 +197,7 @@ pub fn resolve(
         format!("{instructions}\n\n{prompt}")
     };
     Ok(EffectiveLaunch {
+        workstream_id: workstream.id.clone(),
         workflow_id: workflow.id.clone(),
         workflow_revision: workflow.revision,
         workflow_name: workflow.fields.name.clone(),
@@ -362,5 +386,66 @@ mod tests {
             .begin_launch_prompt(&r.id, Some("session".into()))
             .unwrap());
         assert_eq!(s.data.runs[0].launch, Some(effective));
+    }
+    #[test]
+    fn workflow_confirmation_is_atomic_idempotent_and_bound_to_effective_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        s.configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), dir.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+        let f = s
+            .save_workflow(
+                &p.id,
+                None,
+                WorkflowFields {
+                    name: "F".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut options = LaunchOptions {
+            workflow_id: f.id,
+            prompt: "Original task".into(),
+            ..Default::default()
+        };
+        let expected = resolve(&s.data, &w.id, &options).unwrap();
+        assert!(options.agrees_with(&expected));
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(s
+            .create_workflow_run("confirmation", expected.clone(), "demo")
+            .is_err());
+        assert!(s.data.runs.is_empty());
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        let (first, created) = s
+            .create_workflow_run("confirmation", expected.clone(), "demo")
+            .unwrap();
+        assert!(created);
+        let (duplicate, created) = s
+            .create_workflow_run("confirmation", expected.clone(), "demo")
+            .unwrap();
+        assert!(!created);
+        assert_eq!(first.id, duplicate.id);
+        let mut different = expected.clone();
+        different.workstream_id = "different".into();
+        assert!(s
+            .create_workflow_run("confirmation", different, "demo")
+            .is_err());
+        options.prompt = "Different task".into();
+        assert!(!options.agrees_with(&expected));
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        let (after_restart, created) = s
+            .create_workflow_run("confirmation", expected, "demo")
+            .unwrap();
+        assert!(!created);
+        assert_eq!(after_restart.id, first.id);
+        assert_eq!(s.data.runs.len(), 1);
     }
 }

@@ -70,8 +70,10 @@
   .muted { color: var(--muted); } .mono { font-family: var(--mono); font-size: 12px; } .ok { color: var(--ok); }
   .empty { text-align: center; padding: 40px; color: var(--muted); border: 1px dashed var(--line); border-radius: 10px; }
   .perr { color: var(--bad); border: 1px solid var(--bad); border-radius: 8px; padding: 8px 12px; }
+  .phone-workstreams { display:none; }
   .backbtn { display: none; margin-bottom: 12px; }
   @media (max-width: 760px) {
+    .desktop-tree { display:none; } .phone-workstreams { display:block; }
     body { font-size: 15px; } footer, header .sp { display: none; }
     .body { grid-template-columns: 1fr; } .body[data-m="list"] #detail, .body[data-m="detail"] #rail { display: none; }
     .backbtn { display: inline-block; } #detail { padding: 14px; }
@@ -111,7 +113,7 @@ async function api(path, opts = {}) {
   let body = null;
   try { body = await res.json(); } catch {}
   if (res.status === 401 && path !== '/login') { showLogin(); throw new Error('not authenticated'); }
-  if (!res.ok) throw new Error((body && body.error) || res.statusText);
+  if (!res.ok) { const error=new Error((body && body.error) || res.statusText); error.definitive = res.status >= 400 && res.status < 500 && ![408,429].includes(res.status); throw error; }
   return body;
 }
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
@@ -132,7 +134,33 @@ function banner(msg) { $('banner').textContent = msg; $('banner').hidden = !msg;
 
 const PRIORITIES = ['now', 'next', 'later', 'parked'];
 const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
-let priorityBusy = false, launchPreview = null, launchConfirmBusy = false;
+let priorityBusy = false, launchPreview = null, launchConfirmBusy = false, previewGeneration = 0, localOutage = null;
+let pendingConfirmations = [];
+try { pendingConfirmations = JSON.parse(localStorage.getItem('drover.pendingConfirmations') || '[]'); if(!Array.isArray(pendingConfirmations)) pendingConfirmations=[]; } catch {}
+const savePending = () => localStorage.setItem('drover.pendingConfirmations', JSON.stringify(pendingConfirmations));
+const clearPending = id => { pendingConfirmations=pendingConfirmations.filter(p=>p.request_id!==id);savePending(); };
+async function confirmWorkflow(preview) {
+  if (!preview || preview.origin_id !== sel.slice(3) || launchConfirmBusy || pendingConfirmations.some(p=>p.origin_id===preview.origin_id)) return;
+  launchConfirmBusy=true;
+  pendingConfirmations.push({request_id:preview.request_id,origin_id:preview.origin_id,workstream_id:preview.workstream_id});savePending();render();
+  try {
+    const result=await post(`/workstreams/${encodeURIComponent(preview.workstream_id)}/workflow-runs`, {request_id:preview.request_id,options:preview.options,expected:preview.expected});
+    if(!result?.run?.id) throw new Error('The launch response was incomplete');
+    clearPending(preview.request_id);launchPreview=null;
+    for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+preview.origin_id+':')) delete drafts[key];
+    await refresh(true);go('run:'+result.run.id);banner('');
+  } catch(error) {
+    if(error.definitive) {clearPending(preview.request_id);launchPreview=null;banner('Launch refused: '+error.message);}
+    else banner('Launch outcome unknown. Check the accepted run before starting another launch.');
+  } finally {launchConfirmBusy=false;render();}
+}
+async function reconcileWorkflow(requestId) {
+  try {
+    const result=await api('/workflow-launches/'+encodeURIComponent(requestId));
+    if(result.run) {clearPending(requestId);launchPreview=null;await refresh(true);go('run:'+result.run.id);banner('');}
+    else banner('No accepted run is recorded yet. Check again before starting another launch.');
+  } catch(error) {banner('Cannot check the launch outcome: '+error.message);}
+}
 const valueOf = (key, fallback = '') => Object.hasOwn(drafts, key) ? drafts[key] : fallback;
 function priorityControls(item, kind) {
   const rank = PRIORITIES.indexOf(item.priority);
@@ -159,27 +187,28 @@ function allNeeds() {
     const uncertain = r.trust_decision?.outcome === 'delivery_unknown' || r.launch_prompt_outcome === 'delivery_unknown';
     if (uncertain || (r.awaiting_owner && r.status === 'launching') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
   }
+  if(D.panes?.error && localOutage && !localOutage.dismissed) items.push({id:'host:local',kind:'host',ms:localOutage.ms,affected:D.runs.length});
   return items;
 }
 const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
 const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needPriority(n));
-function needs() { return allNeeds().filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
+function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run) c[n.run.workstream_id] = (c[n.run.workstream_id] || 0) + 1; return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
-const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'] };
+const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'], host: ['Host warning', 'warn'] };
 
 // ---- rail ---------------------------------------------------------------------
 function rail() {
-  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), N = needs(), NC = needCounts(N), HC = needCounts(allNeeds().filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
+  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
   let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"></div>`;
   h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
     const [label, chip] = KIND[n.kind];
-    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(where(n.run))} · ${ago(n.ms)}</div></div>`;
+    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.kind === 'host' ? `Local host unreachable · ${n.affected} runs affected` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(n.kind === 'host' ? D.session : where(n.run))} · ${ago(n.ms)}</div></div>`;
   }
-  h += `<div class="row muted" id="hidden-needs">${allNeeds().length - N.length} items hidden below next</div>`;
-  h += `<div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
+  h += `<div class="row muted" id="hidden-needs">${A.length - N.length} items hidden below next</div>`;
+  h += `<div class="desktop-tree"><div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
     const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id)))).sort(byPriority);
@@ -193,6 +222,8 @@ function rail() {
       if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(r.id)}</span><span class="meta">${esc(STATUS(r))}</span></div>`;
     }
   }
+  h += '</div>';
+  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(w=>hit(w.name)||hit(proj(w.project_id)?.name ?? '')).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}">${esc(p.name)}</div>`).join('')}</div>`;
   h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><button class="b">Create project</button></form>`;
   $('rail').innerHTML = h;
 }
@@ -234,7 +265,7 @@ function field(key, label, fallback = '', type = 'input') {
 function projectWorkflows(p) {
   const workflows = D.workflows.filter(w => w.project_id === p.id);
   return `<h3>Execution settings</h3><form data-execution="${esc(p.id)}" class="card">${field('host:'+p.id,'Project default host',p.default_host ?? '')}${field('checkout:'+p.id,'Local project checkout',p.checkouts.local ?? '')}<p class="muted">Use local for this hub. Remote hosts require the spoke integration. Leave the default host empty to choose at launch.</p><button class="b">Save execution settings</button></form>
-  <h3>Workflows</h3>${[...workflows, {id:'new', name:'', instructions:'', cli:null, model:null,host:null}].map(w => `<form class="card" data-workflow="${esc(w.id)}" data-project="${esc(p.id)}"><strong>${w.id === 'new' ? 'New workflow' : esc(w.name) + ' · revision ' + w.revision}</strong>${field('wf-name:'+w.id,'Workflow name',w.name)}${field('wf-instructions:'+w.id,'Reusable instructions',w.instructions,'textarea')}${field('wf-cli:'+w.id,'Default CLI (optional)',w.cli ?? '')}${field('wf-model:'+w.id,'Default model (optional)',w.model ?? '')}${field('wf-host:'+w.id,'Preferred host (optional)',w.host ?? '')}<button class="b">Save workflow</button></form>`).join('')}`;
+  <h3>Workflows</h3>${[...workflows, {id:'new', name:'', instructions:'', cli:null, model:null,host:null}].map(w => { const draftId=w.id==='new' ? 'new:'+p.id : w.id; return `<form class="card" data-workflow="${esc(w.id)}" data-project="${esc(p.id)}"><strong>${w.id === 'new' ? 'New workflow' : esc(w.name) + ' · revision ' + w.revision}</strong>${field('wf-name:'+draftId,'Workflow name',w.name)}${field('wf-instructions:'+draftId,'Reusable instructions',w.instructions,'textarea')}${field('wf-cli:'+draftId,'Default CLI (optional)',w.cli ?? '')}${field('wf-model:'+draftId,'Default model (optional)',w.model ?? '')}${field('wf-host:'+draftId,'Preferred host (optional)',w.host ?? '')}<button class="b">Save workflow</button></form>`; }).join('')}`;
 }
 function launchOptions(w) {
   const key='launch:'+w.id+':', workflowId = valueOf(key+'workflow', D.workflows.find(f => f.project_id === w.project_id)?.id ?? '');
@@ -245,9 +276,11 @@ function launchOptions(w) {
 function workflowLauncher(w) {
   const fs=D.workflows.filter(f=>f.project_id===w.project_id), key='launch:'+w.id+':';
   if(!fs.length) return `<p class="muted">Create workflows and configure the checkout on ${lnk('proj:'+w.project_id,'the project')} to launch reusable tasks.</p>`;
+  const pending=pendingConfirmations.find(p=>p.origin_id===w.id);
+  if(pending) return `<div class="card warn" data-pending-launch><h3>Launch outcome unknown</h3><p>The confirmation may have been accepted. Check its recorded run before starting another launch.</p><button class="b" data-reconcile-launch="${esc(pending.request_id)}">Check accepted run</button></div>`;
   const o=launchOptions(w), f=fs.find(f=>f.id===o.workflow_id);
   return `<h3>Launch from workflow</h3><form class="card" data-workflow-preview="${esc(w.id)}"><label>Workstream<select data-key="${key}workstream" data-default="${esc(w.id)}" aria-label="Launch workstream">${D.workstreams.filter(x=>x.project_id===w.project_id).map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></label><label>Workflow<select data-key="${key}workflow" data-default="${esc(o.workflow_id)}" aria-label="Workflow">${fs.map(f=>`<option value="${esc(f.id)}">${esc(f.name)} · revision ${f.revision}</option>`).join('')}</select></label>${field(key+'host','Host override (optional)')}${field(key+'cli','CLI override (optional)')}${field(key+'model','Model override (empty uses CLI default)', f?.model ?? '')}${field(key+'instructions','Launch instructions', f?.instructions ?? '', 'textarea')}${field(key+'prompt','Task prompt','','textarea')}<button class="b">Preview launch</button></form>
-  ${launchPreview?.origin_id===w.id ? `<div class="card" data-preview><h3>Review launch</h3><p>${esc(launchPreview.expected.workflow_name)} · revision ${launchPreview.expected.workflow_revision} · ${esc(launchPreview.expected.host)} · ${esc(launchPreview.expected.cli)} · ${esc(launchPreview.expected.model ?? 'CLI default')}</p><p class="mono">${esc(launchPreview.expected.cwd)}</p><pre style="white-space:pre-wrap">${esc(launchPreview.expected.final_prompt)}</pre><button class="b primary" data-confirm-launch="${esc(w.id)}" ${launchConfirmBusy ? 'disabled' : ''}>Confirm launch</button></div>` : ''}`;
+  ${launchPreview?.origin_id===w.id ? `<div class="card" data-preview><h3>Review launch</h3><p>Workstream: ${esc(wsOf(launchPreview.expected.workstream_id)?.name ?? launchPreview.expected.workstream_id)}</p><p>${esc(launchPreview.expected.workflow_name)} · revision ${launchPreview.expected.workflow_revision} · ${esc(launchPreview.expected.host)} · ${esc(launchPreview.expected.cli)} · ${esc(launchPreview.expected.model ?? 'CLI default')}</p><p class="mono">${esc(launchPreview.expected.cwd)}</p><pre style="white-space:pre-wrap">${esc(launchPreview.expected.final_prompt)}</pre><button class="b primary" data-confirm-launch="${esc(w.id)}" ${launchConfirmBusy ? 'disabled' : ''}>Confirm launch</button></div>` : ''}`;
 }
 function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
@@ -267,7 +300,11 @@ function projPanel(p) {
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
    <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
 }
+function hostPanel() {
+  return `<h2>Local execution host</h2>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${D.runs.length} runs affected. Their last-known records are retained.</p>${!localOutage?.dismissed ? '<button class="b" data-dismiss-host>Dismiss for this outage</button>' : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${D.runs.map(r=>`<p>${lnk('run:'+r.id,r.id)}</p>`).join('')}`;
+}
 function needPanel(n) {
+  if(n.kind==='host') return hostPanel();
   const r = n.run;
   if (n.kind === 'trust' || n.kind === 'native' || n.kind === 'uncertain') return runPanel(r);
   return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, r.id)} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;
@@ -280,6 +317,7 @@ function detail() {
   const [t, ...rest] = sel.split(':'), id = rest.join(':'); let h = '';
   if (t === 'q') { const q = D.questions.find(x => x.id === id); h = q ? needPanel({ kind: 'question', q, run: runOf(q.run_id), ms: q.asked_ms }) : ''; }
   else if (t === 't') { const n = needs().find(x => x.id === sel); h = n ? needPanel(n) : runOf(id) ? runPanel(runOf(id)) : ''; }
+  else if (t === 'host') h = hostPanel();
   else if (t === 'run' && runOf(id)) h = runPanel(runOf(id));
   else if (t === 'ws' && wsOf(id)) h = wsPanel(wsOf(id));
   else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
@@ -308,12 +346,13 @@ function expandFor(s) {
   if (t === 'run' && runOf(id)) { open.add(runOf(id).workstream_id); const w = wsOf(runOf(id).workstream_id); if (w) open.add(w.project_id); }
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
 }
-const go = (s) => { sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); };
+const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); };
 
 // ---- data ---------------------------------------------------------------------
 async function refresh(force) {
   try {
     const [o, r, q, p] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes')]);
+    if(p.error) { if(!localOutage) localOutage={ms:Date.now(),dismissed:false}; } else localOutage=null;
     const next = { projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), panes: p, session: o.herdr_session };
     const s = JSON.stringify(next);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
@@ -332,10 +371,12 @@ async function act(fn, refusal) {
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
-  if ((t = c('[data-confirm-launch]'))) { const preview = launchPreview; if (!preview || preview.origin_id !== t.dataset.confirmLaunch || launchConfirmBusy) return; launchConfirmBusy=true; render(); return act(async () => { await post(`/workstreams/${encodeURIComponent(preview.workstream_id)}/workflow-runs`, { options:preview.options, expected:preview.expected }); launchPreview=null; for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+preview.origin_id+':')) delete drafts[key]; }, 'Launch refused').finally(()=>{launchConfirmBusy=false;render();}); }
+  if(c('[data-dismiss-host]')) {if(localOutage) localOutage.dismissed=true;return render();}
+  if((t=c('[data-reconcile-launch]'))) return reconcileWorkflow(t.dataset.reconcileLaunch);
+  if ((t = c('[data-confirm-launch]'))) return confirmWorkflow(launchPreview);
   if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
-  if (c('[data-back]')) { m = 'list'; return render(); }
+  if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');
   if ((t = c('[data-focus]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');
@@ -349,22 +390,27 @@ document.addEventListener('submit', (e) => {
   if (f.id === 'login-form') return login();
   const read = key => f.querySelector(`[data-key="${CSS.escape(key)}"]`).value;
   if ((t=f.dataset.execution)) { const p=proj(t), cwd=read('checkout:'+t); return act(() => post(`/projects/${encodeURIComponent(t)}/execution`,{default_host:read('host:'+t)||null,checkouts:Object.fromEntries([...Object.entries(p.checkouts).filter(([h])=>h!=='local'),...(cwd ? [['local',cwd]] : [])])}),'Settings refused'); }
-  if ((t=f.dataset.workflow)) { const optional = key => read(key+':'+t)||null; return act(async()=>{ await post(`/projects/${encodeURIComponent(f.dataset.project)}/workflows`,{workflow_id:t==='new'?null:t,name:read('wf-name:'+t),instructions:read('wf-instructions:'+t),cli:optional('wf-cli'),model:optional('wf-model'),host:optional('wf-host')}); for(const i of f.querySelectorAll('[data-key]')) delete drafts[i.dataset.key]; },'Workflow refused'); }
-  if ((t=f.dataset.workflowPreview)) { const w=wsOf(t), key='launch:'+t+':'; for(const i of f.querySelectorAll('[data-key]')) if(!i.dataset.key.endsWith(':model') || Object.hasOwn(drafts,i.dataset.key)) drafts[i.dataset.key]=i.value; const options=launchOptions(w), target=read(key+'workstream'); return act(async()=>{ const result=await post(`/workstreams/${encodeURIComponent(target)}/preview`,options); launchPreview={origin_id:t,workstream_id:target,options,expected:result.preview}; },'Preview refused'); }
+  if ((t=f.dataset.workflow)) { const draftId=t==='new' ? 'new:'+f.dataset.project : t, optional=key=>read(key+':'+draftId)||null; return act(async()=>{await post(`/projects/${encodeURIComponent(f.dataset.project)}/workflows`,{workflow_id:t==='new'?null:t,name:read('wf-name:'+draftId),instructions:read('wf-instructions:'+draftId),cli:optional('wf-cli'),model:optional('wf-model'),host:optional('wf-host')});for(const i of f.querySelectorAll('[data-key]')) delete drafts[i.dataset.key];},'Workflow refused'); }
+  if ((t=f.dataset.workflowPreview)) {
+    const w=wsOf(t), key='launch:'+t+':';for(const i of f.querySelectorAll('[data-key]')) if(!i.dataset.key.endsWith(':model') || Object.hasOwn(drafts,i.dataset.key)) drafts[i.dataset.key]=i.value;
+    const options=launchOptions(w),target=read(key+'workstream'),generation=++previewGeneration,selection=sel;
+    launchPreview=null;
+    return act(async()=>{const result=await post(`/workstreams/${encodeURIComponent(target)}/preview`,options);if(generation===previewGeneration && sel===selection) launchPreview={origin_id:t,workstream_id:target,options,expected:result.preview,request_id:crypto.randomUUID()};},'Preview refused');
+  }
   if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name }); drafts['project-name'] = ''; }, 'Create refused'); }
   if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name }); drafts[k] = ''; open.add(t); }, 'Create refused'); }
   if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd, cli: drafts.cli ?? 'claude' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
-document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k.startsWith('launch:')) { launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });
+document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else { m = 'list'; render(); } return; }
+  if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else {previewGeneration++;launchPreview=null;m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');
   if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) || document.activeElement.isContentEditable || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
   if ((e.key === '+' || e.key === '-') && /^(proj|ws):/.test(sel)) { e.preventDefault(); return changePriority(e.key === '+' ? -1 : 1); }
   if (/^(BUTTON|A)$/.test(document.activeElement.tagName)) return;
-  const rows = [...document.querySelectorAll('#rail [data-sel]')], i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
+  const rows = [...document.querySelectorAll('#rail [data-sel]')].filter(e=>e.getClientRects().length), i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
   if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);
   else if (e.key === '/') { e.preventDefault(); $('filter').focus(); }
   else if (e.key === 'l' || (e.key === 'h' && open.has(k))) { e.key === 'l' ? open.add(k) : open.delete(k); render(); }

@@ -48,7 +48,11 @@ pub enum Request {
         workstream_id: String,
         options: crate::workflow::LaunchOptions,
     },
+    WorkflowLaunchStatus {
+        request_id: String,
+    },
     LaunchWorkflow {
+        request_id: String,
         workstream_id: String,
         options: crate::workflow::LaunchOptions,
         expected: Box<crate::workflow::EffectiveLaunch>,
@@ -133,6 +137,10 @@ pub enum Response {
         projects: Vec<Project>,
         workstreams: Vec<Workstream>,
         workflows: Vec<crate::workflow::Workflow>,
+    },
+    WorkflowLaunchStatus {
+        ok: bool,
+        run: Option<Run>,
     },
     Workflow {
         ok: bool,
@@ -250,7 +258,7 @@ impl Hub {
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
     fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str, cli: &str) -> Result<Run> {
-        self.launch_configured(workstream_id, cwd, cli, None)
+        self.launch_configured(workstream_id, cwd, cli, None, None)
     }
 
     fn launch_configured(
@@ -259,6 +267,7 @@ impl Hub {
         cwd: &str,
         cli: &str,
         settings: Option<crate::workflow::EffectiveLaunch>,
+        request_id: Option<&str>,
     ) -> Result<Run> {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
@@ -273,13 +282,28 @@ impl Hub {
         if !Path::new(cwd).is_dir() {
             anyhow::bail!("working directory does not exist on this host: {cwd}");
         }
-        let run = self.store.lock().unwrap().create_run_with_launch(
-            workstream_id,
-            cli,
-            cwd,
-            &self.herdr.session,
-            settings,
-        )?;
+        let (run, created) =
+            if let (Some(request_id), Some(settings)) = (request_id, settings.as_ref()) {
+                self.store.lock().unwrap().create_workflow_run(
+                    request_id,
+                    settings.clone(),
+                    &self.herdr.session,
+                )?
+            } else {
+                (
+                    self.store.lock().unwrap().create_run_with_launch(
+                        workstream_id,
+                        cli,
+                        cwd,
+                        &self.herdr.session,
+                        settings,
+                    )?,
+                    true,
+                )
+            };
+        if !created {
+            return Ok(run);
+        }
         let hub = self.clone();
         let task_run = run.clone();
         tokio::spawn(async move {
@@ -978,11 +1002,39 @@ impl Hub {
                 Ok(preview) => Response::Preview { ok: true, preview },
                 Err(e) => err(e),
             },
+            Request::WorkflowLaunchStatus { request_id } => Response::WorkflowLaunchStatus {
+                ok: true,
+                run: self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .workflow_request(&request_id)
+                    .cloned(),
+            },
             Request::LaunchWorkflow {
+                request_id,
                 workstream_id,
                 options,
                 expected,
             } => {
+                if let Some(run) = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .workflow_request(&request_id)
+                    .cloned()
+                {
+                    return if run.workstream_id == workstream_id
+                        && run.launch.as_ref() == Some(expected.as_ref())
+                        && options.agrees_with(&expected)
+                    {
+                        Response::Run { ok: true, run }
+                    } else {
+                        err(anyhow::anyhow!(
+                            "confirmation ID already belongs to different launch settings"
+                        ))
+                    };
+                }
                 let settings = crate::workflow::resolve(
                     &self.store.lock().unwrap().data,
                     &workstream_id,
@@ -992,7 +1044,13 @@ impl Hub {
                     Ok(settings) if settings == *expected => {
                         let cwd = settings.cwd.clone();
                         let cli = settings.cli.clone();
-                        match self.launch_configured(&workstream_id, &cwd, &cli, Some(settings)) {
+                        match self.launch_configured(
+                            &workstream_id,
+                            &cwd,
+                            &cli,
+                            Some(settings),
+                            Some(&request_id),
+                        ) {
                             Ok(run) => Response::Run { ok: true, run },
                             Err(e) => err(e),
                         }

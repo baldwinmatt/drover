@@ -54,6 +54,8 @@ pub enum RunStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
     #[serde(default)]
+    pub workflow_request_id: Option<String>,
+    #[serde(default)]
     pub launch_prompt_outcome: Option<InputOutcome>,
     /// Age of the current native attention item, independent of run launch age.
     #[serde(default)]
@@ -298,10 +300,23 @@ impl Store {
         herdr_session: &str,
         launch: Option<crate::workflow::EffectiveLaunch>,
     ) -> Result<Run> {
+        let run = self.build_run(workstream_id, cli, cwd, herdr_session, launch)?;
+        self.insert_run(run)
+    }
+
+    fn build_run(
+        &self,
+        workstream_id: &str,
+        cli: &str,
+        cwd: &str,
+        herdr_session: &str,
+        launch: Option<crate::workflow::EffectiveLaunch>,
+    ) -> Result<Run> {
         if !self.data.workstreams.iter().any(|w| w.id == workstream_id) {
             bail!("unknown workstream {workstream_id}");
         }
         let run = Run {
+            workflow_request_id: None,
             launch_prompt_outcome: None,
             attention_since_ms: None,
             launch,
@@ -322,12 +337,57 @@ impl Store {
             awaiting_owner: None,
             trust_decision: None,
         };
+        Ok(run)
+    }
+
+    fn insert_run(&mut self, run: Run) -> Result<Run> {
         self.data.runs.push(run.clone());
         if let Err(e) = self.save() {
             self.data.runs.pop();
             return Err(e);
         }
         Ok(run)
+    }
+
+    pub fn workflow_request(&self, request_id: &str) -> Option<&Run> {
+        self.data
+            .runs
+            .iter()
+            .find(|r| r.workflow_request_id.as_deref() == Some(request_id))
+    }
+
+    /// Claim a confirmation ID and record its run in the same atomic state write.
+    /// A duplicate never launches another process, including after a hub restart.
+    pub fn create_workflow_run(
+        &mut self,
+        request_id: &str,
+        settings: crate::workflow::EffectiveLaunch,
+        herdr_session: &str,
+    ) -> Result<(Run, bool)> {
+        if request_id.is_empty()
+            || request_id.len() > 100
+            || !request_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            bail!("invalid workflow confirmation ID");
+        }
+        if let Some(run) = self.workflow_request(request_id) {
+            if run.workstream_id != settings.workstream_id || run.launch.as_ref() != Some(&settings)
+            {
+                bail!("confirmation ID already belongs to different launch settings");
+            }
+            return Ok((run.clone(), false));
+        }
+        let mut run = self.build_run(
+            &settings.workstream_id,
+            &settings.cli,
+            &settings.cwd,
+            herdr_session,
+            Some(settings.clone()),
+        )?;
+        run.workflow_request_id = Some(request_id.into());
+        self.insert_run(run).map(|run| (run, true))
     }
 
     /// Record an adopted, already running agent as a `running` run.

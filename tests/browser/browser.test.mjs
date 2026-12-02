@@ -97,10 +97,10 @@ try {
   await priority('next');
   await page.type(wsField, 'second');
   await page.click('[data-newws] button');
-  await page.waitForFunction(() => document.querySelectorAll('#rail .row.ws').length === 2);
-  assert.deepEqual(await page.$$eval('#rail .row.ws .t', rows => rows.map(r => r.textContent)), ['second', 'feat']);
+  await page.waitForFunction(() => document.querySelectorAll('#rail .desktop-tree .row.ws').length === 2);
+  assert.deepEqual(await page.$$eval('#rail .desktop-tree .row.ws .t', rows => rows.map(r => r.textContent)), ['second', 'feat']);
   // Select by visible label because priority sorting changes rail order.
-  await page.evaluate(() => [...document.querySelectorAll('#rail .row.ws')].find(r => r.querySelector('.t').textContent === 'feat').click());
+  await page.evaluate(() => [...document.querySelectorAll('#rail .desktop-tree .row.ws')].find(r => r.querySelector('.t').textContent === 'feat').click());
   await priority('later');
   // Priority shortcuts also apply when a link has focus, without activating the link.
   await page.$eval('#detail .crumb a', a => { a.tabIndex = 0; a.focus(); });

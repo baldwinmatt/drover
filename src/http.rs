@@ -38,6 +38,7 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/projects/:id/workflows", post(save_workflow))
         .route("/workstreams/:id/preview", post(preview_workflow))
         .route("/workstreams/:id/workflow-runs", post(launch_workflow))
+        .route("/workflow-launches/:id", get(workflow_launch_status))
         .route("/projects/:id/priority", post(set_project_priority))
         .route("/workstreams/:id/priority", post(set_workstream_priority))
         .route("/projects/:id/workstreams", post(create_workstream))
@@ -382,6 +383,7 @@ async fn preview_workflow(
 }
 #[derive(Deserialize)]
 struct WorkflowLaunchBody {
+    request_id: String,
     options: crate::workflow::LaunchOptions,
     expected: crate::workflow::EffectiveLaunch,
 }
@@ -393,10 +395,15 @@ async fn launch_workflow(
     forward(
         &app,
         Request::LaunchWorkflow {
+            request_id: b.request_id,
             workstream_id: id,
             options: b.options,
             expected: Box::new(b.expected),
         },
     )
     .await
+}
+
+async fn workflow_launch_status(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::WorkflowLaunchStatus { request_id: id }).await
 }

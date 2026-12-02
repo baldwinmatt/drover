@@ -106,6 +106,7 @@ mod tests {
 
     fn run() -> Run {
         Run {
+            workflow_request_id: None,
             launch_prompt_outcome: None,
             attention_since_ms: None,
             launch: None,
