@@ -10,6 +10,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shlex
 import pathlib
 import shutil
 import subprocess
@@ -17,8 +19,8 @@ import tarfile
 import tempfile
 
 
-def run(*args, cwd=None):
-    return subprocess.check_output(args, cwd=cwd, text=True).strip()
+def run(*args, cwd=None, env=None):
+    return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
 
 
 def sha(path):
@@ -42,8 +44,31 @@ def archive(source, path):
                     tar.addfile(info)
 
 
+def pinned_environment(source):
+    text = (source / 'rust-toolchain.toml').read_text()
+    channels = re.findall(r'^channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$', text, re.MULTILINE)
+    if len(channels) != 1:
+        raise RuntimeError('Source must pin one exact Rust release')
+    pin = channels[0]
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith(('RUSTC', 'RUSTDOC', 'CARGO_BUILD_RUSTC', 'CARGO_TARGET_')) or key in (
+                'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS', 'CARGO_TARGET_DIR'):
+            env.pop(key)
+    env['RUSTUP_TOOLCHAIN'] = pin
+    env['RUSTC'] = run('rustup', 'which', '--toolchain', pin, 'rustc', env=env)
+    env['RUSTDOC'] = run('rustup', 'which', '--toolchain', pin, 'rustdoc', env=env)
+    # Empty environment overrides also disable wrappers from global Cargo config.
+    env['RUSTC_WRAPPER'] = ''
+    env['RUSTC_WORKSPACE_WRAPPER'] = ''
+    return pin, env
+
+
 def licenses(source, destination, target):
-    metadata = json.loads(run('cargo', 'metadata', '--format-version', '1', '--locked', '--offline', '--filter-platform', target, cwd=source))
+    pin, metadata_env = pinned_environment(source)
+    with tempfile.TemporaryDirectory(prefix='drover-license-metadata-') as directory:
+        metadata_env['CARGO_TARGET_DIR'] = directory
+        metadata = json.loads(run('rustup', 'run', pin, 'cargo', 'metadata', '--format-version', '1', '--locked', '--offline', '--filter-platform', target, cwd=source, env=metadata_env))
     nodes = {n['id']: n for n in metadata['resolve']['nodes']}
     pending = [metadata['resolve']['root']]
     closure = set()
@@ -136,7 +161,6 @@ def main():
     args = parser.parse_args()
     repo = pathlib.Path(__file__).resolve().parent.parent
     if args.source_archive:
-        import re
         if not re.fullmatch('[0-9a-f]{40}', args.revision) or not args.source_sha256:
             raise RuntimeError('Imported source requires exact commit and verified SHA256')
         if sha(args.source_archive) != args.source_sha256:
@@ -164,7 +188,10 @@ def main():
             if identity_file.exists():
                 raise RuntimeError('Reserved release-source.json is already present in Git tree')
             identity_file.write_text(json.dumps({'format': 1, 'revision': revision}, indent=2) + '\n')
-        toolchain = run('rustc', '--version', '--verbose', cwd=source)
+        pin, build_env = pinned_environment(source)
+        toolchain = run('rustup', 'run', pin, 'rustc', '--version', '--verbose', cwd=source, env=build_env)
+        if 'release: ' + pin not in toolchain.splitlines():
+            raise RuntimeError('Selected compiler does not match source pin')
         target = next(line.split(': ', 1)[1] for line in toolchain.splitlines() if line.startswith('host: '))
         # Never package current dirty files, scratch state or credentials.
         for required in ['Cargo.lock', 'rust-toolchain.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md']:
@@ -178,11 +205,18 @@ def main():
             archive(source, src_archive)
         build_dir = pathlib.Path(temp) / 'target'
         cargo_home = pathlib.Path(os.environ.get('CARGO_HOME', pathlib.Path.home() / '.cargo')).resolve()
-        build_env = dict(os.environ)
-        build_env.pop('CARGO_TARGET_DIR', None)
-        build_env['RUSTFLAGS'] = f'--remap-path-prefix={temp}=/drover/build --remap-path-prefix={source}=/drover/source --remap-path-prefix={cargo_home}=/drover/cargo'
-        build_env['CFLAGS'] = f'-ffile-prefix-map={temp}=/drover/build -ffile-prefix-map={source}=/drover/source -ffile-prefix-map={cargo_home}=/drover/cargo'
-        subprocess.check_call(['cargo', 'build', '--release', '--locked', '--offline', '--target', target, '--target-dir', str(build_dir)], cwd=source, env=build_env)
+        rust_flags = [f'--remap-path-prefix={temp}=/drover/build',
+                      f'--remap-path-prefix={source}=/drover/source',
+                      f'--remap-path-prefix={cargo_home}=/drover/cargo']
+        build_env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(rust_flags)
+        # The locked cc crate supports shell-aware *FLAGS parsing explicitly.
+        # Quotes preserve spaces in source/cache paths as one compiler argument.
+        build_env['CC_SHELL_ESCAPED_FLAGS'] = '1'
+        c_flags = [f'-ffile-prefix-map={temp}=/drover/build',
+                   f'-ffile-prefix-map={source}=/drover/source',
+                   f'-ffile-prefix-map={cargo_home}=/drover/cargo']
+        build_env['CFLAGS'] = ' '.join(shlex.quote(flag) for flag in c_flags)
+        subprocess.check_call(['rustup', 'run', pin, 'cargo', 'build', '--release', '--locked', '--offline', '--target', target, '--target-dir', str(build_dir)], cwd=source, env=build_env)
         stage = pathlib.Path(temp) / 'package'
         stage.mkdir()
         shutil.copyfile(build_dir / target / 'release/drover', stage / 'drover')
@@ -192,10 +226,10 @@ def main():
         shutil.copytree(source / 'docs', stage / 'docs')
         count = licenses(source, stage / 'licenses', target)
         manifest = {'revision': revision, 'target': target, 'rustc': toolchain,
-                    'build': 'cargo build --release --locked --offline --target ' + target + ' --target-dir <temporary>/target',
+                    'build': 'rustup run ' + pin + ' cargo build --release --locked --offline --target ' + target + ' --target-dir <temporary>/target',
                     'path_remapping': 'source -> /drover/source; temporary build -> /drover/build; Cargo home -> /drover/cargo (Rust and C)',
                     'source_archive_sha256': sha(src_archive), 'binary_sha256': sha(stage / 'drover'),
-                    'dependency_notice_count': count, 'owner_provenance_signoff': 'pending; local candidate only'}
+                    'dependency_notice_count': count, 'owner_provenance_signoff': 'External owner sign-off required; not generated by packager'}
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         binary_archive = args.out / (prefix + '-' + target + '.tar.gz')
         archive(stage, binary_archive)

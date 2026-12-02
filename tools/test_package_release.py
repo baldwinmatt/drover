@@ -3,6 +3,7 @@ import io
 import importlib.util
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import pathlib
@@ -31,6 +32,24 @@ class SourceArchiveTests(unittest.TestCase):
                 release.extract(tar, restored)
             self.assertTrue((restored / '.claude/skill').is_symlink())
             self.assertEqual((restored / '.claude/skill/SKILL.md').read_text(), 'Synthetic fixture')
+
+    def test_source_pin_selects_real_compiler_despite_conflicting_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = pathlib.Path(directory)
+            (source / 'rust-toolchain.toml').write_text('[toolchain]\nchannel = "1.95.0"\n')
+            original = dict(os.environ)
+            try:
+                os.environ.update({'RUSTUP_TOOLCHAIN': 'stable', 'RUSTC': '/nonexistent-rustc',
+                                   'RUSTC_WRAPPER': '/nonexistent-wrapper', 'CARGO_BUILD_RUSTC': '/nonexistent-cargo-rustc'})
+                pin, env = release.pinned_environment(source)
+                version = release.run('rustup', 'run', pin, 'rustc', '--version', '--verbose', env=env)
+                self.assertIn('release: 1.95.0', version.splitlines())
+                self.assertTrue(pathlib.Path(env['RUSTC']).is_file())
+                self.assertEqual(env['RUSTC_WRAPPER'], '')
+                self.assertNotIn('CARGO_BUILD_RUSTC', env)
+            finally:
+                os.environ.clear()
+                os.environ.update(original)
 
     def test_imported_source_digest_cannot_be_relabelled_as_another_revision(self):
         with tempfile.TemporaryDirectory() as directory:

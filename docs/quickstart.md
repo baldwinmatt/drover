@@ -5,7 +5,7 @@ Install Herdr and the desired coding CLI separately, then sign in using that CLI
 Build the committed source with Rust 1.95.0 (the repository pins it):
 
 ```sh
-cargo build --locked --release
+rustup run 1.95.0 cargo build --locked --release
 install -m 755 target/release/drover /your/bin/drover
 drover --version
 ```

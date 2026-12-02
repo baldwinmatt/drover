@@ -101,7 +101,11 @@ try{
  await second.reload();await second.waitForSelector(`[data-decision-request="${competing}"]`);await second.$eval(`[data-decision-request="${competing}"]`,f=>f.requestSubmit());await second.waitForFunction(id=>!document.querySelector(`[data-decision-request="${id}"]`),{},competing);await second.close();
  assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');await click('Retry saved decision');await page.waitForFunction(()=>!document.querySelector('[data-map-decision]'));page.off('request',observeDecision);
  page.off('request',decisionIntercept);await page.setRequestInterception(false);assert.equal(decisionIds.length,2);assert.equal(decisionIds[0],decisionIds[1]);assert.equal(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8').match(/Use the fixture choice/g).length,1);assert.equal(readFileSync(join(checkout,'map.md'),'utf8').match(/Use the fixture choice/g).length,1);
- await api('/artifacts/attach',{scope:{kind:'workstream',id:ws},reference:{kind:'file',host:'local',path:document},group:'doc',title:'Proposal'});await page.click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector('[data-read-document]');await page.click('[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);
+ await api('/artifacts/attach',{scope:{kind:'workstream',id:ws},reference:{kind:'file',host:'local',path:document},group:'doc',title:'Proposal'});
+ // Resolve an actual background refresh while the owner is pressing the row.
+ // The original node must survive through click dispatch, not just pointerup.
+ const workstreamPoint=await page.$eval(`#rail [data-sel="ws:${ws}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
+ await page.mouse.move(workstreamPoint.x,workstreamPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-read-document]');await page.click('[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);
  // Resolved dependencies no longer appear as blockers on an eligible frontier ticket.
  writeFileSync(join(checkout,'issues/01-ticket.md'),'# Ticket 1\nType: build\nStatus: resolved\n');
  await page.click(`#rail [data-sel="map:${map}"]`);await click('Refresh map');
@@ -117,7 +121,20 @@ try{
  mkdirSync(join(checkout,'ui-retarget'));mkdirSync(join(checkout,'ui-retarget/issues'));writeFileSync(join(checkout,'ui-retarget/map.md'),'# Explicit replacement source\n');
  for(const name of ['01-ticket.md','02-ticket.md','03-ticket.md','04-ticket.md','05-ticket.md'])writeFileSync(join(checkout,'ui-retarget/issues',name),readFileSync(join(checkout,'issues',name)));
  rmSync(join(checkout,'main-alias.md'));symlinkSync(join(checkout,'ui-retarget/map.md'),join(checkout,'main-alias.md'));
- await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.select('[data-update-map] select[data-key$=":workstream"]',alternative);await page.$eval('[data-update-map]',f=>f.requestSubmit());await page.waitForFunction(()=>document.getElementById('detail').innerText.includes('Source unavailable'));
+ // An unavailable-source banner can predate the destination update. Hold
+ // that exact POST to prove the old UI predicate is not completion evidence.
+ await click('Refresh map');await page.waitForFunction(()=>document.getElementById('detail').innerText.includes('Source unavailable'));
+ const destinationBefore=(await api('/planning')).planning.maps.find(m=>m.id===map).default_workstream_id;
+ const destinationRequest=req=>req.method()==='POST'&&new URL(req.url()).pathname===`/api/projects/${project}/maps`&&JSON.parse(req.postData()||'{}').map_id===map&&JSON.parse(req.postData()||'{}').workstream_id===alternative;
+ const holdDestination=req=>{if(!destinationRequest(req))req.continue();};
+ await page.setRequestInterception(true);page.on('request',holdDestination);const heldDestination=page.waitForRequest(destinationRequest);
+ await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.select('[data-update-map] select[data-key$=":workstream"]',alternative);await page.$eval('[data-update-map]',f=>f.requestSubmit());
+ const destinationPost=await heldDestination;
+ assert(await page.$eval('#detail',e=>e.innerText.includes('Source unavailable')));
+ assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).default_workstream_id,destinationBefore);
+ await destinationPost.continue();page.off('request',holdDestination);await page.setRequestInterception(false);
+ await page.waitForFunction(async({map,alternative})=>(await(await fetch('/api/planning')).json()).planning.maps.find(m=>m.id===map).default_workstream_id===alternative,{}, {map,alternative});
+ await page.waitForFunction(()=>document.getElementById('detail').innerText.includes('Source unavailable'));
  const blockedAlias=(await api('/planning')).planning.maps.find(m=>m.id===map);assert.equal(blockedAlias.default_workstream_id,alternative);assert.equal(blockedAlias.location_binding,pinned.location_binding);assert.equal(blockedAlias.registration_revision,pinned.registration_revision);assert.equal(blockedAlias.snapshot.location,pinned.snapshot.location);assert.equal(await page.$$eval('[data-source-preview]',forms=>forms.length),0);
  await updateSource('ui-retarget/map.md');await page.waitForFunction(()=>!document.getElementById('detail').innerText.includes('Source unavailable'));const accepted=(await api('/planning')).planning.maps.find(m=>m.id===map);assert.notEqual(accepted.location_binding,pinned.location_binding);assert.equal(accepted.registration_revision,pinned.registration_revision+1);
  await updateSource('map.md');await page.waitForFunction(()=>!document.getElementById('detail').innerText.includes('Source unavailable'));

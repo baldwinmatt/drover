@@ -567,7 +567,29 @@ function detail() {
 }
 
 // ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
+// Keep the pressed DOM node alive until the browser dispatches its click.
+// A periodic refresh may finish between pointerdown and pointerup; replacing
+// that node would otherwise discard the owner action before our click handler.
+const renderingPointers = new Set();
+let pointerRenderHeld = false, deferredRender = false;
+document.addEventListener('pointerdown', e => { renderingPointers.add(e.pointerId); pointerRenderHeld = true; }, true);
+function releasePointerRender(e) {
+  if(e) renderingPointers.delete(e.pointerId); else renderingPointers.clear();
+  setTimeout(() => {
+    if(renderingPointers.size) return;
+    pointerRenderHeld = false;
+    if(deferredRender) render();
+  }, 0);
+}
+// Click identity is now fixed; owner handlers retain synchronous rendering.
+document.addEventListener('click', () => { if(!renderingPointers.size) pointerRenderHeld = false; }, true);
+window.addEventListener('pointerup', releasePointerRender, true);
+window.addEventListener('pointercancel', releasePointerRender, true);
+window.addEventListener('lostpointercapture', releasePointerRender, true);
+window.addEventListener('blur', () => releasePointerRender(), true);
 function render() {
+  if(pointerRenderHeld) { deferredRender = true; return; }
+  deferredRender = false;
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
   const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
