@@ -303,7 +303,7 @@ impl Store {
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = false;
         for r in &mut store.data.runs {
-            if r.status == RunStatus::Launching
+            if matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                 && matches!(
                     r.source_stage,
                     Some(

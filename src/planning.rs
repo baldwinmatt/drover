@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_FILE: u64 = 64 * 1024;
@@ -393,7 +393,16 @@ impl Drop for SourceLock {
         }
     }
 }
+fn validate_size(text: &str) -> Result<()> {
+    ensure!(
+        text.len() as u64 <= MAX_FILE,
+        "updated source exceeds 64 KiB"
+    );
+    Ok(())
+}
 fn replace(path: &Path, text: &str) -> Result<()> {
+    validate_size(text)?;
+    let permissions = std::fs::metadata(path)?.permissions();
     let tmp = path.with_extension(format!("md.{}.tmp", crate::random_hex(8)));
     let result = (|| -> Result<()> {
         let mut f = OpenOptions::new()
@@ -401,6 +410,7 @@ fn replace(path: &Path, text: &str) -> Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(permissions.mode()))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -526,6 +536,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             let text = read_text(&file)?;
             let prefix = format!("<!-- drover-decision:{ticket}:{request_id}:");
             let marker = format!("{prefix}{} -->", digest(answer.trim().as_bytes()));
+            let mut updated_ticket = None;
             if text.contains(&prefix) {
                 ensure!(
                     text.contains(&marker),
@@ -554,7 +565,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                     status_text(&text, "resolved", None)?,
                     answer.trim()
                 );
-                replace(&file, &text)?;
+                updated_ticket = Some(text);
             }
             // Complete a partially committed resolution on an idempotent retry.
             let mut body = read_text(&map)?;
@@ -582,8 +593,14 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 } else {
                     body.push_str(&format!("\n## Decisions so far\n{pointer}"));
                 }
-                replace(&map, &body)?;
             }
+            // Validate both final encodings before either source can change.
+            validate_size(updated_ticket.as_deref().unwrap_or(&text))?;
+            validate_size(&body)?;
+            if let Some(ticket_text) = updated_ticket {
+                replace(&file, &ticket_text)?;
+            }
+            replace(&map, &body)?;
         }
         _ => unreachable!(),
     }
@@ -597,13 +614,6 @@ pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
         match reference {
             DocumentReference::File { path, .. } => {
                 tokio::task::spawn_blocking(move || -> Result<()> {
-                    ensure!(
-                        matches!(
-                            Path::new(&path).extension().and_then(|e| e.to_str()),
-                            Some("md" | "txt" | "markdown")
-                        ),
-                        "managed file documents must be Markdown or plain text"
-                    );
                     let mut file = OpenOptions::new()
                         .read(true)
                         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -631,18 +641,12 @@ pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
                         && parsed.password().is_none(),
                     "document URL must be HTTP(S) without embedded credentials"
                 );
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .redirect(reqwest::redirect::Policy::limited(5))
-                    .build()?;
-                let result = client.get(parsed).send().await.map_err(|_| {
-                    anyhow::anyhow!("document URL is unreachable from this execution host")
-                })?;
-                ensure!(
-                    result.status().is_success(),
-                    "document URL is not readable (HTTP {})",
-                    result.status().as_u16()
-                );
+                // Authentication and connected-document access belong to the selected
+                // agent. An anonymous hub GET cannot establish its permissions.
+                return Ok(SourceReply {
+                    snapshot: None,
+                    readable: false,
+                });
             }
         }
         return Ok(SourceReply {
@@ -757,6 +761,13 @@ pub fn seed_settings(
         final_prompt,
     })
 }
+pub fn same_source_host(a: &MapSource, b: &MapSource) -> bool {
+    match (&a.spoke_id, &b.spoke_id) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => a.host == b.host,
+        _ => false,
+    }
+}
 impl Store {
     pub fn planning_edit<T>(&mut self, f: impl FnOnce(&mut StateData) -> Result<T>) -> Result<T> {
         let old = self.data.clone();
@@ -780,6 +791,13 @@ impl Store {
         result: Result<MapSnapshot>,
     ) -> Result<TrackedMap> {
         self.planning_edit(|data| {
+            let result = result.and_then(|next| {
+                ensure!(!data.planning.maps.iter().any(|m| m.id != id
+                    && same_source_host(&m.source, expected_source)
+                    && m.location_binding.as_ref() == Some(&next.location)),
+                    "authoritative map source is already registered");
+                Ok(next)
+            });
             let m = data
                 .planning
                 .maps
@@ -1049,6 +1067,138 @@ mod tests {
     }
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
+    }
+    #[test]
+    fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
+        let d = fixture();
+        let ticket = d.path().join("issues/05-ticket.md");
+        let map = d.path().join("map.md");
+        let original_ticket = std::fs::read_to_string(&ticket).unwrap();
+        let original_map = std::fs::read_to_string(&map).unwrap();
+        for oversized_map in [false, true] {
+            let (path, text) = if oversized_map {
+                (&map, &original_map)
+            } else {
+                (&ticket, &original_ticket)
+            };
+            let padded = format!("{text}{}", "x".repeat(MAX_FILE as usize - text.len() - 8));
+            std::fs::write(path, padded).unwrap();
+            let before_ticket = std::fs::read(&ticket).unwrap();
+            let before_map = std::fs::read(&map).unwrap();
+            let op = SourceOperation::Resolve {
+                checkout: d.path().to_str().unwrap().into(),
+                path: "map.md".into(),
+                ticket: 5,
+                revision: read(d.path()).revision,
+                request_id: "size".into(),
+                answer: "a sufficiently long answer".into(),
+            };
+            assert!(execute_sync(op.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("64 KiB"));
+            assert!(execute_sync(op).is_err());
+            assert_eq!(std::fs::read(&ticket).unwrap(), before_ticket);
+            assert_eq!(std::fs::read(&map).unwrap(), before_map);
+            std::fs::write(&ticket, &original_ticket).unwrap();
+            std::fs::write(&map, &original_map).unwrap();
+        }
+        let claim_file = d.path().join("issues/01-ticket.md");
+        let original = std::fs::read_to_string(&claim_file).unwrap();
+        std::fs::write(
+            &claim_file,
+            format!(
+                "{original}{}",
+                "x".repeat(MAX_FILE as usize - original.len() - 4)
+            ),
+        )
+        .unwrap();
+        let before = std::fs::read(&claim_file).unwrap();
+        assert!(execute_sync(SourceOperation::Claim {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 1,
+            revision: read(d.path()).revision,
+            token: "size".into()
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&claim_file).unwrap(), before);
+        std::fs::write(&claim_file, original).unwrap();
+        for file in [&ticket, &map, &claim_file] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        execute_sync(SourceOperation::Claim {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 1,
+            revision: read(d.path()).revision,
+            token: "mode".into(),
+        })
+        .unwrap();
+        execute_sync(SourceOperation::Release {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 1,
+            token: "mode".into(),
+        })
+        .unwrap();
+        let op = SourceOperation::Resolve {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 5,
+            revision: read(d.path()).revision,
+            request_id: "mode".into(),
+            answer: "Use green".into(),
+        };
+        execute_sync(op.clone()).unwrap();
+        execute_sync(op).unwrap();
+        for file in [&ticket, &map, &claim_file] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+    #[tokio::test]
+    async fn document_preflight_uses_text_content_and_defers_private_url_access_to_agent() {
+        let d = fixture();
+        for name in ["README", "NOTES.TXT", "proposal.MD"] {
+            let path = d.path().join(name);
+            std::fs::write(&path, "# Readable prose").unwrap();
+            assert!(
+                execute(SourceOperation::CheckDocument {
+                    reference: DocumentReference::File {
+                        host: "local".into(),
+                        path: path.to_str().unwrap().into()
+                    }
+                })
+                .await
+                .unwrap()
+                .readable
+            );
+        }
+        // A connector-authenticated private URL must not be probed anonymously.
+        let private = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        private.set_nonblocking(true).unwrap();
+        let r = execute(SourceOperation::CheckDocument {
+            reference: DocumentReference::Url {
+                url: format!("http://{}/private-document", private.local_addr().unwrap()),
+            },
+        })
+        .await
+        .unwrap();
+        assert!(!r.readable);
+        assert_eq!(
+            private.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for url in ["ftp://example.com/a", "https://user:password@example.com/a"] {
+            assert!(execute(SourceOperation::CheckDocument {
+                reference: DocumentReference::Url { url: url.into() }
+            })
+            .await
+            .is_err());
+        }
     }
     #[test]
     fn map_metadata_frontier_and_source_safety() {

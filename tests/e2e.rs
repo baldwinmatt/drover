@@ -3781,3 +3781,120 @@ fn local_tracker_cli_and_hub_dispatch_use_the_same_atomic_claim() {
     }
     assert!(text.contains("Status: claimed"));
 }
+
+#[test]
+fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save() {
+    for lose_reply in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let spoke = start_spoke(
+            &dir.path().join("spoke"),
+            &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+        );
+        let hub_dir = dir.path().join("hub");
+        let trigger = dir.path().join("claim-fault");
+        let down = dir.path().join("down");
+        let env = [
+            ("FAKE_SSH_CLAIM_FAULT", trigger.to_str().unwrap()),
+            ("FAKE_SSH_DOWN", down.to_str().unwrap()),
+        ];
+        let mut h = start_remote_hub(&hub_dir, &spoke, &env);
+        let mut c = login(&h);
+        wait_host(&h, &c, "connected for source", |v| {
+            v["state"] == "connected"
+        });
+        let root = dir.path().join("checkout");
+        planning_fixture(&root);
+        let (p, w) = planning_project(&h, &c, &root, "linux");
+        let map = register_synthetic_map(&h, &c, &p, &w, "linux");
+        let expected = map_preview(&h, &c, &map, 1);
+        let tmp = hub_dir.join("state.json.tmp");
+        std::fs::write(
+            &trigger,
+            if lose_reply {
+                "drop".to_owned()
+            } else {
+                tmp.to_str().unwrap().to_owned()
+            },
+        )
+        .unwrap();
+        let body = serde_json::json!({"request_id":"claim-fault", "expected":expected}).to_string();
+        let _ = post(&h, &c, "/api/source-launches", &body);
+        assert!(
+            trigger.with_extension("observed").exists()
+                || std::path::PathBuf::from(format!("{}.observed", trigger.display())).exists()
+        );
+        assert!(std::fs::read_to_string(root.join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Drover claim: claim-fault"));
+        assert_eq!(count(&log, "tab create"), 0);
+        if lose_reply {
+            wait_until("one compensation diagnostic", || {
+                run_view(
+                    &h,
+                    &c,
+                    get(&h, &c, "/api/runs")["runs"][0]["id"].as_str().unwrap(),
+                )["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("release could not be confirmed")
+            });
+            let before = get(&h, &c, "/api/runs")["runs"][0]["detail"].clone();
+            std::thread::sleep(Duration::from_millis(5500));
+            assert_eq!(get(&h, &c, "/api/runs")["runs"][0]["detail"], before);
+        }
+        h.child.kill().unwrap();
+        h.child.wait().unwrap();
+        if tmp.is_dir() {
+            std::fs::remove_dir(&tmp).unwrap();
+        }
+        if down.exists() {
+            std::fs::remove_file(&down).unwrap();
+        }
+        h = start_remote_hub(&hub_dir, &spoke, &env);
+        c = login(&h);
+        wait_until("prelaunch claim compensated after restart", || {
+            std::fs::read_to_string(root.join("issues/01-ticket.md"))
+                .unwrap()
+                .contains("Status: open")
+        });
+        let (status, replay) = post(&h, &c, "/api/source-launches", &body);
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(replay["run"]["status"], "failed");
+        assert_eq!(replay["run"]["source_stage"], "released");
+        assert_eq!(count(&log, "tab create"), 0);
+        assert_eq!(count(&log, "agent start"), 0);
+        assert!(std::fs::read_to_string(root.join("issues/04-ticket.md"))
+            .unwrap()
+            .contains("Status: claimed"));
+    }
+}
+#[test]
+fn one_authoritative_map_cannot_be_registered_in_two_projects_or_via_alias() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    std::os::unix::fs::symlink(root.path().join("map.md"), root.path().join("alias.md")).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let (other, ow) = planning_project(&h, &c, root.path(), "local");
+    for path in ["map.md", "alias.md"] {
+        let (status, v) = post(
+            &h,
+            &c,
+            &format!("/api/projects/{other}/maps"),
+            &serde_json::json!({"host":"local","path":path,"workstream_id":ow}).to_string(),
+        );
+        assert_eq!(status, 400, "{v}");
+    }
+    let (status, v) = post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/maps"),
+        &serde_json::json!({"map_id":map,"host":"local","path":"alias.md","workstream_id":w})
+            .to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+}

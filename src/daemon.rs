@@ -384,6 +384,7 @@ struct Hub {
     host_observations: tokio::sync::Mutex<()>,
     github_observations: tokio::sync::Mutex<()>,
     source_launches: tokio::sync::Mutex<()>,
+    source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_waits: Mutex<HashMap<String, usize>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
 }
@@ -2302,6 +2303,7 @@ pub async fn run(
         host_observations: tokio::sync::Mutex::new(()),
         github_observations: tokio::sync::Mutex::new(()),
         source_launches: tokio::sync::Mutex::new(()),
+        source_observations: Mutex::new(HashMap::new()),
         active_waits: Mutex::new(HashMap::new()),
         history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
     });
@@ -2330,7 +2332,7 @@ pub async fn run(
                     .runs
                     .iter()
                     .filter(|r| {
-                        r.status == RunStatus::Launching
+                        matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                             && matches!(
                                 r.source_stage,
                                 Some(
@@ -2477,6 +2479,14 @@ impl Hub {
             )
             .await
     }
+    fn observation_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.source_observations
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_default()
+            .clone()
+    }
     async fn register_map(
         &self,
         map_id: Option<String>,
@@ -2485,6 +2495,9 @@ impl Hub {
         path: &str,
         ws: &str,
     ) -> Result<crate::planning::TrackedMap> {
+        let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
+        let observation = self.observation_lock(&id);
+        let _observation = observation.lock().await;
         crate::planning::relative(path)?;
         let checkout = {
             let store = self.store.lock().unwrap();
@@ -2501,22 +2514,34 @@ impl Hub {
                 .clone()
         };
         let source = self.source_binding(host, checkout, path.into())?;
-        let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
+        let observed = self
+            .source_call(
+                &source,
+                crate::planning::SourceOperation::ReadMap {
+                    checkout: source.checkout.clone(),
+                    path: source.path.clone(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))
+            .and_then(|r| r.snapshot.context("source returned no map"));
         self.store.lock().unwrap().planning_edit(|data| {
             anyhow::ensure!(
                 !data.planning.maps.iter().any(|m| m.id != id
-                    && m.project_id == project
-                    && m.source.host == host
-                    && m.source.path == path),
-                "map source is already registered on this project"
+                    && crate::planning::same_source_host(&m.source, &source)
+                    && ((m.source.checkout == source.checkout && m.source.path == path)
+                        || observed.as_ref().ok().is_some_and(
+                            |next| m.location_binding.as_ref() == Some(&next.location)
+                        ))),
+                "authoritative map source is already registered"
             );
             if let Some(m) = data.planning.maps.iter_mut().find(|m| m.id == id) {
                 anyhow::ensure!(
                     m.project_id == project,
                     "a map cannot move to another project"
                 );
-                m.location_binding = None;
-                m.source = source;
+                m.location_binding = observed.as_ref().ok().map(|s| s.location.clone());
+                m.source = source.clone();
                 m.default_workstream_id = ws.into();
                 m.unavailable = Some("source registration changed; refreshing".into());
             } else {
@@ -2527,20 +2552,28 @@ impl Hub {
                 data.planning.maps.push(crate::planning::TrackedMap {
                     id: id.clone(),
                     project_id: project.into(),
-                    source,
+                    source: source.clone(),
                     default_workstream_id: ws.into(),
                     snapshot: None,
                     unavailable: Some("source has not been verified".into()),
                     last_checked_ms: 0,
                     retired_numbers: Default::default(),
-                    location_binding: None,
+                    location_binding: observed.as_ref().ok().map(|s| s.location.clone()),
                 });
             }
             Ok(())
         })?;
-        self.refresh_map(&id).await
+        self.store
+            .lock()
+            .unwrap()
+            .observe_map(&id, &source, observed)
     }
     async fn refresh_map(&self, id: &str) -> Result<crate::planning::TrackedMap> {
+        let observation = self.observation_lock(id);
+        let _observation = observation.lock().await;
+        self.refresh_map_locked(id).await
+    }
+    async fn refresh_map_locked(&self, id: &str) -> Result<crate::planning::TrackedMap> {
         let (map, current_checkout) = {
             let s = self.store.lock().unwrap();
             let map = s
@@ -2589,7 +2622,9 @@ impl Hub {
         request_id: String,
         answer: String,
     ) -> Result<crate::planning::TrackedMap> {
-        let map = self.refresh_map(id).await?;
+        let observation = self.observation_lock(id);
+        let _observation = observation.lock().await;
+        let map = self.refresh_map_locked(id).await?;
         anyhow::ensure!(map.unavailable.is_none(), "map source is unavailable");
         let result = self
             .source_call(
@@ -2689,6 +2724,8 @@ impl Hub {
             ..
         } = &expected.source
         {
+            let observation = self.observation_lock(map_id);
+            let _observation = observation.lock().await;
             let result = self
                 .source_call(
                     source,
@@ -2711,8 +2748,8 @@ impl Hub {
                     );
                     if let Err(e) = observed {
                         self.set(&run.id, |r| {
-                            r.status = RunStatus::Unknown;
-                            r.detail = format!("Ticket claimed; launch not confirmed: {e}");
+                            r.status = RunStatus::Failed;
+                            r.detail = format!("Ticket claimed; no Herdr launch attempted: {e}");
                         });
                         return self.recorded_run(&run.id);
                     }
@@ -2724,15 +2761,13 @@ impl Hub {
                     let uncertain =
                         matches!(e.kind.as_str(), "link_lost" | "timeout" | "ambiguous");
                     self.set(&run.id, |r| {
-                        r.status = if uncertain {
-                            RunStatus::Unknown
-                        } else {
-                            RunStatus::Failed
-                        };
+                        // Regardless of the claim reply, no Herdr attempt occurred.
+                        // Preparing persists the proof needed for safe compensation.
+                        r.status = RunStatus::Failed;
                         r.detail = format!(
                             "Ticket claim {}: {}",
                             if uncertain {
-                                "outcome unknown; no duplicate launch will be attempted"
+                                "outcome unknown; nothing launched; reconciling own claim"
                             } else {
                                 "refused; nothing launched"
                             },
@@ -2772,6 +2807,8 @@ impl Hub {
             ..
         } = &preview.source
         {
+            let observation = self.observation_lock(map_id);
+            let _observation = observation.lock().await;
             match self
                 .source_call(
                     source,
@@ -2795,12 +2832,16 @@ impl Hub {
                     });
                 }
                 Err(e) => {
-                    self.set(run_id, |r| {
-                        r.detail.push_str(&format!(
-                            " Ticket claim retained because release could not be confirmed: {}",
-                            e.message
-                        ))
-                    });
+                    const DIAGNOSTIC: &str =
+                        " Ticket claim retained because release could not be confirmed: ";
+                    let original = run
+                        .detail
+                        .split_once(DIAGNOSTIC)
+                        .map_or(run.detail.as_str(), |(s, _)| s);
+                    let detail = format!("{original}{DIAGNOSTIC}{}", e.message);
+                    if detail != run.detail {
+                        self.set(run_id, |r| r.detail = detail);
+                    }
                 }
             }
         }
@@ -2867,6 +2908,7 @@ mod tests {
             host_observations: tokio::sync::Mutex::new(()),
             github_observations: tokio::sync::Mutex::new(()),
             source_launches: tokio::sync::Mutex::new(()),
+            source_observations: Mutex::new(HashMap::new()),
             active_waits: Mutex::new(HashMap::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
@@ -2929,6 +2971,88 @@ mod tests {
             history.await.unwrap(),
             Response::WorkstreamHistory { ok: true, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn overlapping_map_observations_are_ordered_without_blocking_other_maps_or_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (p, w) = {
+            let mut s = hub.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            s.configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+            (p.id, w.id)
+        };
+        for name in ["first", "second"] {
+            std::fs::create_dir_all(dir.path().join(name).join("issues")).unwrap();
+            std::fs::write(dir.path().join(name).join("map.md"), "# Fixture\n").unwrap();
+        }
+        let first = hub
+            .register_map(None, &p, "local", "first/map.md", &w)
+            .await
+            .unwrap();
+        let second = hub
+            .register_map(None, &p, "local", "second/map.md", &w)
+            .await
+            .unwrap();
+        // Hold the same gate used by an in-flight source read through its observation.
+        let gate = hub.observation_lock(&first.id);
+        let in_flight = gate.lock().await;
+        let old = crate::planning::execute_sync(crate::planning::SourceOperation::ReadMap {
+            checkout: first.source.checkout.clone(),
+            path: first.source.path.clone(),
+        })
+        .unwrap()
+        .snapshot
+        .unwrap();
+        std::fs::write(
+            dir.path().join("first/issues/01-ticket.md"),
+            "# New ticket\nType: build\nStatus: open\n",
+        )
+        .unwrap();
+        let task_hub = hub.clone();
+        let id = first.id.clone();
+        let queued = tokio::spawn(async move { task_hub.refresh_map(&id).await });
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        tokio::time::timeout(Duration::from_secs(1), hub.refresh_map(&second.id))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), hub.handle(Request::Overview))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            hub.handle(Request::SetProjectPriority {
+                project_id: p,
+                priority: Priority::Now,
+            }),
+        )
+        .await
+        .unwrap();
+        hub.store
+            .lock()
+            .unwrap()
+            .observe_map(&first.id, &first.source, Ok(old))
+            .unwrap();
+        drop(in_flight);
+        let fresh = queued.await.unwrap().unwrap();
+        assert!(fresh.unavailable.is_none());
+        assert_eq!(fresh.snapshot.as_ref().unwrap().tickets.len(), 1);
+        assert!(fresh.retired_numbers.is_empty());
+        assert!(hub
+            .refresh_map(&first.id)
+            .await
+            .unwrap()
+            .unavailable
+            .is_none());
     }
 
     #[tokio::test]
