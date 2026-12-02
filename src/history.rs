@@ -96,11 +96,32 @@ struct Cursor {
     offset: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Scan,
+    Indexed,
+    Prefix,
+}
+#[derive(Default)]
+struct Observer {
+    #[cfg(test)]
+    hook: Option<Box<dyn FnMut(Phase) + Send>>,
+}
+impl Observer {
+    fn at(&mut self, _phase: Phase) {
+        #[cfg(test)]
+        if let Some(hook) = &mut self.hook {
+            hook(_phase);
+        }
+    }
+}
+
 /// At most four disposable snapshots, each with a 2 MiB SQLite pager cache.
 /// Access belongs on a blocking worker; only the small response is sent back.
 #[derive(Default)]
 pub struct Reader {
     snapshots: VecDeque<Snapshot>,
+    observer: Observer,
     #[cfg(test)]
     scans: usize,
     #[cfg(test)]
@@ -159,8 +180,17 @@ impl Reader {
         });
         let snapshot = if let Some(index) = found {
             let mut snapshot = self.snapshots.remove(index).unwrap();
-            if parsed.is_some() && !snapshot.accept_append(&mut file, &stamp).unwrap_or(false) {
-                return changed(report_day);
+            if parsed.is_some() {
+                match snapshot.accept_append(&mut file, &stamp, &mut self.observer) {
+                    Ok(true) => {}
+                    Ok(false) => return changed(report_day),
+                    // A failed observation is not evidence that the prefix was
+                    // deleted. Keep the cursor/cache for the next page retry.
+                    Err(_) => {
+                        self.snapshots.push_front(snapshot);
+                        return unavailable(report_day);
+                    }
+                }
             }
             snapshot
         } else {
@@ -174,7 +204,7 @@ impl Reader {
                     hook();
                 }
             }
-            match build(source, file, stamp) {
+            match build(source, file, stamp, &mut self.observer) {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return changed(report_day),
                 Err(_) => return unavailable(report_day),
@@ -269,7 +299,12 @@ impl<R: Read> Read for Fingerprinted<R> {
     }
 }
 
-fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Option<Snapshot>> {
+fn build(
+    source: Source,
+    mut file: std::fs::File,
+    stamp: Stamp,
+    observer: &mut Observer,
+) -> anyhow::Result<Option<Snapshot>> {
     // SQLite's empty filename creates a private delete-on-close temporary DB.
     // Disk spill is enabled, and mapping/page memory are explicitly bounded.
     let mut db = Connection::open("")?;
@@ -284,6 +319,7 @@ fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Op
         let mut reader = BufReader::new(Fingerprinted::new((&file).take(stamp.length)));
         let mut position = 0i64;
         while let Some((line, oversized)) = record(&mut reader)? {
+            observer.at(Phase::Scan);
             position = position
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("ledger has too many records"))?;
@@ -343,12 +379,8 @@ fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Op
       INSERT INTO timeline SELECT 'reports:'||day,at_ms,position,'Reports',day,total,run_id,artifact_id FROM
         (SELECT *,count(*) OVER(PARTITION BY day) AS total,row_number() OVER(PARTITION BY day ORDER BY at_ms DESC,position DESC) AS latest FROM events WHERE report=1) WHERE latest=1;
       CREATE INDEX timeline_order ON timeline(at_ms DESC,position DESC);")?;
-    let same_descriptor = Stamp::of(&file.metadata()?) == stamp;
-    let same_path = std::fs::metadata(&source.path).is_ok_and(|m| Stamp::of(&m) == stamp);
-    if !same_descriptor || !same_path {
-        return Ok(None);
-    }
-    Ok(Some(Snapshot {
+    observer.at(Phase::Indexed);
+    let mut snapshot = Snapshot {
         source,
         validated: stamp.clone(),
         stamp,
@@ -356,34 +388,102 @@ fn build(source: Source, file: std::fs::File, stamp: Stamp) -> anyhow::Result<Op
         token: crate::random_hex(16),
         db,
         incomplete,
-    }))
+    };
+    let current = Stamp::of(&file.metadata()?);
+    // The source may keep growing throughout scanning/index construction.
+    // Verify the captured prefix rather than requiring a quiet end-of-file.
+    if !snapshot.accept_append(&mut file, &current, observer)? {
+        return Ok(None);
+    }
+    Ok(Some(snapshot))
 }
 impl Snapshot {
-    /// A cursor stays on its immutable snapshot across pure appends. A changed
-    /// signature needs exact prefix proof; unchanged signatures reuse that proof.
-    fn accept_append(&mut self, file: &mut std::fs::File, current: &Stamp) -> anyhow::Result<bool> {
-        if &self.validated == current {
-            return Ok(true);
-        }
-        if current.dev != self.stamp.dev
-            || current.inode != self.stamp.inode
-            || current.length <= self.validated.length
+    /// Observe identity and monotonic length, without demanding that unrelated
+    /// appends stop between descriptor and path observations.
+    fn observe(&self, file: &std::fs::File, floor: &Stamp) -> anyhow::Result<Option<Stamp>> {
+        let descriptor = file.metadata()?;
+        let path = std::fs::metadata(&self.source.path)?;
+        let descriptor = Stamp::of(&descriptor);
+        if !path.is_file()
+            || descriptor.dev != self.stamp.dev
+            || descriptor.inode != self.stamp.inode
+            || path.dev() != self.stamp.dev
+            || path.ino() != self.stamp.inode
+            || descriptor.length < floor.length
+            || path.len() < descriptor.length
         {
-            return Ok(false);
+            return Ok(None);
         }
+        Ok(Some(Stamp::of(&path)))
+    }
+    /// Read only the immutable captured prefix. Growth never changes the read
+    /// boundary or causes an unbounded chase toward the writer's current EOF.
+    fn prefix_matches(
+        &self,
+        file: &mut std::fs::File,
+        observer: &mut Observer,
+    ) -> anyhow::Result<bool> {
         file.rewind()?;
         let mut prefix = Fingerprinted::new(file.take(self.stamp.length));
         let bytes = std::io::copy(&mut prefix, &mut std::io::sink())?;
-        let same = bytes == self.stamp.length
-            && prefix.hash.finish().as_ref() == self.fingerprint.as_ref();
-        let same_file = Stamp::of(&prefix.inner.get_ref().metadata()?) == *current;
-        let same_path =
-            std::fs::metadata(&self.source.path).is_ok_and(|m| Stamp::of(&m) == *current);
-        if same && same_file && same_path {
-            self.validated = current.clone();
+        observer.at(Phase::Prefix);
+        Ok(
+            bytes == self.stamp.length
+                && prefix.hash.finish().as_ref() == self.fingerprint.as_ref(),
+        )
+    }
+    /// A cursor keeps its immutable prefix across concurrent appends. File-wide
+    /// timestamps are cache hints, never proof that the captured prefix changed.
+    fn accept_append(
+        &mut self,
+        file: &mut std::fs::File,
+        current: &Stamp,
+        observer: &mut Observer,
+    ) -> anyhow::Result<bool> {
+        if current.dev != self.stamp.dev
+            || current.inode != self.stamp.inode
+            || current.length < self.validated.length
+        {
+            return Ok(false);
+        }
+        let Some(observed) = self.observe(file, current)? else {
+            return Ok(false);
+        };
+        if self.validated == observed {
             return Ok(true);
         }
-        Ok(false)
+        if !self.prefix_matches(file, observer)? {
+            return Ok(false);
+        }
+        let Some(after) = self.observe(file, &observed)? else {
+            return Ok(false);
+        };
+        // A second fixed-prefix read sees behind a writer that changed already
+        // read bytes during the first read. Appends can continue in both passes;
+        // neither pass requires the whole-file signature to become stationary.
+        if after == observed {
+            self.validated = after;
+        } else {
+            if !self.prefix_matches(file, observer)? {
+                return Ok(false);
+            }
+            let Some(latest) = self.observe(file, &after)? else {
+                return Ok(false);
+            };
+            if latest == after {
+                self.validated = latest;
+            } else {
+                // Growth after the last bytes were read is compatible with the
+                // proven prefix, but its newer signature was never proven. Do
+                // not memoize it: the next request must verify again. This also
+                // catches a rewrite behind the last read on the next request.
+                anyhow::ensure!(
+                    latest.length > after.length,
+                    "prefix observation changed without growth; retry this cursor"
+                );
+            }
+        }
+        Ok(true)
     }
     fn cursor(&self, report_day: Option<u64>, offset: usize) -> anyhow::Result<String> {
         Ok(serde_json::to_string(&Cursor {
@@ -780,6 +880,229 @@ mod tests {
         );
         assert_eq!(reader.snapshots.len(), 1);
         assert_eq!(reader.page(source, None, None).entries[0].id, "new");
+    }
+
+    fn append_event(path: &Path, id: &str, workstream: &str) {
+        use std::io::Write;
+        let mut appended = event(id, "status_reported", 999);
+        appended.workstream_id = Some(workstream.into());
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        serde_json::to_writer(&mut file, &appended).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+
+    #[test]
+    fn concurrent_growth_during_scan_index_and_prefix_keeps_complete_snapshot() {
+        for phase in [Phase::Scan, Phase::Indexed, Phase::Prefix] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger.jsonl");
+            write_events(
+                &path,
+                (0..310).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+            );
+            let source = source(&path, "w");
+            let mut reader = Reader::default();
+            let target = path.clone();
+            let mut count = 0;
+            reader.observer.hook = Some(Box::new(move |observed| {
+                if observed == phase {
+                    count += 1;
+                    append_event(
+                        &target,
+                        &format!("concurrent{count}"),
+                        if count % 2 == 0 { "w" } else { "other" },
+                    );
+                }
+            }));
+            let first = reader.page(source.clone(), None, None);
+            assert_eq!(
+                first.status,
+                HistoryStatus::Ready,
+                "initial index must survive concurrent growth"
+            );
+            let cursor = first.next_cursor.unwrap();
+            let before = reader.page(source.clone(), Some(&cursor), None);
+            append_event(&path, "trigger", "other");
+            for _ in 0..6 {
+                let page = reader.page(source.clone(), Some(&cursor), None);
+                assert_eq!(
+                    page.status,
+                    HistoryStatus::Ready,
+                    "prefix verification must not discard the snapshot on concurrent appends"
+                );
+                assert_eq!(page.entries, before.entries);
+                assert_eq!(page.next_cursor, before.next_cursor);
+                assert_eq!(page.entries[0].run_ids, BTreeSet::from(["run1".into()]));
+                append_event(&path, "next-trigger", "other");
+            }
+            let third = reader.page(source.clone(), before.next_cursor.as_deref(), None);
+            assert_eq!(third.entries[0].id, "entry109");
+            assert_eq!(reader.scans, 1);
+            assert_eq!(reader.snapshots.len(), 1);
+            // A real prefix rewrite still invalidates, even while appends race.
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("entry0", "CHANGED")).unwrap();
+            assert!(
+                reader
+                    .page(source.clone(), Some(&cursor), None)
+                    .reset_required
+            );
+            reader.observer.hook = None;
+            let fresh = reader.page(source, None, None);
+            assert_eq!(fresh.status, HistoryStatus::Ready);
+            assert_eq!(
+                reader.scans, 2,
+                "a failed candidate must not poison the next build"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_prefix_changes_invalidate_without_poisoning_new_builds() {
+        for phase in [Phase::Scan, Phase::Indexed, Phase::Prefix] {
+            for mutation in ["replace", "truncate", "rewrite"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("ledger.jsonl");
+                write_events(
+                    &path,
+                    (0..110).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+                );
+                let source = source(&path, "w");
+                let mut reader = Reader::default();
+                let cursor = if phase == Phase::Prefix {
+                    let cursor = reader.page(source.clone(), None, None).next_cursor;
+                    append_event(&path, "trigger", "other");
+                    cursor
+                } else {
+                    None
+                };
+                let target = path.clone();
+                let mut changed = false;
+                reader.observer.hook = Some(Box::new(move |observed| {
+                    if observed != phase || changed {
+                        return;
+                    }
+                    changed = true;
+                    match mutation {
+                        "replace" => {
+                            let text = std::fs::read(&target).unwrap();
+                            std::fs::rename(&target, target.with_extension("retired")).unwrap();
+                            std::fs::write(&target, text).unwrap();
+                        }
+                        "truncate" => std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&target)
+                            .unwrap()
+                            .set_len(16)
+                            .unwrap(),
+                        "rewrite" => {
+                            let text = std::fs::read_to_string(&target).unwrap();
+                            std::fs::write(&target, text.replace("PRIVATE_ACTOR", "PRIVATE_OTHER"))
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }));
+                let invalid = reader.page(source.clone(), cursor.as_deref(), None);
+                assert!(
+                    invalid.reset_required,
+                    "confirmed {mutation} must invalidate the snapshot"
+                );
+                assert!(invalid.entries.is_empty());
+                assert!(
+                    reader.snapshots.is_empty(),
+                    "invalid prefixes must never enter or remain in cache"
+                );
+                reader.observer.hook = None;
+                write_events(
+                    &path,
+                    (0..110).map(|i| event(&format!("fresh{i}"), "question_asked", i)),
+                );
+                let rebuilt = reader.page(source, None, None);
+                assert_eq!(rebuilt.status, HistoryStatus::Ready);
+                assert_eq!(rebuilt.entries[0].id, "fresh109");
+            }
+        }
+    }
+
+    #[test]
+    fn final_concurrent_observation_never_memoizes_an_unproven_signature() {
+        for grow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger.jsonl");
+            write_events(
+                &path,
+                (0..110).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+            );
+            let source = source(&path, "w");
+            let mut reader = Reader::default();
+            let cursor = reader.page(source.clone(), None, None).next_cursor.unwrap();
+            append_event(&path, "trigger", "other");
+            let target = path.clone();
+            let mut passes = 0;
+            reader.observer.hook = Some(Box::new(move |phase| {
+                if phase != Phase::Prefix {
+                    return;
+                }
+                passes += 1;
+                if passes == 2 {
+                    let text = std::fs::read_to_string(&target).unwrap();
+                    std::fs::write(&target, text.replace("PRIVATE_ACTOR", "PRIVATE_OTHER"))
+                        .unwrap();
+                }
+                if passes == 1 || grow {
+                    append_event(&target, &format!("pass{passes}"), "other");
+                }
+            }));
+            let inconclusive = reader.page(source.clone(), Some(&cursor), None);
+            assert!(
+                !inconclusive.reset_required,
+                "an observation after the last read is retryable"
+            );
+            assert_eq!(reader.snapshots.len(), 1, "retry must preserve the cursor");
+            reader.observer.hook = None;
+            assert!(
+                reader.page(source, Some(&cursor), None).reset_required,
+                "the changed signature must be reverified, never reused as proven"
+            );
+            assert!(reader.snapshots.is_empty());
+        }
+    }
+
+    #[test]
+    fn retryable_prefix_observation_keeps_the_cursor_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        write_events(
+            &path,
+            (0..310).map(|i| event(&format!("entry{i}"), "question_asked", i)),
+        );
+        let source = source(&path, "w");
+        let mut reader = Reader::default();
+        let cursor = reader.page(source.clone(), None, None).next_cursor.unwrap();
+        let expected = reader.page(source.clone(), Some(&cursor), None);
+        append_event(&path, "trigger", "other");
+        let target = path.clone();
+        reader.observer.hook = Some(Box::new(move |phase| {
+            if phase == Phase::Prefix {
+                std::fs::rename(&target, target.with_extension("temporarily-missing")).unwrap();
+            }
+        }));
+        let retry = reader.page(source.clone(), Some(&cursor), None);
+        assert_eq!(retry.status, HistoryStatus::Unavailable);
+        assert!(!retry.reset_required);
+        assert_eq!(reader.snapshots.len(), 1);
+        reader.observer.hook = None;
+        std::fs::rename(path.with_extension("temporarily-missing"), &path).unwrap();
+        assert_eq!(reader.page(source.clone(), Some(&cursor), None), expected);
+        assert_eq!(
+            reader
+                .page(source, expected.next_cursor.as_deref(), None)
+                .entries[0]
+                .id,
+            "entry109"
+        );
+        assert_eq!(reader.scans, 1);
     }
 
     #[test]
