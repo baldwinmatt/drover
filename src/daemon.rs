@@ -365,6 +365,7 @@ pub enum Response {
 
 /// How long Herdr gets to report the started agent as ready.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const FIRST_PROMPT_TIMEOUT: &str = "Workflow prompt was not sent: readiness deadline elapsed. Make the verified pane ready and restart the hub for guarded submission; do not enter the task manually.";
 /// How long a launch waits for the owner to answer the trust dialog.
 const TRUST_WAIT: Duration = Duration::from_secs(600);
 const TRUST_POLL: Duration = Duration::from_secs(1);
@@ -1069,7 +1070,11 @@ impl Hub {
     }
 
     async fn submit_workflow_prompt(&self, id: &str) {
-        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        self.submit_workflow_prompt_before(id, tokio::time::Instant::now() + READY_TIMEOUT)
+            .await;
+    }
+
+    async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
         loop {
             let _guard = self.interactions.lock().await;
             let Ok(run) = self.recorded_run(id) else {
@@ -1094,11 +1099,23 @@ impl Hub {
                         .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
                     {
                         if matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
-                            let intent = self
-                                .store
-                                .lock()
-                                .unwrap()
-                                .begin_launch_prompt(id, pane.agent_session.clone());
+                            let intent = {
+                                let mut store = self.store.lock().unwrap();
+                                // Lock contention and a successful remote probe
+                                // can both finish after readiness expired. Check
+                                // at the final durable input-intent boundary.
+                                if tokio::time::Instant::now() >= deadline {
+                                    if let Err(e) = store.update_run(id, |r| {
+                                        if r.launch_prompt_outcome.is_none() {
+                                            r.detail = FIRST_PROMPT_TIMEOUT.into();
+                                        }
+                                    }) {
+                                        eprintln!("could not save initial task timeout: {e:#}");
+                                    }
+                                    return;
+                                }
+                                store.begin_launch_prompt(id, pane.agent_session.clone())
+                            };
                             match intent {
                                 Ok(true) => {
                                     let success = endpoint
@@ -1124,8 +1141,9 @@ impl Hub {
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
                 self.set(id, |r| {
-                    r.detail =
-                        "Workflow prompt was not sent: a verified idle pane was unavailable".into()
+                    if r.launch_prompt_outcome.is_none() {
+                        r.detail = FIRST_PROMPT_TIMEOUT.into();
+                    }
                 });
                 return;
             }
@@ -3126,6 +3144,123 @@ mod tests {
         assert!(hub.resuming_prompts.lock().unwrap().is_empty());
         hub.resume_first_prompt(&id);
         assert!(hub.resuming_prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_prompt_deadline_withholds_late_readiness_then_guarded_restart_sends_once() {
+        use std::os::unix::fs::PermissionsExt;
+        for gate in ["interaction", "probe"] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("herdr");
+            let release = dir.path().join("release");
+            let observed = dir.path().join("observed");
+            let calls = dir.path().join("calls");
+            std::fs::write(&script, format!(r#"#!/bin/sh
+if [ "$3 $4" = 'api snapshot' ]; then
+ touch '{}'
+ while [ ! -f '{}' ]; do sleep 0.01; done
+ printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"claude","agent_session":"recorded","agent_status":"idle"}}]}}'
+else
+ printf '%s\n' "$3 $4" >> '{}'
+ printf '%s\n' '{{"result":{{}}}}'
+fi
+"#, observed.display(), release.display(), calls.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut h = hub(dir.path());
+            Arc::get_mut(&mut h).unwrap().herdr =
+                HerdrClient::new(script.to_str().unwrap(), "none");
+            let id = {
+                let mut store = h.store.lock().unwrap();
+                let p = store.create_project("P").unwrap();
+                let ws = store.create_workstream(&p.id, "W").unwrap();
+                let run = store
+                    .create_run(&ws.id, "claude", "/synthetic", "none")
+                    .unwrap();
+                store
+                    .update_run(&run.id, |r| {
+                        r.status = RunStatus::Running;
+                        r.agent_session = Some("recorded".into());
+                        r.launch = Some(crate::workflow::EffectiveLaunch {
+                            workstream_id: ws.id,
+                            workflow_id: "frozen".into(),
+                            workflow_revision: 1,
+                            workflow_name: "F".into(),
+                            host: LOCAL_HOST.into(),
+                            cwd: r.cwd.clone(),
+                            cli: r.cli.clone(),
+                            model: None,
+                            instructions: String::new(),
+                            prompt: "exact task".into(),
+                            final_prompt: "exact task".into(),
+                        });
+                    })
+                    .unwrap();
+                run.id
+            };
+            h.set(&id, |r| {
+                r.pane_id = Some("w1:p9".into());
+                r.terminal_id = Some("term".into());
+            });
+            let guard = if gate == "interaction" {
+                std::fs::write(&release, "ready").unwrap();
+                Some(h.interactions.lock().await)
+            } else {
+                None
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+            let worker_h = h.clone();
+            let worker_id = id.clone();
+            let task = tokio::spawn(async move {
+                worker_h
+                    .submit_workflow_prompt_before(&worker_id, deadline)
+                    .await;
+            });
+            tokio::task::yield_now().await;
+            if gate == "probe" {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !observed.exists() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            tokio::time::sleep_until(deadline).await;
+            std::fs::write(&release, "ready").unwrap();
+            drop(guard);
+            task.await.unwrap();
+            assert!(
+                h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none(),
+                "{gate}"
+            );
+            assert!(
+                h.recorded_run(&id).unwrap().detail.contains("deadline"),
+                "{gate}"
+            );
+            assert!(
+                !calls.exists(),
+                "late verified readiness must not send input"
+            );
+            // Documented recovery: ready the pane, then restart for the same
+            // guarded durable task; never manually enter the displayed task.
+            let mut restarted = hub(dir.path());
+            Arc::get_mut(&mut restarted).unwrap().herdr =
+                HerdrClient::new(script.to_str().unwrap(), "none");
+            restarted.resume_first_prompt(&id);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while restarted.recorded_run(&id).unwrap().launch_prompt_outcome
+                    != Some(InputOutcome::Submitted)
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let again = hub(dir.path());
+            again.resume_first_prompt(&id);
+            tokio::task::yield_now().await;
+            assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

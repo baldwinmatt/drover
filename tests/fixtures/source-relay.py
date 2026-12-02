@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic SSH faults: committed claim loss, failed hub save, held release acknowledgment."""
+"""Synthetic SSH faults: committed claim loss, failed hub save, held release/prompt acknowledgments."""
 import json, os, pathlib, subprocess, sys, time
 child = subprocess.Popen(['sh', '-c', 'exec ' + sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 try:
@@ -10,8 +10,9 @@ try:
         if not reply:
             break
         req = json.loads(line)
-        trigger = pathlib.Path(os.environ['FAKE_SSH_CLAIM_FAULT'])
-        if req.get('op') == 'source' and req.get('operation', {}).get('action') == 'claim' and trigger.exists():
+        trigger_path = os.environ.get('FAKE_SSH_CLAIM_FAULT')
+        trigger = pathlib.Path(trigger_path) if trigger_path else None
+        if req.get('op') == 'source' and req.get('operation', {}).get('action') == 'claim' and trigger and trigger.exists():
             mode = trigger.read_text().strip()
             trigger.unlink()
             pathlib.Path(str(trigger) + '.observed').write_text('committed claim reply received')
@@ -25,6 +26,14 @@ try:
             hold = pathlib.Path(hold_path)
             if hold.exists():
                 pathlib.Path(str(hold) + '.observed').write_text('successful source release reply held')
+                deadline = time.monotonic() + 12
+                while hold.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        prompt_hold_path = os.environ.get('FAKE_SSH_PROMPT_HOLD')
+        if req.get('op') == 'prompt_run' and json.loads(reply).get('ok') is True and prompt_hold_path:
+            hold = pathlib.Path(prompt_hold_path)
+            if hold.exists():
+                pathlib.Path(str(hold) + '.observed').write_text('successful prompt reply held')
                 deadline = time.monotonic() + 12
                 while hold.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)

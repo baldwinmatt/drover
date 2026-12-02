@@ -4875,7 +4875,32 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
 
 #[test]
 fn confirmed_lost_start_must_deliver_the_never_attempted_map_seed() {
+    lost_start_first_prompt(false);
+}
+
+#[test]
+fn confirmed_start_with_held_prompt_reply_is_not_repeated_after_restart() {
+    lost_start_first_prompt(true);
+}
+
+fn lost_start_first_prompt(hold_prompt_reply: bool) {
     let mut r = remote(&[("FAKE_HERDR_START_DELAY", "3")]);
+    let hold = r._dir.path().join("hold-prompt");
+    if hold_prompt_reply {
+        std::fs::write(&hold, "hold successful prompt reply").unwrap();
+        r.hub.child.kill().unwrap();
+        r.hub.child.wait().unwrap();
+        r.hub = start_remote_hub(
+            &r._dir.path().join("hub"),
+            &r.spoke,
+            &[
+                ("FAKE_SSH_DOWN", r.down.to_str().unwrap()),
+                ("FAKE_SSH_PIDFILE", r.pids.to_str().unwrap()),
+                ("FAKE_SSH_PROMPT_HOLD", hold.to_str().unwrap()),
+            ],
+        );
+        r.cookie = login(&r.hub);
+    }
     let mut snapshot = json(launched_snapshot());
     snapshot["result"]["panes"][0]["agent_session"] =
         serde_json::json!("confirmed-seed-conversation");
@@ -4936,14 +4961,30 @@ fn confirmed_lost_start_must_deliver_the_never_attempted_map_seed() {
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
     assert_eq!(count(&r.spoke_log, "agent start"), 1);
     eprintln!("PROVEN confirmed same-conversation start; one tab/start; retained exact claim; prompt calls={} outcome={}",count(&r.spoke_log,"agent prompt"),run_view(&r.hub,&r.cookie,id)["launch_prompt_outcome"]);
-    wait_until("never-attempted frozen exact-ticket seed", || {
-        count(&r.spoke_log, "agent prompt") == 1
-    });
+    if hold_prompt_reply {
+        wait_until("successful first prompt reply held", || {
+            hold.with_extension("observed").exists()
+        });
+        assert_eq!(count(&r.spoke_log, "agent prompt"), 1);
+        assert_eq!(
+            run_view(&r.hub, &r.cookie, id)["launch_prompt_outcome"],
+            "sending"
+        );
+    } else {
+        wait_until("never-attempted frozen exact-ticket seed", || {
+            count(&r.spoke_log, "agent prompt") == 1
+                && run_view(&r.hub, &r.cookie, id)["launch_prompt_outcome"] == "submitted"
+        });
+    }
     assert!(std::fs::read_to_string(&r.spoke_log)
         .unwrap()
         .contains(&frozen_prompt));
     r.hub.child.kill().unwrap();
     r.hub.child.wait().unwrap();
+    if hold_prompt_reply {
+        std::fs::remove_file(&hold).unwrap();
+        cut_relays(&r.pids);
+    }
     r.hub = start_remote_hub(&r._dir.path().join("hub"), &r.spoke, &[]);
     r.cookie = login(&r.hub);
     wait_host(&r.hub, &r.cookie, "restarted host connected", |v| {
@@ -4952,7 +4993,11 @@ fn confirmed_lost_start_must_deliver_the_never_attempted_map_seed() {
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(
         run_view(&r.hub, &r.cookie, id)["launch_prompt_outcome"],
-        "submitted"
+        if hold_prompt_reply {
+            "delivery_unknown"
+        } else {
+            "submitted"
+        }
     );
     assert_eq!(count(&r.spoke_log, "agent prompt"), 1);
     assert_eq!(count(&r.spoke_log, "tab create"), 1);

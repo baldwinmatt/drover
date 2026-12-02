@@ -11,7 +11,7 @@ fi
 while [ "$1" = "-T" ] || [ "$1" = "-o" ]; do [ "$1" = "-o" ] && shift; shift; done
 shift  # the target
 [ -n "$FAKE_SSH_PIDFILE" ] && echo $$ >> "$FAKE_SSH_PIDFILE"
-if [ -n "$FAKE_SSH_CLAIM_FAULT" ]; then
+if [ -n "$FAKE_SSH_CLAIM_FAULT" ] || [ -n "$FAKE_SSH_PROMPT_HOLD" ]; then
   exec python3 "$(dirname "$0")/source-relay.py" "$*"
 fi
 exec sh -c "exec $*"
