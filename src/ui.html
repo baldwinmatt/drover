@@ -119,10 +119,11 @@ async function api(path, opts = {}) {
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
 
 // ---- state --------------------------------------------------------------------
-let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '' };
+let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [] };
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
-const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '' };
+const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '', host: 'local' };
 const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => D.runs.find(r => r.id === id);
+const hostOf = (id) => D.hosts.find(h => h.id === id);
 const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
 const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; };
 const lnk = (s, label) => `<a class="lnk" data-sel="${esc(s)}">${esc(label)}</a>`;
@@ -203,6 +204,7 @@ function allNeeds() {
     if (uncertain || (r.awaiting_owner && r.status === 'launching') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
+  for (const h of D.hosts) if (h.warning) items.push({ id: "h:" + h.id, kind: "host", host: h, ms: h.down_since_ms || 0 });
   return items;
 }
 const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
@@ -211,6 +213,9 @@ function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) =>
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run) c[n.run.workstream_id] = (c[n.run.workstream_id] || 0) + 1; return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
 const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'], host: ['Host warning', 'warn'] };
+const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;
 
 // ---- rail ---------------------------------------------------------------------
 function rail() {
@@ -220,9 +225,11 @@ function rail() {
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
     const [label, chip] = KIND[n.kind];
-    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.kind === 'host' ? `Local host unreachable · ${n.affected} runs affected` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(n.kind === 'host' ? D.session : where(n.run))} · ${ago(n.ms)}</div></div>`;
+    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${n.affected} runs affected` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : where(n.run))} · ${ago(n.ms)}</div></div>`;
   }
   h += `<div class="row muted" id="hidden-needs">${A.length - N.length} items hidden below next</div>`;
+  h += `<div class="sec"><span>Hosts</span><span>${D.hosts.length}</span></div>`;
+  for (const x of D.hosts) h += `<div class="row host" role="treeitem" tabindex="0" data-sel="host:${esc(x.id)}" aria-selected="${sel === 'host:' + x.id}"><span class="dot ${x.state === 'connected' ? 'running' : x.state === 'connecting' ? 'launching' : 'failed'}"></span><span class="t">${esc(x.id)}</span><span class="meta">${esc(HSTATE[x.state] ?? x.state)}</span></div>`;
   h += `<div class="desktop-tree"><div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
@@ -262,7 +269,7 @@ function runPanel(r) {
   const trust = r.awaiting_owner && r.status === 'launching';
   const focus = vf.controls.includes('focus');
   return `${runCrumb(r)}<h2>${esc(r.id)}</h2>
-   <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
+   <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
    <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}
    ${r.trust_request_id ? `<div class="actions"><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="true">Trust folder</button><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="false">Exit</button></div>` : ''}
@@ -303,7 +310,7 @@ function wsPanel(w) {
     : P.panes.length ? P.panes.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
     : '<div class="muted">The session is reachable but has no panes.</div>';
   return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}
-   <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0"><input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select><button class="b primary">Launch agent</button></form></div>
+   <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0">${D.hosts.some(x => !x.local) ? `<select data-key="host" aria-label="Host">${D.hosts.map(x => `<option value="${esc(x.id)}" ${x.state === 'connected' ? '' : 'disabled'} ${(drafts.host || 'local') === x.id ? 'selected' : ''}>${esc(x.id)}${x.state === 'connected' ? '' : ' (' + esc(HSTATE[x.state] ?? x.state).toLowerCase() + ')'}</option>`).join('')}</select>` : ''}<input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select><button class="b primary">Launch agent</button></form></div>
    ${workflowLauncher(w)}
    <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
    <h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
@@ -315,15 +322,27 @@ function projPanel(p) {
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
    <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
 }
-function hostPanel() {
+function localHostPanel() {
   const outage=D.panes?.outage, affected=(D.panes?.affected_run_ids ?? []).map(runOf).filter(Boolean);
   return `<h2>Local execution host</h2>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${affected.length} runs affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,r.id)}</p>`).join('')}`;
 }
 function needPanel(n) {
-  if(n.kind==='host') return hostPanel();
+  if(n.kind==='host') return n.host ? hostPanel(n.host) : localHostPanel();
   const r = n.run;
   if (n.kind === 'trust' || n.kind === 'native' || n.kind === 'uncertain') return runPanel(r);
   return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, r.id)} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;
+}
+function hostPanel(x) {
+  if(x.local) return localHostPanel();
+  const rs = D.runs.filter(r => r.host === x.id);
+  const down = x.state === 'unreachable' || x.state === 'identity_mismatch';
+  return `<h2>${esc(x.id)}</h2><div class="crumb">Host${x.local ? ' · this machine' : ' · ' + esc(x.target)}</div>
+   <p><span class="dot ${x.state === 'connected' ? 'running' : x.state === 'connecting' ? 'launching' : 'failed'}"></span> <strong data-host-state="${esc(x.state)}">${esc(HSTATE[x.state] ?? x.state)}</strong>${down && x.down_since_ms ? ` · down for ${ago(x.down_since_ms)}` : ''}</p>
+   ${x.detail ? `<p>${esc(x.detail)}</p>` : ''}
+   ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
+     <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
+   <dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
+   <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="muted">No runs on this host.</div>'}`;
 }
 function home() {
   return D.projects.length ? `<div class="empty">${needs().length ? 'Pick something from Needs you.' : 'Nothing needs you. Pick a workstream to launch an agent.'}</div>`
@@ -333,10 +352,11 @@ function detail() {
   const [t, ...rest] = sel.split(':'), id = rest.join(':'); let h = '';
   if (t === 'q') { const q = D.questions.find(x => x.id === id); h = q ? needPanel({ kind: 'question', q, run: runOf(q.run_id), ms: q.asked_ms }) : ''; }
   else if (t === 't') { const n = needs().find(x => x.id === sel); h = n ? needPanel(n) : runOf(id) ? runPanel(runOf(id)) : ''; }
-  else if (t === 'host') h = hostPanel();
+  else if (t === 'h' && hostOf(id)) h = hostPanel(hostOf(id));
   else if (t === 'run' && runOf(id)) h = runPanel(runOf(id));
   else if (t === 'ws' && wsOf(id)) h = wsPanel(wsOf(id));
   else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
+  else if (t === 'host' && hostOf(id)) h = hostPanel(hostOf(id));
   if (!h) h = home();
   $('detail').innerHTML = `<div class="wrap"><button class="b backbtn" data-back>← Needs you &amp; work</button>${h}</div>`;
   const k = { q: ['Enter answer'], t: ['Enter open pane'], run: ['Esc back'], ws: ['+/- priority'], proj: ['+/- priority'] }[t] || [];
@@ -367,8 +387,8 @@ const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;} sel = 
 // ---- data ---------------------------------------------------------------------
 async function refresh(force) {
   try {
-    const [o, r, q, p] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes')]);
-    const next = { projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), panes: p, session: o.herdr_session };
+    const [o, r, q, p, hs] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts')]);
+    const next = { projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const s = JSON.stringify(next);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
@@ -395,6 +415,8 @@ document.addEventListener('click', (e) => {
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');
+  if ((t = c('[data-dismiss-host][data-remote]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.dismissHost)}/dismiss`), 'Dismiss refused');
+  if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`), 'Rebind refused');
   if ((t = c('[data-focus]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');
   if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
     return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane }), 'Adopt refused'); }
@@ -415,7 +437,7 @@ document.addEventListener('submit', (e) => {
   }
   if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name }); drafts['project-name'] = ''; }, 'Create refused'); }
   if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name }); drafts[k] = ''; open.add(t); }, 'Create refused'); }
-  if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd, cli: drafts.cli ?? 'claude' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
+  if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd, cli: drafts.cli ?? 'claude', host: drafts.host || 'local' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
 document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });

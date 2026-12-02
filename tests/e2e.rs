@@ -2043,3 +2043,473 @@ fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
         400
     );
 }
+
+// ---- remote hosts: hub, SSH relay and spoke ---------------------------------
+
+const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-ssh.sh");
+
+struct Spoke {
+    child: Child,
+    socket: std::path::PathBuf,
+}
+
+impl Drop for Spoke {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+fn start_spoke(dir: &std::path::Path, env: &[(&str, &str)]) -> Spoke {
+    std::fs::create_dir_all(dir).unwrap();
+    let socket = dir.join("spoke.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .envs(env.iter().copied())
+        .args(["spoke", "--state-dir"])
+        .arg(dir)
+        .args(["--herdr-session", "demo", "--herdr-bin", FAKE_HERDR])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        assert!(Instant::now() < deadline, "spoke did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Spoke { child, socket }
+}
+
+/// A hub with one remote host `linux`, reached through the fake ssh.
+fn start_remote_hub(dir: &std::path::Path, spoke: &Spoke, env: &[(&str, &str)]) -> Hub {
+    std::fs::create_dir_all(dir).unwrap();
+    let extra: Vec<String> = [
+        "--host",
+        "linux=fakehost",
+        "--ssh-bin",
+        FAKE_SSH,
+        "--remote-drover",
+        env!("CARGO_BIN_EXE_drover"),
+        "--spoke-socket",
+        spoke.socket.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    start_args(dir, "demo", FAKE_HERDR, env, &extra)
+}
+
+fn get(h: &Hub, cookie: &str, path: &str) -> serde_json::Value {
+    let host = format!("127.0.0.1:{}", h.port);
+    let (_, _, b) = req(h.port, "GET", path, &host, Some(cookie), None);
+    json(&b)
+}
+
+fn host_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
+    get(h, cookie, "/api/hosts")["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_host(h: &Hub, cookie: &str, what: &str, f: impl Fn(&serde_json::Value) -> bool) {
+    wait_until(what, || f(&host_view(h, cookie, "linux")));
+}
+
+/// Cut every SSH connection the hub has opened so far.
+fn cut_relays(pidfile: &std::path::Path) {
+    for pid in std::fs::read_to_string(pidfile).unwrap_or_default().lines() {
+        Command::new("kill")
+            .args(["-9", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .ok();
+    }
+}
+
+fn remote_launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_json::Value) {
+    post(
+        h,
+        cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({"cwd": cwd, "host": "linux"}).to_string(),
+    )
+}
+
+fn count(log: &std::path::Path, needle: &str) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(needle))
+        .count()
+}
+
+/// Snapshot in which the launched pane `w1:p9` runs Claude Code.
+fn launched_snapshot() -> &'static str {
+    r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent_status":"idle","agent":"claude","cwd":"/work"}]}}"#
+}
+
+/// A remote setup: spoke with its own fake Herdr log and snapshot.
+struct Remote {
+    _dir: tempfile::TempDir,
+    spoke: Spoke,
+    hub: Hub,
+    cookie: String,
+    spoke_log: std::path::PathBuf,
+    panes: std::path::PathBuf,
+    down: std::path::PathBuf,
+    pids: std::path::PathBuf,
+}
+
+fn remote(spoke_env: &[(&str, &str)]) -> Remote {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let spoke_log = p.join("spoke-herdr.log");
+    let panes = p.join("panes.json");
+    let down = p.join("ssh-down");
+    let pids = p.join("ssh-pids");
+    std::fs::write(&panes, launched_snapshot()).unwrap();
+    let mut env = vec![
+        ("FAKE_HERDR_LOG", spoke_log.to_str().unwrap()),
+        ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+    ];
+    env.extend_from_slice(spoke_env);
+    let spoke = start_spoke(&p.join("spoke"), &env);
+    let hub = start_remote_hub(
+        &p.join("hub"),
+        &spoke,
+        &[
+            ("FAKE_SSH_DOWN", down.to_str().unwrap()),
+            ("FAKE_SSH_PIDFILE", pids.to_str().unwrap()),
+            // The hub's own Herdr is a different, quiet one.
+            ("FAKE_HERDR_LOG", p.join("hub-herdr.log").to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&hub);
+    Remote {
+        _dir: dir,
+        spoke,
+        hub,
+        cookie,
+        spoke_log,
+        panes,
+        down,
+        pids,
+    }
+}
+
+#[test]
+fn a_remote_host_is_verified_and_a_run_launches_on_it() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected" && h["spoke_id"].is_string()
+    });
+    let host = host_view(&r.hub, &r.cookie, "linux");
+    assert_eq!(host["target"], "fakehost");
+    assert!(host["spoke_id"].as_str().unwrap().starts_with("spoke_"));
+    assert_eq!(host["herdr_session"], "demo");
+    assert_eq!(host["warning"], false);
+    // The local host is listed too.
+    assert_eq!(host_view(&r.hub, &r.cookie, "local")["state"], "connected");
+
+    let ws = workstream(&r.hub, &r.cookie);
+    // The working directory is checked on the remote host, not here.
+    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/not-on-this-machine");
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["run"]["host"], "linux");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("the run to start", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+
+    let run = run_view(&r.hub, &r.cookie, &id);
+    assert_eq!(run["pane_id"], "w1:p9");
+    assert_eq!(run["verification"]["state"], "verified", "{run}");
+    assert_eq!(run["verification"]["controls"][0], "focus");
+    // The tab was made and Claude started by the spoke's Herdr, once.
+    assert_eq!(count(&r.spoke_log, "tab create"), 1);
+    assert_eq!(count(&r.spoke_log, &format!("agent start {id}")), 1);
+    assert_eq!(count(&r._dir.path().join("hub-herdr.log"), "tab create"), 0);
+    assert_eq!(host_view(&r.hub, &r.cookie, "linux")["affected_runs"], 1);
+    // Focus goes through the spoke.
+    let (st, _) = post(&r.hub, &r.cookie, &format!("/api/runs/{id}/focus"), "");
+    assert_eq!(st, 200);
+    assert_eq!(count(&r.spoke_log, "agent focus w1:p9"), 1);
+}
+
+#[test]
+fn an_unreachable_host_warns_once_per_outage_and_keeps_last_known_state() {
+    let mut r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("the run to start", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+
+    // Cut the link and refuse reconnects.
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "the reconnect to be refused", |h| {
+        h["state"] == "unreachable" && h["detail"].as_str().unwrap().contains("refused")
+    });
+    let host = host_view(&r.hub, &r.cookie, "linux");
+    assert_eq!(host["warning"], true);
+    assert_eq!(host["affected_runs"], 1);
+    let outage = host["outage"].as_u64().unwrap();
+
+    // The run keeps its last-known state with controls off, and refuses focus.
+    let run = run_view(&r.hub, &r.cookie, &id);
+    assert_eq!(run["status"], "running");
+    assert_eq!(run["verification"]["state"], "unchecked");
+    assert_eq!(run["verification"]["controls"].as_array().unwrap().len(), 0);
+    let (st, e) = post(&r.hub, &r.cookie, &format!("/api/runs/{id}/focus"), "");
+    assert_ne!(st, 200, "{e}");
+    // A new launch is refused outright and creates no run.
+    let (st, e) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    assert_ne!(st, 200);
+    assert!(
+        e["error"].as_str().unwrap().contains("not connected"),
+        "{e}"
+    );
+    assert_eq!(count(&r.spoke_log, "tab create"), 1);
+
+    // Dismissing clears the warning for this outage, and polling does not bring it back.
+    let (st, _) = post(&r.hub, &r.cookie, "/api/hosts/linux/dismiss", "");
+    assert_eq!(st, 200);
+    std::thread::sleep(Duration::from_millis(2500));
+    let host = host_view(&r.hub, &r.cookie, "linux");
+    assert_eq!(host["state"], "unreachable");
+    assert_eq!(host["warning"], false);
+    assert_eq!(host["outage"].as_u64().unwrap(), outage);
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+    r.hub = start_remote_hub(
+        &r._dir.path().join("hub"),
+        &r.spoke,
+        &[
+            ("FAKE_SSH_DOWN", r.down.to_str().unwrap()),
+            ("FAKE_SSH_PIDFILE", r.pids.to_str().unwrap()),
+        ],
+    );
+    r.cookie = login(&r.hub);
+    wait_host(&r.hub, &r.cookie, "same outage after hub restart", |h| {
+        h["state"] == "unreachable"
+    });
+    let after = host_view(&r.hub, &r.cookie, "linux");
+    assert_eq!(after["warning"], false);
+    assert_eq!(after["outage"], outage);
+
+    // Reconnecting ends the outage, restores controls, and the run is verified again.
+    std::fs::remove_file(&r.down).unwrap();
+    wait_host(&r.hub, &r.cookie, "the host to reconnect", |h| {
+        h["state"] == "connected"
+    });
+    assert_eq!(host_view(&r.hub, &r.cookie, "linux")["warning"], false);
+    assert_eq!(
+        run_view(&r.hub, &r.cookie, &id)["verification"]["state"],
+        "verified"
+    );
+
+    // A second outage is a new one and warns again.
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "the second outage", |h| {
+        h["state"] == "unreachable"
+    });
+    let host = host_view(&r.hub, &r.cookie, "linux");
+    assert_eq!(host["warning"], true);
+    assert!(host["outage"].as_u64().unwrap() > outage);
+}
+
+#[test]
+fn a_launch_whose_reply_is_lost_is_reconciled_without_a_second_launch() {
+    // Creating the tab takes 3s on the spoke; the link is cut meanwhile.
+    let r = remote(&[("FAKE_HERDR_TAB_DELAY", "3")]);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("the spoke to start creating the tab", || {
+        count(&r.spoke_log, "tab create") == 1
+    });
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+
+    // The hub cannot know the outcome: unknown, not failed, and not retried.
+    wait_until("the run to be marked unknown", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "unknown"
+    });
+    let run = run_view(&r.hub, &r.cookie, &id);
+    assert!(run["detail"].as_str().unwrap().contains("unknown"), "{run}");
+    // Claude Code is not running in the new tab yet, as far as Herdr says.
+    std::fs::write(
+        &r.panes,
+        r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9"}]}}"#,
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(3500)); // the spoke finishes and journals
+
+    std::fs::remove_file(&r.down).unwrap();
+    wait_until("the run to be reconciled with its pane", || {
+        let run = run_view(&r.hub, &r.cookie, &id);
+        run["pane_id"] == "w1:p9" && run["status"] == "unknown"
+    });
+    let run = run_view(&r.hub, &r.cookie, &id);
+    assert!(
+        run["detail"]
+            .as_str()
+            .unwrap()
+            .contains("will not start it again"),
+        "{run}"
+    );
+
+    // Once Herdr shows Claude Code in that very pane, the run is confirmed running.
+    std::fs::write(&r.panes, launched_snapshot()).unwrap();
+    wait_until("the run to be confirmed", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+    // Throughout, exactly one tab was created and Claude was never started by a retry.
+    assert_eq!(count(&r.spoke_log, "tab create"), 1);
+    assert_eq!(count(&r.spoke_log, "agent start"), 0);
+}
+
+#[test]
+fn a_launch_refused_before_sending_is_confirmed_as_not_launched() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "the host to go unreachable", |h| {
+        h["state"] == "unreachable"
+    });
+    let (st, e) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    assert_ne!(st, 200);
+    assert!(e["error"]
+        .as_str()
+        .unwrap()
+        .contains("nothing was launched"));
+    assert!(get(&r.hub, &r.cookie, "/api/runs")["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(count(&r.spoke_log, "tab create"), 0);
+}
+
+#[test]
+fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
+    let mut r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected"
+    });
+    let first = host_view(&r.hub, &r.cookie, "linux")["spoke_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let prior_ws = workstream(&r.hub, &r.cookie);
+    let (_, prior) = remote_launch(&r.hub, &r.cookie, &prior_ws, "/srv/app");
+    let prior_id = prior["run"]["id"].as_str().unwrap().to_string();
+    wait_until("prior run ready", || {
+        run_view(&r.hub, &r.cookie, &prior_id)["status"] == "running"
+    });
+
+    // Replace the spoke with a fresh one (new state dir, so a new identity).
+    r.spoke.child.kill().unwrap();
+    r.spoke.child.wait().unwrap();
+    let new_dir = r._dir.path().join("spoke2");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let mut second = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["spoke", "--state-dir"])
+        .arg(&new_dir)
+        .arg("--socket")
+        .arg(&r.spoke.socket)
+        .args(["--herdr-session", "demo", "--herdr-bin", FAKE_HERDR])
+        .env("FAKE_HERDR_PANES", &r.panes)
+        .env("FAKE_HERDR_LOG", &r.spoke_log)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "the identity mismatch", |h| {
+        h["state"] == "identity_mismatch"
+    });
+    let host = host_view(&r.hub, &r.cookie, "linux");
+    assert_eq!(host["warning"], true);
+    assert!(
+        host["detail"].as_str().unwrap().contains("Rebind"),
+        "{host}"
+    );
+    assert_ne!(host["spoke_id"].as_str().unwrap(), first);
+    // Control stays off.
+    let ws = workstream(&r.hub, &r.cookie);
+    let (st, _) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    assert_ne!(st, 200);
+
+    // An explicit rebind trusts the new spoke.
+    let (st, _) = post(&r.hub, &r.cookie, "/api/hosts/linux/rebind", "");
+    assert_eq!(st, 200);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected"
+    });
+    let bound = host_view(&r.hub, &r.cookie, "linux")["spoke_id"].clone();
+    assert_ne!(bound, first.as_str());
+    assert!(
+        run_view(&r.hub, &r.cookie, &prior_id)["verification"]["controls"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/runs/{prior_id}/focus"),
+            ""
+        )
+        .0,
+        400
+    );
+    assert_eq!(host_view(&r.hub, &r.cookie, "linux")["affected_runs"], 0);
+
+    // The binding is saved with the hub's state.
+    let state = std::fs::read_to_string(r._dir.path().join("hub/state.json")).unwrap();
+    assert!(state.contains(bound.as_str().unwrap()), "{state}");
+    second.kill().ok();
+    second.wait().ok();
+}
+
+#[test]
+fn a_missing_spoke_is_reported_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let spoke = Spoke {
+        child: Command::new("sleep").arg("60").spawn().unwrap(),
+        socket: dir.path().join("none.sock"),
+    };
+    let h = start_remote_hub(&dir.path().join("hub"), &spoke, &[]);
+    let cookie = login(&h);
+    wait_host(&h, &cookie, "the host to be reported", |h| {
+        h["state"] == "unreachable"
+    });
+    let host = host_view(&h, &cookie, "linux");
+    assert!(host["detail"].as_str().unwrap().contains("spoke"), "{host}");
+    assert_eq!(host["warning"], true);
+}

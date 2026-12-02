@@ -126,6 +126,8 @@ mod tests {
             reported_ms: None,
             awaiting_owner: None,
             trust_decision: None,
+            host: "local".into(),
+            spoke_id: None,
         }
     }
 

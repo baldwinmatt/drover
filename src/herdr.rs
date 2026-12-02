@@ -299,7 +299,7 @@ pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'st
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewTab {
     pub pane_id: String,
     pub terminal_id: Option<String>,

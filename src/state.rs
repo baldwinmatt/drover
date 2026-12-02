@@ -94,6 +94,10 @@ pub struct Run {
     /// Persist before sending native input; an uncertain action is never repeated.
     #[serde(default)]
     pub trust_decision: Option<TrustDecision>,
+    #[serde(default = "local_host")]
+    pub host: String,
+    #[serde(default)]
+    pub spoke_id: Option<String>,
 }
 
 impl Run {
@@ -150,6 +154,27 @@ pub struct TrustDecision {
     pub outcome: InputOutcome,
 }
 
+/// The id of the hub's own host.
+pub const LOCAL_HOST: &str = "local";
+
+fn local_host() -> String {
+    LOCAL_HOST.to_string()
+}
+
+/// A managed remote host, reached through an SSH relay to its spoke.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostRecord {
+    pub id: String,
+    /// The SSH destination the owner configured.
+    pub target: String,
+    /// The spoke ID first seen at `target`. Control stays off if another
+    /// spoke answers, until the owner rebinds.
+    #[serde(default)]
+    pub spoke_id: Option<String>,
+    #[serde(default)]
+    pub link_status: Option<crate::host::LinkStatus>,
+}
+
 /// `waiting` → `answer_saved` → `delivered`. A saved answer stays available
 /// by question ID until Drover confirms the agent received it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +227,8 @@ pub struct StateData {
     pub workstreams: Vec<Workstream>,
     #[serde(default)]
     pub questions: Vec<Question>,
+    #[serde(default)]
+    pub hosts: Vec<HostRecord>,
 }
 
 pub struct Store {
@@ -288,6 +315,58 @@ impl Store {
         Ok(())
     }
 
+    /// Register `id` at SSH `target`, keeping any identity already pinned.
+    pub fn upsert_host(&mut self, id: &str, target: &str) -> Result<()> {
+        match self.data.hosts.iter_mut().find(|h| h.id == id) {
+            Some(h) if h.target == target => return Ok(()),
+            Some(h) => h.target = target.to_string(),
+            None => self.data.hosts.push(HostRecord {
+                id: id.to_string(),
+                target: target.to_string(),
+                spoke_id: None,
+                link_status: None,
+            }),
+        }
+        self.save()
+    }
+
+    /// Pin (or with `None`, unpin) the spoke identity of host `id`.
+    pub fn set_host_pin(&mut self, id: &str, spoke_id: Option<&str>) -> Result<()> {
+        let h = self
+            .data
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == id)
+            .with_context(|| format!("unknown host {id}"))?;
+        let previous = h.spoke_id.clone();
+        h.spoke_id = spoke_id.map(str::to_string);
+        if let Err(e) = self.save() {
+            self.data
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == id)
+                .unwrap()
+                .spoke_id = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn set_host_status(&mut self, id: &str, status: &crate::host::LinkStatus) -> Result<()> {
+        let index = self
+            .data
+            .hosts
+            .iter()
+            .position(|h| h.id == id)
+            .with_context(|| format!("unknown host {id}"))?;
+        let previous = self.data.hosts[index].link_status.replace(status.clone());
+        if let Err(e) = self.save() {
+            self.data.hosts[index].link_status = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn has_workstream(&self, id: &str) -> bool {
         self.data.workstreams.iter().any(|w| w.id == id)
     }
@@ -301,6 +380,25 @@ impl Store {
         herdr_session: &str,
     ) -> Result<Run> {
         self.create_run_with_launch(workstream_id, cli, cwd, herdr_session, None)
+    }
+
+    pub fn create_run_on(
+        &mut self,
+        host: &str,
+        workstream_id: &str,
+        cli: &str,
+        cwd: &str,
+        herdr_session: &str,
+    ) -> Result<Run> {
+        let mut run = self.build_run(workstream_id, cli, cwd, herdr_session, None)?;
+        run.host = host.into();
+        run.spoke_id = self
+            .data
+            .hosts
+            .iter()
+            .find(|h| h.id == host)
+            .and_then(|h| h.spoke_id.clone());
+        self.insert_run(run)
     }
 
     pub fn create_run_with_launch(
@@ -330,7 +428,7 @@ impl Store {
             workflow_request_id: None,
             launch_prompt_outcome: None,
             attention_since_ms: None,
-            launch,
+            launch: launch.clone(),
             id: format!("run_{}", crate::random_hex(6)),
             workstream_id: workstream_id.to_string(),
             cli: cli.to_string(),
@@ -347,6 +445,21 @@ impl Store {
             reported_ms: None,
             awaiting_owner: None,
             trust_decision: None,
+            host: launch
+                .as_ref()
+                .map(|l| l.host.clone())
+                .unwrap_or_else(local_host),
+            spoke_id: self
+                .data
+                .hosts
+                .iter()
+                .find(|h| {
+                    h.id == launch
+                        .as_ref()
+                        .map(|l| l.host.as_str())
+                        .unwrap_or(LOCAL_HOST)
+                })
+                .and_then(|h| h.spoke_id.clone()),
         };
         Ok(run)
     }

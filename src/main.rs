@@ -30,6 +30,42 @@ enum Cmd {
         /// Loopback address for the web UI.
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: std::net::SocketAddr,
+        /// A managed remote host as NAME=SSH_TARGET (repeatable). The hub
+        /// reaches its spoke through `ssh SSH_TARGET drover relay`.
+        #[arg(long = "host", value_name = "NAME=SSH_TARGET")]
+        hosts: Vec<String>,
+        /// SSH executable used to reach remote hosts.
+        #[arg(long, default_value = "ssh")]
+        ssh_bin: String,
+        /// The `drover` executable on remote hosts.
+        #[arg(long, default_value = "drover")]
+        remote_drover: String,
+        /// The spoke socket on remote hosts (default: the spoke's own default).
+        #[arg(long)]
+        spoke_socket: Option<String>,
+    },
+    /// Run a spoke on a managed remote host, beside Herdr and the agent CLI.
+    Spoke {
+        /// Directory holding the spoke ID, journal and socket
+        /// (default: $HOME/.drover/spoke).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Unix socket path (default: <state-dir>/spoke.sock).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Herdr session on this host. Required: Drover never guesses a session.
+        #[arg(long)]
+        herdr_session: String,
+        #[arg(long, default_value = "herdr")]
+        herdr_bin: String,
+    },
+    /// Pipe stdin/stdout to the local spoke's socket. The hub runs this over
+    /// SSH; it is not meant to be run by hand.
+    Relay {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// Run-scoped MCP server on stdio. Agent CLIs start this from the MCP
     /// config Drover writes for each run; it is not meant to be run by hand.
@@ -45,13 +81,69 @@ enum Cmd {
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Mcp { socket, run } => drover::mcp::serve(&socket, &run).await,
+        Cmd::Relay { socket, state_dir } => {
+            let socket = match (socket, state_dir) {
+                (Some(s), _) => s,
+                (None, Some(d)) => d.join("spoke.sock"),
+                (None, None) => drover::spoke::default_dir()?.join("spoke.sock"),
+            };
+            drover::spoke::relay(&socket).await
+        }
+        Cmd::Spoke {
+            state_dir,
+            socket,
+            herdr_session,
+            herdr_bin,
+        } => {
+            if herdr_session.trim().is_empty() {
+                bail!("--herdr-session must not be empty");
+            }
+            let dir = match state_dir {
+                Some(d) => d,
+                None => drover::spoke::default_dir()?,
+            };
+            std::fs::create_dir_all(&dir)?;
+            let socket = socket.unwrap_or_else(|| dir.join("spoke.sock"));
+            let listener = daemon::bind(&socket)?;
+            let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
+            let spoke = drover::spoke::Spoke::open(&dir, herdr)?;
+            println!("Drover spoke {}", spoke.spoke_id);
+            println!("  socket:        {}", socket.display());
+            println!("  herdr session: {herdr_session}");
+            drover::spoke::serve(listener, spoke).await
+        }
         Cmd::Hub {
             state_dir,
             socket,
             herdr_session,
             herdr_bin,
             listen,
+            hosts,
+            ssh_bin,
+            remote_drover,
+            spoke_socket,
         } => {
+            let mut remotes = Vec::new();
+            for h in &hosts {
+                let (name, target) = h
+                    .split_once('=')
+                    .with_context(|| format!("--host '{h}' must be NAME=SSH_TARGET"))?;
+                let cfg = drover::host::RemoteConfig {
+                    id: name.to_string(),
+                    target: target.to_string(),
+                    ssh_bin: ssh_bin.clone(),
+                    remote_drover: remote_drover.clone(),
+                    spoke_socket: spoke_socket.clone(),
+                };
+                cfg.validate()?;
+                if remotes
+                    .iter()
+                    .any(|r: &drover::host::RemoteConfig| r.id == cfg.id)
+                {
+                    bail!("host '{}' is configured twice", cfg.id);
+                }
+                remotes.push(cfg);
+            }
             if !listen.ip().is_loopback() {
                 bail!("--listen must be a loopback address; use an SSH tunnel for remote access");
             }
@@ -74,7 +166,7 @@ async fn main() -> Result<()> {
                 socket: std::fs::canonicalize(&socket)?,
                 dir: std::fs::canonicalize(&state_dir)?.join("mcp"),
             };
-            let d = tokio::spawn(daemon::run(unix, store, herdr, mcp));
+            let d = tokio::spawn(daemon::run(unix, store, herdr, mcp, remotes));
             println!("Drover hub");
             println!("  web UI:        http://{}", tcp.local_addr()?);
             println!("  daemon socket: {}", socket.display());
@@ -83,6 +175,9 @@ async fn main() -> Result<()> {
                 state::state_path(&state_dir).display()
             );
             println!("  herdr session: {herdr_session}");
+            for h in &hosts {
+                println!("  remote host:   {h}");
+            }
             println!("  login token:   {token}");
             let app = http::router(socket, token);
             tokio::select! {

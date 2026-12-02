@@ -25,6 +25,8 @@ Priority: select a project or workstream and use the **+** / **−** buttons (or
 
 Workflows: configure the project checkout and default host, save a reusable workflow, then preview and confirm a launch from a workstream. Each run retains the workflow revision and effective settings. See [workflows and the attention queue](docs/workflows.md).
 
+Remote hosts: on the remote host run `drover spoke --herdr-session <name>` (state in `~/.drover/spoke`, with a persistent spoke ID and a journal of what it did). On the hub add `--host linux=user@linux-box` (repeatable; also `--ssh-bin`, `--remote-drover`, `--spoke-socket`). The hub runs `ssh <target> drover relay` as a byte pipe to the spoke's Unix socket, binds the host to the spoke ID it first sees, and refuses control if a different spoke answers until you press **Trust the new spoke**. SSH must work non-interactively (`BatchMode`). The **Hosts** section of the rail lists each host and its state; the launch form gains a host picker. An unreachable host raises one **Needs you** item with the number of affected runs; **Dismiss warning** clears it for that outage and a reconnect ends the outage. Its runs keep their last-known state with controls off. A launch whose reply was lost is `unknown`, never retried: after reconnecting the hub reads the spoke's journal and Herdr's live state to settle it. Remote runs have no Drover MCP server yet.
+
 ## Tests
 
 ```sh

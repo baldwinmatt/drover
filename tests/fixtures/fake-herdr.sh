@@ -27,6 +27,8 @@ cat <<'JSON'
 JSON
 ;;
 "tab create")
+  # FAKE_HERDR_TAB_DELAY=<seconds> makes the tab appear only after a delay.
+  [ -n "$FAKE_HERDR_TAB_DELAY" ] && sleep "$FAKE_HERDR_TAB_DELAY"
   case "$*" in *"/no-tab"*) echo '{"error":{"code":"workspace_not_found","message":"no such workspace"}}' >&2; exit 1;; esac
   echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
 ;;

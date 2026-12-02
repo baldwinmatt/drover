@@ -3,8 +3,10 @@
 
 pub mod daemon;
 pub mod herdr;
+pub mod host;
 pub mod http;
 pub mod mcp;
+pub mod spoke;
 pub mod state;
 pub mod verify;
 pub mod workflow;

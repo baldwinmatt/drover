@@ -1,14 +1,18 @@
 //! Hub daemon: owns `state.json` and the Herdr observer, and serves a
 //! line-delimited JSON protocol on a Unix socket (mode 0600).
 
+use crate::herdr::NewTab;
 use crate::herdr::{is_trust_dialog, trust_keys, HerdrClient, HerdrError, Pane};
+use crate::host::{Herdr, HostState, Link, RemoteConfig};
+use crate::spoke::{tab_from, Outcome};
+use crate::state::LOCAL_HOST;
 use crate::state::{
     InputOutcome, Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream,
 };
 use crate::verify::{matching_instance, unchecked, verify, Verification};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,6 +71,8 @@ pub enum Request {
         cwd: String,
         #[serde(default = "default_cli")]
         cli: String,
+        #[serde(default)]
+        host: Option<String>,
     },
     Runs,
     DecideTrust {
@@ -114,6 +120,35 @@ pub enum Request {
         question_id: String,
         answer: String,
     },
+    /// Owner: every host and its state.
+    Hosts,
+    /// Owner: dismiss a host's warning for its current outage.
+    DismissHost {
+        host_id: String,
+    },
+    /// Owner: trust whichever spoke answers at the host's target next.
+    RebindHost {
+        host_id: String,
+    },
+}
+
+/// A host as shown to the owner.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HostView {
+    pub id: String,
+    pub local: bool,
+    pub target: Option<String>,
+    pub state: HostState,
+    pub detail: String,
+    pub spoke_id: Option<String>,
+    pub herdr_session: String,
+    pub last_seen_ms: Option<u64>,
+    pub down_since_ms: Option<u64>,
+    pub outage: u64,
+    /// Runs on this host whose controls are off while it is down.
+    pub affected_runs: usize,
+    /// True while the owner should be told: down, and not dismissed.
+    pub warning: bool,
 }
 
 /// A run with its live verification, as shown to the owner.
@@ -185,6 +220,10 @@ pub enum Response {
         ok: bool,
         questions: Vec<Question>,
     },
+    Hosts {
+        ok: bool,
+        hosts: Vec<HostView>,
+    },
     Panes {
         ok: bool,
         herdr_session: String,
@@ -212,8 +251,9 @@ pub struct McpSetup {
 }
 
 struct Hub {
-    store: Mutex<Store>,
+    store: Arc<Mutex<Store>>,
     herdr: HerdrClient,
+    remotes: BTreeMap<String, Arc<Link>>,
     mcp: McpSetup,
     /// Woken whenever an owner saves an answer.
     answered: tokio::sync::Notify,
@@ -265,10 +305,26 @@ fn default_cli() -> String {
 }
 
 impl Hub {
+    fn herdr_for(&self, host: &str) -> Result<Herdr> {
+        if host == LOCAL_HOST {
+            return Ok(Herdr::Local(self.herdr.clone()));
+        }
+        match self.remotes.get(host) {
+            Some(l) => Ok(Herdr::Remote(l.clone())),
+            None => anyhow::bail!("unknown host {host}"),
+        }
+    }
+
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
-    fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str, cli: &str) -> Result<Run> {
-        self.launch_configured(workstream_id, cwd, cli, None, None)
+    fn launch(
+        self: &Arc<Self>,
+        workstream_id: &str,
+        cwd: &str,
+        cli: &str,
+        host: &str,
+    ) -> Result<Run> {
+        self.launch_configured(workstream_id, cwd, cli, None, None, host)
     }
 
     fn launch_configured(
@@ -278,6 +334,7 @@ impl Hub {
         cli: &str,
         settings: Option<crate::workflow::EffectiveLaunch>,
         confirmation: Option<(&str, &crate::workflow::LaunchOptions)>,
+        host: &str,
     ) -> Result<Run> {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
@@ -285,30 +342,48 @@ impl Hub {
         if !matches!(cli, "claude" | "codex" | "opencode") {
             anyhow::bail!("unsupported agent CLI {cli}");
         }
+        let herdr = self.herdr_for(host)?;
+        if host != LOCAL_HOST && cli != "claude" {
+            anyhow::bail!("remote launches currently support Claude Code only");
+        }
         let cwd = cwd.trim();
         if !Path::new(cwd).is_absolute() {
             anyhow::bail!("working directory must be an absolute path");
         }
-        if !Path::new(cwd).is_dir() {
-            anyhow::bail!("working directory does not exist on this host: {cwd}");
+        match &herdr {
+            Herdr::Local(_) => {
+                if !Path::new(cwd).is_dir() {
+                    anyhow::bail!("working directory does not exist on this host: {cwd}");
+                }
+            }
+            Herdr::Remote(l) => {
+                let st = l.status();
+                if st.state != HostState::Connected {
+                    anyhow::bail!(
+                        "host {host} is not connected, so nothing was launched: {}",
+                        st.detail
+                    );
+                }
+            }
         }
+        let server_session = herdr.session();
         let (run, created) = if let (Some((request_id, options)), Some(settings)) =
             (confirmation, settings.as_ref())
         {
             self.store.lock().unwrap().create_workflow_run(
                 request_id,
                 settings.clone(),
-                &self.herdr.session,
+                &server_session,
                 options,
             )?
         } else {
             (
-                self.store.lock().unwrap().create_run_with_launch(
+                self.store.lock().unwrap().create_run_on(
+                    host,
                     workstream_id,
                     cli,
                     cwd,
-                    &self.herdr.session,
-                    settings,
+                    &server_session,
                 )?,
                 true,
             )
@@ -365,7 +440,9 @@ impl Hub {
         // One lock across the duplicate check and the insert.
         let mut store = self.store.lock().unwrap();
         let tracked = store.data.runs.iter().find(|r| {
-            r.status == RunStatus::Running
+            r.host == LOCAL_HOST
+                && r.herdr_session == self.herdr.session
+                && r.status == RunStatus::Running
                 && r.pane_id.as_deref() == Some(pane_id)
                 && r.terminal_id == pane.terminal_id
                 && (r.agent_session.is_none()
@@ -378,9 +455,37 @@ impl Hub {
         store.adopt_run(workstream_id, "claude", &self.herdr.session, pane)
     }
 
+    async fn host_panes(&self, host: &str) -> Result<Vec<Pane>, HerdrError> {
+        let herdr = self.herdr_for(host).map_err(|e| HerdrError {
+            kind: "host_unreachable".into(),
+            message: e.to_string(),
+        })?;
+        if let Herdr::Remote(link) = &herdr {
+            if !link.is_connected() {
+                return Err(HerdrError {
+                    kind: "host_unreachable".into(),
+                    message: "showing the last known state; host is not connected".into(),
+                });
+            }
+        }
+        herdr.panes().await
+    }
+
+    fn endpoint_for_run(&self, run: &Run) -> Result<Herdr> {
+        let endpoint = self.herdr_for(&run.host)?;
+        if let Herdr::Remote(link) = &endpoint {
+            if run.spoke_id.is_none() || run.spoke_id != link.pinned() {
+                anyhow::bail!("the run belongs to a different or unverified spoke");
+            }
+        }
+        Ok(endpoint)
+    }
+
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
+        let endpoint = self.endpoint_for_run(&run).ok();
+        let session = endpoint.as_ref().map(Herdr::session).unwrap_or_default();
         let verification = match panes {
-            Ok(p) => verify(&run, p, &self.herdr.session),
+            Ok(p) => verify(&run, p, &session),
             Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
         };
         let native_blocked = panes.as_ref().ok().is_some_and(|p| {
@@ -410,7 +515,8 @@ impl Hub {
                 run = updated;
             }
         }
-        let trust_request_id = if run.cli == "claude"
+        let trust_request_id = if run.host == LOCAL_HOST
+            && run.cli == "claude"
             && run.awaiting_owner.as_deref() == Some("trust_folder")
             && run.trust_decision.is_none()
             && verification.controls.iter().any(|c| c == "focus")
@@ -436,10 +542,16 @@ impl Hub {
 
     async fn run_views(&self) -> Vec<RunView> {
         let runs = self.store.lock().unwrap().data.runs.clone();
-        let panes = self.herdr.panes().await;
+        let mut snapshots = BTreeMap::new();
+        for run in &runs {
+            if !snapshots.contains_key(&run.host) {
+                snapshots.insert(run.host.clone(), self.host_panes(&run.host).await);
+            }
+        }
         let mut views = Vec::new();
         for run in runs {
-            views.push(self.view(run, &panes).await);
+            let panes = &snapshots[&run.host];
+            views.push(self.view(run, panes).await);
         }
         views
     }
@@ -459,6 +571,9 @@ impl Hub {
     async fn decide_trust(&self, run_id: &str, request_id: &str, allow: bool) -> Result<RunView> {
         let _guard = self.interactions.lock().await;
         let run = self.recorded_run(run_id)?;
+        if run.host != LOCAL_HOST {
+            anyhow::bail!("remote native input is unavailable; open the pane");
+        }
         if let Some(previous) = &run.trust_decision {
             if previous.request_id != request_id || previous.allow != allow {
                 anyhow::bail!("this run already has a different trust decision");
@@ -509,7 +624,8 @@ impl Hub {
         let Ok(run) = self.recorded_run(run_id) else {
             return;
         };
-        if run.adopted
+        if run.host != LOCAL_HOST
+            || run.adopted
             || run.agent_session.is_some()
             || !matches!(run.status, RunStatus::Launching | RunStatus::Running)
         {
@@ -560,7 +676,7 @@ impl Hub {
             let Ok(run) = self.recorded_run(&q.run_id) else {
                 continue;
             };
-            if run.agent_session.is_none() {
+            if run.host != LOCAL_HOST || run.agent_session.is_none() {
                 continue;
             }
             let Ok(panes) = self.herdr.panes().await else {
@@ -606,6 +722,63 @@ impl Hub {
         }
     }
 
+    fn host_views(&self) -> Vec<HostView> {
+        let runs = self.store.lock().unwrap().data.runs.clone();
+        let affected = |host: &str, session: &str, pin: &Option<String>| {
+            runs.iter()
+                .filter(|r| {
+                    r.host == host
+                        && r.herdr_session == session
+                        && &r.spoke_id == pin
+                        && matches!(
+                            r.status,
+                            RunStatus::Running | RunStatus::Launching | RunStatus::Unknown
+                        )
+                })
+                .count()
+        };
+        let mut out = vec![HostView {
+            id: LOCAL_HOST.into(),
+            local: true,
+            target: None,
+            state: HostState::Connected,
+            detail: String::new(),
+            spoke_id: None,
+            herdr_session: self.herdr.session.clone(),
+            last_seen_ms: None,
+            down_since_ms: None,
+            outage: 0,
+            affected_runs: 0,
+            warning: false,
+        }];
+        for (id, l) in &self.remotes {
+            let st = l.status();
+            let down = matches!(
+                st.state,
+                HostState::Unreachable | HostState::IdentityMismatch
+            );
+            out.push(HostView {
+                id: id.clone(),
+                local: false,
+                target: Some(l.cfg.target.clone()),
+                state: st.state,
+                detail: st.detail,
+                spoke_id: st.spoke_id,
+                herdr_session: st.herdr_session.clone().unwrap_or_default(),
+                last_seen_ms: st.last_seen_ms,
+                down_since_ms: st.down_since_ms,
+                outage: st.outage,
+                affected_runs: affected(
+                    id,
+                    st.herdr_session.as_deref().unwrap_or_default(),
+                    &l.pinned(),
+                ),
+                warning: down && st.dismissed_outage != Some(st.outage),
+            });
+        }
+        out
+    }
+
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
     /// never receives the action.
     async fn focus(&self, run_id: &str) -> Result<RunView> {
@@ -620,17 +793,16 @@ impl Hub {
             .cloned()
             .with_context(|| format!("unknown run {run_id}"))?;
         let panes = self
-            .herdr
-            .panes()
+            .host_panes(&run.host)
             .await
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
-        let verification = verify(&run, &panes, &self.herdr.session);
+        let verification = verify(&run, &panes, &self.endpoint_for_run(&run)?.session());
         if !verification.controls.iter().any(|c| c == "focus") {
             anyhow::bail!("refused: {} ({})", verification.reason, run.id);
         }
         let pane = run.pane_id.as_deref().unwrap_or_default();
-        self.herdr
-            .focus_pane(pane)
+        self.herdr_for(&run.host)?
+            .focus_pane(pane, run.spoke_id.as_deref())
             .await
             .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
         Ok(self.view(run, &Ok(panes)).await)
@@ -720,7 +892,12 @@ impl Hub {
                 r.detail = detail;
             })
         };
-        let workspace = match self.herdr.panes().await {
+        let herdr = match self.herdr_for(&run.host) {
+            Ok(h) => h,
+            Err(e) => return fail(format!("{e:#}")),
+        };
+        let _remote = matches!(herdr, Herdr::Remote(_));
+        let workspace = match herdr.panes().await {
             Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
             Err(e) => return fail(format!("Herdr unavailable: {}", e.message)),
         };
@@ -755,17 +932,24 @@ impl Hub {
             }
         }
         let label = format!("{} {}", run.cli, run.id);
-        let tab = match self
-            .herdr
-            .create_tab(&workspace, &run.cwd, &label, &env)
+        let tab = match herdr
+            .create_tab(
+                &format!("{}:tab", run.id),
+                &workspace,
+                &run.cwd,
+                &label,
+                &env,
+                run.spoke_id.as_deref(),
+            )
             .await
         {
             Ok(t) => t,
             // Creating the tab is the only step before the agent starts, so
             // a failure of it is a confirmed non-launch.
-            Err(e) if e.kind == "timeout" => {
+            // A reply lost on the link is as uncertain as a timeout.
+            Err(e) if e.kind == "timeout" || e.kind == "link_lost" => {
                 // The tab may exist. Look it up by label so the owner can find it.
-                let found = self.herdr.find_tab_pane(&label).await.ok().flatten();
+                let found = herdr.find_tab_pane(&label).await.ok().flatten();
                 return self.set(&run.id, |r| {
                     r.status = RunStatus::Unknown;
                     r.detail = format!("Launch outcome unknown: {}", e.message);
@@ -782,14 +966,22 @@ impl Hub {
             r.terminal_id = tab.terminal_id.clone();
             r.detail = format!("Starting {}", cli_label(&run.cli));
         });
-        match self
-            .herdr
-            .start_agent(&run.id, &run.cli, &tab.pane_id, &agent_args, READY_TIMEOUT)
+        match herdr
+            .start_agent(
+                crate::host::RequestIdentity {
+                    id: &format!("{}:start", run.id),
+                    spoke: run.spoke_id.as_deref(),
+                },
+                &run.id,
+                &run.cli,
+                &tab.pane_id,
+                &agent_args,
+                READY_TIMEOUT,
+            )
             .await
         {
             Ok(()) => {
-                let identity = self
-                    .herdr
+                let identity = herdr
                     .panes()
                     .await
                     .ok()
@@ -812,13 +1004,13 @@ impl Hub {
             }
             Err(e) => {
                 // A CLI dialog the owner must answer in the pane is not a failure.
-                let screen = self.herdr.read_agent(&tab.pane_id).await;
+                let screen = herdr.read_agent(&tab.pane_id).await;
                 if run.cli == "claude" && screen.is_ok_and(|s| is_trust_dialog(&s)) {
-                    return self.await_trust(&run, &tab.pane_id).await;
+                    return self.await_trust(&herdr, &run, &tab.pane_id).await;
                 }
                 // An unsupported native prompt still belongs to a live CLI, but
                 // only the pane may answer it in this terminal launch mode.
-                let blocked = self.herdr.panes().await.ok().and_then(|panes| {
+                let blocked = herdr.panes().await.ok().and_then(|panes| {
                     panes.into_iter().find(|p| {
                         p.pane_id == tab.pane_id
                             && p.terminal_id == tab.terminal_id
@@ -851,7 +1043,7 @@ impl Hub {
 
     /// Hold the launch open while Claude Code asks to trust the folder. The
     /// owner answers in the pane (**Open pane**); Drover sees the dialog go.
-    async fn await_trust(&self, run: &Run, pane: &str) {
+    async fn await_trust(&self, herdr: &Herdr, run: &Run, pane: &str) {
         self.set(&run.id, |r| {
             r.awaiting_owner = Some("trust_folder".into());
             r.attention_since_ms = Some(crate::state::now_ms());
@@ -863,14 +1055,23 @@ impl Hub {
         let deadline = tokio::time::Instant::now() + TRUST_WAIT;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(TRUST_POLL).await;
-            match self.herdr.read_agent(pane).await {
+            if self.endpoint_for_run(run).is_err() || herdr.session() != run.herdr_session {
+                return self.set(&run.id, |r| {
+                    r.status = RunStatus::Unknown;
+                    r.awaiting_owner = None;
+                    r.detail =
+                        "Launch outcome unknown: the execution host identity changed while waiting"
+                            .into();
+                });
+            }
+            match herdr.read_agent(pane).await {
                 Ok(s) if is_trust_dialog(&s) => {}
                 // The dialog is gone: the owner answered. Claude Code may still be
                 // starting, so wait until Herdr reports it. A refusal exits the
                 // CLI, which the read error below catches.
                 Ok(_) => {
                     let recorded = self.recorded_run(&run.id).ok();
-                    let live = self.herdr.panes().await.ok().and_then(|panes| {
+                    let live = herdr.panes().await.ok().and_then(|panes| {
                         panes.into_iter().find(|p| {
                             p.pane_id == pane
                                 && p.agent.as_deref() == Some("claude")
@@ -898,7 +1099,7 @@ impl Hub {
                 }
                 // The CLI left the pane (the owner declined, or closed it): stop waiting.
                 Err(_) => {
-                    let left = matches!(self.herdr.panes().await, Ok(p)
+                    let left = matches!(herdr.panes().await, Ok(p)
                         if !p.iter().any(|p| p.pane_id == pane && p.agent.as_deref() == Some("claude")));
                     if left {
                         return self.set(&run.id, |r| {
@@ -1056,12 +1257,14 @@ impl Hub {
                     Ok(settings) if settings == *expected => {
                         let cwd = settings.cwd.clone();
                         let cli = settings.cli.clone();
+                        let host = settings.host.clone();
                         match self.launch_configured(
                             &workstream_id,
                             &cwd,
                             &cli,
                             Some(settings),
                             Some((&request_id, &options)),
+                            &host,
                         ) {
                             Ok(run) => Response::Run { ok: true, run },
                             Err(e) => err(e),
@@ -1136,9 +1339,41 @@ impl Hub {
                 workstream_id,
                 cwd,
                 cli,
-            } => match self.launch(&workstream_id, &cwd, &cli) {
+                host,
+            } => match self.launch(
+                &workstream_id,
+                &cwd,
+                &cli,
+                host.as_deref().unwrap_or(LOCAL_HOST),
+            ) {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
+            },
+            Request::Hosts => Response::Hosts {
+                ok: true,
+                hosts: self.host_views(),
+            },
+            Request::DismissHost { host_id } => match self.remotes.get(&host_id) {
+                Some(l) => {
+                    if let Err(e) = l.dismiss() {
+                        return err(e);
+                    }
+                    Response::Hosts {
+                        ok: true,
+                        hosts: self.host_views(),
+                    }
+                }
+                None => err(anyhow::anyhow!("unknown host {host_id}")),
+            },
+            Request::RebindHost { host_id } => match self.remotes.get(&host_id) {
+                Some(l) => match l.rebind().await {
+                    Ok(()) => Response::Hosts {
+                        ok: true,
+                        hosts: self.host_views(),
+                    },
+                    Err(e) => err(e),
+                },
+                None => err(anyhow::anyhow!("unknown host {host_id}")),
             },
             Request::Runs => Response::Runs {
                 ok: true,
@@ -1273,6 +1508,129 @@ impl Hub {
     }
 }
 
+/// How often each remote host is checked.
+const HOST_POLL: Duration = Duration::from_secs(2);
+
+/// Keep every link checked, and reconcile uncertain launches once it is back.
+async fn monitor(hub: Arc<Hub>) {
+    loop {
+        for (id, link) in &hub.remotes {
+            if link.ping().await {
+                hub.reconcile_host(id, link).await;
+            }
+        }
+        tokio::time::sleep(HOST_POLL).await;
+    }
+}
+
+impl Hub {
+    /// Settle `unknown` runs of a reconnected host from the spoke's journal and
+    /// Herdr's live state. Never launches anything: an outcome that cannot be
+    /// established stays `unknown` for the owner to inspect.
+    async fn reconcile_host(self: &Arc<Self>, host: &str, link: &Arc<Link>) {
+        let pinned = link.pinned();
+        let server_session = link.status().herdr_session.unwrap_or_default();
+        let runs: Vec<Run> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .filter(|r| {
+                r.host == host
+                    && r.status == RunStatus::Unknown
+                    && r.spoke_id == pinned
+                    && r.herdr_session == server_session
+            })
+            .cloned()
+            .collect();
+        for run in runs {
+            let Ok(tab) = link.outcome(&format!("{}:tab", run.id)).await else {
+                return; // the link dropped again; try next time
+            };
+            let herdr = Herdr::Remote(link.clone());
+            let label = format!("claude {}", run.id);
+            let update = |status: RunStatus, detail: String, tab: Option<NewTab>| {
+                let same_pane = tab
+                    .as_ref()
+                    .is_none_or(|t| run.pane_id.as_deref() == Some(t.pane_id.as_str()));
+                if run.status == status && run.detail == detail && same_pane {
+                    return;
+                }
+                self.set(&run.id, |r| {
+                    r.status = status;
+                    r.detail = detail;
+                    if let Some(t) = tab {
+                        r.pane_id = Some(t.pane_id);
+                        r.terminal_id = t.terminal_id;
+                    }
+                });
+            };
+            match tab {
+                Outcome::Unrecorded => update(
+                    RunStatus::Unknown,
+                    "Launch outcome unknown: the spoke has no recorded outcome yet. Drover will not repeat this launch".into(),
+                    None,
+                ),
+                Outcome::Done(Err(e)) => update(
+                    if matches!(e.kind.as_str(), "timeout" | "ambiguous" | "link_lost") {RunStatus::Unknown} else {RunStatus::Failed},
+                    format!("Confirmed after reconnecting: the tab was not created: {}", e.message),
+                    None,
+                ),
+                Outcome::Started => {
+                    // Created or not, only the live session can say.
+                    match herdr.find_tab_pane(&label).await {
+                        Ok(Some(t)) => update(
+                            RunStatus::Unknown,
+                            "Launch outcome unknown: the spoke stopped mid-launch. A tab exists; open it to see whether Claude Code started.".into(),
+                            Some(t),
+                        ),
+                        Ok(None) => update(
+                            RunStatus::Unknown,
+                            "Launch outcome unknown: the tab request has no recorded outcome; no tab is visible yet. Drover will not repeat it.".into(),
+                            None,
+                        ),
+                        Err(_) => return,
+                    }
+                }
+                Outcome::Done(Ok(data)) => {
+                    let Some(t) = tab_from(&data) else { continue };
+                    let Ok(panes) = herdr.panes().await else {
+                        return;
+                    };
+                    let live = panes.iter().find(|p| {
+                        p.pane_id == t.pane_id
+                            && p.terminal_id == t.terminal_id
+                            && p.agent.as_deref() == Some("claude")
+                    });
+                    if live.is_some() {
+                        if herdr.read_agent(&t.pane_id).await.is_ok_and(|screen| is_trust_dialog(&screen)) {
+                            self.set(&run.id, |r| {r.status=RunStatus::Launching; r.awaiting_owner=Some("trust_folder".into()); r.pane_id=Some(t.pane_id.clone()); r.terminal_id=t.terminal_id.clone(); r.detail="Waiting for owner: remote Claude Code asks to trust the working directory; open the pane".into();});
+                            if let Ok(resumed)=self.recorded_run(&run.id) {
+                                let hub=self.clone(); let endpoint=herdr.clone();
+                                tokio::spawn(async move {hub.await_trust(&endpoint,&resumed,&t.pane_id).await;});
+                            }
+                            continue;
+                        }
+                        update(
+                            RunStatus::Running,
+                            "Claude Code is running (confirmed after reconnecting)".into(),
+                            Some(t),
+                        );
+                    } else {
+                        update(
+                            RunStatus::Unknown,
+                            "Launch outcome unknown: the tab was created but Claude Code is not running in it. Open the pane; Drover will not start it again.".into(),
+                            Some(t),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Longest accepted request line, in bytes, including the newline.
 const MAX_LINE: u64 = 1 << 20;
 
@@ -1337,10 +1695,35 @@ pub async fn run(
     store: Store,
     herdr: HerdrClient,
     mcp: McpSetup,
+    remotes: Vec<RemoteConfig>,
 ) -> Result<()> {
+    let store = Arc::new(Mutex::new(store));
+    let mut links = BTreeMap::new();
+    for cfg in remotes {
+        let id = cfg.id.clone();
+        let (pinned, saved_status) = {
+            let mut s = store.lock().unwrap();
+            s.upsert_host(&id, &cfg.target)?;
+            let h = s.data.hosts.iter().find(|h| h.id == id).unwrap();
+            (h.spoke_id.clone(), h.link_status.clone())
+        };
+        let st = store.clone();
+        let hid = id.clone();
+        let save_pin: crate::host::PinSaver =
+            Box::new(move |pin| st.lock().unwrap().set_host_pin(&hid, pin));
+        let st = store.clone();
+        let hid = id.clone();
+        let save_status: crate::host::StatusSaver =
+            Box::new(move |status| st.lock().unwrap().set_host_status(&hid, status));
+        links.insert(
+            id,
+            Link::new(cfg, pinned, saved_status, save_pin, save_status),
+        );
+    }
     let hub = Arc::new(Hub {
-        store: Mutex::new(store),
+        store,
         herdr,
+        remotes: links,
         mcp,
         answered: tokio::sync::Notify::new(),
         interactions: tokio::sync::Mutex::new(()),
@@ -1354,6 +1737,7 @@ pub async fn run(
             waking.wake_saved_answers().await;
         }
     });
+    tokio::spawn(monitor(hub.clone()));
     loop {
         let (stream, _) = listener.accept().await?;
         let hub = hub.clone();
@@ -1407,8 +1791,9 @@ mod tests {
 
     fn hub(dir: &Path) -> Arc<Hub> {
         Arc::new(Hub {
-            store: Mutex::new(Store::open(dir.join("state.json")).unwrap()),
+            store: Arc::new(Mutex::new(Store::open(dir.join("state.json")).unwrap())),
             herdr: HerdrClient::new("herdr-unused", "none"),
+            remotes: BTreeMap::new(),
             mcp: McpSetup {
                 exe: "drover".into(),
                 socket: dir.join("hub.sock"),

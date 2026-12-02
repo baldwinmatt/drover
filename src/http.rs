@@ -45,6 +45,9 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/panes", get(panes))
         .route("/host-warning/dismiss", post(dismiss_host_warning))
         .route("/runs", get(runs))
+        .route("/hosts", get(hosts))
+        .route("/hosts/:id/dismiss", post(dismiss_host))
+        .route("/hosts/:id/rebind", post(rebind_host))
         .route("/workstreams/:id/runs", post(launch_run))
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
@@ -174,11 +177,23 @@ async fn runs(State(app): State<Shared>) -> Response {
     forward(&app, Request::Runs).await
 }
 
+async fn hosts(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Hosts).await
+}
+async fn dismiss_host(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::DismissHost { host_id: id }).await
+}
+async fn rebind_host(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::RebindHost { host_id: id }).await
+}
+
 #[derive(Deserialize)]
 struct LaunchBody {
     cwd: String,
     #[serde(default = "default_cli")]
     cli: String,
+    #[serde(default)]
+    host: Option<String>,
 }
 
 async fn launch_run(
@@ -192,6 +207,7 @@ async fn launch_run(
             workstream_id: id,
             cwd: b.cwd,
             cli: b.cli,
+            host: b.host,
         },
     )
     .await
