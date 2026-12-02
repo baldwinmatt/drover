@@ -61,9 +61,16 @@ impl DecisionAuthority {
             location: snapshot.location.clone(),
         })
     }
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.registration.host == other.registration.host
+            && self.registration.spoke_id == other.registration.spoke_id
+            && self.registration_revision == other.registration_revision
+            && self.checkout == other.checkout
+            && self.location == other.location
+    }
     pub fn validate(&self, map: &TrackedMap) -> Result<()> {
         ensure!(
-            *self == Self::for_map(map)?,
+            self.same_authority(&Self::for_map(map)?),
             "decision authority changed; the saved answer remains bound to its original source"
         );
         Ok(())
@@ -1188,6 +1195,38 @@ mod tests {
     }
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
+    }
+    #[test]
+    fn decision_identity_uses_host_spoke_and_canonical_source_not_transport_aliases() {
+        let source = MapSource {
+            host: "host".into(),
+            checkout: "/checkout-alias".into(),
+            path: "map-alias.md".into(),
+            spoke_id: Some("stable-spoke".into()),
+            herdr_session: "old-selector".into(),
+        };
+        let authority = DecisionAuthority {
+            registration: source,
+            registration_revision: 4,
+            checkout: "/canonical-checkout".into(),
+            location: "/canonical-checkout/map.md".into(),
+        };
+        let mut alias = authority.clone();
+        alias.registration.checkout = "/another-alias".into();
+        alias.registration.path = "other-map-alias.md".into();
+        alias.registration.herdr_session = "new-selector".into();
+        assert!(authority.same_authority(&alias));
+        for field in 0..5 {
+            let mut changed = alias.clone();
+            match field {
+                0 => changed.registration.host = "another-host".into(),
+                1 => changed.registration.spoke_id = Some("another-spoke".into()),
+                2 => changed.checkout = "/another-checkout".into(),
+                3 => changed.location = "/another-map.md".into(),
+                _ => changed.registration_revision += 1,
+            };
+            assert!(!authority.same_authority(&changed));
+        }
     }
     #[test]
     fn decision_retries_cannot_follow_a_retargeted_canonical_source_even_with_own_marker() {

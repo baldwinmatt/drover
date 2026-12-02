@@ -4254,3 +4254,92 @@ fn timed_out_decision_worker_cannot_write_after_confirmed_no_write_refusal() {
             .contains("## Answer")
     );
 }
+
+#[test]
+fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    std::os::unix::fs::symlink(root.path().join("map.md"), root.path().join("alias.md")).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let (_, other) = post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/workstreams"),
+        r#"{"name":"Another destination"}"#,
+    );
+    let other = other["workstream"]["id"].as_str().unwrap();
+    let tracked = get(&h, &c, "/api/planning")["planning"]["maps"][0].clone();
+    let body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"destination-stable","answer":"Original answer survives destination edits"});
+    std::fs::write(root.path().join("map.md.drover-lock"), "").unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (_, partial) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &body.to_string(),
+    );
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(partial["outcome"]["kind"], "uncertain", "{partial}");
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/05-ticket.md"))
+            .unwrap()
+            .contains("Status: resolved")
+    );
+    assert!(!std::fs::read_to_string(root.path().join("map.md"))
+        .unwrap()
+        .contains("Original answer"));
+    let frozen_dispatch = map_preview(&h, &c, &map, 1);
+    for (destination, path) in [
+        (Some(other), "map.md"),
+        (None, "map.md"),
+        (Some(w.as_str()), "alias.md"),
+    ] {
+        let (status,v)=post(&h,&c,&format!("/api/projects/{p}/maps"),&serde_json::json!({"map_id":map,"host":"local","path":path,"workstream_id":destination}).to_string());
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(
+            v["map"]["registration_revision"],
+            tracked["registration_revision"]
+        );
+        if destination == Some(other) {
+            let (status,v)=post(&h,&c,"/api/source-launches",&serde_json::json!({"request_id":"stale-default-dispatch","expected":frozen_dispatch}).to_string());
+            assert_eq!(status, 400, "{v}");
+        }
+    }
+    let (_, complete) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &body.to_string(),
+    );
+    assert_eq!(complete["outcome"]["kind"], "committed", "{complete}");
+    let (_, replay) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &body.to_string(),
+    );
+    assert_eq!(replay["outcome"]["kind"], "committed");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("issues/05-ticket.md"))
+            .unwrap()
+            .matches("Original answer survives")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("map.md"))
+            .unwrap()
+            .matches("Original answer survives")
+            .count(),
+        1
+    );
+    assert!(get(&h, &c, "/api/runs")["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

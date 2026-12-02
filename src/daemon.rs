@@ -2565,10 +2565,24 @@ impl Hub {
                     m.project_id == project,
                     "a map cannot move to another project"
                 );
-                m.registration_revision = m
-                    .registration_revision
-                    .checked_add(1)
-                    .context("map registration revision exhausted")?;
+                // Destination defaults and aliases resolving to the same canonical
+                // source do not change decision authority. Dispatch independently
+                // revalidates its effective workstream and source settings.
+                let same_location = match (&m.snapshot, &observed) {
+                    (Some(old), Ok(next)) => {
+                        old.checkout == next.checkout && old.location == next.location
+                    }
+                    _ => m.source.checkout == source.checkout && m.source.path == source.path,
+                };
+                if m.source.host != source.host
+                    || m.source.spoke_id != source.spoke_id
+                    || !same_location
+                {
+                    m.registration_revision = m
+                        .registration_revision
+                        .checked_add(1)
+                        .context("map registration revision exhausted")?;
+                }
                 m.location_binding = observed.as_ref().ok().map(|s| s.location.clone());
                 m.source = source.clone();
                 m.default_workstream_id = ws.map(str::to_owned);
@@ -2670,7 +2684,10 @@ impl Hub {
         let map = self.refresh_map_locked(id).await?;
         authority.validate(&map)?;
         anyhow::ensure!(map.unavailable.is_none(), "map source is unavailable");
-        let mut canonical_source = authority.registration.clone();
+        // Authority was checked against the frozen host/spoke/canonical source.
+        // Use that source with the current verified transport selector; a session
+        // selector is not a filesystem identity or a decision destination.
+        let mut canonical_source = map.source.clone();
         canonical_source.checkout = authority.checkout.clone();
         canonical_source.path = Path::new(&authority.location)
             .strip_prefix(&authority.checkout)?
