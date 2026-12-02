@@ -137,6 +137,8 @@ pub enum SourceRequest {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceOptions {
+    #[serde(default)]
+    pub agent_kind: Option<crate::state::AgentKind>,
     pub workstream_id: Option<String>,
     pub workflow_id: Option<String>,
     pub host: Option<String>,
@@ -825,6 +827,7 @@ pub fn seed_settings(
             data,
             ws,
             &crate::workflow::LaunchOptions {
+                agent_kind: options.agent_kind,
                 workflow_id: workflow_id.clone(),
                 host,
                 cli: options.cli.clone(),
@@ -872,6 +875,7 @@ pub fn seed_settings(
         format!("{instructions}\n\n{prompt}")
     };
     Ok(crate::workflow::EffectiveLaunch {
+        agent_kind: options.agent_kind.unwrap_or_default(),
         workstream_id: ws.into(),
         workflow_id: String::new(),
         workflow_revision: 0,

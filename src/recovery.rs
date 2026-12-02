@@ -89,6 +89,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.jsonl");
         let event = |id: &str, reference: &str| LedgerEvent {
+            run_name: None,
+            agent_kind: None,
             id: id.into(),
             at_ms: 1,
             kind: "artifact_reported".into(),

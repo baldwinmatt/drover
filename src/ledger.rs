@@ -20,6 +20,10 @@ pub struct LedgerEvent {
     pub workstream_id: Option<String>,
     pub workstream_name: Option<String>,
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub run_name: Option<String>,
+    #[serde(default)]
+    pub agent_kind: Option<crate::state::AgentKind>,
     pub artifact_id: Option<String>,
     pub reference: Option<String>,
     pub outcome: Option<String>,
@@ -76,6 +80,12 @@ fn event(
         workstream_id: w.map(|w| w.id.clone()),
         workstream_name: w.map(|w| w.name.clone()),
         run_id: run.map(str::to_string),
+        run_name: run
+            .and_then(|id| data.runs.iter().find(|r| r.id == id))
+            .map(|r| r.display_name()),
+        agent_kind: run
+            .and_then(|id| data.runs.iter().find(|r| r.id == id))
+            .map(|r| r.agent_kind),
         artifact_id: artifact.map(str::to_string),
         reference: artifact
             .and_then(|id| data.artifact_data.artifacts.iter().find(|a| a.id == id))
@@ -211,6 +221,20 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                     artifact: None,
                 },
                 Some(format!("{:?}", r.status).to_lowercase()),
+            ));
+        }
+        if old.is_some_and(|o| o.agent_kind != r.agent_kind || o.custom_name != r.custom_name) {
+            out.push(event(
+                new,
+                "run_named",
+                "owner",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                None,
             ));
         }
         if old.is_some_and(|o| o.status != r.status) {

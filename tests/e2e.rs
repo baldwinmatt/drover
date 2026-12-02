@@ -2167,6 +2167,8 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
     let other = store.create_workstream(&project.id, "Other").unwrap();
     drop(store);
     let entry = |id: &str, workstream: &str, kind: &str, at_ms: u64| LedgerEvent {
+        run_name: None,
+        agent_kind: None,
         id: id.into(),
         at_ms,
         kind: kind.into(),

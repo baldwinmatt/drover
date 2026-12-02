@@ -106,6 +106,9 @@ mod tests {
 
     fn run() -> Run {
         Run {
+            agent_kind: Default::default(),
+            kind_number: 1,
+            custom_name: None,
             source_request_id: None,
             source_stage: None,
             source_preview: None,

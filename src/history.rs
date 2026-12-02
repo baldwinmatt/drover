@@ -366,7 +366,11 @@ fn build(
                 event.id,
                 at,
                 position,
-                label(&event),
+                event
+                    .run_name
+                    .as_ref()
+                    .map(|name| format!("{} · {}", name, label(&event)))
+                    .unwrap_or_else(|| label(&event).into()),
                 report,
                 event.at_ms / DAY_MS,
                 event.run_id,
@@ -563,6 +567,7 @@ fn label(event: &LedgerEvent) -> &'static str {
         "workstream_created" => "Workstream created",
         "run_launched" => "Run launched",
         "run_adopted" => "Run adopted",
+        "run_named" => "Run name or kind changed",
         "run_outcome" => match event.outcome.as_deref() {
             Some("running") => "Run is running",
             Some("failed") => "Run failed to launch",
@@ -623,6 +628,8 @@ mod tests {
     }
     fn event(id: &str, kind: &str, at_ms: u64) -> LedgerEvent {
         LedgerEvent {
+            run_name: None,
+            agent_kind: None,
             push: None,
             id: id.into(),
             kind: kind.into(),

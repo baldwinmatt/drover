@@ -6,6 +6,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkflowFields {
+    #[serde(default)]
+    pub agent_kind: Option<crate::state::AgentKind>,
     pub name: String,
     pub instructions: String,
     #[serde(default)]
@@ -25,6 +27,8 @@ pub struct Workflow {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaunchOptions {
+    #[serde(default)]
+    pub agent_kind: Option<crate::state::AgentKind>,
     pub workflow_id: String,
     #[serde(default)]
     pub host: Option<String>,
@@ -39,6 +43,8 @@ pub struct LaunchOptions {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EffectiveLaunch {
+    #[serde(default)]
+    pub agent_kind: crate::state::AgentKind,
     #[serde(default)]
     pub workstream_id: String,
     pub workflow_id: String,
@@ -56,7 +62,8 @@ pub struct EffectiveLaunch {
 impl LaunchOptions {
     /// Compare an idempotent retry to the frozen request without re-reading an edited template.
     pub fn agrees_with(&self, expected: &EffectiveLaunch) -> bool {
-        self.workflow_id == expected.workflow_id
+        self.agent_kind.is_none_or(|k| k == expected.agent_kind)
+            && self.workflow_id == expected.workflow_id
             && self.prompt.trim() == expected.prompt
             && self.host.as_ref().is_none_or(|h| h == &expected.host)
             && self.cli.as_ref().is_none_or(|c| c == &expected.cli)
@@ -197,6 +204,10 @@ pub fn resolve(
         format!("{instructions}\n\n{prompt}")
     };
     Ok(EffectiveLaunch {
+        agent_kind: options
+            .agent_kind
+            .or(workflow.fields.agent_kind)
+            .unwrap_or_default(),
         workstream_id: workstream.id.clone(),
         workflow_id: workflow.id.clone(),
         workflow_revision: workflow.revision,
@@ -232,6 +243,7 @@ mod tests {
                 &p.id,
                 None,
                 WorkflowFields {
+                    agent_kind: None,
                     name: "Review".into(),
                     instructions: "Read carefully".into(),
                     cli: Some("claude".into()),

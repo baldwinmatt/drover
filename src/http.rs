@@ -71,6 +71,7 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/workstreams/:id/runs", post(launch_run))
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
+        .route("/runs/:id/name", post(name_run))
         .route("/runs/:id/trust", post(decide_trust))
         .route("/questions", get(questions))
         .route("/questions/:id/answer", post(answer_question))
@@ -239,6 +240,8 @@ async fn rebind_host(
 
 #[derive(Deserialize)]
 struct LaunchBody {
+    #[serde(default)]
+    agent_kind: crate::state::AgentKind,
     cwd: String,
     #[serde(default = "default_cli")]
     cli: String,
@@ -254,6 +257,7 @@ async fn launch_run(
     forward(
         &app,
         Request::LaunchRun {
+            agent_kind: b.agent_kind,
             workstream_id: id,
             cwd: b.cwd,
             cli: b.cli,
@@ -265,6 +269,8 @@ async fn launch_run(
 
 #[derive(Deserialize)]
 struct AdoptBody {
+    #[serde(default)]
+    agent_kind: crate::state::AgentKind,
     pane_id: String,
 }
 
@@ -276,8 +282,30 @@ async fn adopt_pane(
     forward(
         &app,
         Request::AdoptPane {
+            agent_kind: b.agent_kind,
             workstream_id: id,
             pane_id: b.pane_id,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct RunNameBody {
+    agent_kind: crate::state::AgentKind,
+    custom_name: Option<String>,
+}
+async fn name_run(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<RunNameBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::NameRun {
+            run_id: id,
+            agent_kind: b.agent_kind,
+            custom_name: b.custom_name,
         },
     )
     .await

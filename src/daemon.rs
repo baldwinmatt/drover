@@ -20,6 +20,14 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+/// The owner-selected values checked together before recording a launch.
+struct LaunchSelection<'a> {
+    cwd: &'a str,
+    cli: &'a str,
+    host: &'a str,
+    agent_kind: crate::state::AgentKind,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -172,12 +180,19 @@ pub enum Request {
     },
     /// Launch a Claude Code run into a workstream.
     LaunchRun {
+        #[serde(default)]
+        agent_kind: crate::state::AgentKind,
         workstream_id: String,
         cwd: String,
         #[serde(default = "default_cli")]
         cli: String,
         #[serde(default)]
         host: Option<String>,
+    },
+    NameRun {
+        run_id: String,
+        agent_kind: crate::state::AgentKind,
+        custom_name: Option<String>,
     },
     Runs,
     DecideTrust {
@@ -187,6 +202,8 @@ pub enum Request {
     },
     /// Adopt an already running Claude Code pane into a workstream.
     AdoptPane {
+        #[serde(default)]
+        agent_kind: crate::state::AgentKind,
         workstream_id: String,
         pane_id: String,
     },
@@ -538,25 +555,19 @@ impl Hub {
     }
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
-    fn launch(
-        self: &Arc<Self>,
-        workstream_id: &str,
-        cwd: &str,
-        cli: &str,
-        host: &str,
-    ) -> Result<Run> {
-        self.launch_configured(workstream_id, cwd, cli, None, None, host)
-    }
-
     fn launch_configured(
         self: &Arc<Self>,
         workstream_id: &str,
-        cwd: &str,
-        cli: &str,
+        selection: LaunchSelection<'_>,
         settings: Option<crate::workflow::EffectiveLaunch>,
         confirmation: Option<(&str, &crate::workflow::LaunchOptions)>,
-        host: &str,
     ) -> Result<Run> {
+        let LaunchSelection {
+            cwd,
+            cli,
+            host,
+            agent_kind,
+        } = selection;
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
         }
@@ -599,12 +610,13 @@ impl Hub {
             )?
         } else {
             (
-                self.store.lock().unwrap().create_run_on(
+                self.store.lock().unwrap().create_named_run_on(
                     host,
                     workstream_id,
                     cli,
                     cwd,
                     &server_session,
+                    agent_kind,
                 )?,
                 true,
             )
@@ -636,7 +648,12 @@ impl Hub {
 
     /// Adopt the live pane `pane_id`. Only a pane that Herdr reports as a
     /// Claude Code agent with a terminal ID can be tied to a run later.
-    async fn adopt(&self, workstream_id: &str, pane_id: &str) -> Result<Run> {
+    async fn adopt(
+        &self,
+        workstream_id: &str,
+        pane_id: &str,
+        agent_kind: crate::state::AgentKind,
+    ) -> Result<Run> {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
         }
@@ -680,7 +697,13 @@ impl Hub {
         if let Some(r) = tracked {
             anyhow::bail!("pane {pane_id} is already tracked as {}", r.id);
         }
-        store.adopt_run(workstream_id, "claude", &self.herdr.session, pane)
+        store.adopt_named_run(
+            workstream_id,
+            "claude",
+            &self.herdr.session,
+            pane,
+            agent_kind,
+        )
     }
 
     async fn host_panes(&self, host: &str) -> Result<Vec<Pane>, HerdrError> {
@@ -1860,13 +1883,17 @@ impl Hub {
                         let cwd = settings.cwd.clone();
                         let cli = settings.cli.clone();
                         let host = settings.host.clone();
+                        let agent_kind = settings.agent_kind;
                         match self.launch_configured(
                             &workstream_id,
-                            &cwd,
-                            &cli,
+                            LaunchSelection {
+                                cwd: &cwd,
+                                cli: &cli,
+                                host: &host,
+                                agent_kind,
+                            },
                             Some(settings),
                             Some((&request_id, &options)),
-                            &host,
                         ) {
                             Ok(run) => Response::Run { ok: true, run },
                             Err(e) => err(e),
@@ -1995,15 +2022,21 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::LaunchRun {
+                agent_kind,
                 workstream_id,
                 cwd,
                 cli,
                 host,
-            } => match self.launch(
+            } => match self.launch_configured(
                 &workstream_id,
-                &cwd,
-                &cli,
-                host.as_deref().unwrap_or(LOCAL_HOST),
+                LaunchSelection {
+                    cwd: &cwd,
+                    cli: &cli,
+                    host: host.as_deref().unwrap_or(LOCAL_HOST),
+                    agent_kind,
+                },
+                None,
+                None,
             ) {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
@@ -2034,14 +2067,27 @@ impl Hub {
                 },
                 None => err(anyhow::anyhow!("unknown host {host_id}")),
             },
+            Request::NameRun {
+                run_id,
+                agent_kind,
+                custom_name,
+            } => match self.store.lock().unwrap().name_run(
+                &run_id,
+                agent_kind,
+                custom_name.as_deref(),
+            ) {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
             Request::Runs => Response::Runs {
                 ok: true,
                 runs: self.run_views().await,
             },
             Request::AdoptPane {
+                agent_kind,
                 workstream_id,
                 pane_id,
-            } => match self.adopt(&workstream_id, &pane_id).await {
+            } => match self.adopt(&workstream_id, &pane_id, agent_kind).await {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
@@ -3245,6 +3291,7 @@ mod tests {
             .update_run(&run.id, |r| {
                 r.status = RunStatus::Running;
                 r.launch = Some(crate::workflow::EffectiveLaunch {
+                    agent_kind: Default::default(),
                     workstream_id: ws.id,
                     workflow_id: "frozen".into(),
                     workflow_revision: 1,
@@ -3324,6 +3371,7 @@ mod tests {
                     r.status = RunStatus::Running;
                     r.agent_session = Some("recorded".into());
                     r.launch = Some(crate::workflow::EffectiveLaunch {
+                        agent_kind: Default::default(),
                         workstream_id: ws.id,
                         workflow_id: "frozen".into(),
                         workflow_revision: 1,
@@ -3391,6 +3439,7 @@ fi
                         r.status = RunStatus::Running;
                         r.agent_session = Some("recorded".into());
                         r.launch = Some(crate::workflow::EffectiveLaunch {
+                            agent_kind: Default::default(),
                             workstream_id: ws.id,
                             workflow_id: "frozen".into(),
                             workflow_revision: 1,

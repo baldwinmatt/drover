@@ -62,8 +62,39 @@ pub enum RunStatus {
     Unknown,
 }
 
+/// An owner-selected role. Prompt text and agent reports never select this value.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Review,
+    Research,
+    Implementation,
+    Grilling,
+    Design,
+    #[default]
+    None,
+}
+impl AgentKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Review => "Review",
+            Self::Research => "Research",
+            Self::Implementation => "Implementation",
+            Self::Grilling => "Grilling",
+            Self::Design => "Design",
+            Self::None => "Agent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
+    #[serde(default)]
+    pub agent_kind: AgentKind,
+    #[serde(default)]
+    pub kind_number: u64,
+    #[serde(default)]
+    pub custom_name: Option<String>,
     #[serde(default)]
     pub source_request_id: Option<String>,
     #[serde(default)]
@@ -118,6 +149,12 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn display_name(&self) -> String {
+        self.custom_name
+            .clone()
+            .unwrap_or_else(|| format!("{} {}", self.agent_kind.label(), self.kind_number))
+    }
+
     /// Missing observations cannot clear a pinned conversation. A different
     /// observed conversation cannot take over the durable run.
     pub(crate) fn pin_session(&mut self, observed: Option<String>) -> bool {
@@ -238,6 +275,10 @@ pub struct StateData {
     #[serde(default)]
     pub workstream_slug_tombstones:
         std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// High-water marks survive run removal. Keys are permanent workstream IDs.
+    #[serde(default)]
+    pub run_kind_counters:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<AgentKind, u64>>,
     #[serde(default)]
     pub ledger_error: Option<String>,
     #[serde(default)]
@@ -366,6 +407,7 @@ impl Store {
         store.flush_ledger();
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = store.migrate_slugs();
+        dirty |= store.migrate_run_names()?;
         for r in &mut store.data.runs {
             if matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                 && matches!(
@@ -593,7 +635,27 @@ impl Store {
         cwd: &str,
         herdr_session: &str,
     ) -> Result<Run> {
-        let mut run = self.build_run(workstream_id, cli, cwd, herdr_session, None)?;
+        self.create_named_run_on(
+            host,
+            workstream_id,
+            cli,
+            cwd,
+            herdr_session,
+            AgentKind::None,
+        )
+    }
+
+    pub fn create_named_run_on(
+        &mut self,
+        host: &str,
+        workstream_id: &str,
+        cli: &str,
+        cwd: &str,
+        session: &str,
+        kind: AgentKind,
+    ) -> Result<Run> {
+        let mut run = self.build_run(workstream_id, cli, cwd, session, None)?;
+        run.agent_kind = kind;
         run.host = host.into();
         run.spoke_id = self
             .data
@@ -628,6 +690,9 @@ impl Store {
             bail!("unknown workstream {workstream_id}");
         }
         let run = Run {
+            agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
+            kind_number: 0,
+            custom_name: None,
             source_request_id: None,
             source_stage: None,
             source_preview: None,
@@ -670,13 +735,93 @@ impl Store {
         Ok(run)
     }
 
-    pub(crate) fn insert_run(&mut self, run: Run) -> Result<Run> {
+    pub(crate) fn insert_run(&mut self, mut run: Run) -> Result<Run> {
+        let previous = self.data.run_kind_counters.clone();
+        run.kind_number = self.allocate_kind_number(&run.workstream_id, run.agent_kind)?;
         self.data.runs.push(run.clone());
         if let Err(e) = self.save() {
             self.data.runs.pop();
+            self.data.run_kind_counters = previous;
             return Err(e);
         }
         Ok(run)
+    }
+
+    fn allocate_kind_number(&mut self, workstream: &str, kind: AgentKind) -> Result<u64> {
+        let counter = self
+            .data
+            .run_kind_counters
+            .entry(workstream.into())
+            .or_default()
+            .entry(kind)
+            .or_default();
+        *counter = counter
+            .checked_add(1)
+            .context("agent kind sequence exhausted")?;
+        Ok(*counter)
+    }
+
+    fn migrate_run_names(&mut self) -> Result<bool> {
+        let before = self.data.run_kind_counters.clone();
+        for run in &self.data.runs {
+            let counter = self
+                .data
+                .run_kind_counters
+                .entry(run.workstream_id.clone())
+                .or_default()
+                .entry(run.agent_kind)
+                .or_default();
+            *counter = (*counter).max(run.kind_number);
+        }
+        let mut order: Vec<_> = self
+            .data
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind_number == 0)
+            .map(|(i, r)| (r.created_ms, r.id.clone(), i))
+            .collect();
+        order.sort();
+        let changed = !order.is_empty() || self.data.run_kind_counters != before;
+        for (_, _, i) in order {
+            let run = &self.data.runs[i];
+            let ws = run.workstream_id.clone();
+            let kind = run.agent_kind;
+            let n = self.allocate_kind_number(&ws, kind)?;
+            self.data.runs[i].kind_number = n;
+        }
+        Ok(changed)
+    }
+
+    /// Name edits never touch the run's pane, conversation or launch identity.
+    pub fn name_run(&mut self, id: &str, kind: AgentKind, name: Option<&str>) -> Result<Run> {
+        let requested_name = name;
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| clean_name(n, "run"))
+            .transpose()?;
+        let i = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == id)
+            .context("unknown run")?;
+        let old = self.data.clone();
+        if self.data.runs[i].agent_kind != kind {
+            let ws = self.data.runs[i].workstream_id.clone();
+            let n = self.allocate_kind_number(&ws, kind)?;
+            self.data.runs[i].agent_kind = kind;
+            self.data.runs[i].kind_number = n;
+        }
+        if requested_name.is_some() {
+            self.data.runs[i].custom_name = name;
+        }
+        if let Err(e) = self.save() {
+            self.data = old;
+            return Err(e);
+        }
+        Ok(self.data.runs[i].clone())
     }
 
     pub fn observe_host(&mut self, session: &str, unreachable: bool) -> Result<Option<HostOutage>> {
@@ -786,6 +931,17 @@ impl Store {
         herdr_session: &str,
         pane: &crate::herdr::Pane,
     ) -> Result<Run> {
+        self.adopt_named_run(workstream_id, cli, herdr_session, pane, AgentKind::None)
+    }
+
+    pub fn adopt_named_run(
+        &mut self,
+        workstream_id: &str,
+        cli: &str,
+        herdr_session: &str,
+        pane: &crate::herdr::Pane,
+        kind: AgentKind,
+    ) -> Result<Run> {
         let mut run = self.build_run(
             workstream_id,
             cli,
@@ -793,6 +949,7 @@ impl Store {
             herdr_session,
             None,
         )?;
+        run.agent_kind = kind;
         run.status = RunStatus::Running;
         run.detail = "Adopted a running pane".into();
         run.adopted = true;
