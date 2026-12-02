@@ -28,7 +28,7 @@ pub struct PushProvenance {
     pub report_id: String,
     pub repository: String,
     pub reference: String,
-    pub sha: String,
+    pub sha: Option<String>,
 }
 struct EventContext<'a> {
     ws: Option<&'a str>,
@@ -49,6 +49,17 @@ fn event(
         run,
         artifact,
     } = context;
+    let outcome = outcome.or_else(|| {
+        artifact
+            .and_then(|id| data.artifact_data.artifacts.iter().find(|a| a.id == id))
+            .filter(|a| {
+                matches!(
+                    a.identity,
+                    crate::artifacts::ArtifactIdentity::UnresolvedFile { .. }
+                )
+            })
+            .map(|_| "identity_unverified".into())
+    });
     let w = ws.and_then(|id| data.workstreams.iter().find(|w| w.id == id));
     let p = project
         .or_else(|| w.map(|w| w.project_id.as_str()))
@@ -266,6 +277,9 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
         }
     }
     for a in &new.artifact_data.attachments {
+        if a.actor == "drover" {
+            continue;
+        }
         if old
             .artifact_data
             .attachments
@@ -378,10 +392,10 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 },
                 None,
             );
-            entry.reference = Some(format!(
-                "https://github.com/{}/commit/{}",
-                report.repository, report.sha
-            ));
+            entry.reference = Some(match &report.sha {
+                Some(sha) => format!("https://github.com/{}/commit/{sha}", report.repository),
+                None => format!("https://github.com/{}", report.repository),
+            });
             entry.push = Some(provenance.clone());
             out.push(entry);
         }
@@ -395,6 +409,35 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
         }
     }
     for a in &new.artifact_data.artifacts {
+        let identity_changed = old
+            .artifact_data
+            .artifacts
+            .iter()
+            .find(|o| o.id == a.id)
+            .is_some_and(|old| old.identity != a.identity || old.aliases != a.aliases);
+        if identity_changed {
+            for attachment in new
+                .artifact_data
+                .attachments
+                .iter()
+                .filter(|attachment| attachment.artifact_id == a.id && attachment.active)
+            {
+                if let Ok((project, workstream)) = attachment.scope.attribution(new) {
+                    out.push(event(
+                        new,
+                        "artifact_identity_reconciled",
+                        "drover",
+                        EventContext {
+                            ws: workstream.as_deref(),
+                            project: Some(&project),
+                            run: None,
+                            artifact: Some(&a.id),
+                        },
+                        None,
+                    ));
+                }
+            }
+        }
         if let Some(current) = &a.github {
             if old
                 .artifact_data

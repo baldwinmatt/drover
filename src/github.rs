@@ -73,6 +73,8 @@ pub struct PullObservation {
     pub changes_requested_reviews: BTreeSet<String>,
     pub failing_required_checks: BTreeSet<RequiredCheckIdentity>,
     #[serde(default)]
+    pub pending_required_checks: BTreeSet<RequiredCheckIdentity>,
+    #[serde(default)]
     pub approved_reviews: BTreeSet<String>,
     pub required_checks_known: bool,
     #[serde(default)]
@@ -271,6 +273,7 @@ impl GitHub {
             Err(_) => (false, BTreeSet::new()),
         };
         let mut failures = BTreeSet::new();
+        let mut pending = BTreeSet::new();
         if known && !required.is_empty() {
             let checks = self
                 .member_pages(
@@ -288,9 +291,10 @@ impl GitHub {
                 .await;
             match (checks, statuses) {
                 (Ok(checks), Ok(statuses)) => {
-                    let result = check_failures(&required, &checks, &statuses);
-                    known = result.0;
-                    failures = result.1;
+                    let result = evaluate_checks(&required, &checks, &statuses);
+                    known = result.known;
+                    failures = result.failures;
+                    pending = result.pending;
                 }
                 _ => known = false,
             }
@@ -321,6 +325,7 @@ impl GitHub {
                 changes_requested_reviews: changes,
                 approved_reviews: approvals,
                 failing_required_checks: failures,
+                pending_required_checks: pending,
                 required_checks_known: known,
                 required_checks_baselined: known,
             },
@@ -523,13 +528,49 @@ fn required_checks(
     }
     Ok(required)
 }
-fn check_failures(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckOutcome {
+    Pending,
+    Passed,
+    Failed,
+}
+struct CheckEvaluation {
+    known: bool,
+    failures: BTreeSet<RequiredCheckIdentity>,
+    pending: BTreeSet<RequiredCheckIdentity>,
+}
+fn run_outcome(run: &Value) -> CheckOutcome {
+    if matches!(
+        run["status"].as_str(),
+        Some("queued" | "in_progress" | "pending")
+    ) {
+        return CheckOutcome::Pending;
+    }
+    match run["conclusion"].as_str() {
+        Some("success" | "neutral" | "skipped") => CheckOutcome::Passed,
+        Some(
+            "failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure" | "stale",
+        ) => CheckOutcome::Failed,
+        _ => CheckOutcome::Pending,
+    }
+}
+fn status_outcome(status: &Value) -> CheckOutcome {
+    match status["state"].as_str() {
+        Some("success") => CheckOutcome::Passed,
+        Some("failure" | "error") => CheckOutcome::Failed,
+        _ => CheckOutcome::Pending,
+    }
+}
+fn evaluate_checks(
     required: &BTreeSet<RequiredCheckIdentity>,
     checks: &[Value],
     statuses: &[Value],
-) -> (bool, BTreeSet<RequiredCheckIdentity>) {
-    let mut known = true;
-    let mut failures = BTreeSet::new();
+) -> CheckEvaluation {
+    let mut result = CheckEvaluation {
+        known: true,
+        failures: BTreeSet::new(),
+        pending: BTreeSet::new(),
+    };
     for identity in required {
         let run = checks
             .iter()
@@ -540,21 +581,22 @@ fn check_failures(
             .filter(|status| identity.matches_status(status))
             .max_by_key(|status| status["id"].as_u64().unwrap_or(0));
         if identity.app_id.is_some() && run.is_none() {
-            known = false;
+            result.known = false;
+            result.pending.insert(identity.clone());
             continue;
         }
-        if run.is_some_and(|run| {
-            matches!(
-                run["conclusion"].as_str(),
-                Some("failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure")
-            )
-        }) || status
-            .is_some_and(|status| matches!(status["state"].as_str(), Some("failure" | "error")))
-        {
-            failures.insert(identity.clone());
+        let outcomes: Vec<_> = run
+            .map(run_outcome)
+            .into_iter()
+            .chain(status.map(status_outcome))
+            .collect();
+        if outcomes.contains(&CheckOutcome::Failed) {
+            result.failures.insert(identity.clone());
+        } else if outcomes.is_empty() || outcomes.contains(&CheckOutcome::Pending) {
+            result.pending.insert(identity.clone());
         }
     }
-    (known, failures)
+    result
 }
 fn target_is_current(data: &StateData, repository: &str, target: &ProjectTarget) -> bool {
     let watch = data
@@ -590,6 +632,12 @@ impl Store {
             "provide the owner's GitHub login"
         );
         self.artifact_transaction(|s| {
+            let owner_login=owner_login.to_ascii_lowercase();
+            if enabled && s.data.artifact_data.watches.iter().any(|w|w.project_id==project_id && w.repository==repo && w.owner_login==owner_login) {return Ok(());}
+            let affected:BTreeSet<_>=s.data.artifact_data.artifacts.iter().filter(|a|matches!(&a.identity,ArtifactIdentity::PullRequest {repository,..} if repository==&repo)).map(|a|a.id.clone()).collect();
+            for item in &mut s.data.artifact_data.attention {
+                if item.project_id==project_id && affected.contains(&item.artifact_id) && matches!(item.kind.as_str(),"review_requested"|"changes_requested"|"required_check") {item.active=false;}
+            }
             s.data
                 .artifact_data
                 .watches
@@ -599,7 +647,7 @@ impl Store {
                     id: watch_id(),
                     project_id: project_id.into(),
                     repository: repo,
-                    owner_login: owner_login.to_ascii_lowercase(),
+                    owner_login,
                     last_sync_ms: None,
                     error: None,
                 });
@@ -677,9 +725,20 @@ impl Store {
                     if let Some(old) = &old {
                         current.failing_required_checks = old.failing_required_checks.clone();
                     }
+                } else if let Some(old) = &old {
+                    current.failing_required_checks.extend(
+                        current
+                            .pending_required_checks
+                            .intersection(&old.failing_required_checks)
+                            .cloned(),
+                    );
                 }
                 s.data.artifact_data.artifacts[index].title = update.title;
-                s.data.artifact_data.artifacts[index].access = if current.required_checks_known {
+                s.data.artifact_data.artifacts[index].access = if current.required_checks_known
+                    && !current.pending_required_checks.is_empty()
+                {
+                    "PR verified; required checks pending"
+                } else if current.required_checks_known {
                     "Verified"
                 } else {
                     "PR verified; required checks unavailable"
@@ -712,6 +771,7 @@ impl Store {
                                 a.artifact_id == id
                                     && a.project_id == project
                                     && a.kind == "review_requested"
+                                    && a.provider_watch_id == watch_id
                             }))
                     {
                         let occurrence = s
@@ -837,6 +897,7 @@ mod tests {
                 })
                 .collect(),
             approved_reviews: BTreeSet::new(),
+            pending_required_checks: BTreeSet::new(),
             required_checks_known: true,
             required_checks_baselined: true,
         }
@@ -1169,5 +1230,195 @@ mod tests {
                 .unwrap()
                 .active
         );
+    }
+    #[test]
+    fn pending_checks_preserve_failure_until_definitive_recovery_then_can_fail_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let required = BTreeSet::from([RequiredCheckIdentity {
+            context: "build".into(),
+            app_id: Some(7),
+        }]);
+        let project = |checks: Vec<Value>| {
+            let evaluation = evaluate_checks(&required, &checks, &[]);
+            let mut view = snapshot(false, &[], &[]);
+            view.required_checks_known = evaluation.known;
+            view.failing_required_checks = evaluation.failures;
+            view.pending_required_checks = evaluation.pending;
+            view
+        };
+        let run = |id, status: &str, conclusion: Option<&str>| serde_json::json!({"id":id,"name":"build","app":{"id":7},"status":status,"conclusion":conclusion});
+        apply(
+            &mut s,
+            &p.id,
+            Ok(project(vec![run(1, "completed", Some("success"))])),
+        );
+        apply(
+            &mut s,
+            &p.id,
+            Ok(project(vec![run(2, "completed", Some("failure"))])),
+        );
+        let first = s.data.artifact_data.attention[0].id.clone();
+        for (status, conclusion) in [
+            ("queued", None),
+            ("in_progress", None),
+            ("completed", None),
+            ("queued", Some("success")),
+        ] {
+            let mut checks = vec![run(3, status, conclusion)];
+            checks.push(serde_json::json!({"id":999,"name":"build","app":{"id":8},"status":"completed","conclusion":"success"}));
+            apply(&mut s, &p.id, Ok(project(checks)));
+            assert_eq!(s.data.artifact_data.attention.len(), 1);
+            assert!(s.data.artifact_data.attention[0].active);
+            assert_eq!(s.data.artifact_data.attention[0].id, first);
+        }
+        apply(
+            &mut s,
+            &p.id,
+            Ok(project(vec![run(4, "completed", Some("failure"))])),
+        );
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+        apply(
+            &mut s,
+            &p.id,
+            Ok(project(vec![run(5, "completed", Some("success"))])),
+        );
+        assert!(!s.data.artifact_data.attention[0].active);
+        apply(
+            &mut s,
+            &p.id,
+            Ok(project(vec![run(6, "completed", Some("failure"))])),
+        );
+        assert_eq!(s.data.artifact_data.attention.len(), 2);
+        assert!(s.data.artifact_data.attention[1].active);
+        let legacy = BTreeSet::from([RequiredCheckIdentity {
+            context: "legacy".into(),
+            app_id: None,
+        }]);
+        let evaluation = evaluate_checks(
+            &legacy,
+            &[],
+            &[serde_json::json!({"id":1,"context":"legacy","state":"pending"})],
+        );
+        assert_eq!(evaluation.pending, legacy);
+        assert!(evaluation.failures.is_empty());
+    }
+    #[test]
+    fn replacing_or_removing_a_watch_retires_only_its_provider_attention() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let run = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let observed = |s: &mut Store, view: PullObservation| {
+            let watch = s.data.artifact_data.watches[0].clone();
+            s.apply_github(SyncResult {
+                watches: vec![(watch.identity(), None)],
+                pulls: vec![PullUpdate {
+                    repository: "example/repo".into(),
+                    number: 1,
+                    title: "PR".into(),
+                    observation: Ok(view),
+                    projects: vec![ProjectTarget {
+                        project_id: p.id.clone(),
+                        owner_login: watch.owner_login,
+                        discovered: true,
+                        watch_id: Some(watch.id),
+                    }],
+                }],
+            })
+            .unwrap();
+        };
+        observed(&mut s, snapshot(false, &[], &[]));
+        observed(&mut s, snapshot(true, &["review-1"], &["build"]));
+        s.report_artifact(
+            &run.id,
+            "handoff",
+            ArtifactReference::Url {
+                url: "https://github.com/example/repo/pull/1".into(),
+            },
+            None,
+            "PR",
+            true,
+        )
+        .unwrap();
+        let acknowledged = s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .find(|a| a.kind == "changes_requested")
+            .unwrap()
+            .id
+            .clone();
+        s.acknowledge_artifact(&acknowledged).unwrap();
+        let old_watch = s.data.artifact_data.watches[0].id.clone();
+        let attachments = s.data.artifact_data.attachments.clone();
+        let observation = s.data.artifact_data.artifacts[0].github.clone();
+        s.watch_repository(&p.id, "example/repo", "owner", false)
+            .unwrap();
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| a.kind != "handoff")
+            .all(|a| !a.active));
+        assert!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .find(|a| a.kind == "handoff")
+                .unwrap()
+                .active
+        );
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .find(|a| a.id == acknowledged)
+            .unwrap()
+            .acknowledged_ms
+            .is_some());
+        assert_eq!(s.data.artifact_data.attachments, attachments);
+        assert_eq!(s.data.artifact_data.artifacts[0].github, observation);
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        assert_ne!(s.data.artifact_data.watches[0].id, old_watch);
+        observed(&mut s, snapshot(true, &["review-1"], &["build"]));
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| a.provider_watch_id.as_deref() == Some(old_watch.as_str()))
+            .all(|a| !a.active));
+        assert_eq!(
+            s.data
+                .artifact_data
+                .attention
+                .iter()
+                .filter(|a| a.active && a.kind == "required_check")
+                .count(),
+            0
+        );
+        s.watch_repository(&p.id, "example/repo", "newowner", true)
+            .unwrap();
+        let mut next = snapshot(false, &[], &[]);
+        next.requested_reviewers.insert("newowner".into());
+        observed(&mut s, next);
+        let new_watch = &s.data.artifact_data.watches[0].id;
+        assert!(s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| a.active && a.kind != "handoff")
+            .all(|a| a.provider_watch_id.as_ref() == Some(new_watch)));
     }
 }

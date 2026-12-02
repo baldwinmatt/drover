@@ -2,11 +2,11 @@
 use crate::state::{now_ms, StateData, Store};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use url::Url;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactReference {
     Url { url: String },
@@ -15,6 +15,7 @@ pub enum ArtifactReference {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactIdentity {
+    UnresolvedFile { host: String, path: String },
     PullRequest { repository: String, number: u64 },
     Url { url: String },
     File { host: String, path: String },
@@ -26,13 +27,15 @@ impl ArtifactIdentity {
                 Some(format!("https://github.com/{repository}/pull/{number}"))
             }
             Self::Url { url } => Some(url.clone()),
-            Self::File { .. } => None,
+            Self::File { .. } | Self::UnresolvedFile { .. } => None,
         }
     }
     /// A public reference for the ledger: never query strings or credentials.
     pub fn ledger_reference(&self) -> String {
         match self {
-            Self::File { host, path } => format!("{host}:{path}"),
+            Self::File { host, path } | Self::UnresolvedFile { host, path } => {
+                format!("{host}:{path}")
+            }
             _ => {
                 let mut url = Url::parse(&self.link().unwrap()).unwrap();
                 url.set_query(None);
@@ -42,7 +45,7 @@ impl ArtifactIdentity {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum AttachmentScope {
     Project(String),
@@ -68,6 +71,10 @@ impl AttachmentScope {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifact {
+    #[serde(default)]
+    pub references: BTreeSet<ArtifactReference>,
+    #[serde(default)]
+    pub aliases: BTreeSet<String>,
     pub id: String,
     pub identity: ArtifactIdentity,
     pub group: ArtifactGroup,
@@ -95,6 +102,10 @@ pub struct Attachment {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactReport {
+    #[serde(default)]
+    pub reference: Option<ArtifactReference>,
+    #[serde(default)]
+    pub identity: Option<ArtifactIdentity>,
     pub title: String,
     pub group: ArtifactGroup,
     pub id: String,
@@ -105,6 +116,8 @@ pub struct ArtifactReport {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactAttention {
+    #[serde(default)]
+    pub provider_watch_id: Option<String>,
     pub id: String,
     pub artifact_id: String,
     pub project_id: String,
@@ -277,7 +290,24 @@ pub fn identify(
             let host = clean(&host, 200, "artifact host")?;
             let mut path = absolute_path(&clean(&path, 4000, "artifact path")?)?;
             let access = if host == "local" {
-                path = resolved_local_path(&path)?;
+                path = match resolved_local_path(&path) {
+                    Ok(path) => path,
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    {
+                        return Ok((
+                            ArtifactIdentity::UnresolvedFile {
+                                host,
+                                path: path.to_string_lossy().into(),
+                            },
+                            group.unwrap_or(ArtifactGroup::Doc),
+                            "Path inaccessible; identity unverified".into(),
+                        ))
+                    }
+                    Err(error) => return Err(error),
+                };
                 local_file_access(&path)?
             } else {
                 anyhow::ensure!(
@@ -316,24 +346,156 @@ impl Store {
         }
         result
     }
+    pub(crate) fn canonical_artifact_id(&self, id: &str) -> Option<String> {
+        self.data
+            .artifact_data
+            .artifacts
+            .iter()
+            .find(|a| a.id == id || a.aliases.contains(id))
+            .map(|a| a.id.clone())
+    }
+    fn merge_artifact_identity(&mut self, winner: &str, loser: &str) {
+        let Some(index) = self
+            .data
+            .artifact_data
+            .artifacts
+            .iter()
+            .position(|a| a.id == loser)
+        else {
+            return;
+        };
+        let removed = self.data.artifact_data.artifacts.remove(index);
+        let target = self
+            .data
+            .artifact_data
+            .artifacts
+            .iter_mut()
+            .find(|a| a.id == winner)
+            .unwrap();
+        target.source_runs.extend(removed.source_runs);
+        target.references.extend(removed.references);
+        target.aliases.extend(removed.aliases);
+        target.aliases.insert(removed.id);
+        for attachment in &mut self.data.artifact_data.attachments {
+            if attachment.artifact_id == loser {
+                attachment.artifact_id = winner.into();
+                attachment.revision += 1;
+                attachment.actor = "drover".into();
+                attachment.changed_ms = now_ms();
+            }
+        }
+        for report in &mut self.data.artifact_data.reports {
+            if report.artifact_id == loser {
+                report.artifact_id = winner.into();
+            }
+        }
+        for attention in &mut self.data.artifact_data.attention {
+            if attention.artifact_id == loser {
+                attention.artifact_id = winner.into();
+            }
+        }
+        for push in &mut self.data.push_reports {
+            if push.evidence_artifacts.remove(loser) {
+                push.evidence_artifacts.insert(winner.into());
+            }
+        }
+        let mut scopes: BTreeMap<AttachmentScope, usize> = BTreeMap::new();
+        for index in 0..self.data.artifact_data.attachments.len() {
+            if self.data.artifact_data.attachments[index].artifact_id != winner {
+                continue;
+            }
+            let scope = self.data.artifact_data.attachments[index].scope.clone();
+            if let Some(first) = scopes.get(&scope).copied() {
+                let active = self.data.artifact_data.attachments[first].active
+                    || self.data.artifact_data.attachments[index].active;
+                for (position, new_active) in [(first, active), (index, false)] {
+                    let attachment = &mut self.data.artifact_data.attachments[position];
+                    if attachment.active != new_active {
+                        attachment.active = new_active;
+                        attachment.revision += 1;
+                        attachment.actor = "drover".into();
+                        attachment.changed_ms = now_ms();
+                    }
+                }
+            } else {
+                scopes.insert(scope, index);
+            }
+        }
+    }
     pub(crate) fn ensure_artifact(
         &mut self,
         reference: ArtifactReference,
         group: Option<ArtifactGroup>,
         title: &str,
     ) -> Result<String> {
-        let (identity, group, access) = identify(reference, group)?;
-        if let Some(a) = self
-            .data
-            .artifact_data
-            .artifacts
-            .iter_mut()
-            .find(|a| a.identity == identity)
-        {
-            if matches!(identity, ArtifactIdentity::File { .. }) {
-                a.access = access;
+        let (identity, group, access) = identify(reference.clone(), group)?;
+        let unresolved = matches!(identity, ArtifactIdentity::UnresolvedFile { .. });
+        let mut candidates = vec![];
+        for artifact in &self.data.artifact_data.artifacts {
+            let same_reference = artifact.references.contains(&reference)
+                || matches!((&artifact.identity,&reference),(ArtifactIdentity::File {host:a,path:b},ArtifactReference::File {host:c,path:d}) if a==c && b==d);
+            let provisional = matches!(artifact.identity, ArtifactIdentity::UnresolvedFile { .. });
+            let resolves_to_identity = !unresolved
+                && provisional
+                && artifact.references.iter().any(|r| {
+                    identify(r.clone(), Some(artifact.group))
+                        .is_ok_and(|(resolved, _, _)| resolved == identity)
+                });
+            if artifact.identity == identity
+                || (same_reference && (unresolved || provisional))
+                || resolves_to_identity
+            {
+                candidates.push(artifact.id.clone());
             }
-            return Ok(a.id.clone());
+        }
+        if let Some(id) = candidates.first().cloned() {
+            for loser in candidates.iter().skip(1) {
+                self.merge_artifact_identity(&id, loser);
+            }
+            let artifact = self
+                .data
+                .artifact_data
+                .artifacts
+                .iter_mut()
+                .find(|a| a.id == id)
+                .unwrap();
+            let identity_changed = !unresolved && artifact.identity != identity;
+            if !unresolved || matches!(artifact.identity, ArtifactIdentity::UnresolvedFile { .. }) {
+                artifact.identity = identity.clone();
+            }
+            artifact.references.insert(reference);
+            if matches!(
+                identity,
+                ArtifactIdentity::File { .. } | ArtifactIdentity::UnresolvedFile { .. }
+            ) {
+                artifact.access = access;
+            }
+            if identity_changed {
+                for attachment in self
+                    .data
+                    .artifact_data
+                    .attachments
+                    .iter_mut()
+                    .filter(|a| a.artifact_id == id)
+                {
+                    attachment.revision += 1;
+                    attachment.actor = "drover".into();
+                    attachment.changed_ms = now_ms();
+                }
+            }
+            if !unresolved {
+                for report in &mut self.data.artifact_data.reports {
+                    if report.artifact_id == id
+                        && report
+                            .identity
+                            .as_ref()
+                            .is_some_and(|i| matches!(i, ArtifactIdentity::UnresolvedFile { .. }))
+                    {
+                        report.identity = Some(identity.clone());
+                    }
+                }
+            }
+            return Ok(id);
         }
         let title = if title.trim().is_empty() {
             identity.ledger_reference()
@@ -347,8 +509,10 @@ impl Store {
             group,
             title,
             access,
-            source_runs: Default::default(),
+            source_runs: BTreeSet::new(),
             github: None,
+            references: BTreeSet::from([reference]),
+            aliases: BTreeSet::new(),
         });
         Ok(id)
     }
@@ -404,7 +568,7 @@ impl Store {
         self.artifact_transaction(|s| {
             let id = match (reference, artifact_id) {
                 (Some(reference), None) => s.ensure_artifact(reference, group, title)?,
-                (None, Some(id)) => id,
+                (None, Some(id)) => s.canonical_artifact_id(&id).context("unknown artifact")?,
                 _ => bail!("provide one artifact reference or existing artifact ID"),
             };
             s.attach_record(&id, scope, "owner")?;
@@ -475,6 +639,7 @@ impl Store {
                 .reports
                 .iter()
                 .find(|r| r.id == report_id && r.run_id == run_id)
+                .cloned()
             {
                 let artifact = s
                     .data
@@ -483,16 +648,42 @@ impl Store {
                     .iter()
                     .find(|a| a.id == report.artifact_id)
                     .unwrap();
+                let initial = report.identity.as_ref().unwrap_or(&artifact.identity);
+                let expected_identity =
+                    if matches!(initial, ArtifactIdentity::UnresolvedFile { .. }) {
+                        report
+                            .reference
+                            .as_ref()
+                            .map(|original| {
+                                identify(original.clone(), Some(report.group)).map(|r| r.0)
+                            })
+                            .transpose()?
+                            .unwrap_or_else(|| initial.clone())
+                    } else {
+                        initial.clone()
+                    };
                 anyhow::ensure!(
-                    artifact.identity == report_identity
+                    expected_identity == report_identity
                         && report.handoff == handoff
                         && report.title == report_title
                         && report.group == report_group,
                     "report ID already belongs to another report"
                 );
-                return Ok(artifact.clone());
+                let id = s.ensure_artifact(reference.clone(), group, title)?;
+                anyhow::ensure!(
+                    s.canonical_artifact_id(&report.artifact_id).as_deref() == Some(id.as_str()),
+                    "report reference changed identity"
+                );
+                return Ok(s
+                    .data
+                    .artifact_data
+                    .artifacts
+                    .iter()
+                    .find(|a| a.id == id)
+                    .unwrap()
+                    .clone());
             }
-            let id = s.ensure_artifact(reference, group, title)?;
+            let id = s.ensure_artifact(reference.clone(), group, title)?;
             let artifact = s
                 .data
                 .artifact_data
@@ -508,6 +699,8 @@ impl Store {
             let artifact = artifact.clone();
             s.attach_record(&id, scope, &format!("run:{run_id}"))?;
             s.data.artifact_data.reports.push(ArtifactReport {
+                reference: Some(reference),
+                identity: Some(artifact.identity.clone()),
                 title: report_title,
                 group: report_group,
                 id: report_id.clone(),
@@ -538,15 +731,36 @@ impl Store {
         kind: &str,
         source_key: &str,
     ) {
+        let provider_watch_id = if kind == "handoff" {
+            None
+        } else {
+            self.data
+                .artifact_data
+                .artifacts
+                .iter()
+                .find(|a| a.id == artifact_id)
+                .and_then(|artifact| match &artifact.identity {
+                    ArtifactIdentity::PullRequest { repository, .. } => self
+                        .data
+                        .artifact_data
+                        .watches
+                        .iter()
+                        .find(|w| w.project_id == project_id && &w.repository == repository)
+                        .map(|w| w.id.clone()),
+                    _ => None,
+                })
+        };
         if self.data.artifact_data.attention.iter().any(|a| {
             a.artifact_id == artifact_id
                 && a.source_key == source_key
                 && a.kind == kind
                 && a.project_id == project_id
+                && a.provider_watch_id == provider_watch_id
         }) {
             return;
         }
         self.data.artifact_data.attention.push(ArtifactAttention {
+            provider_watch_id,
             id: format!("attention_{}", crate::random_hex(6)),
             artifact_id: artifact_id.into(),
             project_id: project_id.into(),
@@ -773,5 +987,154 @@ mod tests {
         s.create_project("Later").unwrap();
         let s = Store::open(dir.path().join("state.json")).unwrap();
         assert!(s.data.artifact_data.artifacts.is_empty());
+    }
+    struct RestoreSearch {
+        path: PathBuf,
+    }
+    impl Drop for RestoreSearch {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700)).ok();
+        }
+    }
+    #[test]
+    fn inaccessible_reports_reconcile_aliases_without_duplicate_active_attachments() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("permission-denied regression requires an unprivileged test user");
+            return;
+        }
+        let (dir, mut s, p, w, r) = setup();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("doc.md"), "synthetic document").unwrap();
+        std::os::unix::fs::symlink("doc.md", private.join("alias.md")).unwrap();
+        let _restore = RestoreSearch {
+            path: private.clone(),
+        };
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let reference = |name: &str| ArtifactReference::File {
+            host: "local".into(),
+            path: private.join(name).to_string_lossy().into(),
+        };
+        let first = s
+            .report_artifact(&r, "blocked-first", reference("doc.md"), None, "Doc", false)
+            .unwrap();
+        let second = s
+            .report_artifact(
+                &r,
+                "blocked-alias",
+                reference("alias.md"),
+                None,
+                "Alias",
+                false,
+            )
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(matches!(
+            first.identity,
+            ArtifactIdentity::UnresolvedFile { .. }
+        ));
+        assert!(first.access.contains("identity unverified"));
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let resolved = s
+            .report_artifact(&r, "recovered", reference("doc.md"), None, "Doc", false)
+            .unwrap();
+        assert_eq!(resolved.id, first.id);
+        assert!(matches!(resolved.identity, ArtifactIdentity::File { .. }));
+        assert_eq!(resolved.access, "Available");
+        assert!(resolved.aliases.contains(&second.id));
+        assert_eq!(s.data.artifact_data.artifacts.len(), 1);
+        assert_eq!(
+            s.data
+                .artifact_data
+                .attachments
+                .iter()
+                .filter(|a| a.active && a.scope == AttachmentScope::Workstream(w.clone()))
+                .count(),
+            1
+        );
+        s.report_artifact(
+            &r,
+            "blocked-alias",
+            reference("alias.md"),
+            None,
+            "Alias",
+            false,
+        )
+        .unwrap();
+        assert!(s
+            .data
+            .artifact_data
+            .reports
+            .iter()
+            .all(|report| report.artifact_id == first.id));
+        s.attach_artifact(AttachmentScope::Project(p), None, Some(second.id), None, "")
+            .unwrap();
+        let active = s
+            .data
+            .artifact_data
+            .attachments
+            .iter()
+            .find(|a| a.active && a.scope == AttachmentScope::Workstream(w.clone()))
+            .unwrap()
+            .clone();
+        s.detach_artifact(&active.id, active.revision).unwrap();
+        s.report_artifact(&r, "blocked-first", reference("doc.md"), None, "Doc", false)
+            .unwrap();
+        assert!(
+            !s.data
+                .artifact_data
+                .attachments
+                .iter()
+                .find(|a| a.id == active.id)
+                .unwrap()
+                .active
+        );
+        let path = dir.path().join("state.json");
+        drop(s);
+        let s = Store::open(path).unwrap();
+        assert_eq!(s.data.artifact_data.artifacts.len(), 1);
+        assert!(s
+            .ledger_events()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "artifact_identity_reconciled"));
+    }
+    #[test]
+    fn recovered_detached_provisional_report_stays_detached_on_replay() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("permission-denied regression requires an unprivileged test user");
+            return;
+        }
+        let (dir, mut s, _, _, r) = setup();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("doc.md"), "synthetic document").unwrap();
+        let _restore = RestoreSearch {
+            path: private.clone(),
+        };
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let reference = ArtifactReference::File {
+            host: "local".into(),
+            path: private.join("doc.md").to_string_lossy().into(),
+        };
+        let original = s
+            .report_artifact(&r, "original", reference.clone(), None, "Doc", false)
+            .unwrap();
+        let attachment = s.data.artifact_data.attachments[0].clone();
+        s.detach_artifact(&attachment.id, attachment.revision)
+            .unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let recovered = s
+            .report_artifact(&r, "original", reference.clone(), None, "Doc", false)
+            .unwrap();
+        assert_eq!(original.id, recovered.id);
+        assert!(!s.data.artifact_data.attachments[0].active);
+        s.report_artifact(&r, "new-report", reference, None, "Doc", false)
+            .unwrap();
+        assert_eq!(s.data.artifact_data.artifacts.len(), 1);
+        assert!(s.data.artifact_data.attachments[0].active);
     }
 }

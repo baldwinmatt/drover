@@ -34,8 +34,8 @@ fn tools() -> Value {
     json!([
         {
             "name":"drover_report_push",
-            "description":"Record your explicit report of an already performed push. This tool never executes git. Use a stable report_id for exact retries, a GitHub owner/repository, full refs/heads/... or refs/tags/... ref and full commit SHA. A later provider match is evidence, not independent proof of who pushed.",
-            "inputSchema":{"type":"object","properties":{"report_id":{"type":"string"},"repository":{"type":"string"},"reference":{"type":"string"},"sha":{"type":"string"}},"required":["report_id","repository","reference","sha"]}
+            "description":"Record your explicit report of an already performed push. This tool never executes git. Use a stable report_id for exact retries, a GitHub owner/repository, full refs/heads/... or refs/tags/... ref and a full commit SHA when known. Omit sha if unavailable. A later provider match is evidence, not independent proof of who pushed.",
+            "inputSchema":{"type":"object","properties":{"report_id":{"type":"string"},"repository":{"type":"string"},"reference":{"type":"string"},"sha":{"type":"string"}},"required":["report_id","repository","reference"]}
         },
         {
             "name": "drover_report_artifact",
@@ -148,7 +148,7 @@ impl Bridge {
                         report_id: str_arg("report_id"),
                         repository: str_arg("repository"),
                         reference: str_arg("reference"),
-                        sha: str_arg("sha"),
+                        sha: args.get("sha").and_then(Value::as_str).map(str::to_string),
                     })
                     .await?;
                 Ok((
@@ -480,7 +480,7 @@ mod tests {
             ("drover_report_artifact", artifact.clone()),
             (
                 "drover_report_push",
-                json!({"report_id":"push","repository":"example/repo","reference":"refs/heads/feature","sha":"a".repeat(40)}),
+                json!({"report_id":"push","repository":"example/repo","reference":"refs/heads/feature"}),
             ),
             (
                 "drover_report_status",

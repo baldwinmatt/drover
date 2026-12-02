@@ -40,7 +40,7 @@ pub enum Request {
         report_id: String,
         repository: String,
         reference: String,
-        sha: String,
+        sha: Option<String>,
     },
     ReportArtifact {
         run_id: String,
@@ -1373,7 +1373,7 @@ impl Hub {
                 &report_id,
                 &repository,
                 &reference,
-                &sha,
+                sha.as_deref(),
             ) {
                 Ok(push_report) => Response::PushReport {
                     ok: true,

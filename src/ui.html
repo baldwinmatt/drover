@@ -264,11 +264,11 @@ function qcard(q, withRun) {
   }
   return h + '</div>';
 }
-function artifactOf(id) { return D.artifact_data?.artifacts.find(a=>a.id===id); }
+function artifactOf(id) { return D.artifact_data?.artifacts.find(a=>a.id===id || a.aliases?.includes(id)); }
 function artifactCard(a, attachment) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;
-  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${ref.kind==='file' ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,id)).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
+  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,id)).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
 }
 function artifactPanel(scope) {
   const key=scope.kind+':'+scope.id, attachments=(D.artifact_data?.attachments ?? []).filter(a=>a.active && a.scope.kind===scope.kind && a.scope.id===scope.id);
