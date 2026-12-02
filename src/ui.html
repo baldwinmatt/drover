@@ -115,7 +115,7 @@ const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(bo
 
 // ---- state --------------------------------------------------------------------
 let D = { projects: [], workstreams: [], runs: [], questions: [], panes: null, session: '' };
-let sig = '', timer = null, sel = location.hash.slice(1) || '', m = 'list';
+let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '' };
 const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => D.runs.find(r => r.id === id);
 const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
@@ -136,19 +136,19 @@ function needs() {
   const rank = { question: 0, trust: 0, saved: 1 };
   return items.sort((a, b) => rank[a.kind] - rank[b.kind] || a.ms - b.ms);
 }
-const wsNeeds = (w) => needs().filter(n => n.run && n.run.workstream_id === w).length;
+const needCounts = (N) => { const c = {}; for (const n of N) if (n.run) c[n.run.workstream_id] = (c[n.run.workstream_id] || 0) + 1; return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
 const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'] };
 
 // ---- rail ---------------------------------------------------------------------
 function rail() {
-  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), N = needs();
+  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), N = needs(), NC = needCounts(N), wsNeeds = (w) => NC[w] || 0;
   let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"></div>`;
   h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
     const [label, chip] = KIND[n.kind];
-    h += `<div class="qrow" role="treeitem" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.q ? n.q.text : 'Claude Code asks to trust the working directory')}</span></div><div class="l2">${esc(where(n.run))} · ${ago(n.ms)}</div></div>`;
+    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.q ? n.q.text : 'Claude Code asks to trust the working directory')}</span></div><div class="l2">${esc(where(n.run))} · ${ago(n.ms)}</div></div>`;
   }
   h += `<div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
@@ -156,12 +156,12 @@ function rail() {
     const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id))));
     if (f && !wss.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0);
-    h += `<div class="row proj" role="treeitem" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
+    h += `<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
     if (!isOpen) continue;
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
-      h += `<div class="row ws" role="treeitem" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
-      if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(r.id)}</span><span class="meta">${esc(STATUS(r))}</span></div>`;
+      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
+      if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(r.id)}</span><span class="meta">${esc(STATUS(r))}</span></div>`;
     }
   }
   h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><button class="b">Create project</button></form>`;
@@ -181,7 +181,7 @@ function qcard(q, withRun) {
   }
   return h + '</div>';
 }
-function runCrumb(r) { const w = wsOf(r.workstream_id); return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
+function runCrumb(r) { const w = wsOf(r.workstream_id); if (!w) return ''; return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
 function runPanel(r) {
   const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
@@ -235,11 +235,14 @@ function detail() {
 // ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
 function render() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
+  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel'].map(n => a.dataset[n] != null && `[data-${n}="${CSS.escape(a.dataset[n])}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : '')).find(Boolean);
+  const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
   rail(); detail();
   for (const i of document.querySelectorAll('[data-key]')) i.value = drafts[i.dataset.key] ?? '';
   $('rail').scrollTop = sr; $('detail').scrollTop = sd;
+  if (fsel) { const i = document.querySelector(fin + fsel); if (i) i.focus(); }
   if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus(); try { i.setSelectionRange(...caret); } catch {} } }
 }
 // Expand the tree so the selected row is visible.
@@ -260,7 +263,8 @@ async function refresh(force) {
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
     if (force || s !== sig) { sig = s; D = next; render(); }
     $('session').classList.toggle('bad', !!p.error);
-  } catch (err) { if (err.message !== 'not authenticated') banner('Hub unreachable: ' + err.message); }
+    if (hubDown) { hubDown = false; banner(''); }
+  } catch (err) { if (err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } }
 }
 async function act(fn, refusal) {
   try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return; }
@@ -291,7 +295,9 @@ document.addEventListener('submit', (e) => {
 document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k === 'filter') render(); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else { m = 'list'; render(); } return; }
-  if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
+  const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');
+  if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }
+  if (/^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
   const rows = [...document.querySelectorAll('#rail [data-sel]')], i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
   if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);
   else if (e.key === '/') { e.preventDefault(); $('filter').focus(); }
