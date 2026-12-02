@@ -483,7 +483,7 @@ impl RemoteMcp {
                 ArtifactReference::Url { .. } => {}
             }
         }
-        match &request {
+        match &mut request {
             Request::ReportArtifact {
                 report_id,
                 reference,
@@ -492,7 +492,10 @@ impl RemoteMcp {
                 handoff,
                 ..
             } => {
-                crate::artifacts::validate_report(report_id, reference, *group, title, *handoff)?;
+                let (canonical_id, _, _, _) = crate::artifacts::validate_report(
+                    report_id, reference, *group, title, *handoff,
+                )?;
+                *report_id = canonical_id;
             }
             Request::ReportPush {
                 report_id,
@@ -900,6 +903,7 @@ mod tests {
         let persisted = std::fs::read(&path).unwrap();
         let mut changed = doc;
         changed["title"] = json!("Different payload");
+        changed["report_id"] = json!(" doc ");
         assert!(mcp
             .agent(&token, serde_json::from_value(changed).unwrap())
             .await

@@ -82,6 +82,8 @@ pub struct PullObservation {
     pub approved_reviews: BTreeSet<String>,
     pub required_checks_known: bool,
     #[serde(default)]
+    pub check_access_error: bool,
+    #[serde(default)]
     pub required_checks_baselined: bool,
 }
 #[derive(Clone)]
@@ -278,6 +280,7 @@ impl GitHub {
         };
         let mut failures = BTreeSet::new();
         let mut pending = BTreeSet::new();
+        let mut check_access_error = false;
         if known && !required.is_empty() {
             let checks = self
                 .member_pages(
@@ -293,6 +296,8 @@ impl GitHub {
                     "statuses",
                 )
                 .await;
+            check_access_error = checks.is_err()
+                || (statuses.is_err() && required.iter().any(|check| check.app_id.is_none()));
             let result = evaluate_available_checks(
                 &required,
                 checks.as_deref().ok(),
@@ -329,6 +334,7 @@ impl GitHub {
                 failing_required_checks: failures,
                 pending_required_checks: pending,
                 required_checks_known: known,
+                check_access_error,
                 required_checks_baselined: known,
             },
         ))
@@ -739,7 +745,9 @@ impl Store {
                     );
                 }
                 s.data.artifact_data.artifacts[index].title = update.title;
-                s.data.artifact_data.artifacts[index].access = if current.required_checks_known
+                s.data.artifact_data.artifacts[index].access = if current.check_access_error {
+                    "PR verified; required check access unavailable"
+                } else if current.required_checks_known
                     && !current.pending_required_checks.is_empty()
                 {
                     "PR verified; required checks pending"
@@ -914,6 +922,7 @@ mod tests {
             approved_reviews: BTreeSet::new(),
             pending_required_checks: BTreeSet::new(),
             required_checks_known: true,
+            check_access_error: false,
             required_checks_baselined: true,
         }
     }
@@ -1183,7 +1192,10 @@ mod tests {
             } else if path.ends_with("/branches/main") {
                 serde_json::json!({"protected":case!=3})
             } else if path.ends_with("/check-runs") {
-                if case == 5 {
+                if case == 10 {
+                    status = StatusCode::FORBIDDEN;
+                    serde_json::json!({})
+                } else if case == 5 {
                     serde_json::json!({"check_runs":[{"id":99,"name":"build","app":{"id":8},"conclusion":"failure"}]})
                 } else if case == 6 || case == 8 || case == 9 {
                     serde_json::json!({"check_runs":[{"id":1,"name":"build","app":{"id":7},"conclusion":"failure"},{"id":2,"name":"build","app":{"id":7},"conclusion":"success"},{"id":99,"name":"build","app":{"id":8},"conclusion":"failure"}]})
@@ -1232,14 +1244,15 @@ mod tests {
                 .count(),
             1
         );
-        for unavailable in [1, 2, 4, 5] {
+        for unavailable in [1, 2, 4, 5, 10] {
             case.store(unavailable, Ordering::SeqCst);
             let observed = client.pull("example/repo", 1).await.unwrap().1;
             assert_eq!(
                 observed.required_checks_known,
-                unavailable == 5,
+                unavailable == 5 || unavailable == 10,
                 "case {unavailable}"
             );
+            assert_eq!(observed.check_access_error, unavailable == 10);
             apply(&mut s, &p.id, Ok(observed));
             assert_eq!(
                 s.data

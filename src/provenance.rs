@@ -117,6 +117,7 @@ mod tests {
                     failing_required_checks: BTreeSet::new(),
                     pending_required_checks: BTreeSet::new(),
                     required_checks_known: true,
+                    check_access_error: false,
                     required_checks_baselined: true,
                 }),
                 projects: vec![ProjectTarget {
