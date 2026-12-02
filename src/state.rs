@@ -823,12 +823,16 @@ impl Store {
         if !q.choices.is_empty() && !q.choices.contains(&answer) {
             bail!("the answer must be one of the offered choices");
         }
+        let previous = q.clone();
         let q = self.data.questions.iter_mut().find(|q| q.id == id).unwrap();
         q.status = QuestionStatus::AnswerSaved;
         q.answer = Some(answer);
         q.answered_ms = Some(now_ms());
         let q = q.clone();
-        self.save()?;
+        if let Err(e) = self.save() {
+            *self.data.questions.iter_mut().find(|q| q.id == id).unwrap() = previous;
+            return Err(e);
+        }
         Ok(q)
     }
 
@@ -841,9 +845,13 @@ impl Store {
             .find(|q| q.id == id)
             .with_context(|| format!("unknown question {id}"))?;
         if q.status == QuestionStatus::AnswerSaved {
+            let previous = q.clone();
             q.status = QuestionStatus::Delivered;
             let q = q.clone();
-            self.save()?;
+            if let Err(e) = self.save() {
+                *self.data.questions.iter_mut().find(|q| q.id == id).unwrap() = previous;
+                return Err(e);
+            }
             return Ok(q);
         }
         Ok(q.clone())
@@ -1435,6 +1443,68 @@ mod tests {
         let done = s.confirm_delivery(&q.id).unwrap();
         assert_eq!(done.status, QuestionStatus::Delivered);
         assert_eq!(done.answer.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn failed_question_saves_restore_memory_and_retry_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let q = s.ask_question(&r.id, "Which?", &[]).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(s.answer_question(&q.id, "A").is_err());
+        assert_eq!(s.question(&q.id).unwrap().status, QuestionStatus::Waiting);
+        assert_eq!(s.question(&q.id).unwrap().answer, None);
+        assert_eq!(s.question(&q.id).unwrap().answered_ms, None);
+        std::fs::remove_dir(&tmp).unwrap();
+        s.answer_question(&q.id, "B").unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.question(&q.id).unwrap().answer.as_deref(),
+            Some("B")
+        );
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(s.confirm_delivery(&q.id).is_err());
+        assert_eq!(
+            s.question(&q.id).unwrap().status,
+            QuestionStatus::AnswerSaved
+        );
+        std::fs::remove_dir(&tmp).unwrap();
+        s.confirm_delivery(&q.id).unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.question(&q.id).unwrap().status,
+            QuestionStatus::Delivered
+        );
+    }
+
+    #[test]
+    fn failed_delivery_save_restores_saved_answer_and_retry_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let q = s.ask_question(&r.id, "Which?", &[]).unwrap();
+        s.answer_question(&q.id, "A").unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(s.confirm_delivery(&q.id).is_err());
+        assert_eq!(
+            s.question(&q.id).unwrap().status,
+            QuestionStatus::AnswerSaved
+        );
+        std::fs::remove_dir(&tmp).unwrap();
+        s.confirm_delivery(&q.id).unwrap();
+        assert_eq!(
+            Store::open(&path).unwrap().question(&q.id).unwrap().status,
+            QuestionStatus::Delivered
+        );
     }
 
     #[test]
