@@ -37,6 +37,10 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/projects/:id/default-workstream", post(default_workstream))
         .route("/projects/:id/maps", post(register_map))
         .route("/maps/:id/refresh", post(refresh_map))
+        .route(
+            "/maps/:id/retired/:ticket/release",
+            post(release_retired_ticket),
+        )
         .route("/maps/:id/decisions/:ticket", post(resolve_map_decision))
         .route("/source-launches/preview", post(preview_source))
         .route("/source-launches", post(launch_source))
@@ -724,6 +728,25 @@ async fn register_map(
             host: b.host,
             path: b.path,
             workstream_id: b.workstream_id,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct RetiredTicketBody {
+    registration_revision: u64,
+}
+async fn release_retired_ticket(
+    State(app): State<Shared>,
+    Path((id, ticket)): Path<(String, u32)>,
+    Json(body): Json<RetiredTicketBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ReleaseRetiredTicket {
+            map_id: id,
+            ticket,
+            registration_revision: body.registration_revision,
         },
     )
     .await

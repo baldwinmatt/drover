@@ -520,6 +520,7 @@ function decisionTicketNumbers(mapId) {
 function mapPanel(map,selectedTicket) {
  const snapshot=map.snapshot,ws=map.default_workstream_id;
  let h=`<div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><p>Authoritative source: ${esc(map.source.host)}:${esc(map.source.path)} · ${snapshot?'last valid '+ago(snapshot.read_ms)+' ago':'not yet read'}</p><button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button>${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; last valid state is shown.</div>`:''}`;
+ for(const number of map.retired_numbers??[])h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;
  for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>r.source_preview?.source.kind==='map'&&r.source_preview.source.map_id===map.id&&r.source_preview.source.ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
  if(sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}))||(!map.unavailable&&t.status==='open'&&t.reason===null&&!t.owner_decision))h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
  const decisions=decisionPendings(map.id,t.number),authority=decisionAuthority(map);
@@ -665,6 +666,7 @@ document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
   if((t=c('[data-read-document]'))) return go('document:'+t.dataset.readDocument);
+  if((t=c('[data-release-retired]'))) {const [id,number]=t.dataset.releaseRetired.split(':');return act(()=>post('/maps/'+encodeURIComponent(id)+'/retired/'+number+'/release',{registration_revision:Number(t.dataset.registration)}),'Ticket release refused');}
   if((t=c('[data-refresh-map]'))) {sourceGeneration++;sourcePreview=null;return act(()=>post('/maps/'+encodeURIComponent(t.dataset.refreshMap)+'/refresh',{}),'Map refresh refused');}
   if(c('[data-confirm-source]')) return confirmSource(sourcePreview);
   if((t=c('[data-check-source]'))) return checkSource(t.dataset.checkSource);

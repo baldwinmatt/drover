@@ -36,6 +36,9 @@ pub struct TrackedMap {
     pub unavailable: Option<String>,
     pub last_checked_ms: u64,
     pub retired_numbers: BTreeSet<u32>,
+    /// Identity evidence for new retirements; old number-only records stay reserved.
+    #[serde(default)]
+    pub retired_tickets: BTreeMap<u32, (String, String)>,
     #[serde(default)]
     pub location_binding: Option<String>,
     #[serde(default)]
@@ -912,6 +915,32 @@ impl Store {
         }
         Ok(result)
     }
+    pub fn release_retired_ticket(
+        &mut self,
+        id: &str,
+        number: u32,
+        registration_revision: u64,
+    ) -> Result<TrackedMap> {
+        self.planning_edit(|data| {
+            let map = data
+                .planning
+                .maps
+                .iter_mut()
+                .find(|m| m.id == id)
+                .context("unknown map")?;
+            ensure!(
+                map.registration_revision == registration_revision,
+                "map registration changed; review the retired ticket again"
+            );
+            ensure!(
+                map.retired_numbers.remove(&number),
+                "ticket number is not retired"
+            );
+            map.retired_tickets.remove(&number);
+            Ok(map.clone())
+        })
+    }
+
     pub fn observe_map(
         &mut self,
         id: &str,
@@ -944,18 +973,24 @@ impl Store {
                         return Ok(m.clone());
                     }
                     m.location_binding = Some(next.location.clone());
-                    if next
-                        .tickets
-                        .iter()
-                        .any(|t| m.retired_numbers.contains(&t.number))
-                    {
-                        m.unavailable = Some("a retired ticket number was reused".into());
+                    let reused: Vec<_> = next.tickets.iter().filter(|t| {
+                        m.retired_numbers.contains(&t.number)
+                            && m.retired_tickets.get(&t.number)
+                                != Some(&(t.path.clone(), t.title.clone()))
+                    }).map(|t| t.number.to_string()).collect();
+                    if !reused.is_empty() {
+                        m.unavailable = Some(format!("retired ticket numbers were reused: {}", reused.join(", ")));
                         return Ok(m.clone());
+                    }
+                    for t in &next.tickets {
+                        m.retired_numbers.remove(&t.number);
+                        m.retired_tickets.remove(&t.number);
                     }
                     if let Some(old) = &m.snapshot {
                         for t in &old.tickets {
                             if !next.tickets.iter().any(|n| n.number == t.number) {
                                 m.retired_numbers.insert(t.number);
+                                m.retired_tickets.insert(t.number, (t.path.clone(), t.title.clone()));
                             }
                         }
                         for t in &mut next.tickets {
@@ -1291,6 +1326,7 @@ mod tests {
             unavailable: None,
             last_checked_ms: 0,
             retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
         });
@@ -1613,6 +1649,60 @@ mod tests {
         assert_eq!(read(d.path()).tickets[4].status, "resolved");
     }
     #[test]
+    fn temporarily_missing_ticket_recovers_after_restart_without_allowing_reuse() {
+        let d = fixture();
+        let state = d.path().join("state.json");
+        let mut s = Store::open(&state).unwrap();
+        let p = s.create_project("P").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        s.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id,
+            source: source.clone(),
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+        });
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let ticket = d.path().join("issues/02-ticket.md");
+        let text = std::fs::read_to_string(&ticket).unwrap();
+        std::fs::remove_file(&ticket).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        drop(s);
+        let mut s = Store::open(&state).unwrap();
+        std::fs::write(&ticket, &text).unwrap();
+        let recovered = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(recovered.unavailable, None);
+        assert_eq!(recovered.snapshot.unwrap().tickets.len(), 5);
+        std::fs::remove_file(&ticket).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::write(
+            d.path().join("issues/02-new.md"),
+            "# Replacement\nType: task\nStatus: open\n",
+        )
+        .unwrap();
+        let refused = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(refused.unavailable.unwrap().contains("2"));
+        assert!(s.release_retired_ticket("m", 2, 99).is_err());
+        assert!(s.data.planning.maps[0].retired_numbers.contains(&2));
+        s.release_retired_ticket("m", 2, 1).unwrap();
+        let accepted = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(accepted.unavailable, None);
+        assert_eq!(accepted.snapshot.unwrap().tickets[1].title, "Replacement");
+    }
+
+    #[test]
     fn stale_maps_preserve_last_valid_state_and_retired_numbers() {
         let d = fixture();
         let mut s = Store::open(d.path().join("state.json")).unwrap();
@@ -1634,6 +1724,7 @@ mod tests {
             unavailable: None,
             last_checked_ms: 0,
             retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
         });
@@ -1693,6 +1784,7 @@ mod tests {
             unavailable: None,
             last_checked_ms: 0,
             retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
         });
@@ -1776,6 +1868,7 @@ mod tests {
             unavailable: None,
             last_checked_ms: 0,
             retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
         });

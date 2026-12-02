@@ -43,6 +43,11 @@ pub enum Request {
         path: String,
         workstream_id: Option<String>,
     },
+    ReleaseRetiredTicket {
+        map_id: String,
+        ticket: u32,
+        registration_revision: u64,
+    },
     RefreshMap {
         map_id: String,
     },
@@ -1566,6 +1571,24 @@ impl Hub {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
             },
+            Request::ReleaseRetiredTicket {
+                map_id,
+                ticket,
+                registration_revision,
+            } => {
+                let result = self.store.lock().unwrap().release_retired_ticket(
+                    &map_id,
+                    ticket,
+                    registration_revision,
+                );
+                match result {
+                    Ok(_) => match self.refresh_map(&map_id).await {
+                        Ok(map) => Response::Map { ok: true, map },
+                        Err(e) => err(e),
+                    },
+                    Err(e) => err(e),
+                }
+            }
             Request::RefreshMap { map_id } => match self.refresh_map(&map_id).await {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
@@ -2877,6 +2900,7 @@ impl Hub {
                     unavailable: Some("source has not been verified".into()),
                     last_checked_ms: 0,
                     retired_numbers: Default::default(),
+                    retired_tickets: Default::default(),
                     location_binding: observed.as_ref().ok().map(|s| s.location.clone()),
                     registration_revision: 1,
                 });
