@@ -44,11 +44,11 @@ try{
  await page.mouse.move(pressedPoint.x,pressedPoint.y);await page.mouse.down();
  appendFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'pressed-history-report',at_ms:Date.now(),kind:'status_reported',actor:'agent',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:run,artifact_id:null,reference:null,outcome:null})+'\n');
  await page.evaluate(()=>refreshHistory());await page.waitForFunction(()=>historyView.history?.entries.some(e=>e.report_count===6),{timeout:15000});assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','history replaced the pressed link');
- await page.mouse.up();await page.waitForSelector('#detail [data-status="running"]');assert((await page.$eval('#detail',e=>e.innerText)).includes(adopted));
+ await page.mouse.up();await page.waitForSelector('#detail [data-status="running"]');assert.equal(await page.$eval('#detail [data-run-id]',e=>e.textContent),adopted);assert.equal(await page.evaluate(()=>sel),'run:'+adopted);
  await click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector(section);
  // Let the ordinary live-state refresh settle before changing only the ledger.
  await new Promise(r=>setTimeout(r,4200));
- const older=(await api('/workstreams/'+ws+'/history')).history.entries.find(e=>e.label==='Run launched');
+ const older=(await api('/workstreams/'+ws+'/history')).history.entries.find(e=>e.label.endsWith(' · Run launched')&&e.run_ids.includes(run));
  const olderLink=section+` [data-history-entry="${older.id}"] [data-sel="run:${run}"]`;
  await page.focus(olderLink);
  appendFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'focus-refresh-only',at_ms:Date.now(),kind:'run_outcome',actor:'drover',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:run,artifact_id:null,reference:null,outcome:'running'})+'\n');
