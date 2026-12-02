@@ -1709,3 +1709,232 @@ fn restarting_on_another_named_herdr_server_refuses_wake_and_controls_for_old_ru
         .unwrap()
         .contains("agent prompt"));
 }
+
+#[test]
+fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"session-workflow","agent_status":"idle"}]}).to_string()).unwrap();
+    let mut h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (_, p) = post(&h, &cookie, "/api/projects", r#"{"name":"Workflows"}"#);
+    let pid = p["project"]["id"].as_str().unwrap();
+    let (_, w) = post(
+        &h,
+        &cookie,
+        &format!("/api/projects/{pid}/workstreams"),
+        r#"{"name":"Feature"}"#,
+    );
+    let ws = w["workstream"]["id"].as_str().unwrap();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/projects/{pid}/execution"),
+            &serde_json::json!({"default_host":"local","checkouts":{"local":dir.path()}})
+                .to_string()
+        )
+        .0,
+        200
+    );
+    let fields = serde_json::json!({"name":"Review","instructions":"Read the parser","cli":"claude","model":"sonnet"});
+    let (_, f) = post(
+        &h,
+        &cookie,
+        &format!("/api/projects/{pid}/workflows"),
+        &fields.to_string(),
+    );
+    let fid = f["workflow"]["id"].as_str().unwrap();
+    let options = serde_json::json!({"workflow_id":fid,"prompt":"Find the edge case"});
+    let preview_path = format!("/api/workstreams/{ws}/preview");
+    let launch_path = format!("/api/workstreams/{ws}/workflow-runs");
+    let (st, p1) = post(&h, &cookie, &preview_path, &options.to_string());
+    assert_eq!(st, 200, "{p1}");
+    let (_, first) = post(
+        &h,
+        &cookie,
+        &launch_path,
+        &serde_json::json!({"options":options,"expected":p1["preview"]}).to_string(),
+    );
+    assert_eq!(first["run"]["launch"]["workflow_revision"], 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run_view(&h, &cookie, first["run"]["id"].as_str().unwrap())["launch_prompt_outcome"]
+        != "submitted"
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let edited = serde_json::json!({"workflow_id":fid,"name":"Review","instructions":"Read the tests","cli":"codex","model":"gpt-5.4"});
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/projects/{pid}/workflows"),
+            &edited.to_string()
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &launch_path,
+            &serde_json::json!({"options":options,"expected":p1["preview"]}).to_string()
+        )
+        .0,
+        400,
+        "stale preview launched"
+    );
+    // The next launched CLI occupies the synthetic new tab.
+    std::fs::write(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":"session-workflow2","agent_status":"idle"}]}).to_string()).unwrap();
+    let (_, p2) = post(&h, &cookie, &preview_path, &options.to_string());
+    assert_eq!(p2["preview"]["workflow_revision"], 2);
+    assert_eq!(p2["preview"]["cli"], "codex");
+    let (st, second) = post(
+        &h,
+        &cookie,
+        &launch_path,
+        &serde_json::json!({"options":options,"expected":p2["preview"]}).to_string(),
+    );
+    assert_eq!(st, 200, "{second}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("Read the tests")
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("--model sonnet"));
+    assert!(calls.contains("--model gpt-5.4"));
+    assert!(calls.contains("agent prompt w1:p9 Read the tests\n\nFind the edge case"));
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &preview_path,
+            &serde_json::json!({"workflow_id":fid,"prompt":"Task","host":"offline"}).to_string()
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &preview_path,
+            &serde_json::json!({"workflow_id":fid,"prompt":"Task","cli":"claude"}).to_string()
+        )
+        .0,
+        400
+    );
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    drop(h);
+    h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let id = first["run"]["id"].as_str().unwrap();
+    let first_after = run_view(&h, &cookie, id);
+    assert_eq!(first_after["launch"]["workflow_revision"], 1);
+    assert_eq!(
+        first_after["launch"]["final_prompt"],
+        "Read the parser\n\nFind the edge case"
+    );
+    assert_eq!(first_after["launch"]["cli"], "claude");
+    assert_eq!(
+        run_view(&h, &cookie, second["run"]["id"].as_str().unwrap())["launch"]["workflow_revision"],
+        2
+    );
+}
+
+#[test]
+fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let panes = dir.path().join("panes");
+    std::fs::write(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"first-conversation","agent_status":"idle"}]}).to_string()).unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    let ws = store.create_workstream(&p.id, "W").unwrap();
+    store
+        .configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), dir.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+    let f = store
+        .save_workflow(
+            &p.id,
+            None,
+            drover::workflow::WorkflowFields {
+                name: "F".into(),
+                instructions: "First line\nSecond line".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let options = drover::workflow::LaunchOptions {
+        workflow_id: f.id,
+        prompt: "Final task".into(),
+        ..Default::default()
+    };
+    let expected = drover::workflow::resolve(&store.data, &ws.id, &options).unwrap();
+    drop(store);
+    let envs = [
+        ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ("FAKE_HERDR_PROMPT_FAIL", "1"),
+    ];
+    let mut h = start_with(dir.path(), "demo", &envs);
+    let cookie = login(&h);
+    let (st, r) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{}/workflow-runs", ws.id),
+        &serde_json::json!({"options":options,"expected":expected}).to_string(),
+    );
+    assert_eq!(st, 200, "{r}");
+    let id = r["run"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run_view(&h, &cookie, id)["launch_prompt_outcome"] != "delivery_unknown" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let count = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("agent prompt"))
+            .count()
+    };
+    assert_eq!(count(), 1);
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("First line\nSecond line\n\nFinal task"));
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    drop(h);
+    h = start_with(dir.path(), "demo", &envs);
+    let cookie = login(&h);
+    assert_eq!(
+        run_view(&h, &cookie, id)["launch_prompt_outcome"],
+        "delivery_unknown"
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(count(), 1);
+    assert_eq!(
+        run_view(&h, &cookie, id)["agent_session"],
+        "first-conversation"
+    );
+}

@@ -34,6 +34,10 @@ pub fn router(socket: PathBuf, token: String) -> Router {
     let api = Router::new()
         .route("/overview", get(overview))
         .route("/projects", post(create_project))
+        .route("/projects/:id/execution", post(configure_project))
+        .route("/projects/:id/workflows", post(save_workflow))
+        .route("/workstreams/:id/preview", post(preview_workflow))
+        .route("/workstreams/:id/workflow-runs", post(launch_workflow))
         .route("/projects/:id/priority", post(set_project_priority))
         .route("/workstreams/:id/priority", post(set_workstream_priority))
         .route("/projects/:id/workstreams", post(create_workstream))
@@ -316,6 +320,82 @@ async fn decide_trust(
             run_id: id,
             request_id: b.request_id,
             allow: b.allow,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ExecutionBody {
+    default_host: Option<String>,
+    checkouts: std::collections::BTreeMap<String, String>,
+}
+async fn configure_project(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<ExecutionBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ConfigureProject {
+            project_id: id,
+            default_host: b.default_host,
+            checkouts: b.checkouts,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct WorkflowBody {
+    workflow_id: Option<String>,
+    #[serde(flatten)]
+    fields: crate::workflow::WorkflowFields,
+}
+async fn save_workflow(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<WorkflowBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::SaveWorkflow {
+            project_id: id,
+            workflow_id: b.workflow_id,
+            fields: b.fields,
+        },
+    )
+    .await
+}
+async fn preview_workflow(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(options): Json<crate::workflow::LaunchOptions>,
+) -> Response {
+    forward(
+        &app,
+        Request::PreviewWorkflow {
+            workstream_id: id,
+            options,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct WorkflowLaunchBody {
+    options: crate::workflow::LaunchOptions,
+    expected: crate::workflow::EffectiveLaunch,
+}
+async fn launch_workflow(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<WorkflowLaunchBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::LaunchWorkflow {
+            workstream_id: id,
+            options: b.options,
+            expected: Box::new(b.expected),
         },
     )
     .await

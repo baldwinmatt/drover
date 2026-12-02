@@ -108,6 +108,9 @@ try {
   await priority('next');
   await page.keyboard.press('-');
   await priority('later');
+  // Ticket 22 gates Needs you below next; return this run to the queue before the question demo.
+  await page.click('[aria-label="Raise workstream priority"]');
+  await priority('next');
   const cwdInput = 'input[placeholder^="Absolute working"]';
   await page.waitForSelector(cwdInput, { visible: true });
   const click = (text) => page.evaluate((t) => [...document.querySelectorAll('button')].find(b => b.textContent === t).click(), text);

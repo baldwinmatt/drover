@@ -21,7 +21,9 @@ Questions: a launched run gets its own MCP server (`drover mcp`, configured for 
 
 Trust dialog: if Claude Code asks to trust a new working directory, the run stays `launching` as **Waiting for owner** and offers **Trust folder** / **Exit** only for the verified two-option dialog. The hub rechecks the pane and exact request, reads the current selection, persists the decision and sends the required selection keys. Unknown or changed dialogs fall back to **Open pane**. A repeated decision cannot send input twice. Drover sees the dialog close and moves the run to `running`, or to `unknown` if Claude Code left the pane.
 
-Priority: select a project or workstream and use the **+** / **−** buttons (or `+` / `-` keys) to move between `now`, `next`, `later`, and `parked`. New and older records default to `next`. The rail shows priority and sorts workstreams within each project. Priority persists across reloads and restarts; attention queue filtering and ordering arrive in slice 22.
+Priority: select a project or workstream and use the **+** / **−** buttons (or `+` / `-` keys) to move between `now`, `next`, `later`, and `parked`. New and older records default to `next`. The rail shows priority and sorts workstreams within each project. Priority persists across reloads and restarts; Needs you admits only `now` and `next` workstreams, ordered by priority then age. Hidden counts show below the queue and in the rail.
+
+Workflows: configure the project checkout and default host, save a reusable workflow, then preview and confirm a launch from a workstream. Each run retains the workflow revision and effective settings. See [workflows and the attention queue](docs/workflows.md).
 
 ## Tests
 

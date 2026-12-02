@@ -1,0 +1,366 @@
+//! Project-scoped launch templates and the settings frozen on a run.
+use crate::state::StateData;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowFields {
+    pub name: String,
+    pub instructions: String,
+    #[serde(default)]
+    pub cli: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Workflow {
+    pub id: String,
+    pub project_id: String,
+    pub revision: u64,
+    #[serde(flatten)]
+    pub fields: WorkflowFields,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LaunchOptions {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub cli: Option<String>,
+    /// An explicit empty string selects the CLI's default instead of the template model.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    pub prompt: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EffectiveLaunch {
+    pub workflow_id: String,
+    pub workflow_revision: u64,
+    pub workflow_name: String,
+    pub host: String,
+    pub cwd: String,
+    pub cli: String,
+    pub model: Option<String>,
+    pub instructions: String,
+    pub prompt: String,
+    pub final_prompt: String,
+}
+
+pub fn supported_cli(cli: &str) -> Result<()> {
+    if !matches!(cli, "claude" | "codex" | "opencode") {
+        bail!("unsupported agent CLI {cli}");
+    }
+    Ok(())
+}
+
+pub fn validate_fields(fields: &WorkflowFields) -> Result<()> {
+    if fields.name.trim().is_empty() || fields.name.chars().count() > 200 {
+        bail!("workflow name must contain 1 to 200 characters");
+    }
+    if fields.instructions.chars().count() > 16000 {
+        bail!("workflow instructions must be at most 16000 characters");
+    }
+    if let Some(cli) = &fields.cli {
+        supported_cli(cli)?;
+    }
+    if let Some(model) = fields.model.as_deref().filter(|m| !m.is_empty()) {
+        let cli = fields
+            .cli
+            .as_deref()
+            .context("choose a workflow CLI before setting a model")?;
+        validate_model(cli, model)?;
+    }
+    if fields
+        .host
+        .as_ref()
+        .is_some_and(|h| h.trim().is_empty() || h.len() > 200)
+    {
+        bail!("host must contain 1 to 200 characters");
+    }
+    Ok(())
+}
+
+/// A deliberately bounded model surface; unknown models require the CLI default.
+fn validate_model(cli: &str, model: &str) -> Result<()> {
+    let compatible = match cli {
+        "claude" => matches!(model, "sonnet" | "opus" | "haiku") || model.starts_with("claude-"),
+        "codex" => model.starts_with("gpt-") || model.starts_with("o3") || model.starts_with("o4"),
+        "opencode" => model
+            .split_once('/')
+            .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty()),
+        _ => false,
+    };
+    if !compatible || model.len() > 200 || model.chars().any(char::is_whitespace) {
+        bail!("model {model:?} is incompatible with {cli}; select a compatible model or use the CLI default");
+    }
+    Ok(())
+}
+
+pub fn resolve(
+    data: &StateData,
+    workstream_id: &str,
+    options: &LaunchOptions,
+) -> Result<EffectiveLaunch> {
+    let workstream = data
+        .workstreams
+        .iter()
+        .find(|w| w.id == workstream_id)
+        .context("unknown workstream")?;
+    let project = data
+        .projects
+        .iter()
+        .find(|p| p.id == workstream.project_id)
+        .context("unknown project")?;
+    let workflow = data
+        .workflows
+        .iter()
+        .find(|w| w.id == options.workflow_id && w.project_id == project.id)
+        .context("workflow does not belong to this project")?;
+    let host = options
+        .host
+        .as_deref()
+        .or(workflow.fields.host.as_deref())
+        .or(project.default_host.as_deref())
+        .context("choose an execution host")?;
+    if host != "local" {
+        bail!("host {host:?} is unavailable; select local explicitly (remote workflow execution requires the spoke integration)");
+    }
+    let cwd = project
+        .checkouts
+        .get(host)
+        .context("project checkout is missing for this host; configure it on the project")?;
+    if !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir() {
+        bail!("project checkout is unavailable on {host}: {cwd}");
+    }
+    let cli = options
+        .cli
+        .as_deref()
+        .or(workflow.fields.cli.as_deref())
+        .unwrap_or("claude");
+    supported_cli(cli)?;
+    if options.model.is_none()
+        && workflow.fields.model.is_some()
+        && workflow.fields.cli.as_deref().is_some_and(|c| c != cli)
+    {
+        bail!("the workflow model belongs to a different CLI; select a compatible model or use the CLI default");
+    }
+    let model = options
+        .model
+        .as_ref()
+        .or(workflow.fields.model.as_ref())
+        .filter(|m| !m.is_empty())
+        .cloned();
+    if let Some(model) = &model {
+        validate_model(cli, model)?;
+    }
+    let instructions = options
+        .instructions
+        .as_ref()
+        .unwrap_or(&workflow.fields.instructions)
+        .trim()
+        .to_string();
+    let prompt = options.prompt.trim().to_string();
+    if prompt.is_empty() || prompt.chars().count() > 16000 || instructions.chars().count() > 16000 {
+        bail!("instructions and task prompt must each be at most 16000 characters, with a nonempty task prompt");
+    }
+    let final_prompt = if instructions.is_empty() {
+        prompt.clone()
+    } else {
+        format!("{instructions}\n\n{prompt}")
+    };
+    Ok(EffectiveLaunch {
+        workflow_id: workflow.id.clone(),
+        workflow_revision: workflow.revision,
+        workflow_name: workflow.fields.name.clone(),
+        host: host.into(),
+        cwd: cwd.clone(),
+        cli: cli.into(),
+        model,
+        instructions,
+        prompt,
+        final_prompt,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Store;
+    #[test]
+    fn resolves_precedence_models_and_project_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        s.configure_project(
+            &p.id,
+            Some("missing".into()),
+            [("local".into(), dir.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+        let f = s
+            .save_workflow(
+                &p.id,
+                None,
+                WorkflowFields {
+                    name: "Review".into(),
+                    instructions: "Read carefully".into(),
+                    cli: Some("claude".into()),
+                    model: Some("sonnet".into()),
+                    host: Some("local".into()),
+                },
+            )
+            .unwrap();
+        let mut o = LaunchOptions {
+            workflow_id: f.id.clone(),
+            prompt: "Review parser".into(),
+            ..Default::default()
+        };
+        let resolved = resolve(&s.data, &w.id, &o).unwrap();
+        assert_eq!(resolved.host, "local");
+        assert_eq!(resolved.final_prompt, "Read carefully\n\nReview parser");
+        o.host = Some("offline".into());
+        assert!(resolve(&s.data, &w.id, &o)
+            .unwrap_err()
+            .to_string()
+            .contains("unavailable"));
+        o.host = None;
+        o.cli = Some("codex".into());
+        assert!(resolve(&s.data, &w.id, &o).is_err());
+        o.model = Some("".into());
+        assert_eq!(resolve(&s.data, &w.id, &o).unwrap().model, None);
+        o.model = Some("sonnet".into());
+        assert!(resolve(&s.data, &w.id, &o).is_err());
+        let other = s.create_project("Other").unwrap();
+        let other_ws = s.create_workstream(&other.id, "W").unwrap();
+        assert!(resolve(&s.data, &other_ws.id, &o).is_err());
+        let run = s
+            .create_run_with_launch(
+                &w.id,
+                &resolved.cli,
+                &resolved.cwd,
+                "demo",
+                Some(resolved.clone()),
+            )
+            .unwrap();
+        s.save_workflow(
+            &p.id,
+            Some(&f.id),
+            WorkflowFields {
+                name: "Edited".into(),
+                instructions: "Different".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(s);
+        let s = Store::open(dir.path().join("state.json")).unwrap();
+        assert_eq!(
+            s.data.runs.iter().find(|r| r.id == run.id).unwrap().launch,
+            Some(resolved)
+        );
+        assert_eq!(s.data.workflows[0].revision, 2);
+    }
+    #[test]
+    fn missing_host_and_checkout_are_errors_without_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let f = s
+            .save_workflow(
+                &p.id,
+                None,
+                WorkflowFields {
+                    name: "F".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut o = LaunchOptions {
+            workflow_id: f.id,
+            prompt: "Task".into(),
+            ..Default::default()
+        };
+        assert!(resolve(&s.data, &w.id, &o)
+            .unwrap_err()
+            .to_string()
+            .contains("choose an execution host"));
+        o.host = Some("local".into());
+        assert!(resolve(&s.data, &w.id, &o)
+            .unwrap_err()
+            .to_string()
+            .contains("checkout is missing"));
+        assert!(s.data.runs.is_empty());
+    }
+    #[test]
+    fn initial_prompt_intent_rolls_back_on_failed_save_and_recovers_without_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        s.configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), dir.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+        let f = s
+            .save_workflow(
+                &p.id,
+                None,
+                WorkflowFields {
+                    name: "F".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let effective = resolve(
+            &s.data,
+            &w.id,
+            &LaunchOptions {
+                workflow_id: f.id,
+                prompt: "Task".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = s
+            .create_run_with_launch(
+                &w.id,
+                "claude",
+                effective.cwd.as_str(),
+                "demo",
+                Some(effective.clone()),
+            )
+            .unwrap();
+        s.update_run(&r.id, |r| r.status = crate::state::RunStatus::Running)
+            .unwrap();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(s
+            .begin_launch_prompt(&r.id, Some("session".into()))
+            .is_err());
+        assert_eq!(s.data.runs[0].launch_prompt_outcome, None);
+        assert_eq!(s.data.runs[0].agent_session, None);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(s
+            .begin_launch_prompt(&r.id, Some("session".into()))
+            .unwrap());
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.data.runs[0].launch_prompt_outcome,
+            Some(crate::state::InputOutcome::DeliveryUnknown)
+        );
+        assert!(!s
+            .begin_launch_prompt(&r.id, Some("session".into()))
+            .unwrap());
+        assert_eq!(s.data.runs[0].launch, Some(effective));
+    }
+}

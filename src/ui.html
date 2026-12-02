@@ -57,6 +57,8 @@
   .card.urgent { border-left: 4px solid var(--bad); } .card.warn { border-left: 4px solid var(--warn); } .card.info { border-left: 4px solid var(--info); }
   .chip { font-size: 10.5px; font-weight: 650; padding: 2px 8px; border-radius: 99px; background: var(--info-bg); color: var(--info); white-space: nowrap; }
   .chip.bad { background: var(--bad-bg); color: var(--bad); } .chip.warn { background: var(--warn-bg); color: var(--warn); } .chip.ok { background: var(--ok-bg); color: var(--ok); }
+  #queue-toast:not(:empty) { padding:7px 14px; background:var(--ok-bg); }
+  label { display:grid; gap:4px; margin:8px 0; } textarea { font:inherit; width:100%; background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:8px; }
   .actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
   button.b, input, select { font: inherit; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 5px 10px; }
   button.b { cursor: pointer; border-color: color-mix(in srgb, var(--ink) 28%, transparent); } button.b:hover:not(:disabled) { background: var(--bg); }
@@ -94,6 +96,7 @@
   <span class="pill" id="session"></span>
   <span class="pill sp" id="updated"></span>
 </header>
+<div id="queue-toast" role="status" aria-live="polite"></div>
 <div id="banner" hidden role="alert"></div>
 <div class="body" id="shell" hidden data-m="list"><div id="rail" role="tree" aria-label="Work"></div><div id="detail"></div></div>
 <footer id="keys" hidden></footer>
@@ -114,7 +117,7 @@ async function api(path, opts = {}) {
 const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
 
 // ---- state --------------------------------------------------------------------
-let D = { projects: [], workstreams: [], runs: [], questions: [], panes: null, session: '' };
+let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '' };
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '' };
 const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => D.runs.find(r => r.id === id);
@@ -129,7 +132,8 @@ function banner(msg) { $('banner').textContent = msg; $('banner').hidden = !msg;
 
 const PRIORITIES = ['now', 'next', 'later', 'parked'];
 const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
-let priorityBusy = false;
+let priorityBusy = false, launchPreview = null, launchConfirmBusy = false;
+const valueOf = (key, fallback = '') => Object.hasOwn(drafts, key) ? drafts[key] : fallback;
 function priorityControls(item, kind) {
   const rank = PRIORITIES.indexOf(item.priority);
   return `<div class="actions" aria-label="Priority"><span>Priority: <strong data-priority="${esc(item.priority)}">${esc(item.priority)}</strong></span><button class="b" data-priority-step="-1" aria-label="Raise ${kind} priority" aria-disabled="${priorityBusy || rank === 0}" ${rank === 0 ? 'disabled' : ''}>+</button><button class="b" data-priority-step="1" aria-label="Lower ${kind} priority" aria-disabled="${priorityBusy || rank === PRIORITIES.length - 1}" ${rank === PRIORITIES.length - 1 ? 'disabled' : ''}>−</button></div>`;
@@ -139,38 +143,42 @@ async function changePriority(step) {
   if (!item || priorityBusy) return;
   const rank = PRIORITIES.indexOf(item.priority) + step;
   if (rank < 0 || rank >= PRIORITIES.length) return;
+  const before = needs().length; let changed = false;
   priorityBusy = true;
   render();
-  try { await act(() => post(`/${kind === 'proj' ? 'projects' : 'workstreams'}/${encodeURIComponent(id)}/priority`, { priority: PRIORITIES[rank] }), 'Priority change refused'); }
-  finally { priorityBusy = false; render(); }
+  try { changed = await act(() => post(`/${kind === 'proj' ? 'projects' : 'workstreams'}/${encodeURIComponent(id)}/priority`, { priority: PRIORITIES[rank] }), 'Priority change refused'); }
+  finally { priorityBusy = false; render(); const delta = needs().length - before; if(changed) $('queue-toast').textContent = `Priority updated · ${needs().length} in Needs you (${delta >= 0 ? '+' : ''}${delta})`; }
 }
 
 // Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
 // is confirmed), and native requests (with Open pane when this mode cannot address them). Oldest first.
-function needs() {
+function allNeeds() {
   const items = [];
   for (const q of D.questions) if (q.status !== 'delivered') items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
   for (const r of D.runs) {
-    const uncertain = r.trust_decision?.outcome === 'delivery_unknown';
-    if (uncertain || (r.awaiting_owner && r.status === 'launching') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.created_ms });
+    const uncertain = r.trust_decision?.outcome === 'delivery_unknown' || r.launch_prompt_outcome === 'delivery_unknown';
+    if (uncertain || (r.awaiting_owner && r.status === 'launching') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
   }
-  const rank = { question: 0, trust: 0, native: 0, uncertain: 0, saved: 1 };
-  return items.sort((a, b) => rank[a.kind] - rank[b.kind] || a.ms - b.ms);
+  return items;
 }
+const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
+const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needPriority(n));
+function needs() { return allNeeds().filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run) c[n.run.workstream_id] = (c[n.run.workstream_id] || 0) + 1; return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
 const KIND = { question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'] };
 
 // ---- rail ---------------------------------------------------------------------
 function rail() {
-  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), N = needs(), NC = needCounts(N), wsNeeds = (w) => NC[w] || 0;
+  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), N = needs(), NC = needCounts(N), HC = needCounts(allNeeds().filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
   let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"></div>`;
   h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
     const [label, chip] = KIND[n.kind];
-    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.q ? n.q.text : n.kind === 'uncertain' ? 'The trust decision may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(where(n.run))} · ${ago(n.ms)}</div></div>`;
+    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${esc(n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${esc(where(n.run))} · ${ago(n.ms)}</div></div>`;
   }
+  h += `<div class="row muted" id="hidden-needs">${allNeeds().length - N.length} items hidden below next</div>`;
   h += `<div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
@@ -181,7 +189,7 @@ function rail() {
     if (!isOpen) continue;
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
-      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
+      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
       if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(r.id)}</span><span class="meta">${esc(STATUS(r))}</span></div>`;
     }
   }
@@ -215,8 +223,31 @@ function runPanel(r) {
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
    ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
+   ${r.launch ? `<p data-launch-prompt>Initial task: ${r.launch_prompt_outcome === 'submitted' ? 'submitted to the verified pane (receipt is not confirmed)' : r.launch_prompt_outcome === 'delivery_unknown' ? 'Delivery unknown; inspect the pane before taking further action' : r.launch_prompt_outcome ?? 'not submitted'}</p><h3>Launch settings</h3><dl class="kv" data-launch-settings><dt>Workflow</dt><dd>${esc(r.launch.workflow_name)} · revision ${r.launch.workflow_revision}</dd><dt>Host</dt><dd>${esc(r.launch.host)}</dd><dt>CLI / model</dt><dd>${esc(r.launch.cli)} / ${esc(r.launch.model ?? 'CLI default')}</dd><dt>Directory</dt><dd>${esc(r.launch.cwd)}</dd></dl><pre style="white-space:pre-wrap" data-final-prompt>${esc(r.launch.final_prompt)}</pre>` : ''}
    <h3>Verification</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd></dl>
    <h3>Questions ${qs.length}</h3><div id="questions">${qs.length ? qs.map(q => qcard(q, false)).join('') : '<div class="muted">No questions from this agent.</div>'}</div>`;
+}
+function field(key, label, fallback = '', type = 'input') {
+  const attrs = `data-key="${esc(key)}" data-default="${esc(fallback)}" aria-label="${esc(label)}" placeholder="${esc(label)}"`;
+  return `<label>${esc(label)}${type === 'textarea' ? `<textarea ${attrs} rows="3"></textarea>` : `<input ${attrs}>`}</label>`;
+}
+function projectWorkflows(p) {
+  const workflows = D.workflows.filter(w => w.project_id === p.id);
+  return `<h3>Execution settings</h3><form data-execution="${esc(p.id)}" class="card">${field('host:'+p.id,'Project default host',p.default_host ?? '')}${field('checkout:'+p.id,'Local project checkout',p.checkouts.local ?? '')}<p class="muted">Use local for this hub. Remote hosts require the spoke integration. Leave the default host empty to choose at launch.</p><button class="b">Save execution settings</button></form>
+  <h3>Workflows</h3>${[...workflows, {id:'new', name:'', instructions:'', cli:null, model:null,host:null}].map(w => `<form class="card" data-workflow="${esc(w.id)}" data-project="${esc(p.id)}"><strong>${w.id === 'new' ? 'New workflow' : esc(w.name) + ' · revision ' + w.revision}</strong>${field('wf-name:'+w.id,'Workflow name',w.name)}${field('wf-instructions:'+w.id,'Reusable instructions',w.instructions,'textarea')}${field('wf-cli:'+w.id,'Default CLI (optional)',w.cli ?? '')}${field('wf-model:'+w.id,'Default model (optional)',w.model ?? '')}${field('wf-host:'+w.id,'Preferred host (optional)',w.host ?? '')}<button class="b">Save workflow</button></form>`).join('')}`;
+}
+function launchOptions(w) {
+  const key='launch:'+w.id+':', workflowId = valueOf(key+'workflow', D.workflows.find(f => f.project_id === w.project_id)?.id ?? '');
+  const f = D.workflows.find(f => f.id === workflowId);
+  const option = name => valueOf(key+name, '');
+  return { workflow_id:workflowId, ...(option('host') ? {host:option('host')} : {}), ...(option('cli') ? {cli:option('cli')} : {}), ...(Object.hasOwn(drafts,key+'model') ? {model:option('model')} : {}), instructions:valueOf(key+'instructions', f?.instructions ?? ''), prompt:option('prompt') };
+}
+function workflowLauncher(w) {
+  const fs=D.workflows.filter(f=>f.project_id===w.project_id), key='launch:'+w.id+':';
+  if(!fs.length) return `<p class="muted">Create workflows and configure the checkout on ${lnk('proj:'+w.project_id,'the project')} to launch reusable tasks.</p>`;
+  const o=launchOptions(w), f=fs.find(f=>f.id===o.workflow_id);
+  return `<h3>Launch from workflow</h3><form class="card" data-workflow-preview="${esc(w.id)}"><label>Workstream<select data-key="${key}workstream" data-default="${esc(w.id)}" aria-label="Launch workstream">${D.workstreams.filter(x=>x.project_id===w.project_id).map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></label><label>Workflow<select data-key="${key}workflow" data-default="${esc(o.workflow_id)}" aria-label="Workflow">${fs.map(f=>`<option value="${esc(f.id)}">${esc(f.name)} · revision ${f.revision}</option>`).join('')}</select></label>${field(key+'host','Host override (optional)')}${field(key+'cli','CLI override (optional)')}${field(key+'model','Model override (empty uses CLI default)', f?.model ?? '')}${field(key+'instructions','Launch instructions', f?.instructions ?? '', 'textarea')}${field(key+'prompt','Task prompt','','textarea')}<button class="b">Preview launch</button></form>
+  ${launchPreview?.origin_id===w.id ? `<div class="card" data-preview><h3>Review launch</h3><p>${esc(launchPreview.expected.workflow_name)} · revision ${launchPreview.expected.workflow_revision} · ${esc(launchPreview.expected.host)} · ${esc(launchPreview.expected.cli)} · ${esc(launchPreview.expected.model ?? 'CLI default')}</p><p class="mono">${esc(launchPreview.expected.cwd)}</p><pre style="white-space:pre-wrap">${esc(launchPreview.expected.final_prompt)}</pre><button class="b primary" data-confirm-launch="${esc(w.id)}" ${launchConfirmBusy ? 'disabled' : ''}>Confirm launch</button></div>` : ''}`;
 }
 function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
@@ -225,12 +256,14 @@ function wsPanel(w) {
     : '<div class="muted">The session is reachable but has no panes.</div>';
   return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0"><input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select><button class="b primary">Launch agent</button></form></div>
+   ${workflowLauncher(w)}
    <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
    <h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
 }
 function projPanel(p) {
   const wss = D.workstreams.filter(w => w.project_id === p.id).sort(byPriority);
   return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}
+   ${projectWorkflows(p)}
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
    <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
 }
@@ -264,7 +297,7 @@ function render() {
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
   rail(); detail();
-  for (const i of document.querySelectorAll('[data-key]')) i.value = drafts[i.dataset.key] ?? (i.dataset.key === 'cli' ? 'claude' : '');
+  for (const i of document.querySelectorAll('[data-key]')) i.value = valueOf(i.dataset.key, i.dataset.default ?? (i.dataset.key === 'cli' ? 'claude' : ''));
   $('rail').scrollTop = sr; $('detail').scrollTop = sd;
   if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus(); }
   if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus(); try { i.setSelectionRange(...caret); } catch {} } }
@@ -281,7 +314,7 @@ const go = (s) => { sel = s; m = 'detail'; history.replaceState(null, '', '#' + 
 async function refresh(force) {
   try {
     const [o, r, q, p] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes')]);
-    const next = { projects: o.projects, workstreams: o.workstreams, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), panes: p, session: o.herdr_session };
+    const next = { projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), panes: p, session: o.herdr_session };
     const s = JSON.stringify(next);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
@@ -291,14 +324,15 @@ async function refresh(force) {
   } catch (err) { if (err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } }
 }
 async function act(fn, refusal) {
-  try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return; }
-  await refresh(true);
+  try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return false; }
+  await refresh(true); return true;
 }
 
 // ---- events -------------------------------------------------------------------
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
+  if ((t = c('[data-confirm-launch]'))) { const preview = launchPreview; if (!preview || preview.origin_id !== t.dataset.confirmLaunch || launchConfirmBusy) return; launchConfirmBusy=true; render(); return act(async () => { await post(`/workstreams/${encodeURIComponent(preview.workstream_id)}/workflow-runs`, { options:preview.options, expected:preview.expected }); launchPreview=null; for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+preview.origin_id+':')) delete drafts[key]; }, 'Launch refused').finally(()=>{launchConfirmBusy=false;render();}); }
   if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { m = 'list'; return render(); }
@@ -313,12 +347,16 @@ document.addEventListener('submit', (e) => {
   e.preventDefault();
   const f = e.target; let t;
   if (f.id === 'login-form') return login();
+  const read = key => f.querySelector(`[data-key="${CSS.escape(key)}"]`).value;
+  if ((t=f.dataset.execution)) { const p=proj(t), cwd=read('checkout:'+t); return act(() => post(`/projects/${encodeURIComponent(t)}/execution`,{default_host:read('host:'+t)||null,checkouts:Object.fromEntries([...Object.entries(p.checkouts).filter(([h])=>h!=='local'),...(cwd ? [['local',cwd]] : [])])}),'Settings refused'); }
+  if ((t=f.dataset.workflow)) { const optional = key => read(key+':'+t)||null; return act(async()=>{ await post(`/projects/${encodeURIComponent(f.dataset.project)}/workflows`,{workflow_id:t==='new'?null:t,name:read('wf-name:'+t),instructions:read('wf-instructions:'+t),cli:optional('wf-cli'),model:optional('wf-model'),host:optional('wf-host')}); for(const i of f.querySelectorAll('[data-key]')) delete drafts[i.dataset.key]; },'Workflow refused'); }
+  if ((t=f.dataset.workflowPreview)) { const w=wsOf(t), key='launch:'+t+':'; for(const i of f.querySelectorAll('[data-key]')) if(!i.dataset.key.endsWith(':model') || Object.hasOwn(drafts,i.dataset.key)) drafts[i.dataset.key]=i.value; const options=launchOptions(w), target=read(key+'workstream'); return act(async()=>{ const result=await post(`/workstreams/${encodeURIComponent(target)}/preview`,options); launchPreview={origin_id:t,workstream_id:target,options,expected:result.preview}; },'Preview refused'); }
   if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name }); drafts['project-name'] = ''; }, 'Create refused'); }
   if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name }); drafts[k] = ''; open.add(t); }, 'Create refused'); }
   if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd, cli: drafts.cli ?? 'claude' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
-document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k === 'filter') render(); });
+document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if (k.startsWith('launch:')) { launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else { m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');

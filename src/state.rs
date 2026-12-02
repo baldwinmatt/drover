@@ -21,6 +21,10 @@ pub enum Priority {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
+    #[serde(default)]
+    pub default_host: Option<String>,
+    #[serde(default)]
+    pub checkouts: std::collections::BTreeMap<String, String>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -49,6 +53,13 @@ pub enum RunStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
+    #[serde(default)]
+    pub launch_prompt_outcome: Option<InputOutcome>,
+    /// Age of the current native attention item, independent of run launch age.
+    #[serde(default)]
+    pub attention_since_ms: Option<u64>,
+    #[serde(default)]
+    pub launch: Option<crate::workflow::EffectiveLaunch>,
     /// Permanent Drover run ID.
     pub id: String,
     pub workstream_id: String,
@@ -169,6 +180,8 @@ pub struct Question {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
     #[serde(default)]
+    pub workflows: Vec<crate::workflow::Workflow>,
+    #[serde(default)]
     pub runs: Vec<Run>,
     #[serde(default)]
     pub projects: Vec<Project>,
@@ -225,6 +238,10 @@ impl Store {
                 r.detail = "Launch outcome unknown: the hub stopped while launching".into();
                 dirty = true;
             }
+            if r.launch_prompt_outcome == Some(InputOutcome::Sending) {
+                r.launch_prompt_outcome = Some(InputOutcome::DeliveryUnknown);
+                dirty = true;
+            }
             if let Some(decision) = &mut r.trust_decision {
                 if matches!(
                     decision.outcome,
@@ -270,10 +287,24 @@ impl Store {
         cwd: &str,
         herdr_session: &str,
     ) -> Result<Run> {
+        self.create_run_with_launch(workstream_id, cli, cwd, herdr_session, None)
+    }
+
+    pub fn create_run_with_launch(
+        &mut self,
+        workstream_id: &str,
+        cli: &str,
+        cwd: &str,
+        herdr_session: &str,
+        launch: Option<crate::workflow::EffectiveLaunch>,
+    ) -> Result<Run> {
         if !self.data.workstreams.iter().any(|w| w.id == workstream_id) {
             bail!("unknown workstream {workstream_id}");
         }
         let run = Run {
+            launch_prompt_outcome: None,
+            attention_since_ms: None,
+            launch,
             id: format!("run_{}", crate::random_hex(6)),
             workstream_id: workstream_id.to_string(),
             cli: cli.to_string(),
@@ -520,9 +551,111 @@ impl Store {
         Ok(workstream)
     }
 
+    /// The first workflow prompt is input, so its intent must be durable before sending.
+    pub fn begin_launch_prompt(&mut self, id: &str, observed: Option<String>) -> Result<bool> {
+        let index = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == id)
+            .context("unknown run")?;
+        let previous = self.data.runs[index].clone();
+        let run = &mut self.data.runs[index];
+        if run.status != RunStatus::Running
+            || run.launch.is_none()
+            || run.launch_prompt_outcome.is_some()
+        {
+            return Ok(false);
+        }
+        if !run.pin_session(observed) {
+            bail!("agent conversation changed before initial prompt");
+        }
+        run.launch_prompt_outcome = Some(InputOutcome::Sending);
+        if let Err(e) = self.save() {
+            self.data.runs[index] = previous;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    pub fn configure_project(
+        &mut self,
+        id: &str,
+        default_host: Option<String>,
+        checkouts: std::collections::BTreeMap<String, String>,
+    ) -> Result<Project> {
+        if default_host
+            .as_ref()
+            .is_some_and(|h| h.trim().is_empty() || h.len() > 200)
+            || checkouts.iter().any(|(host, path)| {
+                host.trim().is_empty() || host.len() > 200 || !Path::new(path).is_absolute()
+            })
+        {
+            bail!("provide a host name and absolute checkout paths");
+        }
+        let i = self
+            .data
+            .projects
+            .iter()
+            .position(|p| p.id == id)
+            .context("unknown project")?;
+        let old = self.data.projects[i].clone();
+        self.data.projects[i].default_host = default_host;
+        self.data.projects[i].checkouts = checkouts;
+        if let Err(e) = self.save() {
+            self.data.projects[i] = old;
+            return Err(e);
+        }
+        Ok(self.data.projects[i].clone())
+    }
+
+    pub fn save_workflow(
+        &mut self,
+        project_id: &str,
+        id: Option<&str>,
+        mut fields: crate::workflow::WorkflowFields,
+    ) -> Result<crate::workflow::Workflow> {
+        if !self.data.projects.iter().any(|p| p.id == project_id) {
+            bail!("unknown project");
+        }
+        crate::workflow::validate_fields(&fields)?;
+        fields.name = fields.name.trim().into();
+        let old = self.data.workflows.clone();
+        let workflow = if let Some(id) = id {
+            let w = self
+                .data
+                .workflows
+                .iter_mut()
+                .find(|w| w.id == id && w.project_id == project_id)
+                .context("unknown workflow in this project")?;
+            w.revision = w
+                .revision
+                .checked_add(1)
+                .context("workflow revision exhausted")?;
+            w.fields = fields;
+            w.clone()
+        } else {
+            let w = crate::workflow::Workflow {
+                id: format!("workflow_{}", crate::random_hex(6)),
+                project_id: project_id.into(),
+                revision: 1,
+                fields,
+            };
+            self.data.workflows.push(w.clone());
+            w
+        };
+        if let Err(e) = self.save() {
+            self.data.workflows = old;
+            return Err(e);
+        }
+        Ok(workflow)
+    }
+
     pub fn create_project(&mut self, name: &str) -> Result<Project> {
         let name = clean_name(name, "project")?;
         let p = Project {
+            default_host: None,
+            checkouts: Default::default(),
             id: format!("prj_{}", crate::random_hex(6)),
             name,
             priority: Priority::default(),

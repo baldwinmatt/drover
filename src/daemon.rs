@@ -34,6 +34,25 @@ pub enum Request {
         workstream_id: String,
         priority: Priority,
     },
+    ConfigureProject {
+        project_id: String,
+        default_host: Option<String>,
+        checkouts: std::collections::BTreeMap<String, String>,
+    },
+    SaveWorkflow {
+        project_id: String,
+        workflow_id: Option<String>,
+        fields: crate::workflow::WorkflowFields,
+    },
+    PreviewWorkflow {
+        workstream_id: String,
+        options: crate::workflow::LaunchOptions,
+    },
+    LaunchWorkflow {
+        workstream_id: String,
+        options: crate::workflow::LaunchOptions,
+        expected: Box<crate::workflow::EffectiveLaunch>,
+    },
     Panes,
     /// Launch a Claude Code run into a workstream.
     LaunchRun {
@@ -113,6 +132,15 @@ pub enum Response {
         herdr_session: String,
         projects: Vec<Project>,
         workstreams: Vec<Workstream>,
+        workflows: Vec<crate::workflow::Workflow>,
+    },
+    Workflow {
+        ok: bool,
+        workflow: crate::workflow::Workflow,
+    },
+    Preview {
+        ok: bool,
+        preview: crate::workflow::EffectiveLaunch,
     },
     Run {
         ok: bool,
@@ -222,6 +250,16 @@ impl Hub {
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
     fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str, cli: &str) -> Result<Run> {
+        self.launch_configured(workstream_id, cwd, cli, None)
+    }
+
+    fn launch_configured(
+        self: &Arc<Self>,
+        workstream_id: &str,
+        cwd: &str,
+        cli: &str,
+        settings: Option<crate::workflow::EffectiveLaunch>,
+    ) -> Result<Run> {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
         }
@@ -235,11 +273,13 @@ impl Hub {
         if !Path::new(cwd).is_dir() {
             anyhow::bail!("working directory does not exist on this host: {cwd}");
         }
-        let run =
-            self.store
-                .lock()
-                .unwrap()
-                .create_run(workstream_id, cli, cwd, &self.herdr.session)?;
+        let run = self.store.lock().unwrap().create_run_with_launch(
+            workstream_id,
+            cli,
+            cwd,
+            &self.herdr.session,
+            settings,
+        )?;
         let hub = self.clone();
         let task_run = run.clone();
         tokio::spawn(async move {
@@ -302,7 +342,7 @@ impl Hub {
         store.adopt_run(workstream_id, "claude", &self.herdr.session, pane)
     }
 
-    async fn view(&self, run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
+    async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
         let verification = match panes {
             Ok(p) => verify(&run, p, &self.herdr.session),
             Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
@@ -313,6 +353,27 @@ impl Hub {
                     && p.agent_status.as_deref() == Some("blocked")
             })
         });
+        let uncertain = run.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown)
+            || run
+                .trust_decision
+                .as_ref()
+                .is_some_and(|d| d.outcome == InputOutcome::DeliveryUnknown);
+        let active = uncertain
+            || run.awaiting_owner.is_some()
+            || (native_blocked && verification.state == crate::verify::VerificationState::Verified);
+        if (active && run.attention_since_ms.is_none())
+            || (!active && panes.is_ok() && run.attention_since_ms.is_some())
+        {
+            let since = active.then(crate::state::now_ms);
+            if let Ok(updated) = self
+                .store
+                .lock()
+                .unwrap()
+                .update_run(&run.id, |r| r.attention_since_ms = since)
+            {
+                run = updated;
+            }
+        }
         let trust_request_id = if run.cli == "claude"
             && run.awaiting_owner.as_deref() == Some("trust_folder")
             && run.trust_decision.is_none()
@@ -548,6 +609,75 @@ impl Hub {
     }
 
     async fn finish_launch(&self, run: Run) {
+        let id = run.id.clone();
+        self.start_launch(run).await;
+        self.submit_workflow_prompt(&id).await;
+    }
+
+    async fn submit_workflow_prompt(&self, id: &str) {
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        loop {
+            let _guard = self.interactions.lock().await;
+            let Ok(run) = self.recorded_run(id) else {
+                return;
+            };
+            let Some(settings) = &run.launch else {
+                return;
+            };
+            if run.status != RunStatus::Running || run.launch_prompt_outcome.is_some() {
+                return;
+            }
+            if let Ok(panes) = self.herdr.panes().await {
+                if !verify(&run, &panes, &self.herdr.session)
+                    .controls
+                    .is_empty()
+                {
+                    if let Some(pane) = panes
+                        .iter()
+                        .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+                    {
+                        if matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
+                            let intent = self
+                                .store
+                                .lock()
+                                .unwrap()
+                                .begin_launch_prompt(id, pane.agent_session.clone());
+                            match intent {
+                                Ok(true) => {
+                                    let success = self
+                                        .herdr
+                                        .prompt(&pane.pane_id, &settings.final_prompt)
+                                        .await
+                                        .is_ok();
+                                    self.set(id, |r| {
+                                        if let Some(outcome) = &mut r.launch_prompt_outcome {
+                                            outcome.submitted(success);
+                                        }
+                                    });
+                                }
+                                Ok(false) => {}
+                                Err(e) => self.set(id, |r| {
+                                    r.detail = format!("Workflow prompt was not sent: {e:#}")
+                                }),
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            drop(_guard);
+            if tokio::time::Instant::now() >= deadline {
+                self.set(id, |r| {
+                    r.detail =
+                        "Workflow prompt was not sent: a verified idle pane was unavailable".into()
+                });
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn start_launch(&self, run: Run) {
         let fail = |detail: String| {
             self.set(&run.id, |r| {
                 r.status = RunStatus::Failed;
@@ -561,7 +691,7 @@ impl Hub {
         let Some(workspace) = workspace else {
             return fail("the Herdr session has no workspace to launch into".into());
         };
-        let (agent_args, env) = match crate::mcp::launch_setup(
+        let (mut agent_args, mut env) = match crate::mcp::launch_setup(
             &self.mcp.dir,
             &self.mcp.exe,
             &self.mcp.socket,
@@ -571,6 +701,23 @@ impl Hub {
             Ok(setup) => setup,
             Err(e) => return fail(format!("could not prepare MCP configuration: {e:#}")),
         };
+        if let Some(settings) = &run.launch {
+            if let Some(model) = &settings.model {
+                if run.cli == "opencode" {
+                    // This TUI has no --model flag. Its per-tab config supplies the default.
+                    for entry in &mut env {
+                        if let Some(raw) = entry.strip_prefix("OPENCODE_CONFIG_CONTENT=") {
+                            let mut config: serde_json::Value =
+                                serde_json::from_str(raw).expect("our generated MCP config");
+                            config["model"] = serde_json::json!(model);
+                            *entry = format!("OPENCODE_CONFIG_CONTENT={config}");
+                        }
+                    }
+                } else {
+                    agent_args.extend(["--model".into(), model.clone()]);
+                }
+            }
+        }
         let label = format!("{} {}", run.cli, run.id);
         let tab = match self
             .herdr
@@ -671,6 +818,7 @@ impl Hub {
     async fn await_trust(&self, run: &Run, pane: &str) {
         self.set(&run.id, |r| {
             r.awaiting_owner = Some("trust_folder".into());
+            r.attention_since_ms = Some(crate::state::now_ms());
             r.detail = format!(
                 "Waiting for owner: Claude Code asks whether to trust {}. Open the pane to answer.",
                 r.cwd
@@ -792,6 +940,67 @@ impl Hub {
                     herdr_session: self.herdr.session.clone(),
                     projects: s.data.projects.clone(),
                     workstreams: s.data.workstreams.clone(),
+                    workflows: s.data.workflows.clone(),
+                }
+            }
+            Request::ConfigureProject {
+                project_id,
+                default_host,
+                checkouts,
+            } => match self.store.lock().unwrap().configure_project(
+                &project_id,
+                default_host,
+                checkouts,
+            ) {
+                Ok(project) => Response::Project { ok: true, project },
+                Err(e) => err(e),
+            },
+            Request::SaveWorkflow {
+                project_id,
+                workflow_id,
+                fields,
+            } => match self.store.lock().unwrap().save_workflow(
+                &project_id,
+                workflow_id.as_deref(),
+                fields,
+            ) {
+                Ok(workflow) => Response::Workflow { ok: true, workflow },
+                Err(e) => err(e),
+            },
+            Request::PreviewWorkflow {
+                workstream_id,
+                options,
+            } => match crate::workflow::resolve(
+                &self.store.lock().unwrap().data,
+                &workstream_id,
+                &options,
+            ) {
+                Ok(preview) => Response::Preview { ok: true, preview },
+                Err(e) => err(e),
+            },
+            Request::LaunchWorkflow {
+                workstream_id,
+                options,
+                expected,
+            } => {
+                let settings = crate::workflow::resolve(
+                    &self.store.lock().unwrap().data,
+                    &workstream_id,
+                    &options,
+                );
+                match settings {
+                    Ok(settings) if settings == *expected => {
+                        let cwd = settings.cwd.clone();
+                        let cli = settings.cli.clone();
+                        match self.launch_configured(&workstream_id, &cwd, &cli, Some(settings)) {
+                            Ok(run) => Response::Run { ok: true, run },
+                            Err(e) => err(e),
+                        }
+                    }
+                    Ok(_) => err(anyhow::anyhow!(
+                        "launch settings changed; preview again before launching"
+                    )),
+                    Err(e) => err(e),
                 }
             }
             Request::CreateProject { name } => {

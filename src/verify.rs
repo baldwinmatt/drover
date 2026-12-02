@@ -106,6 +106,9 @@ mod tests {
 
     fn run() -> Run {
         Run {
+            launch_prompt_outcome: None,
+            attention_since_ms: None,
+            launch: None,
             id: "run_1".into(),
             workstream_id: "ws".into(),
             cli: "claude".into(),

@@ -7,6 +7,7 @@ pub mod http;
 pub mod mcp;
 pub mod state;
 pub mod verify;
+pub mod workflow;
 
 /// Random lowercase-hex string of `bytes` random bytes.
 pub fn random_hex(bytes: usize) -> String {
