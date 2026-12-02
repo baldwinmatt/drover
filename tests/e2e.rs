@@ -3572,6 +3572,7 @@ fn test_link(
         spoke_socket: Some(spoke.socket.to_string_lossy().into_owned()),
     };
     let status = LinkStatus {
+        herdr_target: None,
         state,
         detail: String::new(),
         spoke_id: Some(displayed.into()),
@@ -3614,6 +3615,7 @@ fn reconnect_checks_actual_server_session_before_transmitting_a_control() {
     let result = rt.block_on(drover::host::Herdr::Remote(link).focus_pane(
         "w1:p9",
         drover::host::RequestIdentity {
+            target: None,
             id: "focus",
             spoke: Some(&pin),
             session: "demo",
@@ -4895,6 +4897,7 @@ fn delayed_cross_process_claim_cannot_reverse_completed_release_cancellation() {
     let timed_out = runtime
         .block_on(source.source_operation(
             drover::host::RequestIdentity {
+                target: None,
                 id: "delayed",
                 spoke: None,
                 session: "demo",
@@ -5199,6 +5202,7 @@ fn timed_out_decision_worker_cannot_write_after_confirmed_no_write_refusal() {
     let error = runtime
         .block_on(source.source_operation(
             drover::host::RequestIdentity {
+                target: None,
                 id: "decision",
                 spoke: None,
                 session: "demo",

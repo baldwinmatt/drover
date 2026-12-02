@@ -42,6 +42,45 @@ impl HerdrError {
     }
 }
 
+/// The execution endpoint, separate from a pane or agent conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HerdrBackend {
+    Tui,
+    Core,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HerdrTarget {
+    pub backend: HerdrBackend,
+    pub session: String,
+    pub socket: Option<String>,
+    pub machine: Option<String>,
+}
+
+impl HerdrTarget {
+    pub fn tui(session: impl Into<String>) -> Self {
+        Self {
+            backend: HerdrBackend::Tui,
+            session: session.into(),
+            socket: None,
+            machine: None,
+        }
+    }
+
+    pub fn ensure_supported(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.backend == HerdrBackend::Tui,
+            "Herdr Core execution is unsupported in v1.1"
+        );
+        anyhow::ensure!(
+            !self.session.trim().is_empty(),
+            "Herdr target has no verified session"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HerdrClient {
     pub bin: String,
@@ -56,6 +95,10 @@ impl HerdrClient {
             session: session.into(),
             timeout: Duration::from_secs(5),
         }
+    }
+
+    pub fn target(&self) -> HerdrTarget {
+        HerdrTarget::tui(&self.session)
     }
 
     pub async fn panes(&self) -> Result<Vec<Pane>, HerdrError> {

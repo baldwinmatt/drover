@@ -327,6 +327,7 @@ function sourceCrumb(r) {
   const source=r.source_preview?.source;if(!source) return '';
   return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
 }
+function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in v1.1' : ''}` : 'Unverified target; controls unavailable'; }
 function runPanel(r) {
   const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
@@ -342,6 +343,7 @@ function runPanel(r) {
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
    ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
+   <p class="mono" data-herdr-target>${esc(targetLabel(r.herdr_target))}</p>
    ${r.launch ? `<p data-launch-prompt>Initial task: ${r.launch_prompt_outcome === 'submitted' ? 'submitted to the verified pane (receipt is not confirmed)' : r.launch_prompt_outcome === 'delivery_unknown' ? 'Delivery unknown; inspect the pane before taking further action' : r.launch_prompt_outcome ?? 'not submitted'}</p><h3>Launch settings</h3><dl class="kv" data-launch-settings><dt>Workflow</dt><dd>${esc(r.launch.workflow_name)} · revision ${r.launch.workflow_revision}</dd><dt>Host</dt><dd>${esc(r.launch.host)}</dd><dt>CLI / model</dt><dd>${esc(r.launch.cli)} / ${esc(r.launch.model ?? 'CLI default')}</dd><dt>Directory</dt><dd>${esc(r.launch.cwd)}</dd></dl><pre style="white-space:pre-wrap" data-final-prompt>${esc(r.launch.final_prompt)}</pre>` : ''}
    <h3>Verification</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd></dl>
    <h3>Reported artifacts</h3>${[...new Set((D.artifact_data?.reports ?? []).filter(a=>a.run_id===r.id).map(a=>a.artifact_id))].map(id=>'<p class="muted">Reported</p>'+artifactCard(artifactOf(id),null)).join('') || '<p class="muted">None reported.</p>'}
@@ -568,7 +570,7 @@ function documentPanel(id) {
 }
 function localHostPanel() {
   const outage=D.panes?.outage, affected=(D.panes?.affected_run_ids ?? []).map(runOf).filter(Boolean);
-  return `<h2>Local execution host</h2>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${plural(affected.length,'run')} affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,runName(r))}</p>`).join('')}`;
+  return `<h2>Local execution host</h2><p class="mono" data-herdr-target>${esc(targetLabel(hostOf('local')?.herdr_target))}</p>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${plural(affected.length,'run')} affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,runName(r))}</p>`).join('')}`;
 }
 function needPanel(n) {
   if(n.kind==='map') return mapPanel(n.map,n.ticket.number);
@@ -587,7 +589,7 @@ function hostPanel(x) {
    ${x.detail ? `<p>${esc(x.detail)}</p>` : ''}
    ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
      <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true" data-outage="${x.outage}">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}" data-spoke="${esc(x.spoke_id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
-   <dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
+   <p class="mono" data-herdr-target>${esc(targetLabel(x.herdr_target))}</p><dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
    <h3>Runs ${rs.length}</h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow) : '<div class="muted">No runs on this host.</div>'}`;
 }
 function home() {

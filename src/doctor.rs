@@ -90,7 +90,14 @@ async fn output(bin: &str, args: &[&str]) -> anyhow::Result<String> {
     result
 }
 pub async fn diagnose(o: Options) -> Vec<Check> {
-    let mut checks = vec![];
+    let mut checks = vec![check(
+        "herdr target",
+        true,
+        format!(
+            "tui · session {} · socket selected by session · machine local to execution host",
+            o.herdr_session
+        ),
+    )];
     checks.push(match output(&o.herdr_bin, &["--version"]).await {
         Ok(v) => check("herdr version", true, v.trim()),
         Err(error) => check(
@@ -239,6 +246,10 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             Err(error)=>checks.push(check("SSH spoke connection",false,format!("{error:#}. Check the SSH target and remote executable; doctor does not change SSH trust"))),
             Ok(())=> {
                 let link=Link::diagnostic(cfg);let ok=link.ping().await;
+                let target = link.status().herdr_target;
+                checks.push(check("remote herdr target", target.is_some(),
+                    target.map(|target| serde_json::to_string(&target).unwrap())
+                        .unwrap_or_else(|| "Target unavailable; controls cannot be verified".into())));
                 checks.push(check("SSH spoke connection",ok,if ok {"SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID".into()} else {format!("{}. Check BatchMode SSH, host keys, remote Drover executable and running spoke/socket. Doctor does not change SSH trust",link.status().detail)}));
             }
         }

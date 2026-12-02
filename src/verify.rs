@@ -62,6 +62,12 @@ pub fn matching_instance<'a>(
     server_session: &str,
 ) -> Result<&'a Pane, Verification> {
     use VerificationState::*;
+    if run.herdr_target.as_ref() != Some(&crate::herdr::HerdrTarget::tui(server_session)) {
+        return Err(v(
+            Unverified,
+            "the run target is missing, unsupported or differs from the execution endpoint",
+        ));
+    }
     if run.herdr_session != server_session {
         return Err(v(
             Unverified,
@@ -111,6 +117,7 @@ mod tests {
             agent_kind: Default::default(),
             kind_number: 1,
             custom_name: None,
+            herdr_target: Some(crate::herdr::HerdrTarget::tui("s")),
             source_request_id: None,
             source_stage: None,
             source_preview: None,
@@ -219,5 +226,28 @@ mod tests {
             verify(&no_term, &[pane()], "s").state,
             VerificationState::Unverified
         );
+    }
+    #[test]
+    fn matching_panes_never_authorize_missing_core_or_redirected_targets() {
+        use crate::herdr::{HerdrBackend, HerdrTarget};
+        let original = run();
+        let mut targets = vec![None];
+        for field in ["backend", "session", "socket", "machine"] {
+            let mut target = HerdrTarget::tui("s");
+            match field {
+                "backend" => target.backend = HerdrBackend::Core,
+                "session" => target.session = "another".into(),
+                "socket" => target.socket = Some("/another/socket".into()),
+                _ => target.machine = Some("another-machine".into()),
+            }
+            targets.push(Some(target));
+        }
+        for target in targets {
+            let mut candidate = original.clone();
+            candidate.herdr_target = target;
+            let result = verify(&candidate, &[pane()], "s");
+            assert_eq!(result.state, VerificationState::Unverified);
+            assert!(result.controls.is_empty());
+        }
     }
 }

@@ -76,6 +76,8 @@ struct Channel {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Data {
     #[serde(default)]
+    herdr_targets_migrated: bool,
+    #[serde(default)]
     channels: BTreeMap<String, Channel>,
     #[serde(default)]
     tool_reports: BTreeMap<String, Value>,
@@ -106,6 +108,21 @@ impl Durable {
             data.next_sequence = data.next_sequence.max(e.sequence);
         }
         let mut s = Self { path, data };
+        if !s.data.herdr_targets_migrated {
+            s.edit(|data| {
+                for channel in data.channels.values_mut() {
+                    let run = &mut channel.run;
+                    if run.herdr_target.is_none()
+                        && run.spoke_id.is_some()
+                        && !run.herdr_session.trim().is_empty()
+                    {
+                        run.herdr_target = Some(crate::herdr::HerdrTarget::tui(&run.herdr_session));
+                    }
+                }
+                data.herdr_targets_migrated = true;
+                Ok(())
+            })?;
+        }
         let interrupted: Vec<_> = s
             .data
             .questions
@@ -265,7 +282,9 @@ impl RemoteMcp {
             "invalid run ID"
         );
         ensure!(
-            run.cli == "claude" && run.herdr_session == self.herdr.session,
+            run.cli == "claude"
+                && run.herdr_session == self.herdr.session
+                && run.herdr_target.as_ref() == Some(&self.herdr.target()),
             "unsupported remote CLI or execution session"
         );
         let token = self.store.lock().unwrap().edit(|d| {
@@ -275,6 +294,7 @@ impl RemoteMcp {
                         && c.run.cwd == run.cwd
                         && c.run.workstream_id == run.workstream_id
                         && c.run.spoke_id == run.spoke_id
+                        && c.run.herdr_target == run.herdr_target
                         && c.run.herdr_session == run.herdr_session
                         && c.run.host == run.host
                         && c.run.launch == run.launch,
@@ -371,6 +391,7 @@ impl RemoteMcp {
         );
         let events = self.store.lock().unwrap().edit(|d| {
             for answer in answers {
+                ensure!(d.channels.get(&answer.run_id).is_some_and(|channel| channel.run.herdr_target.as_ref() == Some(&self.herdr.target())), "answer run target is unverified or changed");
                 let q = d
                     .questions
                     .iter_mut()
@@ -1637,5 +1658,38 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mcp.sync(&[], &[], 0).unwrap().events.len(), 1);
+    }
+    #[test]
+    fn legacy_execution_channels_migrate_recorded_targets_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, _) = runs(dir.path());
+        run.spoke_id = Some("recorded-spoke".into());
+        run.host = "remote".into();
+        let path = dir.path().join("legacy.json");
+        let mut data = Data::default();
+        run.herdr_target = None;
+        data.channels.insert(
+            run.id.clone(),
+            Channel {
+                run: run.clone(),
+                token: "private".into(),
+            },
+        );
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut migrated = Durable::open(path.clone()).unwrap();
+        assert_eq!(
+            migrated.data.channels[&run.id].run.herdr_target,
+            Some(crate::herdr::HerdrTarget::tui(&run.herdr_session))
+        );
+        migrated
+            .edit(|data| {
+                data.channels.get_mut(&run.id).unwrap().run.herdr_target = None;
+                Ok(())
+            })
+            .unwrap();
+        assert!(Durable::open(path).unwrap().data.channels[&run.id]
+            .run
+            .herdr_target
+            .is_none());
     }
 }

@@ -100,6 +100,8 @@ pub struct Run {
     #[serde(default)]
     pub custom_name: Option<String>,
     #[serde(default)]
+    pub herdr_target: Option<crate::herdr::HerdrTarget>,
+    #[serde(default)]
     pub source_request_id: Option<String>,
     #[serde(default)]
     pub source_stage: Option<crate::planning::SourceStage>,
@@ -242,6 +244,8 @@ fn local_host() -> String {
 /// A managed remote host, reached through an SSH relay to its spoke.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostRecord {
+    #[serde(default)]
+    pub herdr_target: Option<crate::herdr::HerdrTarget>,
     pub id: String,
     /// The SSH destination the owner configured.
     pub target: String,
@@ -303,6 +307,10 @@ pub struct StateData {
     #[serde(default)]
     pub run_kind_counters:
         std::collections::BTreeMap<String, std::collections::BTreeMap<AgentKind, u64>>,
+    #[serde(default)]
+    pub herdr_targets_migrated: bool,
+    #[serde(default)]
+    pub local_herdr_target: Option<crate::herdr::HerdrTarget>,
     #[serde(default)]
     pub ledger_error: Option<String>,
     #[serde(default)]
@@ -433,6 +441,14 @@ impl Store {
         let mut dirty = store.migrate_slugs();
         dirty |= store.migrate_run_names()?;
         for r in &mut store.data.runs {
+            if !store.data.herdr_targets_migrated
+                && r.herdr_target.is_none()
+                && !r.herdr_session.trim().is_empty()
+                && (r.host == LOCAL_HOST || r.spoke_id.is_some())
+            {
+                r.herdr_target = Some(crate::herdr::HerdrTarget::tui(&r.herdr_session));
+                dirty = true;
+            }
             if matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                 && matches!(
                     r.source_stage,
@@ -466,6 +482,23 @@ impl Store {
                     dirty = true;
                 }
             }
+        }
+        if !store.data.herdr_targets_migrated {
+            for host in &mut store.data.hosts {
+                if host.herdr_target.is_none() {
+                    if let Some(status) = &host.link_status {
+                        if host.spoke_id.is_some() && host.spoke_id == status.spoke_id {
+                            host.herdr_target = status
+                                .herdr_session
+                                .as_ref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(crate::herdr::HerdrTarget::tui);
+                        }
+                    }
+                }
+            }
+            store.data.herdr_targets_migrated = true;
+            dirty = true;
         }
         for q in &mut store.data.questions {
             if q.wake_outcome == Some(InputOutcome::Sending) {
@@ -590,6 +623,7 @@ impl Store {
             Some(h) if h.target == target => return Ok(()),
             Some(h) => h.target = target.to_string(),
             None => self.data.hosts.push(HostRecord {
+                herdr_target: None,
                 id: id.to_string(),
                 target: target.to_string(),
                 spoke_id: None,
@@ -628,9 +662,14 @@ impl Store {
             .iter()
             .position(|h| h.id == id)
             .with_context(|| format!("unknown host {id}"))?;
+        let previous_target = self.data.hosts[index].herdr_target.clone();
+        if self.data.hosts[index].herdr_target.is_none() {
+            self.data.hosts[index].herdr_target = status.herdr_target.clone();
+        }
         let previous = self.data.hosts[index].link_status.replace(status.clone());
         if let Err(e) = self.save() {
             self.data.hosts[index].link_status = previous;
+            self.data.hosts[index].herdr_target = previous_target;
             return Err(e);
         }
         Ok(())
@@ -681,6 +720,15 @@ impl Store {
         let mut run = self.build_run(workstream_id, cli, cwd, session, None)?;
         run.agent_kind = kind;
         run.host = host.into();
+        run.herdr_target = self
+            .data
+            .hosts
+            .iter()
+            .find(|h| h.id == host)
+            .and_then(|h| h.herdr_target.clone())
+            .or_else(|| {
+                (host == LOCAL_HOST).then(|| crate::herdr::HerdrTarget::tui(herdr_session))
+            });
         run.spoke_id = self
             .data
             .hosts
@@ -719,6 +767,15 @@ impl Store {
             agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
             kind_number: 0,
             custom_name: None,
+            herdr_target: if launch.as_ref().is_none_or(|l| l.host == LOCAL_HOST) {
+                Some(crate::herdr::HerdrTarget::tui(herdr_session))
+            } else {
+                self.data
+                    .hosts
+                    .iter()
+                    .find(|h| Some(&h.id) == launch.as_ref().map(|l| &l.host))
+                    .and_then(|h| h.herdr_target.clone())
+            },
             source_request_id: None,
             source_stage: None,
             source_preview: None,
@@ -2191,6 +2248,72 @@ mod tests {
         let path = state_path(dir.path());
         std::fs::write(&path, b"{nope").unwrap();
         assert!(Store::open(&path).is_err());
+    }
+    #[test]
+    fn target_migration_is_once_only_and_never_guesses_an_unbound_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let local = store
+            .create_run(&ws.id, "claude", "/tmp", "recorded")
+            .unwrap();
+        store.upsert_host("remote", "example").unwrap();
+        let unknown = store
+            .create_run_on("remote", &ws.id, "claude", "/tmp", "remote-recorded")
+            .unwrap();
+        store
+            .set_host_pin("remote", Some("recorded-spoke"))
+            .unwrap();
+        let bound = store
+            .create_run_on("remote", &ws.id, "claude", "/tmp", "remote-recorded")
+            .unwrap();
+        let mut legacy = serde_json::to_value(&store.data).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("herdr_targets_migrated");
+        for run in legacy["runs"].as_array_mut().unwrap() {
+            run.as_object_mut().unwrap().remove("herdr_target");
+        }
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut migrated = Store::open(&path).unwrap();
+        let target = |id: &str| {
+            migrated
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .herdr_target
+                .clone()
+        };
+        assert_eq!(
+            target(&local.id),
+            Some(crate::herdr::HerdrTarget::tui("recorded"))
+        );
+        assert_eq!(
+            target(&bound.id),
+            Some(crate::herdr::HerdrTarget::tui("remote-recorded"))
+        );
+        assert_eq!(target(&unknown.id), None);
+        migrated
+            .update_run(&local.id, |run| run.herdr_target = None)
+            .unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert!(
+            reopened
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == local.id)
+                .unwrap()
+                .herdr_target
+                .is_none(),
+            "missing pins after migration must stay uncertain"
+        );
+        assert!(reopened.data.herdr_targets_migrated);
     }
 }
 

@@ -6,7 +6,7 @@
 //! its reply was lost after sending (`link_lost`, an unknown outcome), or the
 //! spoke answered with a Herdr error.
 
-use crate::herdr::{HerdrClient, HerdrError, NewTab, Pane};
+use crate::herdr::{HerdrClient, HerdrError, HerdrTarget, NewTab, Pane};
 use crate::spoke::{parse_outcome, tab_from, Outcome, SpokeReply, SpokeRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,6 +100,8 @@ pub enum HostState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LinkStatus {
+    #[serde(default)]
+    pub herdr_target: Option<HerdrTarget>,
     pub state: HostState,
     pub detail: String,
     /// The spoke ID last seen.
@@ -114,6 +116,7 @@ pub struct LinkStatus {
 
 #[derive(Clone)]
 struct ConnectionIdentity {
+    target: Option<HerdrTarget>,
     spoke: String,
     session: String,
     epoch: u64,
@@ -208,6 +211,7 @@ impl Link {
     ) -> Arc<Self> {
         Arc::new(Self {
             status: Mutex::new(saved.unwrap_or(LinkStatus {
+                herdr_target: None,
                 state: HostState::Connecting,
                 detail: "not connected yet".into(),
                 spoke_id: pinned.clone(),
@@ -337,23 +341,26 @@ impl Link {
             binding.epoch = epoch;
             binding.spoke = Some(expected_spoke.into());
         }
+        let target = hello_target(&hello.data);
         conn.identity = Some(ConnectionIdentity {
+            target: target.clone(),
             spoke: expected_spoke.into(),
             session: session.into(),
             epoch,
             alive: conn.alive.clone(),
         });
-        self.mark_ok_serial(expected_spoke, Some(session));
+        self.mark_ok_serial(expected_spoke, Some(session), target.as_ref());
         *self.idle.lock().unwrap() = Some(conn);
         Ok(())
     }
     #[cfg(test)]
     fn mark_ok(&self, spoke_id: &str, session: Option<&str>) {
         let _writer = self.status_writes.lock().unwrap();
-        self.mark_ok_serial(spoke_id, session);
+        self.mark_ok_serial(spoke_id, session, None);
     }
-    fn mark_ok_serial(&self, spoke_id: &str, session: Option<&str>) {
+    fn mark_ok_serial(&self, spoke_id: &str, session: Option<&str>, target: Option<&HerdrTarget>) {
         if let Err(e) = self.update_status_serial(|s| {
+            s.herdr_target = target.cloned();
             s.state = HostState::Connected;
             s.detail.clear();
             s.spoke_id = Some(spoke_id.into());
@@ -415,7 +422,11 @@ impl Link {
             status.state == HostState::Unreachable
         };
         if checkpoint {
-            self.mark_ok_serial(&identity.spoke, Some(&identity.session));
+            self.mark_ok_serial(
+                &identity.spoke,
+                Some(&identity.session),
+                identity.target.as_ref(),
+            );
         }
         true
     }
@@ -631,13 +642,15 @@ impl Link {
                 self.pinned.lock().unwrap().spoke = Some(spoke_id.clone());
             }
         }
+        let target = hello_target(&hello.data);
         conn.identity = Some(ConnectionIdentity {
+            target: target.clone(),
             spoke: spoke_id.clone(),
             session: session.clone().unwrap(),
             epoch,
             alive: conn.alive.clone(),
         });
-        self.mark_ok_serial(&spoke_id, session.as_deref());
+        self.mark_ok_serial(&spoke_id, session.as_deref(), target.as_ref());
         Ok(conn)
     }
 
@@ -647,6 +660,7 @@ impl Link {
         mutating: bool,
         timeout: Duration,
         expected_session: Option<&str>,
+        expected_target: Option<&HerdrTarget>,
     ) -> Result<Value, CallErr> {
         if serde_json::to_vec(req)
             .map_err(|e| CallErr::NotSent(e.to_string()))?
@@ -670,7 +684,9 @@ impl Link {
                             && hello.data.get("spoke_id").and_then(Value::as_str)
                                 == self.pinned().as_deref()
                             && hello.data.get("herdr_session").and_then(Value::as_str)
-                                == c.identity.as_ref().map(|i| i.session.as_str()) =>
+                                == c.identity.as_ref().map(|i| i.session.as_str())
+                            && hello_target(&hello.data)
+                                == c.identity.as_ref().and_then(|i| i.target.clone()) =>
                     {
                         c
                     }
@@ -700,6 +716,7 @@ impl Link {
             .ok_or_else(|| CallErr::Obsolete("connection has no verified identity".into()))?;
         if !self.current_identity(&identity)
             || expected_session.is_some_and(|expected| identity.session != expected)
+            || expected_target.is_some_and(|expected| identity.target.as_ref() != Some(expected))
         {
             return Err(CallErr::Obsolete(
                 "the execution session changed before control; no control was sent".into(),
@@ -730,7 +747,7 @@ impl Link {
         mutating: bool,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
-        self.call_for(req, mutating, timeout, None).await
+        self.call_for(req, mutating, timeout, None, None).await
     }
     async fn call_for(
         &self,
@@ -738,10 +755,11 @@ impl Link {
         mutating: bool,
         timeout: Duration,
         expected_session: Option<&str>,
+        expected_target: Option<&HerdrTarget>,
     ) -> Result<Value, HerdrError> {
         let epoch = self.pinned.lock().unwrap().epoch;
         match self
-            .call_raw(&req, mutating, timeout, expected_session)
+            .call_raw(&req, mutating, timeout, expected_session, expected_target)
             .await
         {
             Err(CallErr::NotSent(m)) => {
@@ -772,7 +790,7 @@ impl Link {
                 message: "the run no longer belongs to this spoke".into(),
             });
         }
-        self.call_for(req, true, timeout, Some(expected.session))
+        self.call_for(req, true, timeout, Some(expected.session), expected.target)
             .await
     }
 
@@ -819,8 +837,16 @@ impl Link {
     }
 }
 
+fn hello_target(data: &Value) -> Option<HerdrTarget> {
+    let target: HerdrTarget = serde_json::from_value(data.get("herdr_target")?.clone()).ok()?;
+    (target.ensure_supported().is_ok()
+        && Some(target.session.as_str()) == data.get("herdr_session").and_then(Value::as_str))
+    .then_some(target)
+}
+
 /// A remote operation's durable ID and the spoke to which it belongs.
 pub struct RequestIdentity<'a> {
+    pub target: Option<&'a HerdrTarget>,
     pub id: &'a str,
     pub spoke: Option<&'a str>,
     pub session: &'a str,
@@ -846,6 +872,13 @@ impl Herdr {
         match self {
             Herdr::Local(c) => c.session.clone(),
             Herdr::Remote(l) => l.status().herdr_session.unwrap_or_default(),
+        }
+    }
+
+    pub fn target(&self) -> Option<HerdrTarget> {
+        match self {
+            Self::Local(c) => Some(c.target()),
+            Self::Remote(l) => l.status().herdr_target,
         }
     }
 
@@ -895,6 +928,7 @@ impl Herdr {
                     id: "prepare-run",
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
                 };
                 let value = link
                     .bound_call(
@@ -926,6 +960,7 @@ impl Herdr {
                     id: &request_id,
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
                 };
                 link.bound_call(
                     SpokeRequest::PromptRun {
@@ -1481,6 +1516,7 @@ done
             id: "selected",
             spoke: Some("original"),
             session: "B",
+            target: None,
         };
         // B is authorized by B's handshake even though the display now says A.
         link.sync_agents(&expected_b, vec![], vec![], 0)
@@ -1568,5 +1604,50 @@ done
         link.mark_down(HostState::Unreachable, "two");
         assert!(link.dismiss(old).is_err());
         assert_ne!(link.status().dismissed_outage, Some(link.status().outage));
+    }
+    #[tokio::test]
+    async fn a_transmitting_socket_cannot_substitute_a_different_target() {
+        let peer = Peer::new();
+        let original = HerdrTarget::tui("session");
+        let select = |target: &HerdrTarget| {
+            std::fs::write(
+                &peer.hello,
+                serde_json::json!({"ok":true,"data":{
+                    "protocol":crate::spoke::PROTOCOL,"spoke_id":"original",
+                    "herdr_session":"session","herdr_target":target
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        select(&original);
+        let link = peer.link();
+        assert!(link.ping().await);
+        let identity = RequestIdentity {
+            id: "private-sync",
+            spoke: Some("original"),
+            session: "session",
+            target: Some(&original),
+        };
+        link.bound_call(SpokeRequest::Panes, &identity, CALL_TIMEOUT)
+            .await
+            .unwrap();
+        let mut changed = original.clone();
+        changed.socket = Some("/other/socket".into());
+        select(&changed);
+        // A reconnect to the same spoke/session now transmits to another target.
+        *link.idle.lock().unwrap() = None;
+        let error = link
+            .bound_call(SpokeRequest::Panes, &identity, CALL_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "identity_mismatch");
+        // Even a fresh connection cannot rely on a different socket's shared status.
+        *link.idle.lock().unwrap() = None;
+        let error = link
+            .bound_call(SpokeRequest::Panes, &identity, CALL_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "identity_mismatch");
     }
 }

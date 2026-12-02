@@ -285,6 +285,7 @@ pub struct HostView {
     pub detail: String,
     pub spoke_id: Option<String>,
     pub herdr_session: String,
+    pub herdr_target: Option<crate::herdr::HerdrTarget>,
     pub last_seen_ms: Option<u64>,
     pub down_since_ms: Option<u64>,
     pub outage: u64,
@@ -577,13 +578,34 @@ fn default_cli() -> String {
 
 impl Hub {
     fn herdr_for(&self, host: &str) -> Result<Herdr> {
-        if host == LOCAL_HOST {
-            return Ok(Herdr::Local(self.herdr.clone()));
-        }
-        match self.remotes.get(host) {
-            Some(l) => Ok(Herdr::Remote(l.clone())),
-            None => anyhow::bail!("unknown host {host}"),
-        }
+        let endpoint = if host == LOCAL_HOST {
+            Herdr::Local(self.herdr.clone())
+        } else {
+            Herdr::Remote(
+                self.remotes
+                    .get(host)
+                    .with_context(|| format!("unknown host {host}"))?
+                    .clone(),
+            )
+        };
+        let store = self.store.lock().unwrap();
+        let configured = if host == LOCAL_HOST {
+            store.data.local_herdr_target.as_ref()
+        } else {
+            store
+                .data
+                .hosts
+                .iter()
+                .find(|h| h.id == host)
+                .and_then(|h| h.herdr_target.as_ref())
+        };
+        let target = configured.context("Herdr target is unverified; no fallback was attempted")?;
+        target.ensure_supported()?;
+        anyhow::ensure!(
+            endpoint.target().as_ref() == Some(target),
+            "Herdr target changed or is unverified; no fallback was attempted"
+        );
+        Ok(endpoint)
     }
 
     async fn refresh_github(&self) -> Result<()> {
@@ -746,7 +768,7 @@ impl Hub {
             anyhow::bail!("unknown workstream {workstream_id}");
         }
         let panes = self
-            .herdr
+            .herdr_for(LOCAL_HOST)?
             .panes()
             .await
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
@@ -809,6 +831,15 @@ impl Hub {
 
     fn endpoint_for_run(&self, run: &Run) -> Result<Herdr> {
         let endpoint = self.herdr_for(&run.host)?;
+        let target = run
+            .herdr_target
+            .as_ref()
+            .context("run target is uncertain; no fallback was attempted")?;
+        target.ensure_supported()?;
+        anyhow::ensure!(
+            endpoint.target().as_ref() == Some(target),
+            "run target differs from execution host; no control was sent"
+        );
         if let Herdr::Remote(link) = &endpoint {
             if run.spoke_id.is_none() || run.spoke_id != link.pinned() {
                 anyhow::bail!("the run belongs to a different or unverified spoke");
@@ -818,16 +849,17 @@ impl Hub {
     }
 
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
-        let verification = match panes {
-            Ok(p) => match self.endpoint_for_run(&run) {
-                Ok(endpoint) => verify(&run, p, &endpoint.session()),
-                Err(error) => crate::verify::Verification {
-                    state: crate::verify::VerificationState::Unverified,
-                    reason: format!("{error:#}"),
-                    controls: Vec::new(),
-                },
+        let endpoint = self.endpoint_for_run(&run);
+        let verification = match &endpoint {
+            Err(error) => Verification {
+                state: crate::verify::VerificationState::Unverified,
+                reason: format!("Execution target uncertain: {error:#}"),
+                controls: Vec::new(),
             },
-            Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
+            Ok(endpoint) => match panes {
+                Ok(p) => verify(&run, p, &endpoint.session()),
+                Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
+            },
         };
         let native_blocked = verification.state == crate::verify::VerificationState::Verified
             && panes.as_ref().ok().is_some_and(|p| {
@@ -965,6 +997,7 @@ impl Hub {
         if run.host != LOCAL_HOST {
             anyhow::bail!("remote native input is unavailable; open the pane");
         }
+        self.endpoint_for_run(&run)?;
         if let Some(previous) = &run.trust_decision {
             if previous.request_id != request_id || previous.allow != allow {
                 anyhow::bail!("this run already has a different trust decision");
@@ -1019,7 +1052,8 @@ impl Hub {
         let Ok(run) = self.recorded_run(run_id) else {
             return;
         };
-        if run.host != LOCAL_HOST
+        if self.endpoint_for_run(&run).is_err()
+            || run.host != LOCAL_HOST
             || run.adopted
             || run.agent_session.is_some()
             || !matches!(run.status, RunStatus::Launching | RunStatus::Running)
@@ -1050,6 +1084,7 @@ impl Hub {
     fn wake_eligible(&self, run: &Run) -> bool {
         run.archived_ms.is_none()
             && run.host == LOCAL_HOST
+            && self.endpoint_for_run(run).is_ok()
             && run.status == RunStatus::Running
             && run.herdr_session == self.herdr.session
             && run.agent_session.is_some()
@@ -1187,6 +1222,7 @@ impl Hub {
             },
             spoke_id: None,
             herdr_session: self.herdr.session.clone(),
+            herdr_target: self.store.lock().unwrap().data.local_herdr_target.clone(),
             last_seen_ms: None,
             down_since_ms: local_outage.as_ref().map(|o| o.started_ms),
             outage: 0,
@@ -1207,6 +1243,15 @@ impl Hub {
                 detail: st.detail,
                 spoke_id: st.spoke_id,
                 herdr_session: st.herdr_session.clone().unwrap_or_default(),
+                herdr_target: self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .data
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == *id)
+                    .and_then(|h| h.herdr_target.clone()),
                 last_seen_ms: st.last_seen_ms,
                 down_since_ms: st.down_since_ms,
                 outage: st.outage,
@@ -1296,6 +1341,7 @@ impl Hub {
                     id: "focus",
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
                 },
             )
             .await
@@ -1407,6 +1453,7 @@ impl Hub {
                         .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
                     {
                         if matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
+                            let timeout_detail = self.first_prompt_timeout_detail(&run);
                             let intent = {
                                 let mut store = self.store.lock().unwrap();
                                 // Lock contention and a successful remote probe
@@ -1415,7 +1462,7 @@ impl Hub {
                                 if tokio::time::Instant::now() >= deadline {
                                     if let Err(e) = store.update_run(id, |r| {
                                         if r.launch_prompt_outcome.is_none() {
-                                            r.detail = self.first_prompt_timeout_detail(&run);
+                                            r.detail = timeout_detail;
                                         }
                                     }) {
                                         eprintln!("could not save initial task timeout: {e:#}");
@@ -1448,9 +1495,10 @@ impl Hub {
             }
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
+                let detail = self.first_prompt_timeout_detail(&run);
                 self.set(id, |r| {
                     if r.launch_prompt_outcome.is_none() {
-                        r.detail = self.first_prompt_timeout_detail(&run);
+                        r.detail = detail;
                     }
                 });
                 return;
@@ -1466,7 +1514,7 @@ impl Hub {
                 r.detail = detail;
             })
         };
-        let herdr = match self.herdr_for(&run.host) {
+        let herdr = match self.endpoint_for_run(&run) {
             Ok(h) => h,
             Err(e) => return fail(format!("{e:#}")),
         };
@@ -1524,6 +1572,7 @@ impl Hub {
                     id: &format!("{}:tab", run.id),
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
                 },
                 &workspace,
                 &run.cwd,
@@ -1564,6 +1613,7 @@ impl Hub {
                     id: &format!("{}:start", run.id),
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
                 },
                 &run.id,
                 &run.cli,
@@ -2650,15 +2700,20 @@ impl Hub {
 
     async fn sync_remote_host(self: &Arc<Self>, host: &str, link: &Arc<Link>) {
         let Some(spoke) = link.pinned() else { return };
-        let Some(session) = link.status().herdr_session else {
+        let Ok(endpoint) = self.herdr_for(host) else {
             return;
         };
+        let Some(target) = endpoint.target() else {
+            return;
+        };
+        let session = target.session.clone();
         // Bind the selection, private answer transmit, and event acknowledgment
         // to this exact registered spoke/session. Rebinding cannot retarget a batch.
         let identity = crate::host::RequestIdentity {
             id: "agent-sync",
             spoke: Some(&spoke),
             session: &session,
+            target: Some(&target),
         };
         let binding = format!("{spoke}:{session}");
         let (answers, after) = {
@@ -2681,6 +2736,7 @@ impl Hub {
                         && r.host == host
                         && r.spoke_id.as_deref() == Some(spoke.as_str())
                         && r.herdr_session == session
+                        && r.herdr_target.as_ref() == Some(&target)
                 });
                 let Some(run) = run else { continue };
                 answers.push(crate::remote_mcp::RemoteAnswer {
@@ -2721,11 +2777,17 @@ impl Hub {
         };
         let mut acks = Vec::new();
         for event in page.events {
-            let result = self
-                .store
-                .lock()
-                .unwrap()
-                .apply_remote_event(host, &spoke, &session, &event);
+            let result =
+                {
+                    let mut store = self.store.lock().unwrap();
+                    if store.data.runs.iter().any(|run| {
+                        run.id == event.run_id && run.herdr_target.as_ref() == Some(&target)
+                    }) {
+                        store.apply_remote_event(host, &spoke, &session, &event)
+                    } else {
+                        Err(anyhow::anyhow!("remote event target is missing or changed"))
+                    }
+                };
             match result {
                 Ok(()) => acks.push(event.id),
                 Err(e) => {
@@ -2758,6 +2820,7 @@ impl Hub {
     /// established stays `unknown`. A proven start may resume its unsent task.
     async fn reconcile_host(self: &Arc<Self>, host: &str, link: &Arc<Link>) {
         let pinned = link.pinned();
+        let observed_target = link.status().herdr_target;
         let server_session = link.status().herdr_session.unwrap_or_default();
         let runs: Vec<Run> = self
             .store
@@ -2771,6 +2834,8 @@ impl Hub {
                     && r.status == RunStatus::Unknown
                     && r.spoke_id == pinned
                     && r.herdr_session == server_session
+                    && r.herdr_target.is_some()
+                    && r.herdr_target == observed_target
             })
             .cloned()
             .collect();
@@ -2935,6 +3000,17 @@ pub async fn run(
     mcp: McpSetup,
     remotes: Vec<RemoteConfig>,
 ) -> Result<()> {
+    let mut store = store;
+    // Persist the explicitly configured local selector, never rewriting run pins.
+    if store
+        .data
+        .local_herdr_target
+        .as_ref()
+        .is_none_or(|t| t.backend == crate::herdr::HerdrBackend::Tui)
+    {
+        store.data.local_herdr_target = Some(herdr.target());
+        store.save()?;
+    }
     let store = Arc::new(Mutex::new(store));
     let mut links = BTreeMap::new();
     for cfg in remotes {
@@ -3177,6 +3253,7 @@ impl Hub {
                     id: "planning-source",
                     spoke: source.spoke_id.as_deref(),
                     session: &source.herdr_session,
+                    target: None,
                 },
                 operation,
             )
@@ -3917,8 +3994,11 @@ mod tests {
     }
 
     fn hub(dir: &Path) -> Arc<Hub> {
+        let mut store = Store::open(dir.join("state.json")).unwrap();
+        store.data.local_herdr_target = Some(crate::herdr::HerdrTarget::tui("none"));
+        store.save().unwrap();
         Arc::new(Hub {
-            store: Arc::new(Mutex::new(Store::open(dir.join("state.json")).unwrap())),
+            store: Arc::new(Mutex::new(store)),
             herdr: HerdrClient::new("herdr-unused", "none"),
             remotes: BTreeMap::new(),
             mcp: McpSetup {

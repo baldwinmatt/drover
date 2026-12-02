@@ -240,7 +240,9 @@ impl Spoke {
                 message: "agent requests require the authenticated agent endpoint".into(),
             }),
             SpokeRequest::PrepareRun { run } => {
-                if run.spoke_id.as_deref() != Some(self.spoke_id.as_str()) {
+                if run.spoke_id.as_deref() != Some(self.spoke_id.as_str())
+                    || run.herdr_target.as_ref() != Some(&self.herdr.target())
+                {
                     return SpokeReply::err(HerdrError {
                         kind: "identity_mismatch".into(),
                         message: "run belongs to another spoke".into(),
@@ -280,6 +282,7 @@ impl Spoke {
                 "spoke_id": self.spoke_id,
                 "protocol": PROTOCOL,
                 "herdr_session": self.herdr.session,
+                "herdr_target": self.herdr.target(),
             })),
             SpokeRequest::Panes => SpokeReply::from(self.herdr.panes().await),
             SpokeRequest::CreateTab {
