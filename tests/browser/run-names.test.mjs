@@ -32,11 +32,21 @@ try{
  const b=(await api('/workstreams/'+w+'/runs',{cwd:checkout,cli:'claude',agent_kind:'review'})).run;assert.equal(b.kind_number,2);await waitRun(b.id);
  await page.evaluate(async id=>{await refresh(true);go('run:'+id);},a.id);assert.match(await page.$eval('#detail h2',e=>e.innerText),/Review 1/);
  const identity=await api('/runs');const before=identity.runs.find(r=>r.id===a.id);
+ const checkNameFilter=async name=>{
+  await page.setViewport({width:1200,height:850});await page.evaluate(()=>{m='list';render();});await set('#filter',name);
+  const desktop=`.desktop-tree [data-sel="run:${a.id}"]`;await page.waitForSelector(desktop,{visible:true});assert.match(await page.$eval(desktop,e=>e.innerText),new RegExp(name));
+  await page.setViewport({width:390,height:844});
+  const phone=`.phone-workstream[data-sel="ws:${w}"]`;await page.waitForSelector(phone,{visible:true});assert.match(await page.$eval(phone,e=>e.innerText),/Run names/);
+  await set('#filter','unmatched-name-probe');assert.equal(await page.$(phone),null,'phone filter admitted a nonmatching workstream');
+  await set('#filter',name);await page.waitForSelector(phone,{visible:true});await click(phone);await page.waitForSelector(`[data-run="${a.id}"]`,{visible:true});assert.match(await page.$eval(`[data-run="${a.id}"]`,e=>e.innerText),new RegExp(name));
+  await page.setViewport({width:1200,height:850});await page.evaluate(id=>{drafts.filter='';go('run:'+id);},a.id);
+ };
  await set('[data-run-name] input','Security audit');await click('[data-run-name] button');await page.waitForFunction(()=>document.querySelector('#detail h2').innerText.includes('Security audit'));
+ await checkNameFilter('Security audit');
  await set('[data-run-name] [aria-label="Agent kind"]','design');await click('[data-run-name] button');await page.waitForFunction(()=>document.querySelector('#detail h2 [data-agent-kind="design"]'));assert.match(await page.$eval('#detail h2',e=>e.innerText),/Security audit/);
  await set('[data-run-name] input','');await click('[data-run-name] button');await page.waitForFunction(()=>document.querySelector('#detail h2').innerText.includes('Design 1'));
  const after=(await api('/runs')).runs.find(r=>r.id===a.id);for(const key of ['id','pane_id','terminal_id','agent_session','host','herdr_session'])assert.equal(after[key],before[key],key+' changed on name edit');
- await page.evaluate(()=>{drafts.filter='Design 1';render();});assert.match(await page.$eval('#rail',e=>e.innerText),/Run names/);assert.match(await page.$eval('#rail',e=>e.innerText),/Design 1/);
+ await checkNameFilter('Design 1');
  await stopHub();await startHub();await login();await page.evaluate(async id=>{await refresh(true);go('run:'+id);},a.id);assert.match(await page.$eval('#detail h2',e=>e.innerText),/Design 1/);
  assert.equal((await api('/runs')).runs.find(r=>r.id===b.id).kind_number,2);
  await api('/projects/'+p+'/execution',{default_host:'local',checkouts:{local:checkout}});
@@ -45,5 +55,5 @@ try{
  const override=(await api('/workstreams/'+w+'/preview',{workflow_id:f.id,prompt:'Research this design',agent_kind:'none'})).preview;assert.equal(override.agent_kind,'none');
  if(!real){await page.evaluate(async w=>{drafts.filter='';await refresh(true);go('ws:'+w);},w);await set('[data-key^="adopt-kind:"]','grilling');await click('[data-pane="w1:p1"]');await page.waitForFunction(()=>D.runs.some(r=>r.adopted));assert.equal((await api('/runs')).runs.find(r=>r.adopted).agent_kind,'grilling');}
  await page.evaluate(async w=>{drafts.filter='';await refresh(true);go('ws:'+w);},w);await page.waitForFunction(()=>document.querySelector('[data-workstream-history]').innerText.includes('Design 1'));assert.deepEqual(errors,[]);
- console.log(JSON.stringify({result:'passed',mode:real?'real Herdr + real Claude + Chrome':'fake Herdr + real Chrome',session,checks:['duplicate kinds','custom name','kind change preserves custom name','clear derived name','restart','workflow default and explicit none','readable filter/history','unchanged action identity',...(!real?['adoption kind']:[])]}));
+ console.log(JSON.stringify({result:'passed',mode:real?'real Herdr + real Claude + Chrome':'fake Herdr + real Chrome',session,checks:['duplicate kinds','custom name','kind change preserves custom name','clear derived name','restart','workflow default and explicit none','desktop and phone custom/derived name filtering','readable history','unchanged action identity',...(!real?['adoption kind']:[])]}));
 }finally{await browser?.close();await stopHub();if(real){try{herdr('server','stop');}catch{}server?.kill();}rmSync(dir,{recursive:true,force:true});}

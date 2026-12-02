@@ -229,6 +229,7 @@ const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers 
 // ---- rail ---------------------------------------------------------------------
 function rail() {
   const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
+  const matchesWorkstream = w => hit(w.name) || hit(w.slug ?? '') || hit(proj(w.project_id)?.name ?? '') || hit(proj(w.project_id)?.slug ?? '') || runsOf(w.id).some(r => hit(runName(r)) || hit(r.id));
   let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"></div>`;
   h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
@@ -242,7 +243,7 @@ function rail() {
   h += `<div class="desktop-tree"><div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
-    const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(w.slug ?? '') || hit(p.name) || hit(p.slug ?? '') || runsOf(w.id).some(r => hit(runName(r)) || hit(r.id)))).sort(byPriority);
+    const wss = D.workstreams.filter(w => w.project_id === p.id && matchesWorkstream(w)).sort(byPriority);
     const maps = D.planning.maps.filter(x=>x.project_id===p.id && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name) || hit(p.slug ?? '')));
     if (f && !hit(p.name) && !hit(p.slug ?? '') && !wss.length && !maps.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0) + N.filter(n=>n.project_id===p.id && !n.workstream_id && !n.run).length;
@@ -256,7 +257,7 @@ function rail() {
     }
   }
   h += '</div>';
-  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(w=>hit(w.name)||hit(w.slug ?? '')||hit(proj(w.project_id)?.name ?? '')||hit(proj(w.project_id)?.slug ?? '')).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.filter(p=>hit(p.name)||hit(p.slug ?? '')||D.workstreams.some(w=>w.project_id===p.id&&(hit(w.name)||hit(w.slug ?? '')))).map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}">${esc(p.name)}</div>`).join('')}</div>`;
+  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(matchesWorkstream).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.filter(p=>hit(p.name)||hit(p.slug ?? '')||D.workstreams.some(w=>w.project_id===p.id&&matchesWorkstream(w))).map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}">${esc(p.name)}</div>`).join('')}</div>`;
   h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><input data-key="project-slug" placeholder="Slug (optional)" aria-label="New project slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Create project</button></form>`;
   $('rail').innerHTML = h;
 }
