@@ -2,7 +2,9 @@
 //! line-delimited JSON protocol on a Unix socket (mode 0600).
 
 use crate::herdr::{is_trust_dialog, HerdrClient, HerdrError, Pane};
-use crate::state::{Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream};
+use crate::state::{
+    Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream,
+};
 use crate::verify::{unchecked, verify, Verification};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,14 @@ pub enum Request {
     CreateWorkstream {
         project_id: String,
         name: String,
+    },
+    SetProjectPriority {
+        project_id: String,
+        priority: Priority,
+    },
+    SetWorkstreamPriority {
+        workstream_id: String,
+        priority: Priority,
     },
     Panes,
     /// Launch a Claude Code run into a workstream.
@@ -474,6 +484,37 @@ impl Hub {
                     .lock()
                     .unwrap()
                     .create_workstream(&project_id, &name)
+                {
+                    Ok(workstream) => Response::Workstream {
+                        ok: true,
+                        workstream,
+                    },
+                    Err(e) => err(e),
+                }
+            }
+            Request::SetProjectPriority {
+                project_id,
+                priority,
+            } => {
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .set_project_priority(&project_id, priority)
+                {
+                    Ok(project) => Response::Project { ok: true, project },
+                    Err(e) => err(e),
+                }
+            }
+            Request::SetWorkstreamPriority {
+                workstream_id,
+                priority,
+            } => {
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .set_workstream_priority(&workstream_id, priority)
                 {
                     Ok(workstream) => Response::Workstream {
                         ok: true,

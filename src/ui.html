@@ -127,6 +127,24 @@ const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', del
 
 function banner(msg) { $('banner').textContent = msg; $('banner').hidden = !msg; }
 
+const PRIORITIES = ['now', 'next', 'later', 'parked'];
+const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
+let priorityBusy = false;
+function priorityControls(item, kind) {
+  const rank = PRIORITIES.indexOf(item.priority);
+  return `<div class="actions" aria-label="Priority"><span>Priority: <strong data-priority="${esc(item.priority)}">${esc(item.priority)}</strong></span><button class="b" data-priority-step="-1" aria-label="Raise ${kind} priority" ${rank === 0 || priorityBusy ? 'disabled' : ''}>+</button><button class="b" data-priority-step="1" aria-label="Lower ${kind} priority" ${rank === PRIORITIES.length - 1 || priorityBusy ? 'disabled' : ''}>−</button></div>`;
+}
+async function changePriority(step) {
+  const [kind, id] = sel.split(':'), item = kind === 'proj' ? proj(id) : kind === 'ws' ? wsOf(id) : null;
+  if (!item || priorityBusy) return;
+  const rank = PRIORITIES.indexOf(item.priority) + step;
+  if (rank < 0 || rank >= PRIORITIES.length) return;
+  priorityBusy = true;
+  render();
+  try { await act(() => post(`/${kind === 'proj' ? 'projects' : 'workstreams'}/${encodeURIComponent(id)}/priority`, { priority: PRIORITIES[rank] }), 'Priority change refused'); }
+  finally { priorityBusy = false; render(); }
+}
+
 // Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
 // is confirmed), and runs stopped on a trust dialog only their own pane can take. Oldest first.
 function needs() {
@@ -153,14 +171,14 @@ function rail() {
   h += `<div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
-    const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id))));
+    const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id)))).sort(byPriority);
     if (f && !wss.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0);
-    h += `<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
+    h += `<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span><span class="meta">${esc(p.priority)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
     if (!isOpen) continue;
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
-      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
+      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
       if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(r.id)}</span><span class="meta">${esc(STATUS(r))}</span></div>`;
     }
   }
@@ -199,14 +217,14 @@ function wsPanel(w) {
   const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
     : P.panes.length ? P.panes.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
     : '<div class="muted">The session is reachable but has no panes.</div>';
-  return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>
+  return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0"><input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><button class="b primary">Launch Claude Code</button></form></div>
    <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
    <h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
 }
 function projPanel(p) {
-  const wss = D.workstreams.filter(w => w.project_id === p.id);
-  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>
+  const wss = D.workstreams.filter(w => w.project_id === p.id).sort(byPriority);
+  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
    <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
 }
@@ -228,14 +246,14 @@ function detail() {
   else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
   if (!h) h = home();
   $('detail').innerHTML = `<div class="wrap"><button class="b backbtn" data-back>← Needs you &amp; work</button>${h}</div>`;
-  const k = { q: ['Enter answer'], t: ['Enter open pane'], run: ['Esc back'], ws: [], proj: [] }[t] || [];
+  const k = { q: ['Enter answer'], t: ['Enter open pane'], run: ['Esc back'], ws: ['+/- priority'], proj: ['+/- priority'] }[t] || [];
   $('keys').innerHTML = [...k, 'j/k move', 'h/l collapse/expand', '/ filter'].map(x => { const [a, ...b] = x.split(' '); return `<span><kbd>${esc(a)}</kbd>${esc(b.join(' '))}</span>`; }).join('');
 }
 
 // ---- render (keeps scroll, typed text, focus and caret across refreshes) ----------
 function render() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel'].map(n => a.dataset[n] != null && `[data-${n}="${CSS.escape(a.dataset[n])}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step'].map(n => a.dataset[n] != null && `[data-${n}="${CSS.escape(a.dataset[n])}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : '')).find(Boolean);
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
@@ -275,6 +293,7 @@ async function act(fn, refusal) {
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
+  if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { m = 'list'; return render(); }
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
@@ -299,6 +318,7 @@ document.addEventListener('keydown', (e) => {
   if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }
   if (/^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(document.activeElement.tagName) || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
   const rows = [...document.querySelectorAll('#rail [data-sel]')], i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
+  if (e.key === '+' || e.key === '-') { e.preventDefault(); return changePriority(e.key === '+' ? -1 : 1); }
   if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);
   else if (e.key === '/') { e.preventDefault(); $('filter').focus(); }
   else if (e.key === 'l' || (e.key === 'h' && open.has(k))) { e.key === 'l' ? open.add(k) : open.delete(k); render(); }

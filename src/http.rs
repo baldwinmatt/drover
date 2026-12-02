@@ -34,6 +34,8 @@ pub fn router(socket: PathBuf, token: String) -> Router {
     let api = Router::new()
         .route("/overview", get(overview))
         .route("/projects", post(create_project))
+        .route("/projects/:id/priority", post(set_project_priority))
+        .route("/workstreams/:id/priority", post(set_workstream_priority))
         .route("/projects/:id/workstreams", post(create_workstream))
         .route("/panes", get(panes))
         .route("/runs", get(runs))
@@ -251,6 +253,41 @@ async fn answer_question(
         Request::AnswerQuestion {
             question_id: id,
             answer: b.answer,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct PriorityBody {
+    priority: crate::state::Priority,
+}
+
+async fn set_project_priority(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<PriorityBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::SetProjectPriority {
+            project_id: id,
+            priority: b.priority,
+        },
+    )
+    .await
+}
+
+async fn set_workstream_priority(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<PriorityBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::SetWorkstreamPriority {
+            workstream_id: id,
+            priority: b.priority,
         },
     )
     .await

@@ -1,6 +1,6 @@
 # Drover
 
-Slices 01, 17, 18 and 19: see local Herdr panes, launch Claude Code runs, adopt running ones and answer their questions (single host).
+Slices 01, 17, 18 and 19: see local Herdr panes, launch Claude Code runs, adopt running ones and answer their questions (single host). Projects and workstreams also have owner-set priority (slice 26).
 
 ```sh
 cargo build
@@ -20,6 +20,8 @@ Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane 
 Questions: a launched run gets its own MCP server (`drover mcp`, config in `<state-dir>/mcp/<run-id>.json`) with `drover_report_status`, `drover_ask_question` and `drover_get_answer`. A question shows under **Agent questions** as *Waiting for owner*; answering saves it (*Answer saved*) and completes the agent's live wait, and *Delivered* appears once the tool result went out. If the wait ended first, the agent retrieves the saved answer by question ID. Adopted panes have no MCP server.
 
 Trust dialog: if Claude Code asks to trust a new working directory, the run stays `launching` as **Waiting for owner** and offers **Open pane**. Answer in the pane; Drover sees the dialog close and moves the run to `running`, or to `unknown` if Claude Code left the pane. Drover does not answer it for you yet.
+
+Priority: select a project or workstream and use the **+** / **−** buttons (or `+` / `-` keys) to move between `now`, `next`, `later`, and `parked`. New and older records default to `next`. The rail shows priority and sorts workstreams within each project. Priority persists across reloads and restarts; attention queue filtering and ordering arrive in slice 22.
 
 ## Tests
 

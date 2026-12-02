@@ -8,10 +8,23 @@ const MAX_NAME: usize = 200;
 const MAX_TEXT: usize = 4000;
 const MAX_CHOICES: usize = 10;
 
+/// Owner-set rank, highest first. Older state defaults to `next`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Now,
+    #[default]
+    Next,
+    Later,
+    Parked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub priority: Priority,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,6 +32,8 @@ pub struct Workstream {
     pub id: String,
     pub project_id: String,
     pub name: String,
+    #[serde(default)]
+    pub priority: Priority,
 }
 
 /// `launching` → `running` | `failed` | `unknown`. `failed` means Drover
@@ -348,11 +363,56 @@ impl Store {
         Ok(q.clone())
     }
 
+    pub fn set_project_priority(&mut self, id: &str, priority: Priority) -> Result<Project> {
+        let p = self
+            .data
+            .projects
+            .iter_mut()
+            .find(|p| p.id == id)
+            .with_context(|| format!("unknown project {id}"))?;
+        let previous = p.priority;
+        p.priority = priority;
+        let project = p.clone();
+        if let Err(e) = self.save() {
+            self.data
+                .projects
+                .iter_mut()
+                .find(|p| p.id == id)
+                .unwrap()
+                .priority = previous;
+            return Err(e);
+        }
+        Ok(project)
+    }
+
+    pub fn set_workstream_priority(&mut self, id: &str, priority: Priority) -> Result<Workstream> {
+        let w = self
+            .data
+            .workstreams
+            .iter_mut()
+            .find(|w| w.id == id)
+            .with_context(|| format!("unknown workstream {id}"))?;
+        let previous = w.priority;
+        w.priority = priority;
+        let workstream = w.clone();
+        if let Err(e) = self.save() {
+            self.data
+                .workstreams
+                .iter_mut()
+                .find(|w| w.id == id)
+                .unwrap()
+                .priority = previous;
+            return Err(e);
+        }
+        Ok(workstream)
+    }
+
     pub fn create_project(&mut self, name: &str) -> Result<Project> {
         let name = clean_name(name, "project")?;
         let p = Project {
             id: format!("prj_{}", crate::random_hex(6)),
             name,
+            priority: Priority::default(),
         };
         self.data.projects.push(p.clone());
         if let Err(e) = self.save() {
@@ -371,6 +431,7 @@ impl Store {
             id: format!("ws_{}", crate::random_hex(6)),
             project_id: project_id.to_string(),
             name,
+            priority: Priority::default(),
         };
         self.data.workstreams.push(w.clone());
         if let Err(e) = self.save() {

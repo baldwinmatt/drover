@@ -53,6 +53,37 @@ try {
   await page.click('[data-newws] button');
   await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true });
   await page.click('#rail [data-sel^="ws:"]');
+  // Priority buttons, keys, boundaries, stable sorting and reload persistence.
+  const priority = value => page.waitForSelector(`#detail [data-priority="${value}"]`);
+  await priority('next');
+  await page.click('[aria-label="Raise workstream priority"]');
+  await priority('now');
+  assert.equal(await page.$eval('[aria-label="Raise workstream priority"]', b => b.disabled), true);
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press('-');
+  await priority('next');
+  await page.keyboard.press('-');
+  await priority('later');
+  await page.keyboard.press('-');
+  await priority('parked');
+  assert.equal(await page.$eval('[aria-label="Lower workstream priority"]', b => b.disabled), true);
+  await page.keyboard.press('+');
+  await priority('later');
+  await page.reload();
+  await priority('later');
+  await page.click('#detail .crumb [data-sel^="proj:"]');
+  await page.click('[aria-label="Raise project priority"]');
+  await priority('now');
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press('-');
+  await priority('next');
+  await page.type(wsField, 'second');
+  await page.click('[data-newws] button');
+  await page.waitForFunction(() => document.querySelectorAll('#rail .row.ws').length === 2);
+  assert.deepEqual(await page.$$eval('#rail .row.ws .t', rows => rows.map(r => r.textContent)), ['second', 'feat']);
+  // Select by visible label because priority sorting changes rail order.
+  await page.evaluate(() => [...document.querySelectorAll('#rail .row.ws')].find(r => r.querySelector('.t').textContent === 'feat').click());
+  await priority('later');
   const cwdInput = 'input[placeholder^="Absolute working"]';
   await page.waitForSelector(cwdInput, { visible: true });
   const click = (text) => page.evaluate((t) => [...document.querySelectorAll('button')].find(b => b.textContent === t).click(), text);

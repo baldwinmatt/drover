@@ -1139,3 +1139,90 @@ fn a_cancelled_ask_leaves_the_saved_answer_undelivered_and_retrievable() {
     let (err, text) = mcp.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
     assert!(!err && text.contains("go"), "{text}");
 }
+
+#[test]
+fn priorities_default_validate_and_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    // State written before priority existed must still load.
+    std::fs::write(dir.path().join("state.json"), r#"{"projects":[{"id":"p_old","name":"Old"}],"workstreams":[{"id":"w_old","project_id":"p_old","name":"Old work"}]}"#).unwrap();
+    let mut h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let host = format!("127.0.0.1:{}", h.port);
+    let overview = json(&req(h.port, "GET", "/api/overview", &host, Some(&cookie), None).2);
+    assert_eq!(overview["projects"][0]["priority"], "next");
+    assert_eq!(overview["workstreams"][0]["priority"], "next");
+    let (_, project) = post(&h, &cookie, "/api/projects", r#"{"name":"New"}"#);
+    assert_eq!(project["project"]["priority"], "next");
+    let (_, workstream) = post(
+        &h,
+        &cookie,
+        "/api/projects/p_old/workstreams",
+        r#"{"name":"New work"}"#,
+    );
+    assert_eq!(workstream["workstream"]["priority"], "next");
+    for priority in ["now", "later", "next", "parked"] {
+        let body = format!(r#"{{"priority":"{priority}"}}"#);
+        for (path, field) in [
+            ("/api/projects/p_old/priority", "project"),
+            ("/api/workstreams/w_old/priority", "workstream"),
+        ] {
+            let (status, value) = post(&h, &cookie, path, &body);
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value[field]["priority"], priority);
+        }
+    }
+    // Setters require owner authentication; unknown IDs and values do not mutate state.
+    assert_eq!(
+        req(
+            h.port,
+            "POST",
+            "/api/projects/p_old/priority",
+            &host,
+            None,
+            Some(r#"{"priority":"now"}"#)
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/projects/missing/priority",
+            r#"{"priority":"now"}"#
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/workstreams/missing/priority",
+            r#"{"priority":"now"}"#
+        )
+        .0,
+        400
+    );
+    // Invalid enum payload has a plain text framework response.
+    assert_eq!(
+        req(
+            h.port,
+            "POST",
+            "/api/projects/p_old/priority",
+            &host,
+            Some(&cookie),
+            Some(r#"{"priority":"urgent"}"#)
+        )
+        .0,
+        422
+    );
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let host = format!("127.0.0.1:{}", h.port);
+    let overview = json(&req(h.port, "GET", "/api/overview", &host, Some(&cookie), None).2);
+    assert_eq!(overview["projects"][0]["priority"], "parked");
+    assert_eq!(overview["workstreams"][0]["priority"], "parked");
+}
