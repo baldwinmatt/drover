@@ -9,7 +9,7 @@
 [ "$1" = "--session" ] || { echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2; }
 session=$2; shift 2
 [ -n "$FAKE_HERDR_LOG" ] && echo "$session $*" >> "$FAKE_HERDR_LOG"
-if [ "$session" != "demo" ]; then
+if [ "$session" != "demo" ] && [ "$session" != "$FAKE_HERDR_ALLOW_SESSION" ]; then
   echo "no running herdr server for session '$session'" >&2; exit 1
 fi
 case "$1 $2" in
@@ -35,6 +35,7 @@ JSON
   else printf '✳ Claude Code\n❯ \n'; fi
 ;;
 "agent start")
+  [ -n "$FAKE_HERDR_START_DELAY" ] && sleep "$FAKE_HERDR_START_DELAY"
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked during startup"}}' >&2; exit 1; fi
   if [ "$FAKE_HERDR_NOT_READY" = 1 ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked"}}' >&2; exit 1; fi
   echo '{"id":"cli:agent:start","result":{"type":"agent_started"}}'

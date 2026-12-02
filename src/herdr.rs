@@ -217,35 +217,79 @@ pub fn is_trust_dialog(screen: &str) -> bool {
 
 /// Only a visible, selected two-option trust menu is addressable. Unknown layouts
 /// fall back to opening the pane. Selection is read before choosing any keys.
-pub fn trust_keys(screen: &str, allow: bool) -> Option<Vec<&'static str>> {
+pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'static str>> {
     if !is_trust_dialog(screen) {
         return None;
     }
-    let options: Vec<_> = screen
-        .lines()
-        .filter(|line| line.contains("Yes, I trust this folder") || line.contains("No, exit"))
+    let lines: Vec<_> = screen.lines().map(str::trim).collect();
+    // Parse the displayed directory field, not any matching path elsewhere
+    // in the screen (for example, a shell command or older transcript).
+    let directories: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            if let Some(path) = line.strip_prefix("Directory: ") {
+                Some(path)
+            } else if *line == "Accessing workspace:" {
+                lines[index + 1..]
+                    .iter()
+                    .find(|line| !line.is_empty())
+                    .copied()
+            } else {
+                None
+            }
+        })
         .collect();
-    if options.len() != 2 {
+    if directories != [directory] {
         return None;
+    }
+    let mut options = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let selected = line.starts_with('❯') || line.starts_with('>');
+        let text = if selected {
+            line.chars().skip(1).collect::<String>()
+        } else {
+            line.to_string()
+        };
+        let text = text.trim();
+        let numbered = text
+            .split_once('.')
+            .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let label = numbered.map_or(text, |(_, label)| label.trim());
+        let choice = match label {
+            "Yes, I trust this folder" => Some(true),
+            "No, exit" => Some(false),
+            _ => None,
+        };
+        if let Some(choice) = choice {
+            options.push((index, selected, choice));
+        } else if selected || numbered.is_some() {
+            return None;
+        }
+    }
+    // The entire menu must be exactly two adjacent known options. Filtering
+    // unknown lines before calculating movement would target the wrong row.
+    if options.len() != 2 || options[1].0 != options[0].0 + 1 || options[0].2 == options[1].2 {
+        return None;
+    }
+    if let Some(after) = lines.get(options[1].0 + 1) {
+        if !after.is_empty()
+            && !after.starts_with("Enter to confirm")
+            && !after.starts_with("Esc to cancel")
+        {
+            return None;
+        }
     }
     let selected: Vec<_> = options
         .iter()
         .enumerate()
-        .filter(|(_, line)| {
-            line.trim_start().starts_with('❯') || line.trim_start().starts_with('>')
-        })
+        .filter(|(_, o)| o.1)
         .map(|(i, _)| i)
         .collect();
     if selected.len() != 1 {
         return None;
     }
-    let target = options.iter().position(|line| {
-        line.contains(if allow {
-            "Yes, I trust this folder"
-        } else {
-            "No, exit"
-        })
-    })?;
+    let target = options.iter().position(|o| o.2 == allow)?;
     Some(if target == selected[0] {
         vec!["enter"]
     } else if target < selected[0] {
@@ -441,19 +485,60 @@ mod tests {
 
     #[test]
     fn trust_selection_is_explicit_and_unknown_layouts_are_refused() {
-        let screen = "Quick safety check\n ❯ No, exit\n   Yes, I trust this folder";
-        assert_eq!(trust_keys(screen, true), Some(vec!["down", "enter"]));
-        assert_eq!(trust_keys(screen, false), Some(vec!["enter"]));
-        let reversed = "Quick safety check\n   Yes, I trust this folder\n ❯ No, exit";
-        assert_eq!(trust_keys(reversed, true), Some(vec!["up", "enter"]));
+        let screen =
+            "Quick safety check\nDirectory: /work\n ❯ No, exit\n   Yes, I trust this folder";
+        assert_eq!(
+            trust_keys(screen, "/work", true),
+            Some(vec!["down", "enter"])
+        );
+        assert_eq!(trust_keys(screen, "/work", false), Some(vec!["enter"]));
+        let reversed =
+            "Quick safety check\nDirectory: /work\n   Yes, I trust this folder\n ❯ No, exit";
+        assert_eq!(
+            trust_keys(reversed, "/work", true),
+            Some(vec!["up", "enter"])
+        );
         assert_eq!(
             trust_keys(
                 "Quick safety check\nNo, exit\nYes, I trust this folder",
+                "/work",
                 true
             ),
             None
         );
-        assert_eq!(trust_keys("ordinary question", true), None);
+        assert_eq!(trust_keys("ordinary question", "/work", true), None);
+    }
+
+    #[test]
+    fn trust_menu_rejects_unknown_options_and_directory_prefix_collisions() {
+        let screen =
+            "Quick safety check\nDirectory: /work\n ❯ No, exit\n   Yes, I trust this folder";
+        for extra in ["   Ask later\n", "   2. Ask later\n"] {
+            let changed = screen.replace("   Yes,", &format!("{extra}   Yes,"));
+            assert_eq!(trust_keys(&changed, "/work", true), None);
+        }
+        assert_eq!(
+            trust_keys(&screen.replace("/work", "/work-old"), "/work", true),
+            None
+        );
+        assert_eq!(
+            trust_keys(
+                &format!(
+                    "/work\n{}",
+                    screen.replace("Directory: /work", "Directory: /work-old")
+                ),
+                "/work",
+                true
+            ),
+            None
+        );
+        let real = screen.replace("Directory: /work", "Accessing workspace:\n\n /work");
+        assert!(trust_keys(&real, "/work", true).is_some());
+
+        assert_eq!(
+            trust_keys(&screen.replace("/work", "/work/other"), "/work", true),
+            None
+        );
     }
 
     #[test]

@@ -83,11 +83,58 @@ pub struct Run {
     pub trust_decision: Option<TrustDecision>,
 }
 
+impl Run {
+    /// Missing observations cannot clear a pinned conversation. A different
+    /// observed conversation cannot take over the durable run.
+    pub(crate) fn pin_session(&mut self, observed: Option<String>) -> bool {
+        match (&self.agent_session, observed) {
+            (Some(expected), Some(observed)) => expected == &observed,
+            (None, Some(observed)) => {
+                self.agent_session = Some(observed);
+                true
+            }
+            (_, None) => true,
+        }
+    }
+}
+
+/// Durable progress of one input attempt. Submission may be followed by an
+/// observed result; a late acknowledgment must never erase that result.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOutcome {
+    Sending,
+    Submitted,
+    DeliveryUnknown,
+    Confirmed,
+    Conflicted,
+}
+impl InputOutcome {
+    pub fn submitted(&mut self, success: bool) {
+        if *self == Self::Sending {
+            *self = if success {
+                Self::Submitted
+            } else {
+                Self::DeliveryUnknown
+            };
+        }
+    }
+    pub fn observed(&mut self, agrees: bool) {
+        if !matches!(self, Self::Confirmed | Self::Conflicted) {
+            *self = if agrees {
+                Self::Confirmed
+            } else {
+                Self::Conflicted
+            };
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustDecision {
     pub request_id: String,
     pub allow: bool,
-    pub outcome: String,
+    pub outcome: InputOutcome,
 }
 
 /// `waiting` → `answer_saved` → `delivered`. A saved answer stays available
@@ -116,7 +163,7 @@ pub struct Question {
     pub answered_ms: Option<u64>,
     /// None means no wake has been attempted. Sending/unknown are not retried.
     #[serde(default)]
-    pub wake_outcome: Option<String>,
+    pub wake_outcome: Option<InputOutcome>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -335,15 +382,43 @@ impl Store {
         Ok(q)
     }
 
-    pub fn set_wake_outcome(&mut self, id: &str, outcome: &str) -> Result<()> {
-        let q = self
+    /// Initial intent is transactional: a failed save means no input may be
+    /// sent, and later saves must not invent an attempt that never occurred.
+    pub fn begin_trust_decision(&mut self, id: &str, request_id: &str, allow: bool) -> Result<Run> {
+        let index = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == id)
+            .context("unknown run")?;
+        let previous = self.data.runs[index].trust_decision.clone();
+        anyhow::ensure!(previous.is_none(), "trust decision already recorded");
+        self.data.runs[index].trust_decision = Some(TrustDecision {
+            request_id: request_id.into(),
+            allow,
+            outcome: InputOutcome::Sending,
+        });
+        if let Err(e) = self.save() {
+            self.data.runs[index].trust_decision = previous;
+            return Err(e);
+        }
+        Ok(self.data.runs[index].clone())
+    }
+
+    pub fn set_wake_outcome(&mut self, id: &str, outcome: InputOutcome) -> Result<()> {
+        let index = self
             .data
             .questions
-            .iter_mut()
-            .find(|q| q.id == id)
+            .iter()
+            .position(|q| q.id == id)
             .context("unknown question")?;
-        q.wake_outcome = Some(outcome.into());
-        self.save()
+        let previous = self.data.questions[index].wake_outcome;
+        self.data.questions[index].wake_outcome = Some(outcome);
+        if let Err(e) = self.save() {
+            self.data.questions[index].wake_outcome = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn question(&self, id: &str) -> Option<&Question> {
@@ -481,6 +556,64 @@ pub fn state_path(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_input_intents_roll_back_and_can_be_retried_after_storage_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store
+            .begin_trust_decision(&run.id, "request", true)
+            .is_err());
+        assert!(store.data.runs[0].trust_decision.is_none());
+        assert!(store
+            .set_wake_outcome(&question.id, InputOutcome::Sending)
+            .is_err());
+        assert!(store.question(&question.id).unwrap().wake_outcome.is_none());
+        std::fs::remove_dir(tmp).unwrap();
+        store.create_project("unrelated later save").unwrap();
+        let disk: StateData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.runs[0].trust_decision.is_none());
+        assert!(disk.questions[0].wake_outcome.is_none());
+        store
+            .begin_trust_decision(&run.id, "request", true)
+            .unwrap();
+        store
+            .set_wake_outcome(&question.id, InputOutcome::Sending)
+            .unwrap();
+    }
+
+    #[test]
+    fn observed_input_result_is_monotonic_and_agrees_with_the_requested_choice() {
+        let mut outcome = InputOutcome::Sending;
+        outcome.observed(false);
+        assert_eq!(outcome, InputOutcome::Conflicted);
+        outcome.submitted(true);
+        assert_eq!(outcome, InputOutcome::Conflicted);
+        let mut outcome = InputOutcome::Sending;
+        outcome.observed(true);
+        outcome.submitted(false);
+        assert_eq!(outcome, InputOutcome::Confirmed);
+    }
+
+    #[test]
+    fn a_pinned_session_survives_missing_observations_and_rejects_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let mut run = store.create_run(&w.id, "codex", "/tmp", "test").unwrap();
+        assert!(run.pin_session(Some("first".into())));
+        assert!(run.pin_session(None));
+        assert!(!run.pin_session(Some("replacement".into())));
+        assert_eq!(run.agent_session.as_deref(), Some("first"));
+    }
 
     #[test]
     fn persists_across_reopen() {

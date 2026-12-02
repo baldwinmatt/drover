@@ -3,9 +3,9 @@
 
 use crate::herdr::{is_trust_dialog, trust_keys, HerdrClient, HerdrError, Pane};
 use crate::state::{
-    Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, TrustDecision, Workstream,
+    InputOutcome, Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream,
 };
-use crate::verify::{unchecked, verify, Verification};
+use crate::verify::{matching_instance, unchecked, verify, Verification};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -204,7 +204,13 @@ fn cli_label(cli: &str) -> &str {
 fn trust_id(run: &Run, screen: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    (run.id.as_str(), &run.terminal_id, screen).hash(&mut hash);
+    (
+        run.id.as_str(),
+        run.herdr_session.as_str(),
+        &run.terminal_id,
+        screen,
+    )
+        .hash(&mut hash);
     format!("trust_{:016x}", hash.finish())
 }
 
@@ -298,7 +304,7 @@ impl Hub {
 
     async fn view(&self, run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
         let verification = match panes {
-            Ok(p) => verify(&run, p),
+            Ok(p) => verify(&run, p, &self.herdr.session),
             Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
         };
         let native_blocked = panes.as_ref().ok().is_some_and(|p| {
@@ -317,10 +323,7 @@ impl Hub {
                 .await
                 .ok()
                 .and_then(|screen| {
-                    if !screen.contains(&run.cwd) {
-                        return None;
-                    }
-                    trust_keys(&screen, true)?;
+                    trust_keys(&screen, &run.cwd, true)?;
                     Some(trust_id(&run, &screen))
                 })
         } else {
@@ -373,7 +376,10 @@ impl Hub {
             .panes()
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        if verify(&run, &panes).controls.is_empty() {
+        if verify(&run, &panes, &self.herdr.session)
+            .controls
+            .is_empty()
+        {
             anyhow::bail!("the run's pane is not verified");
         }
         let pane = run.pane_id.as_deref().unwrap();
@@ -382,25 +388,19 @@ impl Hub {
             .read_agent(pane)
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        if !screen.contains(&run.cwd) || trust_id(&run, &screen) != request_id {
+        if trust_id(&run, &screen) != request_id {
             anyhow::bail!("the native request changed; refresh before deciding");
         }
-        let keys = trust_keys(&screen, allow)
+        let keys = trust_keys(&screen, &run.cwd, allow)
             .context("the native dialog is no longer addressable; open the pane")?;
         // Save intent before any key is sent, so cancellation/restart cannot repeat input.
-        self.store.lock().unwrap().update_run(run_id, |r| {
-            r.trust_decision = Some(TrustDecision {
-                request_id: request_id.into(),
-                allow,
-                outcome: "sending".into(),
-            })
-        })?;
-        let outcome = match self.herdr.send_keys(pane, &keys).await {
-            Ok(()) => "submitted",
-            Err(_) => "delivery_unknown",
-        };
+        self.store
+            .lock()
+            .unwrap()
+            .begin_trust_decision(run_id, request_id, allow)?;
+        let sent = self.herdr.send_keys(pane, &keys).await.is_ok();
         let updated = self.store.lock().unwrap().update_run(run_id, |r| {
-            r.trust_decision.as_mut().unwrap().outcome = outcome.into()
+            r.trust_decision.as_mut().unwrap().outcome.submitted(sent)
         })?;
         Ok(self.view(updated, &Ok(panes)).await)
     }
@@ -412,13 +412,16 @@ impl Hub {
         let Ok(run) = self.recorded_run(run_id) else {
             return;
         };
-        if run.adopted || run.agent_session.is_some() {
+        if run.adopted
+            || run.agent_session.is_some()
+            || !matches!(run.status, RunStatus::Launching | RunStatus::Running)
+        {
             return;
         }
         let Ok(panes) = self.herdr.panes().await else {
             return;
         };
-        if verify(&run, &panes).controls.is_empty() {
+        if matching_instance(&run, &panes, &self.herdr.session).is_err() {
             return;
         }
         let session = panes
@@ -427,8 +430,8 @@ impl Hub {
             .and_then(|p| p.agent_session.clone());
         if let Some(session) = session {
             self.set(run_id, |r| {
-                if r.agent_session.is_none() {
-                    r.agent_session = Some(session);
+                if matches!(r.status, RunStatus::Launching | RunStatus::Running) {
+                    r.pin_session(Some(session));
                 }
             });
         }
@@ -466,7 +469,10 @@ impl Hub {
             let Ok(panes) = self.herdr.panes().await else {
                 continue;
             };
-            if verify(&run, &panes).controls.is_empty() {
+            if verify(&run, &panes, &self.herdr.session)
+                .controls
+                .is_empty()
+            {
                 continue;
             }
             let Some(pane) = panes
@@ -485,14 +491,17 @@ impl Hub {
                 }) {
                     continue;
                 }
-                if store.set_wake_outcome(&q.id, "sending").is_err() {
+                if store
+                    .set_wake_outcome(&q.id, InputOutcome::Sending)
+                    .is_err()
+                {
                     continue;
                 }
             }
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
             let outcome = match self.herdr.prompt(&pane.pane_id, &prompt).await {
-                Ok(()) => "submitted",
-                Err(_) => "delivery_unknown",
+                Ok(()) => InputOutcome::Submitted,
+                Err(_) => InputOutcome::DeliveryUnknown,
             };
             if let Err(e) = self.store.lock().unwrap().set_wake_outcome(&q.id, outcome) {
                 eprintln!("could not save wake outcome: {e:#}");
@@ -518,7 +527,7 @@ impl Hub {
             .panes()
             .await
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
-        let verification = verify(&run, &panes);
+        let verification = verify(&run, &panes, &self.herdr.session);
         if !verification.controls.iter().any(|c| c == "focus") {
             anyhow::bail!("refused: {} ({})", verification.reason, run.id);
         }
@@ -612,7 +621,10 @@ impl Hub {
                 self.set(&run.id, |r| {
                     r.status = RunStatus::Running;
                     r.detail = format!("{} is ready", cli_label(&run.cli));
-                    r.agent_session = identity;
+                    if !r.pin_session(identity) {
+                        r.status = RunStatus::Unknown;
+                        r.detail = "Agent conversation changed during launch".into();
+                    }
                 });
             }
             Err(e) => {
@@ -634,7 +646,11 @@ impl Hub {
                 if let Some(live) = blocked {
                     return self.set(&run.id, |r| {
                         r.status = RunStatus::Running;
-                        r.agent_session = live.agent_session;
+                        if !r.pin_session(live.agent_session) {
+                            r.status = RunStatus::Unknown;
+                            r.detail = "Agent conversation changed during startup".into();
+                            return;
+                        }
                         r.detail = format!(
                             "{} is waiting on a native request; open the pane to finish startup",
                             cli_label(&run.cli)
@@ -684,9 +700,14 @@ impl Hub {
                             r.awaiting_owner = None;
                             r.status = RunStatus::Running;
                             r.detail = "Claude Code is ready".into();
-                            r.agent_session = live.agent_session;
+                            if !r.pin_session(live.agent_session) {
+                                r.status = RunStatus::Unknown;
+                                r.detail = "Agent conversation changed during startup".into();
+                            }
                             if let Some(decision) = &mut r.trust_decision {
-                                decision.outcome = "confirmed".into();
+                                decision
+                                    .outcome
+                                    .observed(decision.allow && r.status == RunStatus::Running);
                             }
                         });
                     }
@@ -700,7 +721,7 @@ impl Hub {
                             r.awaiting_owner = None;
                             r.status = RunStatus::Unknown;
                             r.detail = "Launch outcome unknown: Claude Code left the pane while waiting on the trust dialog (declined or closed)".into();
-                            if let Some(decision) = &mut r.trust_decision { if !decision.allow { decision.outcome="confirmed".into(); } }
+                            if let Some(decision)=&mut r.trust_decision { decision.outcome.observed(!decision.allow); }
 
                         });
                     }

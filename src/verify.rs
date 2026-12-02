@@ -37,41 +37,61 @@ fn v(state: VerificationState, reason: &str) -> Verification {
     }
 }
 
-pub fn verify(run: &Run, panes: &[Pane]) -> Verification {
+pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
     use VerificationState::*;
     // A launch held up by a CLI dialog can still be opened to answer it.
     let waiting = run.status == RunStatus::Launching && run.awaiting_owner.is_some();
     if run.status != RunStatus::Running && !waiting {
         return v(Unverified, "the run is not running");
     }
+    match matching_instance(run, panes, server_session) {
+        Err(why) => why,
+        Ok(_) => Verification {
+            state: Verified,
+            reason: "the pane matches the recorded server, terminal and agent".into(),
+            controls: vec!["focus".into()],
+        },
+    }
+}
+
+/// Instance identity is independent of readiness. A launched CLI may report
+/// through MCP before Herdr's readiness wait finishes; that does not grant UI controls.
+pub fn matching_instance<'a>(
+    run: &Run,
+    panes: &'a [Pane],
+    server_session: &str,
+) -> Result<&'a Pane, Verification> {
+    use VerificationState::*;
+    if run.herdr_session != server_session {
+        return Err(v(
+            Unverified,
+            "the run belongs to a different Herdr server session",
+        ));
+    }
     let (Some(pane_id), Some(terminal)) = (&run.pane_id, &run.terminal_id) else {
-        return v(Unverified, "no terminal was recorded for this run");
+        return Err(v(Unverified, "no terminal was recorded for this run"));
     };
     let Some(live) = panes.iter().find(|p| &p.pane_id == pane_id) else {
-        return v(Gone, "the pane no longer exists");
+        return Err(v(Gone, "the pane no longer exists"));
     };
     match &live.terminal_id {
-        None => return v(Unverified, "Herdr did not report the pane's terminal"),
+        None => return Err(v(Unverified, "Herdr did not report the pane's terminal")),
         Some(t) if t != terminal => {
-            return v(Reused, "the pane now holds a different terminal");
+            return Err(v(Reused, "the pane now holds a different terminal"));
         }
         _ => {}
     }
     if live.agent.as_deref() != Some(run.cli.as_str()) {
-        return v(Unverified, "the pane no longer runs this agent CLI");
+        return Err(v(Unverified, "the pane no longer runs this agent CLI"));
     }
     if let Some(expected) = &run.agent_session {
         match &live.agent_session {
             Some(s) if s == expected => {}
-            Some(_) => return v(Reused, "the pane now holds a different agent session"),
-            None => return v(Unverified, "Herdr no longer reports the agent session"),
+            Some(_) => return Err(v(Reused, "the pane now holds a different agent session")),
+            None => return Err(v(Unverified, "Herdr no longer reports the agent session")),
         }
     }
-    Verification {
-        state: Verified,
-        reason: "the pane matches the recorded terminal and agent".into(),
-        controls: vec!["focus".into()],
-    }
+    Ok(live)
 }
 
 pub fn unchecked(why: &str) -> Verification {
@@ -120,8 +140,21 @@ mod tests {
     }
 
     #[test]
+    fn identical_pane_and_conversation_ids_from_another_server_are_unverified() {
+        let verification = verify(&run(), &[pane()], "different-server");
+        assert_eq!(verification.state, VerificationState::Unverified);
+        assert!(verification.controls.is_empty());
+        assert!(matching_instance(&run(), &[pane()], "different-server").is_err());
+        let mut starting = run();
+        starting.status = RunStatus::Launching;
+        starting.awaiting_owner = None;
+        assert!(matching_instance(&starting, &[pane()], "s").is_ok());
+        assert!(verify(&starting, &[pane()], "s").controls.is_empty());
+    }
+
+    #[test]
     fn matching_pane_is_verified_with_controls() {
-        let r = verify(&run(), &[pane()]);
+        let r = verify(&run(), &[pane()], "s");
         assert_eq!(r.state, VerificationState::Verified);
         assert_eq!(r.controls, vec!["focus"]);
     }
@@ -154,21 +187,21 @@ mod tests {
         for (edit, want) in cases {
             let mut p = pane();
             edit(&mut p);
-            let r = verify(&run(), &[p]);
+            let r = verify(&run(), &[p], "s");
             assert_eq!(r.state, want, "{}", r.reason);
             assert!(r.controls.is_empty());
         }
-        assert_eq!(verify(&run(), &[]).state, VerificationState::Gone);
+        assert_eq!(verify(&run(), &[], "s").state, VerificationState::Gone);
         let mut stopped = run();
         stopped.status = RunStatus::Unknown;
         assert_eq!(
-            verify(&stopped, &[pane()]).state,
+            verify(&stopped, &[pane()], "s").state,
             VerificationState::Unverified
         );
         let mut no_term = run();
         no_term.terminal_id = None;
         assert_eq!(
-            verify(&no_term, &[pane()]).state,
+            verify(&no_term, &[pane()], "s").state,
             VerificationState::Unverified
         );
     }
