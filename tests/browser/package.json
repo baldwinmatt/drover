@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node auth.test.mjs && node browser.test.mjs && node interactions.test.mjs && node workflows.test.mjs && node remote.test.mjs && node confirmation-tabs.test.mjs && node artifacts.test.mjs && node history.test.mjs && node planning.test.mjs"
+    "test": "node names.test.mjs && node auth.test.mjs && node browser.test.mjs && node interactions.test.mjs && node workflows.test.mjs && node remote.test.mjs && node confirmation-tabs.test.mjs && node artifacts.test.mjs && node history.test.mjs && node planning.test.mjs"
   },
   "dependencies": {
     "puppeteer-core": "^25.19.0"

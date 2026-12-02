@@ -113,10 +113,27 @@ pub enum Request {
     Overview,
     CreateProject {
         name: String,
+        #[serde(default)]
+        slug: Option<String>,
     },
     CreateWorkstream {
         project_id: String,
         name: String,
+        #[serde(default)]
+        slug: Option<String>,
+    },
+    EditProject {
+        project_id: String,
+        name: String,
+        slug: String,
+    },
+    EditWorkstream {
+        workstream_id: String,
+        name: String,
+        slug: String,
+    },
+    ResolveReference {
+        reference: String,
     },
     SetProjectPriority {
         project_id: String,
@@ -1861,19 +1878,76 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
-            Request::CreateProject { name } => {
-                match self.store.lock().unwrap().create_project(&name) {
-                    Ok(project) => Response::Project { ok: true, project },
-                    Err(e) => err(e),
+            Request::ResolveReference { reference } => {
+                let store = self.store.lock().unwrap();
+                if reference.contains('/') {
+                    match store.resolve_workstream(&reference) {
+                        Ok(w) => Response::Workstream {
+                            ok: true,
+                            workstream: w.clone(),
+                        },
+                        Err(e) => err(e),
+                    }
+                } else {
+                    match store.resolve_project(&reference) {
+                        Ok(p) => Response::Project {
+                            ok: true,
+                            project: p.clone(),
+                        },
+                        Err(e) => err(e),
+                    }
                 }
             }
-            Request::CreateWorkstream { project_id, name } => {
+            Request::EditProject {
+                project_id,
+                name,
+                slug,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .edit_project(&project_id, &name, &slug)
+            {
+                Ok(project) => Response::Project { ok: true, project },
+                Err(e) => err(e),
+            },
+            Request::EditWorkstream {
+                workstream_id,
+                name,
+                slug,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .edit_workstream(&workstream_id, &name, &slug)
+            {
+                Ok(workstream) => Response::Workstream {
+                    ok: true,
+                    workstream,
+                },
+                Err(e) => err(e),
+            },
+            Request::CreateProject { name, slug } => {
                 match self
                     .store
                     .lock()
                     .unwrap()
-                    .create_workstream(&project_id, &name)
+                    .create_project_with_slug(&name, slug.as_deref())
                 {
+                    Ok(project) => Response::Project { ok: true, project },
+                    Err(e) => err(e),
+                }
+            }
+            Request::CreateWorkstream {
+                project_id,
+                name,
+                slug,
+            } => {
+                match self.store.lock().unwrap().create_workstream_with_slug(
+                    &project_id,
+                    &name,
+                    slug.as_deref(),
+                ) {
                     Ok(workstream) => Response::Workstream {
                         ok: true,
                         workstream,

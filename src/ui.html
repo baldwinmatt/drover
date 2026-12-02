@@ -242,9 +242,9 @@ function rail() {
   h += `<div class="desktop-tree"><div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects) {
-    const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(p.name) || runsOf(w.id).some(r => hit(r.id)))).sort(byPriority);
-    const maps = D.planning.maps.filter(x=>x.project_id===p.id && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name)));
-    if (f && !wss.length && !maps.length) continue;
+    const wss = D.workstreams.filter(w => w.project_id === p.id && (hit(w.name) || hit(w.slug ?? '') || hit(p.name) || hit(p.slug ?? '') || runsOf(w.id).some(r => hit(r.id)))).sort(byPriority);
+    const maps = D.planning.maps.filter(x=>x.project_id===p.id && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name) || hit(p.slug ?? '')));
+    if (f && !hit(p.name) && !hit(p.slug ?? '') && !wss.length && !maps.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0) + N.filter(n=>n.project_id===p.id && !n.workstream_id && !n.run).length;
     h += `<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}</span><span class="meta">${esc(p.priority)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
     if (!isOpen) continue;
@@ -256,8 +256,8 @@ function rail() {
     }
   }
   h += '</div>';
-  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(w=>hit(w.name)||hit(proj(w.project_id)?.name ?? '')).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}">${esc(p.name)}</div>`).join('')}</div>`;
-  h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><button class="b">Create project</button></form>`;
+  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(w=>hit(w.name)||hit(w.slug ?? '')||hit(proj(w.project_id)?.name ?? '')||hit(proj(w.project_id)?.slug ?? '')).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.filter(p=>hit(p.name)||hit(p.slug ?? '')||D.workstreams.some(w=>w.project_id===p.id&&(hit(w.name)||hit(w.slug ?? '')))).map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}">${esc(p.name)}</div>`).join('')}</div>`;
+  h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><input data-key="project-slug" placeholder="Slug (optional)" aria-label="New project slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Create project</button></form>`;
   $('rail').innerHTML = h;
 }
 
@@ -401,6 +401,10 @@ async function refreshHistory() {
     historyView = {workstream_id:id,history:value};updateHistorySection(id);
   }
 }
+function nameEditor(item, kind) {
+  const key='identity:'+kind+':'+item.id+':';
+  return `<div class="card"><h3>Edit ${kind} name and slug</h3><form data-identity="${esc(item.id)}" data-kind="${kind}">${field(key+'name','Friendly name',item.name)}<label>Slug<input data-key="${esc(key+'slug')}" data-default="${esc(item.slug)}" aria-label="Slug" required maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"></label><p class="muted">Names and slugs are independent. Changing a slug invalidates its previous reference; permanent identity and historical launches stay unchanged.</p><button class="b">Save name and slug</button></form></div>`;
+}
 function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
   const untracked = (P?.panes ?? []).filter(p => !D.runs.some(r =>
@@ -411,7 +415,7 @@ function wsPanel(w) {
   const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
     : untracked.length ? untracked.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
     : '<div class="muted">No untracked panes in this session.</div>';
-  return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}
+  return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}${nameEditor(w,'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0">${D.hosts.some(x => !x.local) ? `<select data-key="host" aria-label="Host">${D.hosts.map(x => `<option value="${esc(x.id)}" ${x.state === 'connected' ? '' : 'disabled'} ${(drafts.host || 'local') === x.id ? 'selected' : ''}>${esc(x.id)}${x.state === 'connected' ? '' : ' (' + esc(HSTATE[x.state] ?? x.state).toLowerCase() + ')'}</option>`).join('')}</select>` : ''}<input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select><button class="b primary">Launch agent</button></form></div>
    ${workflowLauncher(w)}
    <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(r.id)}</strong><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
@@ -421,13 +425,13 @@ function wsPanel(w) {
 }
 function projPanel(p) {
   const wss = D.workstreams.filter(w => w.project_id === p.id).sort(byPriority);
-  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}
+  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}${nameEditor(p,'project')}
    ${projectMaps(p)}
    ${projectWorkflows(p)}
    ${artifactPanel({kind:'project',id:p.id})}
    ${githubPanel(p)}
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
-   <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><button class="b">Add workstream</button></form>`;
+   <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><input data-key="ws-slug:${esc(p.id)}" placeholder="Slug (optional)" aria-label="New workstream slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Add workstream</button></form>`;
 }
 
 let sourcePreview=null,sourceGeneration=0,sourceBusy=false;
@@ -699,8 +703,9 @@ document.addEventListener('submit', (e) => {
     launchPreview=null;
     return act(async()=>{const result=await post(`/workstreams/${encodeURIComponent(target)}/preview`,options);if(generation===previewGeneration && sel===selection) launchPreview={origin_id:t,workstream_id:target,options,expected:result.preview,request_id:crypto.randomUUID()};},'Preview refused');
   }
-  if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name }); drafts['project-name'] = ''; }, 'Create refused'); }
-  if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name }); drafts[k] = ''; open.add(t); }, 'Create refused'); }
+  if ((t=f.dataset.identity)) { const kind=f.dataset.kind,key='identity:'+kind+':'+t+':';return act(async()=>{await post('/'+(kind==='project'?'projects':'workstreams')+'/'+encodeURIComponent(t)+'/edit',{name:read(key+'name'),slug:read(key+'slug')});delete drafts[key+'name'];delete drafts[key+'slug'];},'Edit refused'); }
+  if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name, slug: drafts['project-slug'] || null }); drafts['project-name'] = ''; drafts['project-slug']=''; }, 'Create refused'); }
+  if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name, slug:drafts['ws-slug:'+t] || null }); drafts[k] = ''; drafts['ws-slug:'+t]=''; open.add(t); }, 'Create refused'); }
   if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { cwd, cli: drafts.cli ?? 'claude', host: drafts.host || 'local' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });

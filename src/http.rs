@@ -50,6 +50,9 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/ledger", get(ledger))
         .route("/ledger/:id/delete", post(delete_ledger_event))
         .route("/projects", post(create_project))
+        .route("/projects/:id/edit", post(edit_project))
+        .route("/workstreams/:id/edit", post(edit_workstream))
+        .route("/references/resolve", post(resolve_reference))
         .route("/projects/:id/execution", post(configure_project))
         .route("/projects/:id/workflows", post(save_workflow))
         .route("/workstreams/:id/preview", post(preview_workflow))
@@ -287,10 +290,19 @@ async fn focus_run(State(app): State<Shared>, Path(id): Path<String>) -> Respons
 #[derive(Deserialize)]
 struct NameBody {
     name: String,
+    #[serde(default)]
+    slug: Option<String>,
 }
 
 async fn create_project(State(app): State<Shared>, Json(b): Json<NameBody>) -> Response {
-    forward(&app, Request::CreateProject { name: b.name }).await
+    forward(
+        &app,
+        Request::CreateProject {
+            name: b.name,
+            slug: b.slug,
+        },
+    )
+    .await
 }
 async fn create_workstream(
     State(app): State<Shared>,
@@ -302,6 +314,56 @@ async fn create_workstream(
         Request::CreateWorkstream {
             project_id: id,
             name: b.name,
+            slug: b.slug,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct EditNameBody {
+    name: String,
+    slug: String,
+}
+async fn edit_project(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<EditNameBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::EditProject {
+            project_id: id,
+            name: b.name,
+            slug: b.slug,
+        },
+    )
+    .await
+}
+async fn edit_workstream(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<EditNameBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::EditWorkstream {
+            workstream_id: id,
+            name: b.name,
+            slug: b.slug,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct ReferenceBody {
+    reference: String,
+}
+async fn resolve_reference(State(app): State<Shared>, Json(b): Json<ReferenceBody>) -> Response {
+    forward(
+        &app,
+        Request::ResolveReference {
+            reference: b.reference,
         },
     )
     .await

@@ -31,6 +31,10 @@ pub struct Project {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
     pub priority: Priority,
 }
 
@@ -39,6 +43,10 @@ pub struct Workstream {
     pub id: String,
     pub project_id: String,
     pub name: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub created_ms: u64,
     #[serde(default)]
     pub priority: Priority,
 }
@@ -224,6 +232,12 @@ pub struct HostOutage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
+    /// Deleted records reserve their last slug in the original uniqueness scope.
+    #[serde(default)]
+    pub project_slug_tombstones: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub workstream_slug_tombstones:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     #[serde(default)]
     pub ledger_error: Option<String>,
     #[serde(default)]
@@ -288,6 +302,51 @@ fn clean_text(raw: &str, what: &str, max: usize) -> Result<String> {
     Ok(t.to_string())
 }
 
+/// Slugs are exact references; generation is the only place normalization occurs.
+fn allocate_slug(
+    name: &str,
+    fallback: &str,
+    supplied: Option<&str>,
+    used: &std::collections::BTreeSet<String>,
+) -> Result<String> {
+    if let Some(slug) = supplied {
+        let valid = !slug.is_empty()
+            && slug.len() <= 40
+            && !slug.starts_with('-')
+            && !slug.ends_with('-')
+            && !slug.contains("--")
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        anyhow::ensure!(valid, "slug must contain lowercase ASCII letters, digits and single internal hyphens, at most 40 characters");
+        anyhow::ensure!(
+            !used.contains(slug),
+            "slug '{slug}' is already reserved in this scope"
+        );
+        return Ok(slug.into());
+    }
+    let ascii = deunicode::deunicode(name).to_ascii_lowercase();
+    let base = ascii
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let base = if base.is_empty() { fallback } else { &base };
+    for n in 1.. {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let stem = base[..base.len().min(40 - suffix.len())].trim_end_matches('-');
+        let candidate = format!("{stem}{suffix}");
+        if !used.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    unreachable!()
+}
+
 impl Store {
     /// Load `state.json` from `path`, or start empty if it does not exist.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
@@ -306,7 +365,7 @@ impl Store {
         };
         store.flush_ledger();
         // A hub that died mid-launch cannot know how the launch ended.
-        let mut dirty = false;
+        let mut dirty = store.migrate_slugs();
         for r in &mut store.data.runs {
             if matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                 && matches!(
@@ -1050,13 +1109,181 @@ impl Store {
         Ok(workflow)
     }
 
-    pub fn create_project(&mut self, name: &str) -> Result<Project> {
+    fn project_slugs(&self, except: Option<&str>) -> std::collections::BTreeSet<String> {
+        self.data
+            .project_slug_tombstones
+            .iter()
+            .cloned()
+            .chain(
+                self.data
+                    .projects
+                    .iter()
+                    .filter(|p| Some(p.id.as_str()) != except)
+                    .map(|p| p.slug.clone()),
+            )
+            .collect()
+    }
+
+    fn workstream_slugs(
+        &self,
+        project: &str,
+        except: Option<&str>,
+    ) -> std::collections::BTreeSet<String> {
+        self.data
+            .workstream_slug_tombstones
+            .get(project)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(
+                self.data
+                    .workstreams
+                    .iter()
+                    .filter(|w| w.project_id == project && Some(w.id.as_str()) != except)
+                    .map(|w| w.slug.clone()),
+            )
+            .collect()
+    }
+
+    fn migrate_slugs(&mut self) -> bool {
+        let mut projects: Vec<_> = self
+            .data
+            .projects
+            .iter()
+            .filter(|p| p.slug.is_empty())
+            .map(|p| (p.created_ms, p.id.clone()))
+            .collect();
+        projects.sort();
+        let mut changed = false;
+        for (_, id) in projects {
+            let i = self.data.projects.iter().position(|p| p.id == id).unwrap();
+            self.data.projects[i].slug = allocate_slug(
+                &self.data.projects[i].name,
+                "project",
+                None,
+                &self.project_slugs(None),
+            )
+            .expect("generated slug");
+            changed = true;
+        }
+        let mut streams: Vec<_> = self
+            .data
+            .workstreams
+            .iter()
+            .filter(|w| w.slug.is_empty())
+            .map(|w| (w.created_ms, w.id.clone()))
+            .collect();
+        streams.sort();
+        for (_, id) in streams {
+            let i = self
+                .data
+                .workstreams
+                .iter()
+                .position(|w| w.id == id)
+                .unwrap();
+            let w = &self.data.workstreams[i];
+            self.data.workstreams[i].slug = allocate_slug(
+                &w.name,
+                "workstream",
+                None,
+                &self.workstream_slugs(&w.project_id, None),
+            )
+            .expect("generated slug");
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn edit_project(&mut self, id: &str, name: &str, slug: &str) -> Result<Project> {
         let name = clean_name(name, "project")?;
+        let slug = allocate_slug(&name, "project", Some(slug), &self.project_slugs(Some(id)))?;
+        let i = self
+            .data
+            .projects
+            .iter()
+            .position(|p| p.id == id)
+            .context("unknown project")?;
+        let old = self.data.projects[i].clone();
+        self.data.projects[i].name = name;
+        self.data.projects[i].slug = slug;
+        if let Err(e) = self.save() {
+            self.data.projects[i] = old;
+            return Err(e);
+        }
+        Ok(self.data.projects[i].clone())
+    }
+
+    pub fn edit_workstream(&mut self, id: &str, name: &str, slug: &str) -> Result<Workstream> {
+        let name = clean_name(name, "workstream")?;
+        let i = self
+            .data
+            .workstreams
+            .iter()
+            .position(|w| w.id == id)
+            .context("unknown workstream")?;
+        let slug = allocate_slug(
+            &name,
+            "workstream",
+            Some(slug),
+            &self.workstream_slugs(&self.data.workstreams[i].project_id, Some(id)),
+        )?;
+        let old = self.data.workstreams[i].clone();
+        self.data.workstreams[i].name = name;
+        self.data.workstreams[i].slug = slug;
+        if let Err(e) = self.save() {
+            self.data.workstreams[i] = old;
+            return Err(e);
+        }
+        Ok(self.data.workstreams[i].clone())
+    }
+
+    /// Exact project slug lookup. Names and old slugs are never aliases.
+    pub fn resolve_project(&self, slug: &str) -> Result<&Project> {
+        let matches: Vec<_> = self
+            .data
+            .projects
+            .iter()
+            .filter(|p| p.slug == slug)
+            .collect();
+        anyhow::ensure!(
+            matches.len() == 1,
+            "unknown or ambiguous project slug '{slug}'"
+        );
+        Ok(matches[0])
+    }
+
+    pub fn resolve_workstream(&self, reference: &str) -> Result<&Workstream> {
+        let (project, slug) = reference
+            .split_once('/')
+            .context("use project-slug/workstream-slug")?;
+        let project = self.resolve_project(project)?;
+        let matches: Vec<_> = self
+            .data
+            .workstreams
+            .iter()
+            .filter(|w| w.project_id == project.id && w.slug == slug)
+            .collect();
+        anyhow::ensure!(
+            matches.len() == 1,
+            "unknown or ambiguous workstream reference '{reference}'"
+        );
+        Ok(matches[0])
+    }
+
+    pub fn create_project(&mut self, name: &str) -> Result<Project> {
+        self.create_project_with_slug(name, None)
+    }
+
+    pub fn create_project_with_slug(&mut self, name: &str, slug: Option<&str>) -> Result<Project> {
+        let name = clean_name(name, "project")?;
+        let slug = allocate_slug(&name, "project", slug, &self.project_slugs(None))?;
         let p = Project {
             default_host: None,
             checkouts: Default::default(),
             id: format!("prj_{}", crate::random_hex(6)),
             name,
+            slug,
+            created_ms: now_ms(),
             priority: Priority::default(),
         };
         self.data.projects.push(p.clone());
@@ -1068,7 +1295,22 @@ impl Store {
     }
 
     pub fn create_workstream(&mut self, project_id: &str, name: &str) -> Result<Workstream> {
+        self.create_workstream_with_slug(project_id, name, None)
+    }
+
+    pub fn create_workstream_with_slug(
+        &mut self,
+        project_id: &str,
+        name: &str,
+        slug: Option<&str>,
+    ) -> Result<Workstream> {
         let name = clean_name(name, "workstream")?;
+        let slug = allocate_slug(
+            &name,
+            "workstream",
+            slug,
+            &self.workstream_slugs(project_id, None),
+        )?;
         if !self.data.projects.iter().any(|p| p.id == project_id) {
             bail!("unknown project {project_id}");
         }
@@ -1076,6 +1318,8 @@ impl Store {
             id: format!("ws_{}", crate::random_hex(6)),
             project_id: project_id.to_string(),
             name,
+            slug,
+            created_ms: now_ms(),
             priority: Priority::default(),
         };
         self.data.workstreams.push(w.clone());
@@ -1610,5 +1854,115 @@ mod tests {
         let path = state_path(dir.path());
         std::fs::write(&path, b"{nope").unwrap();
         assert!(Store::open(&path).is_err());
+    }
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::*;
+
+    #[test]
+    fn migration_is_deterministic_and_persisted_without_changing_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+            "projects":[{"id":"p2","name":"Café !","created_ms":2},{"id":"p1","name":"Café !","created_ms":1}],
+            "workstreams":[{"id":"w2","project_id":"p1","name":"!!!"},{"id":"w1","project_id":"p1","name":"!!!"}]
+        })).unwrap()).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.data.projects[0].slug, "cafe-2");
+        assert_eq!(store.data.projects[1].slug, "cafe");
+        assert_eq!(store.data.projects[0].name, "Café !");
+        assert_eq!(store.data.workstreams[0].slug, "workstream-2");
+        assert_eq!(
+            store.resolve_workstream("cafe/workstream").unwrap().id,
+            "w1"
+        );
+        let saved = std::fs::read(&path).unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(store.data.projects, reopened.data.projects);
+        assert_eq!(saved, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn creation_editing_scopes_tombstones_and_exact_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("Café").unwrap();
+        let q = s.create_project("Café").unwrap();
+        assert_eq!(q.slug, "cafe-2");
+        assert!(s.create_project_with_slug("Other", Some("cafe")).is_err());
+        for bad in [
+            "",
+            "UPPER",
+            "a--b",
+            "-a",
+            "a-",
+            "café",
+            "a/b",
+            &"a".repeat(41),
+        ] {
+            assert!(
+                s.create_project_with_slug("Other", Some(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let w = s
+            .create_workstream_with_slug(&p.id, "First", Some("task"))
+            .unwrap();
+        assert!(s
+            .create_workstream_with_slug(&p.id, "Second", Some("task"))
+            .is_err());
+        assert!(s
+            .create_workstream_with_slug(&q.id, "Other", Some("task"))
+            .is_ok());
+        s.edit_project(&p.id, "New name", &p.slug).unwrap();
+        assert_eq!(s.resolve_project("cafe").unwrap().name, "New name");
+        s.edit_workstream(&w.id, "New task", "new-task").unwrap();
+        assert!(s.resolve_workstream("cafe/task").is_err());
+        assert!(s.resolve_workstream("new-task").is_err());
+        assert_eq!(s.resolve_workstream("cafe/new-task").unwrap().id, w.id);
+        s.data.project_slug_tombstones.insert("retired".into());
+        s.data
+            .workstream_slug_tombstones
+            .entry(p.id.clone())
+            .or_default()
+            .insert("retired".into());
+        assert!(s
+            .create_project_with_slug("Retired", Some("retired"))
+            .is_err());
+        assert_eq!(s.create_project("Retired").unwrap().slug, "retired-2");
+        assert!(s
+            .create_workstream_with_slug(&p.id, "Retired", Some("retired"))
+            .is_err());
+        assert_eq!(
+            s.create_workstream(&p.id, "Retired").unwrap().slug,
+            "retired-2"
+        );
+        let long = s.create_project(&"a".repeat(100)).unwrap();
+        let long2 = s.create_project(&"a".repeat(100)).unwrap();
+        assert_eq!(long.slug.len(), 40);
+        assert_eq!(long2.slug.len(), 40);
+        assert!(long2.slug.ends_with("-2"));
+        // Corrupt/ambiguous references never choose a closest or first match.
+        let mut duplicate = s.data.projects[0].clone();
+        duplicate.id = "duplicate".into();
+        s.data.projects.push(duplicate);
+        assert!(s.resolve_project("cafe").is_err());
+    }
+
+    #[test]
+    fn failed_edit_does_not_leave_memory_or_disk_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("Project").unwrap();
+        let w = s.create_workstream(&p.id, "Work").unwrap();
+        let old = s.data.clone();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(s.edit_project(&p.id, "Changed", "changed").is_err());
+        assert!(s.edit_workstream(&w.id, "Changed", "changed").is_err());
+        assert_eq!(s.data, old);
     }
 }

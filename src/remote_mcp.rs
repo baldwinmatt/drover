@@ -1077,6 +1077,7 @@ mod tests {
                 "owner" => {
                     bad.payload = RemotePayload::Tool {
                         request: serde_json::to_value(Request::CreateProject {
+                            slug: None,
                             name: "Unauthorized".into(),
                         })
                         .unwrap(),
@@ -1374,6 +1375,7 @@ mod tests {
             .agent(
                 &ta,
                 Request::CreateProject {
+                    slug: None,
                     name: "not authorized".into()
                 }
             )
