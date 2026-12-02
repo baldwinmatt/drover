@@ -1226,3 +1226,296 @@ fn priorities_default_validate_and_survive_restart() {
     assert_eq!(overview["projects"][0]["priority"], "parked");
     assert_eq!(overview["workstreams"][0]["priority"], "parked");
 }
+
+#[test]
+fn all_cli_adapters_launch_report_and_answer_with_scoped_mcp() {
+    for cli in ["claude", "codex", "opencode"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let h = start_with(
+            dir.path(),
+            "demo",
+            &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+        );
+        let cookie = login(&h);
+        let ws = workstream(&h, &cookie);
+        let (status, response) = post(
+            &h,
+            &cookie,
+            &format!("/api/workstreams/{ws}/runs"),
+            &serde_json::json!({"cwd":dir.path(),"cli":cli}).to_string(),
+        );
+        assert_eq!(status, 200, "{response}");
+        let id = response["run"]["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = run_view(&h, &cookie, id);
+            if r["status"] == "running" {
+                assert_eq!(r["cli"], cli);
+                break;
+            }
+            assert!(Instant::now() < deadline, "{r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let cfgdir = dir.path().join("test-mcp");
+        drover::mcp::launch_args(
+            &cfgdir,
+            std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
+            &dir.path().join("hub.sock"),
+            id,
+        )
+        .unwrap();
+        let mut mcp = McpClient::from_config(cfgdir.join(format!("{id}.json")).to_str().unwrap());
+        assert!(
+            !mcp.tool(
+                "drover_report_status",
+                serde_json::json!({"message":"Adapter ready"})
+            )
+            .0
+        );
+        mcp.tool_send(
+            "drover_ask_question",
+            serde_json::json!({"question":"Adapter choice?","choices":["yes","no"]}),
+        );
+        let q = wait_for_question(&h, &cookie);
+        let qid = q["id"].as_str().unwrap();
+        assert_eq!(
+            post(
+                &h,
+                &cookie,
+                &format!("/api/questions/{qid}/answer"),
+                r#"{"answer":"yes"}"#
+            )
+            .0,
+            200
+        );
+        let answer = mcp.recv();
+        assert!(answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("yes"));
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains(&format!("--kind {cli}")), "{calls}");
+        if cli == "codex" {
+            assert!(calls.contains("mcp_servers.drover.command="));
+            assert!(calls.contains("tool_timeout_sec=3700"));
+        }
+        if cli == "opencode" {
+            assert!(calls.contains("--env OPENCODE_CONFIG_CONTENT="));
+            assert!(calls.contains("--standalone"));
+        }
+    }
+}
+
+#[test]
+fn native_trust_checks_identity_exact_request_and_deduplicates_input() {
+    for allow in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = dir.path().join("trust");
+        let panes = dir.path().join("panes");
+        let log = dir.path().join("log");
+        std::fs::write(&trust, format!("Directory: {}\n", dir.path().display())).unwrap();
+        let snapshot = serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_status":"blocked"}]});
+        std::fs::write(&panes, snapshot.to_string()).unwrap();
+        let h = start_with(
+            dir.path(),
+            "demo",
+            &[
+                ("FAKE_HERDR_TRUST", trust.to_str().unwrap()),
+                ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+                ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ],
+        );
+        let cookie = login(&h);
+        let ws = workstream(&h, &cookie);
+        let (_, v) = post(
+            &h,
+            &cookie,
+            &format!("/api/workstreams/{ws}/runs"),
+            &serde_json::json!({"cwd":dir.path()}).to_string(),
+        );
+        let id = v["run"]["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let request = loop {
+            let r = run_view(&h, &cookie, id);
+            if let Some(req) = r["trust_request_id"].as_str() {
+                break req.to_string();
+            }
+            assert!(Instant::now() < deadline, "{r}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let path = format!("/api/runs/{id}/trust");
+        let body = serde_json::json!({"request_id":request,"allow":allow}).to_string();
+        assert_eq!(
+            post(
+                &h,
+                &cookie,
+                &path,
+                &serde_json::json!({"request_id":"stale","allow":allow}).to_string()
+            )
+            .0,
+            400
+        );
+        let mut reused = snapshot.clone();
+        reused["panes"][0]["terminal_id"] = serde_json::json!("other");
+        std::fs::write(&panes, reused.to_string()).unwrap();
+        assert_eq!(post(&h, &cookie, &path, &body).0, 400);
+        std::fs::write(&panes, snapshot.to_string()).unwrap();
+        assert_eq!(post(&h, &cookie, &path, &body).0, 200);
+        assert_eq!(post(&h, &cookie, &path, &body).0, 200);
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|l| l.contains("agent send-keys"))
+                .count(),
+            1,
+            "{calls}"
+        );
+        assert!(
+            calls.contains(if allow {
+                "agent send-keys w1:p9 down enter"
+            } else {
+                "agent send-keys w1:p9 enter"
+            }),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
+fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes");
+    let log = dir.path().join("log");
+    let snapshot = serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":null,"agent_status":"working"}]});
+    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    let envs = [
+        ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ("FAKE_HERDR_PROMPT_FAIL", "1"),
+    ];
+    let mut h = start_with(dir.path(), "demo", &envs);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({"cwd":dir.path(),"cli":"codex"}).to_string(),
+    );
+    let id = v["run"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run_view(&h, &cookie, id)["status"] != "running" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let cfgdir = dir.path().join("test-mcp");
+    drover::mcp::launch_args(
+        &cfgdir,
+        std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
+        &dir.path().join("hub.sock"),
+        id,
+    )
+    .unwrap();
+    let mut mcp = McpClient::from_config(cfgdir.join(format!("{id}.json")).to_str().unwrap());
+    let mut reported = snapshot.clone();
+    reported["panes"][0]["agent_session"] = serde_json::json!("session-21");
+    std::fs::write(&panes, reported.to_string()).unwrap();
+    assert!(
+        !mcp.tool(
+            "drover_report_status",
+            serde_json::json!({"message":"First turn"})
+        )
+        .0
+    );
+    assert_eq!(run_view(&h, &cookie, id)["agent_session"], "session-21");
+    assert!(mcp
+        .tool(
+            "drover_ask_question",
+            serde_json::json!({"question":"Wake?","wait_seconds":0})
+        )
+        .1
+        .contains("No answer yet"));
+    let q = wait_for_question(&h, &cookie);
+    let qid = q["id"].as_str().unwrap();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/questions/{qid}/answer"),
+            r#"{"answer":"saved"}"#
+        )
+        .0,
+        200
+    );
+    let mut reused = snapshot.clone();
+    reused["panes"][0]["agent_status"] = serde_json::json!("idle");
+    reused["panes"][0]["agent_session"] = serde_json::json!("replacement");
+    std::fs::write(&panes, reused.to_string()).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("agent prompt"));
+    reused["panes"][0]["agent_session"] = serde_json::json!("session-21");
+    std::fs::write(&panes, reused.to_string()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while questions(&h, &cookie)[0]["wake_outcome"] != "delivery_unknown" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(questions(&h, &cookie)[0]["status"], "answer_saved");
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h = start_with(dir.path(), "demo", &envs);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("agent prompt"))
+            .count(),
+        1
+    );
+    assert!(mcp
+        .tool("drover_get_answer", serde_json::json!({"question_id":qid}))
+        .1
+        .contains("saved"));
+    drop(h);
+}
+
+#[test]
+fn unsupported_startup_native_request_offers_only_the_verified_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes");
+    std::fs::write(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_status":"blocked"}]}).to_string()).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+            ("FAKE_HERDR_NOT_READY", "1"),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({"cwd":dir.path(),"cli":"codex"}).to_string(),
+    );
+    let id = v["run"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let r = run_view(&h, &cookie, id);
+        if r["status"] == "running" {
+            assert_eq!(r["native_blocked"], true);
+            assert_eq!(r["verification"]["controls"], serde_json::json!(["focus"]));
+            assert!(r["trust_request_id"].is_null());
+            break;
+        }
+        assert!(Instant::now() < deadline, "{r}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

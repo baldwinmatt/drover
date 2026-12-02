@@ -175,7 +175,8 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value) {
         "initialize" => json!({
             "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")}
+            "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
+            "instructions": AGENT_GUIDANCE
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -271,4 +272,47 @@ pub fn launch_args(dir: &Path, exe: &Path, socket: &Path, run_id: &str) -> Resul
         "--allowedTools".into(),
         format!("mcp__{SERVER_NAME}"),
     ])
+}
+
+/// Per-invocation configuration. No shared CLI or checkout configuration is edited.
+pub fn launch_setup(
+    dir: &Path,
+    exe: &Path,
+    socket: &Path,
+    run_id: &str,
+    cli: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let command_args = json!(["mcp", "--socket", socket, "--run", run_id]);
+    match cli {
+        "claude" => Ok((launch_args(dir, exe, socket, run_id)?, vec![])),
+        "codex" => {
+            // JSON strings/arrays are valid TOML string/array literals here.
+            let settings = [
+                format!("mcp_servers.drover.command={}", json!(exe)),
+                format!("mcp_servers.drover.args={command_args}"),
+                "mcp_servers.drover.tool_timeout_sec=3700".into(),
+                "mcp_servers.drover.default_tools_approval_mode=\"auto\"".into(),
+            ];
+            Ok((
+                settings
+                    .into_iter()
+                    .flat_map(|s| ["-c".into(), s])
+                    .collect(),
+                vec![],
+            ))
+        }
+        "opencode" => {
+            let mut command = vec![json!(exe)];
+            command.extend(command_args.as_array().unwrap().clone());
+            let config = json!({"mcp":{"servers":{"drover":{
+                "type":"local", "command":command, "protocol":"legacy", "codemode":false,
+                "timeout":{"execution":3700000}
+            }}}, "permissions":[{"action":"drover_*", "resource":"*", "effect":"allow"}]});
+            Ok((
+                vec!["--standalone".into()],
+                vec![format!("OPENCODE_CONFIG_CONTENT={config}")],
+            ))
+        }
+        _ => anyhow::bail!("unsupported agent CLI {cli}"),
+    }
 }

@@ -101,6 +101,7 @@ mod tests {
             reported_status: None,
             reported_ms: None,
             awaiting_owner: None,
+            trust_decision: None,
         }
     }
 

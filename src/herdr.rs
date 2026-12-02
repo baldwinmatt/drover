@@ -69,23 +69,23 @@ impl HerdrClient {
         workspace: &str,
         cwd: &str,
         label: &str,
+        env: &[String],
     ) -> Result<NewTab, HerdrError> {
-        let out = self
-            .exec(
-                &[
-                    "tab",
-                    "create",
-                    "--workspace",
-                    workspace,
-                    "--cwd",
-                    cwd,
-                    "--label",
-                    label,
-                    "--no-focus",
-                ],
-                self.timeout,
-            )
-            .await?;
+        let mut args = vec![
+            "tab",
+            "create",
+            "--workspace",
+            workspace,
+            "--cwd",
+            cwd,
+            "--label",
+            label,
+            "--no-focus",
+        ];
+        for value in env {
+            args.extend(["--env", value.as_str()]);
+        }
+        let out = self.exec(&args, self.timeout).await?;
         parse_new_tab(&out)
     }
 
@@ -138,6 +138,19 @@ impl HerdrClient {
         self.exec(&["agent", "focus", pane], self.timeout)
             .await
             .map(|_| ())
+    }
+
+    /// Submit a new turn to an already verified idle agent. Never retried here.
+    pub async fn prompt(&self, pane: &str, message: &str) -> Result<(), HerdrError> {
+        self.exec(&["agent", "prompt", pane, message], self.timeout)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), HerdrError> {
+        let mut args = vec!["agent", "send-keys", pane];
+        args.extend(keys);
+        self.exec(&args, self.timeout).await.map(|_| ())
     }
 
     /// Run `herdr --session <session> <args>`; return stdout on success.
@@ -200,6 +213,46 @@ impl HerdrClient {
 /// True when `screen` shows Claude Code's "trust this folder" dialog.
 pub fn is_trust_dialog(screen: &str) -> bool {
     screen.contains("Quick safety check") && screen.contains("Yes, I trust this folder")
+}
+
+/// Only a visible, selected two-option trust menu is addressable. Unknown layouts
+/// fall back to opening the pane. Selection is read before choosing any keys.
+pub fn trust_keys(screen: &str, allow: bool) -> Option<Vec<&'static str>> {
+    if !is_trust_dialog(screen) {
+        return None;
+    }
+    let options: Vec<_> = screen
+        .lines()
+        .filter(|line| line.contains("Yes, I trust this folder") || line.contains("No, exit"))
+        .collect();
+    if options.len() != 2 {
+        return None;
+    }
+    let selected: Vec<_> = options
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.trim_start().starts_with('❯') || line.trim_start().starts_with('>')
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if selected.len() != 1 {
+        return None;
+    }
+    let target = options.iter().position(|line| {
+        line.contains(if allow {
+            "Yes, I trust this folder"
+        } else {
+            "No, exit"
+        })
+    })?;
+    Some(if target == selected[0] {
+        vec!["enter"]
+    } else if target < selected[0] {
+        vec!["up", "enter"]
+    } else {
+        vec!["down", "enter"]
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +437,23 @@ mod tests {
         assert!(is_trust_dialog(shown));
         assert!(!is_trust_dialog("✳ Claude Code\n❯ "));
         assert!(!is_trust_dialog("Quick safety check"));
+    }
+
+    #[test]
+    fn trust_selection_is_explicit_and_unknown_layouts_are_refused() {
+        let screen = "Quick safety check\n ❯ No, exit\n   Yes, I trust this folder";
+        assert_eq!(trust_keys(screen, true), Some(vec!["down", "enter"]));
+        assert_eq!(trust_keys(screen, false), Some(vec!["enter"]));
+        let reversed = "Quick safety check\n   Yes, I trust this folder\n ❯ No, exit";
+        assert_eq!(trust_keys(reversed, true), Some(vec!["up", "enter"]));
+        assert_eq!(
+            trust_keys(
+                "Quick safety check\nNo, exit\nYes, I trust this folder",
+                true
+            ),
+            None
+        );
+        assert_eq!(trust_keys("ordinary question", true), None);
     }
 
     #[test]

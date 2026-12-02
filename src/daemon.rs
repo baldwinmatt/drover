@@ -1,13 +1,14 @@
 //! Hub daemon: owns `state.json` and the Herdr observer, and serves a
 //! line-delimited JSON protocol on a Unix socket (mode 0600).
 
-use crate::herdr::{is_trust_dialog, HerdrClient, HerdrError, Pane};
+use crate::herdr::{is_trust_dialog, trust_keys, HerdrClient, HerdrError, Pane};
 use crate::state::{
-    Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream,
+    Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, TrustDecision, Workstream,
 };
 use crate::verify::{unchecked, verify, Verification};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,8 +39,15 @@ pub enum Request {
     LaunchRun {
         workstream_id: String,
         cwd: String,
+        #[serde(default = "default_cli")]
+        cli: String,
     },
     Runs,
+    DecideTrust {
+        run_id: String,
+        request_id: String,
+        allow: bool,
+    },
     /// Adopt an already running Claude Code pane into a workstream.
     AdoptPane {
         workstream_id: String,
@@ -88,6 +96,9 @@ pub struct RunView {
     #[serde(flatten)]
     pub run: Run,
     pub verification: Verification,
+    /// Only present while the fresh pane and exact native dialog are verified.
+    pub trust_request_id: Option<String>,
+    pub native_blocked: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -161,14 +172,55 @@ struct Hub {
     mcp: McpSetup,
     /// Woken whenever an owner saves an answer.
     answered: tokio::sync::Notify,
+    interactions: tokio::sync::Mutex<()>,
+    active_waits: Mutex<HashMap<String, usize>>,
+}
+
+struct AnswerWait<'a> {
+    active: &'a Mutex<HashMap<String, usize>>,
+    id: String,
+}
+impl Drop for AnswerWait<'_> {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap();
+        if let Some(count) = active.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn cli_label(cli: &str) -> &str {
+    match cli {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        other => other,
+    }
+}
+
+fn trust_id(run: &Run, screen: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (run.id.as_str(), &run.terminal_id, screen).hash(&mut hash);
+    format!("trust_{:016x}", hash.finish())
+}
+
+fn default_cli() -> String {
+    "claude".into()
 }
 
 impl Hub {
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
-    fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str) -> Result<Run> {
+    fn launch(self: &Arc<Self>, workstream_id: &str, cwd: &str, cli: &str) -> Result<Run> {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
+        }
+        if !matches!(cli, "claude" | "codex" | "opencode") {
+            anyhow::bail!("unsupported agent CLI {cli}");
         }
         let cwd = cwd.trim();
         if !Path::new(cwd).is_absolute() {
@@ -177,12 +229,11 @@ impl Hub {
         if !Path::new(cwd).is_dir() {
             anyhow::bail!("working directory does not exist on this host: {cwd}");
         }
-        let run = self.store.lock().unwrap().create_run(
-            workstream_id,
-            "claude",
-            cwd,
-            &self.herdr.session,
-        )?;
+        let run =
+            self.store
+                .lock()
+                .unwrap()
+                .create_run(workstream_id, cli, cwd, &self.herdr.session)?;
         let hub = self.clone();
         let task_run = run.clone();
         tokio::spawn(async move {
@@ -245,18 +296,208 @@ impl Hub {
         store.adopt_run(workstream_id, "claude", &self.herdr.session, pane)
     }
 
+    async fn view(&self, run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
+        let verification = match panes {
+            Ok(p) => verify(&run, p),
+            Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
+        };
+        let native_blocked = panes.as_ref().ok().is_some_and(|p| {
+            p.iter().any(|p| {
+                Some(&p.pane_id) == run.pane_id.as_ref()
+                    && p.agent_status.as_deref() == Some("blocked")
+            })
+        });
+        let trust_request_id = if run.cli == "claude"
+            && run.awaiting_owner.as_deref() == Some("trust_folder")
+            && run.trust_decision.is_none()
+            && verification.controls.iter().any(|c| c == "focus")
+        {
+            self.herdr
+                .read_agent(run.pane_id.as_deref().unwrap())
+                .await
+                .ok()
+                .and_then(|screen| {
+                    if !screen.contains(&run.cwd) {
+                        return None;
+                    }
+                    trust_keys(&screen, true)?;
+                    Some(trust_id(&run, &screen))
+                })
+        } else {
+            None
+        };
+        RunView {
+            run,
+            verification,
+            trust_request_id,
+            native_blocked,
+        }
+    }
+
     async fn run_views(&self) -> Vec<RunView> {
         let runs = self.store.lock().unwrap().data.runs.clone();
         let panes = self.herdr.panes().await;
-        runs.into_iter()
-            .map(|run| {
-                let verification = match &panes {
-                    Ok(p) => verify(&run, p),
-                    Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
-                };
-                RunView { run, verification }
+        let mut views = Vec::new();
+        for run in runs {
+            views.push(self.view(run, &panes).await);
+        }
+        views
+    }
+
+    fn recorded_run(&self, id: &str) -> Result<Run> {
+        self.store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+            .with_context(|| format!("unknown run {id}"))
+    }
+
+    async fn decide_trust(&self, run_id: &str, request_id: &str, allow: bool) -> Result<RunView> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(run_id)?;
+        if let Some(previous) = &run.trust_decision {
+            if previous.request_id != request_id || previous.allow != allow {
+                anyhow::bail!("this run already has a different trust decision");
+            }
+            return Ok(self.view(run, &self.herdr.panes().await).await);
+        }
+        if run.cli != "claude" || run.awaiting_owner.as_deref() != Some("trust_folder") {
+            anyhow::bail!("the trust request expired or is unavailable; open the pane");
+        }
+        let panes = self
+            .herdr
+            .panes()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        if verify(&run, &panes).controls.is_empty() {
+            anyhow::bail!("the run's pane is not verified");
+        }
+        let pane = run.pane_id.as_deref().unwrap();
+        let screen = self
+            .herdr
+            .read_agent(pane)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        if !screen.contains(&run.cwd) || trust_id(&run, &screen) != request_id {
+            anyhow::bail!("the native request changed; refresh before deciding");
+        }
+        let keys = trust_keys(&screen, allow)
+            .context("the native dialog is no longer addressable; open the pane")?;
+        // Save intent before any key is sent, so cancellation/restart cannot repeat input.
+        self.store.lock().unwrap().update_run(run_id, |r| {
+            r.trust_decision = Some(TrustDecision {
+                request_id: request_id.into(),
+                allow,
+                outcome: "sending".into(),
             })
-            .collect()
+        })?;
+        let outcome = match self.herdr.send_keys(pane, &keys).await {
+            Ok(()) => "submitted",
+            Err(_) => "delivery_unknown",
+        };
+        let updated = self.store.lock().unwrap().update_run(run_id, |r| {
+            r.trust_decision.as_mut().unwrap().outcome = outcome.into()
+        })?;
+        Ok(self.view(updated, &Ok(panes)).await)
+    }
+
+    /// Some CLIs create a conversation only on their first turn. Pin it when
+    /// that launched process first reports through its run-scoped MCP bridge.
+    /// Once recorded, a later conversation can never replace it.
+    async fn capture_reporting_session(&self, run_id: &str) {
+        let Ok(run) = self.recorded_run(run_id) else {
+            return;
+        };
+        if run.adopted || run.agent_session.is_some() {
+            return;
+        }
+        let Ok(panes) = self.herdr.panes().await else {
+            return;
+        };
+        if verify(&run, &panes).controls.is_empty() {
+            return;
+        }
+        let session = panes
+            .iter()
+            .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+            .and_then(|p| p.agent_session.clone());
+        if let Some(session) = session {
+            self.set(run_id, |r| {
+                if r.agent_session.is_none() {
+                    r.agent_session = Some(session);
+                }
+            });
+        }
+    }
+
+    /// Saved answers wake only a verified idle instance of the recorded session.
+    /// Marking before input gives at-most-once submission even after a restart.
+    async fn wake_saved_answers(&self) {
+        let _guard = self.interactions.lock().await;
+        let pending: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .questions
+            .iter()
+            .filter(|q| {
+                q.status == QuestionStatus::AnswerSaved
+                    && q.wake_outcome.is_none()
+                    && q.answered_ms
+                        .is_some_and(|at| crate::state::now_ms().saturating_sub(at) > 1000)
+            })
+            .cloned()
+            .collect();
+        for q in pending {
+            if self.active_waits.lock().unwrap().contains_key(&q.id) {
+                continue;
+            }
+            let Ok(run) = self.recorded_run(&q.run_id) else {
+                continue;
+            };
+            if run.agent_session.is_none() {
+                continue;
+            }
+            let Ok(panes) = self.herdr.panes().await else {
+                continue;
+            };
+            if verify(&run, &panes).controls.is_empty() {
+                continue;
+            }
+            let Some(pane) = panes
+                .iter()
+                .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+            else {
+                continue;
+            };
+            if !matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
+                continue;
+            }
+            {
+                let mut store = self.store.lock().unwrap();
+                if !store.question(&q.id).is_some_and(|current| {
+                    current.status == QuestionStatus::AnswerSaved && current.wake_outcome.is_none()
+                }) {
+                    continue;
+                }
+                if store.set_wake_outcome(&q.id, "sending").is_err() {
+                    continue;
+                }
+            }
+            let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
+            let outcome = match self.herdr.prompt(&pane.pane_id, &prompt).await {
+                Ok(()) => "submitted",
+                Err(_) => "delivery_unknown",
+            };
+            if let Err(e) = self.store.lock().unwrap().set_wake_outcome(&q.id, outcome) {
+                eprintln!("could not save wake outcome: {e:#}");
+            }
+        }
     }
 
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
@@ -286,7 +527,7 @@ impl Hub {
             .focus_pane(pane)
             .await
             .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
-        Ok(RunView { run, verification })
+        Ok(self.view(run, &Ok(panes)).await)
     }
 
     fn set(&self, id: &str, f: impl FnOnce(&mut Run)) {
@@ -311,8 +552,22 @@ impl Hub {
         let Some(workspace) = workspace else {
             return fail("the Herdr session has no workspace to launch into".into());
         };
-        let label = format!("claude {}", run.id);
-        let tab = match self.herdr.create_tab(&workspace, &run.cwd, &label).await {
+        let (agent_args, env) = match crate::mcp::launch_setup(
+            &self.mcp.dir,
+            &self.mcp.exe,
+            &self.mcp.socket,
+            &run.id,
+            &run.cli,
+        ) {
+            Ok(setup) => setup,
+            Err(e) => return fail(format!("could not prepare MCP configuration: {e:#}")),
+        };
+        let label = format!("{} {}", run.cli, run.id);
+        let tab = match self
+            .herdr
+            .create_tab(&workspace, &run.cwd, &label, &env)
+            .await
+        {
             Ok(t) => t,
             // Creating the tab is the only step before the agent starts, so
             // a failure of it is a confirmed non-launch.
@@ -333,36 +588,58 @@ impl Hub {
         self.set(&run.id, |r| {
             r.pane_id = Some(tab.pane_id.clone());
             r.terminal_id = tab.terminal_id.clone();
-            r.detail = "Starting Claude Code".into();
+            r.detail = format!("Starting {}", cli_label(&run.cli));
         });
-        let agent_args = match crate::mcp::launch_args(
-            &self.mcp.dir,
-            &self.mcp.exe,
-            &self.mcp.socket,
-            &run.id,
-        ) {
-            Ok(a) => a,
-            // Nothing has started yet, but the pane exists: say so.
-            Err(e) => {
-                return fail(format!(
-                    "could not write the MCP config for this run: {e:#}"
-                ))
-            }
-        };
         match self
             .herdr
-            .start_agent(&run.id, "claude", &tab.pane_id, &agent_args, READY_TIMEOUT)
+            .start_agent(&run.id, &run.cli, &tab.pane_id, &agent_args, READY_TIMEOUT)
             .await
         {
-            Ok(()) => self.set(&run.id, |r| {
-                r.status = RunStatus::Running;
-                r.detail = "Claude Code is ready".into();
-            }),
+            Ok(()) => {
+                let identity = self
+                    .herdr
+                    .panes()
+                    .await
+                    .ok()
+                    .and_then(|panes| {
+                        panes.into_iter().find(|p| {
+                            p.pane_id == tab.pane_id
+                                && p.terminal_id == tab.terminal_id
+                                && p.agent.as_deref() == Some(run.cli.as_str())
+                        })
+                    })
+                    .and_then(|p| p.agent_session);
+                self.set(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.detail = format!("{} is ready", cli_label(&run.cli));
+                    r.agent_session = identity;
+                });
+            }
             Err(e) => {
                 // A CLI dialog the owner must answer in the pane is not a failure.
                 let screen = self.herdr.read_agent(&tab.pane_id).await;
-                if screen.is_ok_and(|s| is_trust_dialog(&s)) {
+                if run.cli == "claude" && screen.is_ok_and(|s| is_trust_dialog(&s)) {
                     return self.await_trust(&run, &tab.pane_id).await;
+                }
+                // An unsupported native prompt still belongs to a live CLI, but
+                // only the pane may answer it in this terminal launch mode.
+                let blocked = self.herdr.panes().await.ok().and_then(|panes| {
+                    panes.into_iter().find(|p| {
+                        p.pane_id == tab.pane_id
+                            && p.terminal_id == tab.terminal_id
+                            && p.agent.as_deref() == Some(run.cli.as_str())
+                            && p.agent_status.as_deref() == Some("blocked")
+                    })
+                });
+                if let Some(live) = blocked {
+                    return self.set(&run.id, |r| {
+                        r.status = RunStatus::Running;
+                        r.agent_session = live.agent_session;
+                        r.detail = format!(
+                            "{} is waiting on a native request; open the pane to finish startup",
+                            cli_label(&run.cli)
+                        );
+                    });
                 }
                 // Herdr may have started the agent before reporting the error.
                 self.set(&run.id, |r| {
@@ -392,13 +669,25 @@ impl Hub {
                 // starting, so wait until Herdr reports it. A refusal exits the
                 // CLI, which the read error below catches.
                 Ok(_) => {
-                    let ready = matches!(self.herdr.panes().await, Ok(p)
-                        if p.iter().any(|p| p.pane_id == pane && p.agent.as_deref() == Some("claude")));
-                    if ready {
+                    let recorded = self.recorded_run(&run.id).ok();
+                    let live = self.herdr.panes().await.ok().and_then(|panes| {
+                        panes.into_iter().find(|p| {
+                            p.pane_id == pane
+                                && p.agent.as_deref() == Some("claude")
+                                && recorded
+                                    .as_ref()
+                                    .is_some_and(|r| r.terminal_id == p.terminal_id)
+                        })
+                    });
+                    if let Some(live) = live {
                         return self.set(&run.id, |r| {
                             r.awaiting_owner = None;
                             r.status = RunStatus::Running;
                             r.detail = "Claude Code is ready".into();
+                            r.agent_session = live.agent_session;
+                            if let Some(decision) = &mut r.trust_decision {
+                                decision.outcome = "confirmed".into();
+                            }
                         });
                     }
                 }
@@ -411,6 +700,8 @@ impl Hub {
                             r.awaiting_owner = None;
                             r.status = RunStatus::Unknown;
                             r.detail = "Launch outcome unknown: Claude Code left the pane while waiting on the trust dialog (declined or closed)".into();
+                            if let Some(decision) = &mut r.trust_decision { if !decision.allow { decision.outcome="confirmed".into(); } }
+
                         });
                     }
                 }
@@ -440,6 +731,16 @@ impl Hub {
         question_id: &str,
         wait: Duration,
     ) -> Result<Question> {
+        *self
+            .active_waits
+            .lock()
+            .unwrap()
+            .entry(question_id.into())
+            .or_default() += 1;
+        let _waiting = AnswerWait {
+            active: &self.active_waits,
+            id: question_id.into(),
+        };
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             // Register before checking so an answer saved in between is not missed.
@@ -523,7 +824,19 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
-            Request::LaunchRun { workstream_id, cwd } => match self.launch(&workstream_id, &cwd) {
+            Request::DecideTrust {
+                run_id,
+                request_id,
+                allow,
+            } => match self.decide_trust(&run_id, &request_id, allow).await {
+                Ok(run) => Response::RunView { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::LaunchRun {
+                workstream_id,
+                cwd,
+                cli,
+            } => match self.launch(&workstream_id, &cwd, &cli) {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
@@ -543,6 +856,7 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::ReportStatus { run_id, message } => {
+                self.capture_reporting_session(&run_id).await;
                 match self.store.lock().unwrap().report_status(&run_id, &message) {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),
@@ -552,15 +866,18 @@ impl Hub {
                 run_id,
                 text,
                 choices,
-            } => match self
-                .store
-                .lock()
-                .unwrap()
-                .ask_question(&run_id, &text, &choices)
-            {
-                Ok(question) => Response::Question { ok: true, question },
-                Err(e) => err(e),
-            },
+            } => {
+                self.capture_reporting_session(&run_id).await;
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .ask_question(&run_id, &text, &choices)
+                {
+                    Ok(question) => Response::Question { ok: true, question },
+                    Err(e) => err(e),
+                }
+            }
             Request::WaitAnswer {
                 run_id,
                 question_id,
@@ -693,6 +1010,15 @@ pub async fn run(
         herdr,
         mcp,
         answered: tokio::sync::Notify::new(),
+        interactions: tokio::sync::Mutex::new(()),
+        active_waits: Mutex::new(HashMap::new()),
+    });
+    let waking = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            waking.wake_saved_answers().await;
+        }
     });
     loop {
         let (stream, _) = listener.accept().await?;
@@ -755,6 +1081,8 @@ mod tests {
                 dir: dir.join("mcp"),
             },
             answered: tokio::sync::Notify::new(),
+            interactions: tokio::sync::Mutex::new(()),
+            active_waits: Mutex::new(HashMap::new()),
         })
     }
 

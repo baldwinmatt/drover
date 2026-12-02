@@ -2,6 +2,10 @@
   "name": "drover-browser-test",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node browser.test.mjs" },
-  "dependencies": { "puppeteer-core": "^25.19.0" }
+  "scripts": {
+    "test": "node browser.test.mjs && node interactions.test.mjs"
+  },
+  "dependencies": {
+    "puppeteer-core": "^25.19.0"
+  }
 }

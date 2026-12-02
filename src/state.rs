@@ -78,6 +78,16 @@ pub struct Run {
     /// dialog can take, such as `trust_folder`. The run stays `launching`.
     #[serde(default)]
     pub awaiting_owner: Option<String>,
+    /// Persist before sending native input; an uncertain action is never repeated.
+    #[serde(default)]
+    pub trust_decision: Option<TrustDecision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustDecision {
+    pub request_id: String,
+    pub allow: bool,
+    pub outcome: String,
 }
 
 /// `waiting` → `answer_saved` → `delivered`. A saved answer stays available
@@ -104,6 +114,9 @@ pub struct Question {
     pub asked_ms: u64,
     #[serde(default)]
     pub answered_ms: Option<u64>,
+    /// None means no wake has been attempted. Sending/unknown are not retried.
+    #[serde(default)]
+    pub wake_outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +230,7 @@ impl Store {
             reported_status: None,
             reported_ms: None,
             awaiting_owner: None,
+            trust_decision: None,
         };
         self.data.runs.push(run.clone());
         if let Err(e) = self.save() {
@@ -311,6 +325,7 @@ impl Store {
             answer: None,
             asked_ms: now_ms(),
             answered_ms: None,
+            wake_outcome: None,
         };
         self.data.questions.push(q.clone());
         if let Err(e) = self.save() {
@@ -318,6 +333,17 @@ impl Store {
             return Err(e);
         }
         Ok(q)
+    }
+
+    pub fn set_wake_outcome(&mut self, id: &str, outcome: &str) -> Result<()> {
+        let q = self
+            .data
+            .questions
+            .iter_mut()
+            .find(|q| q.id == id)
+            .context("unknown question")?;
+        q.wake_outcome = Some(outcome.into());
+        self.save()
     }
 
     pub fn question(&self, id: &str) -> Option<&Question> {
@@ -442,7 +468,7 @@ impl Store {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)

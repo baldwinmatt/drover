@@ -30,6 +30,7 @@ JSON
 "agent read")
   # The trust dialog shows while the file named by $FAKE_HERDR_TRUST exists.
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then
+    cat "$FAKE_HERDR_TRUST"
     printf 'Quick safety check: Is this a project you created?\n\n ❯ No, exit\n   Yes, I trust this folder\n'
   else printf '✳ Claude Code\n❯ \n'; fi
 ;;
@@ -37,6 +38,14 @@ JSON
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked during startup"}}' >&2; exit 1; fi
   if [ "$FAKE_HERDR_NOT_READY" = 1 ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked"}}' >&2; exit 1; fi
   echo '{"id":"cli:agent:start","result":{"type":"agent_started"}}'
+;;
+"agent send-keys")
+  [ -n "$FAKE_HERDR_TRUST" ] && rm -f "$FAKE_HERDR_TRUST"
+  echo '{"result":{"type":"keys_sent"}}'
+;;
+"agent prompt")
+  if [ "$FAKE_HERDR_PROMPT_FAIL" = 1 ]; then echo 'lost acknowledgment' >&2; exit 1; fi
+  echo '{"result":{"type":"prompt_submitted"}}'
 ;;
 "agent focus") echo '{"id":"cli:agent:focus","result":{"type":"agent_info"}}' ;;
 *) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;

@@ -115,7 +115,7 @@ try {
 
   // Launch: the run appears, then reaches running.
   await page.type(cwdInput, dir);
-  await click('Launch Claude Code');
+  await click('Launch agent');
   await page.waitForSelector('#detail .item[data-run]', { visible: true });
   const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
   assert.match(runId, /^run_[0-9a-f]{12}$/);
@@ -165,7 +165,7 @@ try {
   await page.waitForSelector(cwdInput, { visible: true });
   await page.$eval(cwdInput, i => { i.value = ''; });
   await page.type(cwdInput, 'relative/dir');
-  await click('Launch Claude Code');
+  await click('Launch agent');
   await page.waitForFunction(() => /Launch refused: working directory must be an absolute path/.test(document.getElementById('banner').innerText));
   assert.equal(await runCount(), 1);
 

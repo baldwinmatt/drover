@@ -42,6 +42,7 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/workstreams/:id/runs", post(launch_run))
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
+        .route("/runs/:id/trust", post(decide_trust))
         .route("/questions", get(questions))
         .route("/questions/:id/answer", post(answer_question))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
@@ -170,6 +171,8 @@ async fn runs(State(app): State<Shared>) -> Response {
 #[derive(Deserialize)]
 struct LaunchBody {
     cwd: String,
+    #[serde(default = "default_cli")]
+    cli: String,
 }
 
 async fn launch_run(
@@ -182,6 +185,7 @@ async fn launch_run(
         Request::LaunchRun {
             workstream_id: id,
             cwd: b.cwd,
+            cli: b.cli,
         },
     )
     .await
@@ -288,6 +292,30 @@ async fn set_workstream_priority(
         Request::SetWorkstreamPriority {
             workstream_id: id,
             priority: b.priority,
+        },
+    )
+    .await
+}
+
+fn default_cli() -> String {
+    "claude".into()
+}
+#[derive(Deserialize)]
+struct TrustBody {
+    request_id: String,
+    allow: bool,
+}
+async fn decide_trust(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<TrustBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::DecideTrust {
+            run_id: id,
+            request_id: b.request_id,
+            allow: b.allow,
         },
     )
     .await
