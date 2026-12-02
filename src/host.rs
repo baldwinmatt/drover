@@ -11,7 +11,10 @@ use crate::spoke::{parse_outcome, tab_from, Outcome, SpokeReply, SpokeRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -113,14 +116,38 @@ pub struct LinkStatus {
 struct ConnectionIdentity {
     spoke: String,
     session: String,
+    epoch: u64,
+    alive: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Binding {
+    spoke: Option<String>,
+    epoch: u64,
 }
 
 struct Conn {
     identity: Option<ConnectionIdentity>,
+    alive: Arc<AtomicBool>,
     _child: Child,
     stdin: ChildStdin,
     out: BufReader<ChildStdout>,
     stderr: Arc<Mutex<String>>,
+}
+
+impl Conn {
+    fn is_live(&mut self) -> bool {
+        if !matches!(self._child.try_wait(), Ok(None)) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
 }
 
 pub type StatusSaver = Box<dyn Fn(&LinkStatus) -> anyhow::Result<()> + Send + Sync>;
@@ -130,7 +157,7 @@ pub type PinSaver = Box<dyn Fn(Option<&str>) -> anyhow::Result<()> + Send + Sync
 pub struct Link {
     pub cfg: RemoteConfig,
     status: Mutex<LinkStatus>,
-    pinned: Mutex<Option<String>>,
+    pinned: Mutex<Binding>,
     /// Idle connection. A call takes it, so a long launch never queues the
     /// polls behind it: they open another connection.
     idle: Mutex<Option<Conn>>,
@@ -141,10 +168,12 @@ pub struct Link {
     diagnostic_ssh: bool,
 }
 
+#[derive(Debug)]
 enum CallErr {
     NotSent(String),
     Lost(String),
     Remote(HerdrError),
+    Obsolete(String),
 }
 
 impl CallErr {
@@ -159,6 +188,10 @@ impl CallErr {
                 message: m,
             },
             CallErr::Remote(e) => e,
+            CallErr::Obsolete(message) => HerdrError {
+                kind: "identity_mismatch".into(),
+                message,
+            },
         }
     }
 }
@@ -183,7 +216,10 @@ impl Link {
                 dismissed_outage: None,
             })),
             cfg,
-            pinned: Mutex::new(pinned),
+            pinned: Mutex::new(Binding {
+                spoke: pinned,
+                epoch: 0,
+            }),
             idle: Mutex::new(None),
             save_pin,
             save_status,
@@ -210,7 +246,7 @@ impl Link {
     }
 
     pub fn pinned(&self) -> Option<String> {
-        self.pinned.lock().unwrap().clone()
+        self.pinned.lock().unwrap().spoke.clone()
     }
 
     /// Persist without holding status while calling the Store callback. A
@@ -220,6 +256,13 @@ impl Link {
         f: impl FnOnce(&mut LinkStatus) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let _writer = self.status_writes.lock().unwrap();
+        self.update_status_serial(f)
+    }
+    // Caller holds status_writes, but no status/pin lock crosses a callback.
+    fn update_status_serial(
+        &self,
+        f: impl FnOnce(&mut LinkStatus) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let (old, next) = {
             let mut current = self.status.lock().unwrap();
             let old = current.clone();
@@ -272,18 +315,38 @@ impl Link {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("spoke did not name its execution session"))?;
+        anyhow::ensure!(conn.is_live(), "spoke relay exited during rebind handshake");
+        let _writer = self.status_writes.lock().unwrap();
+        let epoch = self
+            .pinned
+            .lock()
+            .unwrap()
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("binding epoch exhausted"))?;
         (self.save_pin)(Some(expected_spoke))?;
-        *self.pinned.lock().unwrap() = Some(expected_spoke.into());
+        {
+            let mut binding = self.pinned.lock().unwrap();
+            binding.epoch = epoch;
+            binding.spoke = Some(expected_spoke.into());
+        }
         conn.identity = Some(ConnectionIdentity {
             spoke: expected_spoke.into(),
             session: session.into(),
+            epoch,
+            alive: conn.alive.clone(),
         });
-        self.mark_ok(expected_spoke, Some(session));
+        self.mark_ok_serial(expected_spoke, Some(session));
         *self.idle.lock().unwrap() = Some(conn);
         Ok(())
     }
+    #[cfg(test)]
     fn mark_ok(&self, spoke_id: &str, session: Option<&str>) {
-        if let Err(e) = self.update_status(|s| {
+        let _writer = self.status_writes.lock().unwrap();
+        self.mark_ok_serial(spoke_id, session);
+    }
+    fn mark_ok_serial(&self, spoke_id: &str, session: Option<&str>) {
+        if let Err(e) = self.update_status_serial(|s| {
             s.state = HostState::Connected;
             s.detail.clear();
             s.spoke_id = Some(spoke_id.into());
@@ -295,14 +358,72 @@ impl Link {
             eprintln!("could not save host status: {e:#}");
         }
     }
-    fn touch(&self) {
-        self.status.lock().unwrap().last_seen_ms = Some(now_ms());
+    /// A reply proves transport health only for this still-live connection's
+    /// current owner binding and selected observation. It grants no controls.
+    fn observe_reply(&self, conn: &mut Conn) -> bool {
+        if !conn.is_live() {
+            return false;
+        }
+        let Some(identity) = conn.identity.as_ref() else {
+            return false;
+        };
+        let _writer = self.status_writes.lock().unwrap();
+        if !self.current_identity(identity) {
+            return false;
+        }
+        let checkpoint = {
+            let mut status = self.status.lock().unwrap();
+            if !Self::same_observation(&status, identity)
+                || status.state == HostState::IdentityMismatch
+            {
+                return true;
+            }
+            if status.state == HostState::Connected {
+                status.last_seen_ms = Some(now_ms());
+                return true;
+            }
+            status.state == HostState::Unreachable
+        };
+        if checkpoint {
+            self.mark_ok_serial(&identity.spoke, Some(&identity.session));
+        }
+        true
     }
+    // Both binding transitions and observation checkpoints hold status_writes.
+    fn current_identity(&self, identity: &ConnectionIdentity) -> bool {
+        let binding = self.pinned.lock().unwrap();
+        identity.alive.load(Ordering::SeqCst)
+            && binding.epoch == identity.epoch
+            && binding.spoke.as_deref() == Some(identity.spoke.as_str())
+    }
+    fn same_observation(status: &LinkStatus, identity: &ConnectionIdentity) -> bool {
+        status.spoke_id.as_deref() == Some(identity.spoke.as_str())
+            && status.herdr_session.as_deref() == Some(identity.session.as_str())
+    }
+    fn connection_failed(&self, identity: &ConnectionIdentity, state: HostState, message: &str) {
+        let _writer = self.status_writes.lock().unwrap();
+        let current = self.current_identity(identity);
+        identity.alive.store(false, Ordering::SeqCst);
+        if !current {
+            return;
+        }
+        let status = self.status();
+        if status.state != HostState::IdentityMismatch && Self::same_observation(&status, identity)
+        {
+            self.mark_down_as_serial(state, message, None);
+        }
+    }
+    #[cfg(test)]
     fn mark_down(&self, state: HostState, detail: &str) {
         self.mark_down_as(state, detail, None);
     }
+    #[cfg(test)]
     fn mark_down_as(&self, state: HostState, detail: &str, observed: Option<&str>) {
-        if let Err(e) = self.update_status(|s| {
+        let _writer = self.status_writes.lock().unwrap();
+        self.mark_down_as_serial(state, detail, observed);
+    }
+    fn mark_down_as_serial(&self, state: HostState, detail: &str, observed: Option<&str>) {
+        if let Err(e) = self.update_status_serial(|s| {
             if s.down_since_ms.is_none() {
                 s.outage += 1;
                 s.down_since_ms = Some(now_ms());
@@ -363,6 +484,7 @@ impl Link {
         }
         Ok(Conn {
             identity: None,
+            alive: Arc::new(AtomicBool::new(true)),
             _child: child,
             stdin,
             out,
@@ -416,6 +538,7 @@ impl Link {
 
     /// Open a connection and check the spoke's identity.
     async fn connect(&self) -> Result<Conn, CallErr> {
+        let epoch = self.pinned.lock().unwrap().epoch;
         let mut conn = self.spawn().await.map_err(CallErr::NotSent)?;
         let hello = match Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT).await {
             Ok(r) => r,
@@ -445,6 +568,17 @@ impl Link {
             .get("herdr_session")
             .and_then(Value::as_str)
             .map(str::to_string);
+        if !conn.is_live() {
+            return Err(CallErr::NotSent(
+                "spoke relay exited during handshake".into(),
+            ));
+        }
+        let _writer = self.status_writes.lock().unwrap();
+        if self.pinned.lock().unwrap().epoch != epoch {
+            return Err(CallErr::Obsolete(
+                "owner binding changed during handshake".into(),
+            ));
+        }
         let pinned = self.pinned();
         match pinned {
             Some(p) if p != spoke_id => {
@@ -452,7 +586,7 @@ impl Link {
                     "{} now answers as {spoke_id}, not the {p} it was bound to. Rebind to trust the new spoke.",
                     self.cfg.target
                 );
-                self.mark_down_as(HostState::IdentityMismatch, &msg, Some(&spoke_id));
+                self.mark_down_as_serial(HostState::IdentityMismatch, &msg, Some(&spoke_id));
                 return Err(CallErr::NotSent(msg));
             }
             Some(_) => {}
@@ -462,14 +596,16 @@ impl Link {
                         "could not save the spoke identity: {e:#}"
                     )));
                 }
-                *self.pinned.lock().unwrap() = Some(spoke_id.clone());
+                self.pinned.lock().unwrap().spoke = Some(spoke_id.clone());
             }
         }
         conn.identity = Some(ConnectionIdentity {
             spoke: spoke_id.clone(),
             session: session.clone().unwrap(),
+            epoch,
+            alive: conn.alive.clone(),
         });
-        self.mark_ok(&spoke_id, session.as_deref());
+        self.mark_ok_serial(&spoke_id, session.as_deref());
         Ok(conn)
     }
 
@@ -507,11 +643,14 @@ impl Link {
                         c
                     }
                     Ok(_) => {
-                        self.mark_down(
-                            HostState::IdentityMismatch,
-                            "the spoke identity or server session changed before control",
-                        );
-                        return Err(CallErr::NotSent(
+                        if let Some(identity) = &c.identity {
+                            self.connection_failed(
+                                identity,
+                                HostState::IdentityMismatch,
+                                "the spoke identity or server session changed before control",
+                            );
+                        }
+                        return Err(CallErr::Obsolete(
                             "spoke identity changed; control was not sent".into(),
                         ));
                     }
@@ -525,31 +664,33 @@ impl Link {
         // socket's handshake can authorize the bytes about to be transmitted.
         let identity = conn
             .identity
-            .as_ref()
-            .ok_or_else(|| CallErr::NotSent("connection has no verified identity".into()))?;
-        if self.pinned().as_deref() != Some(identity.spoke.as_str())
+            .clone()
+            .ok_or_else(|| CallErr::Obsolete("connection has no verified identity".into()))?;
+        if !self.current_identity(&identity)
             || expected_session.is_some_and(|expected| identity.session != expected)
         {
-            return Err(CallErr::NotSent(
+            return Err(CallErr::Obsolete(
                 "the execution session changed before control; no control was sent".into(),
             ));
         }
         match Self::roundtrip(&mut conn, req, timeout).await {
             Ok(r) if r.ok => {
-                self.touch();
-                *self.idle.lock().unwrap() = Some(conn);
+                if self.observe_reply(&mut conn) {
+                    *self.idle.lock().unwrap() = Some(conn);
+                }
                 Ok(r.data)
             }
             Ok(r) => {
-                self.touch();
-                *self.idle.lock().unwrap() = Some(conn);
+                if self.observe_reply(&mut conn) {
+                    *self.idle.lock().unwrap() = Some(conn);
+                }
                 Err(CallErr::Remote(r.error.unwrap_or(HerdrError {
                     kind: "unavailable".into(),
                     message: "the spoke reported a failure".into(),
                 })))
             }
             Err(e) => {
-                self.mark_down(HostState::Unreachable, &e);
+                self.connection_failed(&identity, HostState::Unreachable, &e);
                 Err(CallErr::Lost(e))
             }
         }
@@ -570,14 +711,17 @@ impl Link {
         timeout: Duration,
         expected_session: Option<&str>,
     ) -> Result<Value, HerdrError> {
+        let epoch = self.pinned.lock().unwrap().epoch;
         match self
             .call_raw(&req, mutating, timeout, expected_session)
             .await
         {
             Err(CallErr::NotSent(m)) => {
                 // A mismatch has already recorded its own state.
-                if self.status().state != HostState::IdentityMismatch {
-                    self.mark_down(HostState::Unreachable, &m);
+                let _writer = self.status_writes.lock().unwrap();
+                let current_epoch = self.pinned.lock().unwrap().epoch;
+                if current_epoch == epoch && self.status().state != HostState::IdentityMismatch {
+                    self.mark_down_as_serial(HostState::Unreachable, &m, None);
                 }
                 Err(CallErr::NotSent(m).into_herdr())
             }
@@ -917,6 +1061,202 @@ mod tests {
             spoke_socket: None,
         }
     }
+    struct Peer {
+        _dir: tempfile::TempDir,
+        hello: std::path::PathBuf,
+        held: std::path::PathBuf,
+        release: std::path::PathBuf,
+        config: RemoteConfig,
+    }
+    impl Peer {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let hello = dir.path().join("hello");
+            let held = dir.path().join("held");
+            let release = dir.path().join("release");
+            let script = dir.path().join("ssh");
+            std::fs::write(&script, format!(r#"#!/bin/sh
+hello=$(cat '{}')
+while IFS= read -r line; do
+ case "$line" in
+ *'"op":"hello"'*) printf '%s\n' "$hello" ;;
+ *'"request_id":"held"'*) touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0 ;;
+ *'"request_id":"error"'*) printf '%s\n' '{{"ok":false,"error":{{"kind":"synthetic_operation_error","message":"synthetic failure"}}}}' ;;
+ *'"request_id":"buffered"'*) printf '%s\n' '{{"ok":true,"data":null}}'; exit 0 ;;
+ *) printf '%s\n' '{{"ok":true,"data":null}}' ;;
+ esac
+done
+"#, hello.display(), held.display(), release.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut cfg = config();
+            cfg.ssh_bin = script.to_string_lossy().into_owned();
+            let peer = Self {
+                _dir: dir,
+                hello,
+                held,
+                release,
+                config: cfg,
+            };
+            peer.select("original", "session");
+            peer
+        }
+        fn select(&self, spoke: &str, session: &str) {
+            std::fs::write(&self.hello, serde_json::json!({"ok":true,"data":{"protocol":crate::spoke::PROTOCOL,"spoke_id":spoke,"herdr_session":session}}).to_string()).unwrap();
+        }
+        fn link(&self) -> Arc<Link> {
+            Link::new(
+                self.config.clone(),
+                Some("original".into()),
+                None,
+                Box::new(|_| Ok(())),
+                Box::new(|_| Ok(())),
+            )
+        }
+    }
+    #[tokio::test]
+    async fn a_cached_healthy_connection_recovers_after_a_parallel_connection_is_lost() {
+        for remote_error in [false, true] {
+            let peer = Peer::new();
+            let slot: Arc<Mutex<std::sync::Weak<Link>>> = Arc::default();
+            let callback_slot = slot.clone();
+            let saved: Arc<Mutex<Vec<LinkStatus>>> = Arc::default();
+            let callback_saved = saved.clone();
+            let link = Link::new(
+                peer.config.clone(),
+                Some("original".into()),
+                None,
+                Box::new(|_| Ok(())),
+                Box::new(move |status| {
+                    let link = callback_slot.lock().unwrap().upgrade().unwrap();
+                    let _ = link.status();
+                    let _ = link.pinned();
+                    callback_saved.lock().unwrap().push(status.clone());
+                    Ok(())
+                }),
+            );
+            *slot.lock().unwrap() = Arc::downgrade(&link);
+            assert!(link.ping().await);
+            let first = link.clone();
+            let failed = tokio::spawn(async move { first.outcome("held").await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !peer.held.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(link.ping().await, "B is live and cached while A is held");
+            std::fs::write(&peer.release, "drop A").unwrap();
+            assert!(failed.await.unwrap().is_err());
+            assert_eq!(link.status().state, HostState::Unreachable);
+            if remote_error {
+                assert_eq!(
+                    link.outcome("error").await.unwrap_err().kind,
+                    "synthetic_operation_error"
+                );
+            } else {
+                assert!(link.ping().await);
+            }
+            let status = link.status();
+            assert_eq!(status.state, HostState::Connected);
+            assert_eq!(status.spoke_id.as_deref(), Some("original"));
+            assert_eq!(status.herdr_session.as_deref(), Some("session"));
+            assert!(status.down_since_ms.is_none());
+            assert!(status.detail.is_empty());
+            assert_eq!(
+                saved.lock().unwrap().last(),
+                Some(&status),
+                "recovery is durably checkpointed without holding getter locks"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn retired_closed_or_rebound_connections_cannot_publish_delayed_health() {
+        let peer = Peer::new();
+        let link = peer.link();
+        let mut retired = link.connect().await.unwrap();
+        let identity = retired.identity.clone().unwrap();
+        link.connection_failed(&identity, HostState::Unreachable, "observed EOF");
+        assert!(
+            !link.observe_reply(&mut retired),
+            "a buffered reply cannot revive retired EOF evidence"
+        );
+        assert_eq!(link.status().state, HostState::Unreachable);
+        let mut closed = link.connect().await.unwrap();
+        Link::roundtrip(
+            &mut closed,
+            &SpokeRequest::Outcome {
+                request_id: "buffered".into(),
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        closed._child.wait().await.unwrap();
+        link.mark_down(HostState::Unreachable, "closed relay");
+        assert!(
+            !link.observe_reply(&mut closed),
+            "successful buffered data on a closed relay is not liveness"
+        );
+        assert_eq!(link.status().state, HostState::Unreachable);
+        let mut old = link.connect().await.unwrap();
+        peer.select("replacement", "new-session");
+        link.mark_down_as(
+            HostState::IdentityMismatch,
+            "replacement observed",
+            Some("replacement"),
+        );
+        let mismatch = link.status();
+        assert!(link.observe_reply(&mut old));
+        assert_eq!(
+            link.status(),
+            mismatch,
+            "old success cannot clear a replacement observation"
+        );
+        link.rebind("replacement").await.unwrap();
+        let rebound = link.status();
+        assert!(!link.observe_reply(&mut old));
+        link.connection_failed(
+            old.identity.as_ref().unwrap(),
+            HostState::Unreachable,
+            "late failure",
+        );
+        assert_eq!(
+            link.status(),
+            rebound,
+            "late old completion cannot overwrite a rebound peer"
+        );
+        // Rebinding back to the same logical identity still retires old sockets.
+        peer.select("original", "session");
+        link.mark_down_as(
+            HostState::IdentityMismatch,
+            "return observed",
+            Some("original"),
+        );
+        link.rebind("original").await.unwrap();
+        link.mark_down(HostState::Unreachable, "new outage");
+        let before = link.status();
+        assert!(!link.observe_reply(&mut old));
+        assert_eq!(link.status(), before);
+    }
+    #[tokio::test]
+    async fn other_session_replies_cannot_heal_the_selected_session_or_mismatch() {
+        let peer = Peer::new();
+        let link = peer.link();
+        let mut old = link.connect().await.unwrap();
+        peer.select("original", "new-session");
+        let _new = link.connect().await.unwrap();
+        link.mark_down(HostState::Unreachable, "new session outage");
+        let before = link.status();
+        assert!(link.observe_reply(&mut old));
+        assert_eq!(link.status(), before);
+        link.mark_down(HostState::IdentityMismatch, "unresolved identity warning");
+        let before = link.status();
+        assert!(link.observe_reply(&mut old));
+        assert_eq!(link.status(), before);
+    }
+
     #[tokio::test]
     async fn interleaved_sockets_and_rebind_never_retarget_private_sync() {
         use std::os::unix::fs::PermissionsExt;
@@ -1013,6 +1353,7 @@ done
             Box::new(move |_| {
                 let link = callback.lock().unwrap().upgrade().unwrap();
                 let _ = link.status();
+                let _ = link.pinned();
                 Ok(())
             }),
         );
