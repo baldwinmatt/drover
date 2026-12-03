@@ -4,6 +4,15 @@ import json, os, pathlib, subprocess, sys, time
 child = subprocess.Popen(['sh', '-c', 'exec ' + sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 try:
     for line in sys.stdin.buffer:
+        req = json.loads(line)
+        claim_hold_path = os.environ.get('FAKE_SSH_CLAIM_HOLD')
+        if req.get('op') == 'source' and req.get('operation', {}).get('action') == 'claim' and claim_hold_path:
+            hold = pathlib.Path(claim_hold_path)
+            if hold.exists():
+                pathlib.Path(str(hold) + '.observed').write_text('claim not yet forwarded')
+                deadline = time.monotonic() + 12
+                while hold.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
         child.stdin.write(line)
         child.stdin.flush()
         reply = child.stdout.readline()

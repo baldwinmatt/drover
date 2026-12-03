@@ -1546,7 +1546,7 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
     reused["panes"][0]["agent_status"] = serde_json::json!("idle");
     reused["panes"][0]["agent_session"] = serde_json::json!("replacement");
     std::fs::write(&panes, reused.to_string()).unwrap();
-    std::thread::sleep(Duration::from_secs(3));
+    assert_call_counts_stay(&log, &[("agent prompt", 0)]);
     assert!(!std::fs::read_to_string(&log)
         .unwrap()
         .contains("agent prompt"));
@@ -1561,7 +1561,7 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     let h = start_with(dir.path(), "demo", &envs);
-    std::thread::sleep(Duration::from_secs(3));
+    assert_call_counts_stay(&log, &[("agent prompt", 1)]);
     assert_eq!(
         std::fs::read_to_string(&log)
             .unwrap()
@@ -1780,7 +1780,7 @@ fn restarting_on_another_named_herdr_server_refuses_wake_and_controls_for_old_ru
         post(&h, &cookie, &format!("/api/runs/{id}/focus"), "").0,
         400
     );
-    std::thread::sleep(Duration::from_secs(3));
+    assert_call_counts_stay(&log, &[("agent prompt", 0)]);
     assert!(questions(&h, &cookie)[0]["wake_outcome"].is_null());
     assert!(!std::fs::read_to_string(log)
         .unwrap()
@@ -2468,6 +2468,25 @@ fn count(log: &std::path::Path, needle: &str) -> usize {
         .count()
 }
 
+/// Observe for more than two 2-second monitor/wake cycles. A one-shot read
+/// immediately after a reply cannot exclude work queued by that reply.
+fn assert_call_counts_stay(log: &std::path::Path, expected: &[(&str, usize)]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        for (needle, wanted) in expected {
+            assert_eq!(
+                count(log, needle),
+                *wanted,
+                "unexpected asynchronous {needle}"
+            );
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Snapshot in which the launched pane `w1:p9` runs Claude Code.
 fn launched_snapshot() -> &'static str {
     r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent_status":"idle","agent":"claude","cwd":"/work"}]}}"#
@@ -2624,7 +2643,11 @@ fn an_unreachable_host_warns_once_per_outage_and_keeps_last_known_state() {
         &serde_json::json!({"outage":outage}).to_string(),
     );
     assert_eq!(st, 200);
-    std::thread::sleep(Duration::from_millis(2500));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        assert_eq!(host_view(&r.hub, &r.cookie, "linux")["warning"], false);
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let host = host_view(&r.hub, &r.cookie, "linux");
     assert_eq!(host["state"], "unreachable");
     assert_eq!(host["warning"], false);
@@ -2715,7 +2738,7 @@ fn a_launch_whose_reply_is_lost_is_reconciled_without_a_second_launch() {
 
     // A manually started Claude in that terminal is not our unrecorded start.
     std::fs::write(&r.panes, launched_snapshot()).unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    assert_call_counts_stay(&r.spoke_log, &[("tab create", 1), ("agent start", 0)]);
     assert_eq!(run_view(&r.hub, &r.cookie, &id)["status"], "unknown");
     // Throughout, exactly one tab was created and Claude was never started by a retry.
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
@@ -3801,9 +3824,80 @@ fn map_lost_remote_launch_ack_retains_claim_and_never_duplicates_after_restart()
             .unwrap()
             .contains("Status: claimed")
     );
+    wait_until("completed remote launch reconciliation", || {
+        run_view(&r.hub, &r.cookie, &id)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("recorded start and current conversation continuity")
+    });
+    assert_call_counts_stay(
+        &r.spoke_log,
+        &[("tab create", 1), ("agent start", 0), ("agent prompt", 0)],
+    );
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
     assert_eq!(count(&r.spoke_log, "agent start"), 0);
     assert_eq!(count(&r.spoke_log, "agent prompt"), 0);
+}
+
+#[test]
+fn a_claim_refused_after_preview_never_starts_an_asynchronous_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("checkout");
+    planning_fixture(&checkout);
+    let log = dir.path().join("calls");
+    let spoke = start_spoke(
+        &dir.path().join("spoke"),
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let held = dir.path().join("claim-held");
+    let h = start_remote_hub(
+        &dir.path().join("hub"),
+        &spoke,
+        &[("FAKE_SSH_CLAIM_HOLD", held.to_str().unwrap())],
+    );
+    let c = login(&h);
+    wait_host(&h, &c, "claim host", |v| v["state"] == "connected");
+    let (p, w) = planning_project(&h, &c, &checkout, "linux");
+    let map = register_synthetic_map(&h, &c, &p, &w, "linux");
+    let expected = map_preview(&h, &c, &map, 1);
+    std::fs::write(&held, "hold before spoke claim").unwrap();
+    std::thread::scope(|scope| {
+        let posting = scope.spawn(|| {
+            post(
+                &h,
+                &c,
+                "/api/source-launches",
+                &serde_json::json!({"request_id":"late-refusal","expected":expected}).to_string(),
+            )
+        });
+        wait_until("claim reaches spoke boundary", || {
+            held.with_extension("observed").exists()
+                || std::path::PathBuf::from(format!("{}.observed", held.display())).exists()
+        });
+        let claimed = Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["tracker", "claim", "--checkout"])
+            .arg(&checkout)
+            .args([
+                "--map",
+                "map.md",
+                "--ticket",
+                "1",
+                "--token",
+                "external-claim",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            claimed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&claimed.stderr)
+        );
+        std::fs::remove_file(&held).unwrap();
+        let (status, reply) = posting.join().unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["run"]["status"], "failed", "{reply}");
+        assert_call_counts_stay(&log, &[("tab create", 0), ("agent start", 0)]);
+    });
 }
 
 #[test]
@@ -3864,6 +3958,7 @@ fn local_tracker_cli_and_hub_dispatch_use_the_same_atomic_claim() {
     let text = std::fs::read_to_string(root.path().join("issues/01-ticket.md")).unwrap();
     if cli_won {
         assert!(text.contains("Drover claim: external-claim"));
+        assert_call_counts_stay(&log, &[("tab create", 0)]);
         assert_eq!(count(&log, "tab create"), 0);
     } else {
         assert!(text.contains("Drover claim: web-claim"));
