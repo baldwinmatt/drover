@@ -287,8 +287,19 @@ mod tests {
         o.model = Some("sonnet".into());
         assert!(resolve(&s.data, &w.id, &o).is_err());
         let other = s.create_project("Other").unwrap();
+        s.configure_project(
+            &other.id,
+            Some("local".into()),
+            [("local".into(), dir.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
         let other_ws = s.create_workstream(&other.id, "W").unwrap();
-        assert!(resolve(&s.data, &other_ws.id, &o).is_err());
+        o.cli = None;
+        o.model = None;
+        assert!(resolve(&s.data, &other_ws.id, &o)
+            .unwrap_err()
+            .to_string()
+            .contains("does not belong to this project"));
         let run = s
             .create_run_with_launch(
                 &w.id,
