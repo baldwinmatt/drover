@@ -238,19 +238,21 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             }
         }
         if let Some(id) = o.run {
-            let runs = match tokio::time::timeout(
+            let summary = match tokio::time::timeout(
                 Duration::from_secs(5),
-                daemon::call(&socket, &daemon::Request::Runs),
+                daemon::call(
+                    &socket,
+                    &daemon::Request::RunSummaryV1 {
+                        run_id: id.to_owned(),
+                    },
+                ),
             )
             .await
             {
                 Ok(Ok(value)) if value["ok"] == true => Some(value),
                 _ => None,
             };
-            let run = runs
-                .as_ref()
-                .and_then(|v| v["runs"].as_array())
-                .and_then(|rs| rs.iter().find(|r| r["id"] == id));
+            let run = summary.as_ref().and_then(|v| v.get("run"));
             checks.push(stored_target_check(
                 "run Herdr target",
                 run.and_then(|run| run.get("herdr_target")),

@@ -666,7 +666,14 @@ fn launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_json::Value
     assert_eq!(v["run"]["status"], "launching");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let (_, _, b) = req(h.port, "GET", "/api/runs", &host, Some(cookie), None);
+        let (_, _, b) = req(
+            h.port,
+            "GET",
+            "/api/run-summaries/v1",
+            &host,
+            Some(cookie),
+            None,
+        );
         let runs = json(&b);
         let run = runs["runs"]
             .as_array()
@@ -725,7 +732,14 @@ fn launch_records_a_durable_run_and_starts_claude() {
     let h2 = start(dir.path(), "demo");
     let cookie2 = login(&h2);
     let host2 = format!("127.0.0.1:{}", h2.port);
-    let (_, _, b) = req(h2.port, "GET", "/api/runs", &host2, Some(&cookie2), None);
+    let (_, _, b) = req(
+        h2.port,
+        "GET",
+        "/api/run-summaries/v1",
+        &host2,
+        Some(&cookie2),
+        None,
+    );
     let v = json(&b);
     assert_eq!(v["runs"][0]["id"], id.as_str());
     assert_eq!(v["runs"][0]["status"], "running");
@@ -746,7 +760,14 @@ fn launch_refuses_bad_input_without_creating_a_run() {
         assert_eq!(launch(&h, &cookie, w, cwd).0, 400, "{w} {cwd}");
     }
     let host = format!("127.0.0.1:{}", h.port);
-    let (_, _, b) = req(h.port, "GET", "/api/runs", &host, Some(&cookie), None);
+    let (_, _, b) = req(
+        h.port,
+        "GET",
+        "/api/run-summaries/v1",
+        &host,
+        Some(&cookie),
+        None,
+    );
     assert!(json(&b)["runs"].as_array().unwrap().is_empty());
     // Unauthenticated launch is refused.
     let (st, _, _) = req(
@@ -867,15 +888,7 @@ fn post(h: &Hub, cookie: &str, path: &str, body: &str) -> (u16, serde_json::Valu
 }
 
 fn run_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
-    let host = format!("127.0.0.1:{}", h.port);
-    let (_, _, b) = req(h.port, "GET", "/api/runs", &host, Some(cookie), None);
-    json(&b)["runs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == id)
-        .unwrap()
-        .clone()
+    get(h, cookie, &format!("/api/runs/{id}/detail/v1"))["run"].clone()
 }
 
 /// Snapshot with one Claude pane whose terminal and session are chosen by the caller.
@@ -2624,7 +2637,7 @@ fn background_local_observation_ages_native_requests_before_any_owner_poll() {
     });
     assert!(first < attention(&ids[0]).unwrap());
     let cookie = login(&h);
-    let views = get(&h, &cookie, "/api/runs");
+    let views = get(&h, &cookie, "/api/run-summaries/v1");
     let first_view = views["runs"]
         .as_array()
         .unwrap()
@@ -3216,7 +3229,7 @@ fn a_remote_host_is_verified_and_a_run_launches_on_it() {
     assert_eq!(st, 400, "{refused}");
     assert_eq!(count(&r.spoke_log, "tab create"), 0);
     assert_eq!(
-        get(&r.hub, &r.cookie, "/api/runs")["runs"]
+        get(&r.hub, &r.cookie, "/api/run-summaries/v1")["runs"]
             .as_array()
             .unwrap()
             .len(),
@@ -3413,7 +3426,7 @@ fn a_launch_refused_before_sending_is_confirmed_as_not_launched() {
         .as_str()
         .unwrap()
         .contains("nothing was launched"));
-    assert!(get(&r.hub, &r.cookie, "/api/runs")["runs"]
+    assert!(get(&r.hub, &r.cookie, "/api/run-summaries/v1")["runs"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -4244,7 +4257,7 @@ fn a_held_remote_claim_does_not_block_local_confirmation_or_get_recovered_as_aba
         );
         let elapsed = start.elapsed();
         std::thread::sleep(Duration::from_millis(5500));
-        let runs = get(&h, &cookie, "/api/runs");
+        let runs = get(&h, &cookie, "/api/run-summaries/v1");
         let active = runs["runs"]
             .as_array()
             .unwrap()
@@ -4312,7 +4325,7 @@ fn map_claim_precedes_launch_and_confirmations_replay_without_a_second_run() {
     assert_eq!(calls.matches("tab create").count(), 1);
     assert!(calls.contains("exact ticket 01") && calls.contains("drover_ask_question"));
     assert_eq!(
-        get(&h, &cookie, "/api/runs")["runs"]
+        get(&h, &cookie, "/api/run-summaries/v1")["runs"]
             .as_array()
             .unwrap()
             .len(),
@@ -4346,7 +4359,7 @@ fn map_claim_precedes_launch_and_confirmations_replay_without_a_second_run() {
         400
     );
     assert_eq!(
-        get(&h, &cookie, "/api/runs")["runs"]
+        get(&h, &cookie, "/api/run-summaries/v1")["runs"]
             .as_array()
             .unwrap()
             .len(),
@@ -4480,7 +4493,7 @@ fn document_sources_are_attachment_bound_and_preflight_access_before_launch() {
     );
     assert_eq!(status, 400, "{v}");
     assert!(v["error"].as_str().unwrap().contains("missing"));
-    assert!(get(&h, &c, "/api/runs")["runs"]
+    assert!(get(&h, &c, "/api/run-summaries/v1")["runs"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -4786,15 +4799,20 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
                 run_view(
                     &h,
                     &c,
-                    get(&h, &c, "/api/runs")["runs"][0]["id"].as_str().unwrap(),
+                    get(&h, &c, "/api/run-summaries/v1")["runs"][0]["id"]
+                        .as_str()
+                        .unwrap(),
                 )["detail"]
                     .as_str()
                     .unwrap()
                     .contains("release could not be confirmed")
             });
-            let before = get(&h, &c, "/api/runs")["runs"][0]["detail"].clone();
+            let before = get(&h, &c, "/api/run-summaries/v1")["runs"][0]["detail"].clone();
             std::thread::sleep(Duration::from_millis(5500));
-            assert_eq!(get(&h, &c, "/api/runs")["runs"][0]["detail"], before);
+            assert_eq!(
+                get(&h, &c, "/api/run-summaries/v1")["runs"][0]["detail"],
+                before
+            );
         }
         h.child.kill().unwrap();
         h.child.wait().unwrap();
@@ -4818,7 +4836,7 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
         // The source is already open, while the RPC acknowledgment (and hub
         // phase commit) is intentionally held. File state alone is not readiness.
         assert_eq!(
-            get(&h, &c, "/api/runs")["runs"][0]["source_stage"],
+            get(&h, &c, "/api/run-summaries/v1")["runs"][0]["source_stage"],
             "preparing"
         );
         eprintln!("controlled recovery boundary: source_open=true release_reply_held=true hub_preparing=true");
@@ -4827,7 +4845,7 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
             std::fs::read_to_string(root.join("issues/01-ticket.md"))
                 .unwrap()
                 .contains("Status: open")
-                && get(&h, &c, "/api/runs")["runs"][0]["source_stage"] == "released"
+                && get(&h, &c, "/api/run-summaries/v1")["runs"][0]["source_stage"] == "released"
         });
         let (status, replay) = post(&h, &c, "/api/source-launches", &body);
         assert_eq!(status, 200, "{replay}");
@@ -5058,14 +5076,20 @@ fn local_source_confirmations_and_replays_are_bound_to_actual_herdr_selector() {
             .contains("Status: open")
     );
     assert_eq!(
-        get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
+        get(&h, &c, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
     let (status, replay) = post(&h, &c, "/api/source-launches", &body);
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["run"]["herdr_session"], "original");
     assert_eq!(
-        get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
+        get(&h, &c, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -5314,7 +5338,7 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
             .count(),
         1
     );
-    assert!(get(&h, &c, "/api/runs")["runs"]
+    assert!(get(&h, &c, "/api/run-summaries/v1")["runs"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -5505,7 +5529,7 @@ fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
         same["map"]["registration_revision"],
         explicit["map"]["registration_revision"]
     );
-    assert!(get(&h, &c, "/api/runs")["runs"]
+    assert!(get(&h, &c, "/api/run-summaries/v1")["runs"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -7069,7 +7093,10 @@ fn adopting_a_pane_mid_launch_is_refused() {
     assert_eq!(status, 400, "{reply}");
     assert!(reply["error"].as_str().unwrap().contains("already tracked"));
     assert_eq!(
-        get(&h, &c, "/api/runs")["runs"].as_array().unwrap().len(),
+        get(&h, &c, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -7125,4 +7152,318 @@ fn directory_sync_failure_rolls_back_priority_and_retry_persists() {
         get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
         "now"
     );
+}
+
+#[test]
+fn run_summary_pages_exclude_launch_payloads_and_details_are_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("Summaries").unwrap();
+    let w = store
+        .create_workstream(&p.id, "All history retained")
+        .unwrap();
+    let text = "PRIVATE_LAUNCH_CONTENT".repeat(1000);
+    let settings = drover::workflow::EffectiveLaunch {
+        agent_kind: drover::state::AgentKind::None,
+        workstream_id: w.id.clone(),
+        workflow_id: "wf".into(),
+        workflow_revision: 1,
+        workflow_name: "Frozen".into(),
+        host: "local".into(),
+        cwd: "/tmp".into(),
+        cli: "claude".into(),
+        model: None,
+        instructions: text.clone(),
+        prompt: text.clone(),
+        final_prompt: text.clone(),
+    };
+    let run = store
+        .create_run_with_launch(&w.id, "claude", "/tmp", "demo", Some(settings.clone()))
+        .unwrap();
+    store
+        .update_run(&run.id, |r| {
+            r.status = drover::state::RunStatus::Failed;
+            r.source_preview = Some(drover::planning::SourcePreview {
+                request: drover::planning::SourceRequest::Document {
+                    attachment_id: "attachment".into(),
+                },
+                options: Default::default(),
+                source: drover::planning::RunSource::Document {
+                    artifact_id: "artifact".into(),
+                    attachment_id: "attachment".into(),
+                    attachment_revision: 1,
+                    reference: drover::planning::DocumentReference::File {
+                        host: "local".into(),
+                        path: "/tmp/doc.md".into(),
+                    },
+                },
+                settings,
+                execution_spoke_id: None,
+                execution_session: Some("demo".into()),
+            });
+        })
+        .unwrap();
+    drop(store);
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let host = format!("127.0.0.1:{}", h.port);
+    let (status, _, body) = req(
+        h.port,
+        "GET",
+        "/api/run-summaries/v1?limit=1",
+        &host,
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 200, "versioned compact summaries must be available");
+    assert!(
+        body.len() < 6000,
+        "one compact row grew with launch instructions: {} bytes",
+        body.len()
+    );
+    assert!(!body.contains("PRIVATE_LAUNCH_CONTENT"));
+    let page = json(&body);
+    assert_eq!(page["version"], 1);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["runs"][0]["id"], run.id);
+    assert!(page["runs"][0].get("launch").is_none());
+    assert!(page["runs"][0].get("source_preview").is_none());
+    assert!(page["runs"][0].get("verification").is_some());
+    assert_eq!(
+        page["runs"][0]["source"],
+        serde_json::json!({"kind":"document","artifact_id":"artifact","attachment_id":"attachment"}),
+        "summaries need navigation IDs, not full source paths or credentials"
+    );
+    let detail = get(&h, &cookie, &format!("/api/runs/{}/detail/v1", run.id));
+    assert_eq!(detail["run"]["id"], run.id);
+    assert_eq!(detail["run"]["launch"]["final_prompt"], text);
+    assert_eq!(
+        detail["run"]["source_preview"]["settings"]["final_prompt"],
+        text
+    );
+}
+
+#[test]
+fn run_summary_cursor_keeps_membership_and_order_while_runs_are_added_and_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("Pages").unwrap();
+    let w = store.create_workstream(&p.id, "Complete history").unwrap();
+    let mut expected = Vec::new();
+    for time in [10, 10, 11, 12, 13] {
+        let r = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        store.update_run(&r.id, |r| r.created_ms = time).unwrap();
+        expected.push((time, r.id));
+    }
+    expected.sort_by(|a, b| b.cmp(a));
+    let expected: Vec<_> = expected.into_iter().map(|(_, id)| id).collect();
+    drop(store);
+    let mut h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let first = get(&h, &cookie, "/api/run-summaries/v1?limit=2");
+    assert_eq!(first["total"], 5);
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("a bounded first page must expose continuation");
+    let new = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{}/runs", w.id),
+        &serde_json::json!({"cwd":"/tmp","cli":"claude"}).to_string(),
+    )
+    .1;
+    assert_eq!(new["ok"], true);
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/runs/{}/name", expected[3]),
+            r#"{"agent_kind":"review","custom_name":"Changed between pages"}"#
+        )
+        .0,
+        200
+    );
+    let mut reporter = McpClient::from_command(
+        env!("CARGO_BIN_EXE_drover"),
+        &[
+            "mcp".into(),
+            "--socket".into(),
+            dir.path().join("hub.sock").to_string_lossy().into_owned(),
+            "--run".into(),
+            expected[3].clone(),
+        ],
+    );
+    assert!(
+        !reporter
+            .tool(
+                "drover_report_status",
+                serde_json::json!({"message":"Working between pages"})
+            )
+            .0
+    );
+    drop(reporter);
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    drop(h);
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let mut actual: Vec<String> = first["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().into())
+        .collect();
+    let mut next = Some(cursor.to_owned());
+    while let Some(cursor) = next {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("cursor", &cursor)
+            .append_pair("limit", "2")
+            .finish();
+        let page = get(&h, &cookie, &format!("/api/run-summaries/v1?{query}"));
+        assert_eq!(page["total"], 5);
+        assert_eq!(
+            page["runs"],
+            get(&h, &cookie, &format!("/api/run-summaries/v1?{query}"))["runs"],
+            "cursor retry duplicated or skipped records"
+        );
+        actual.extend(
+            page["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned()),
+        );
+        next = page["next_cursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(
+        get(
+            &h,
+            &cookie,
+            &format!("/api/runs/{}/summary/v1", expected[3])
+        )["run"]["reported_status"],
+        "Working between pages"
+    );
+    let host = format!("127.0.0.1:{}", h.port);
+    for path in [
+        "/api/run-summaries/v1?limit=0",
+        "/api/run-summaries/v1?limit=201",
+        "/api/run-summaries/v1?cursor=invalid",
+    ] {
+        assert_eq!(req(h.port, "GET", path, &host, Some(&cookie), None).0, 400);
+    }
+    let changed = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("cursor", cursor)
+        .append_pair("host", "another-host")
+        .finish();
+    assert_eq!(
+        req(
+            h.port,
+            "GET",
+            &format!("/api/run-summaries/v1?{changed}"),
+            &host,
+            Some(&cookie),
+            None
+        )
+        .0,
+        400,
+        "a cursor cannot silently change filters"
+    );
+    assert_eq!(
+        req(h.port, "GET", "/api/runs", &host, Some(&cookie), None).0,
+        404,
+        "retired full list must not silently change shape"
+    );
+
+    assert_eq!(
+        get(&h, &cookie, "/api/run-summaries/v1?limit=2")["total"],
+        6
+    );
+}
+
+#[test]
+fn run_summary_attention_includes_old_uncertain_runs_outside_the_recent_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("Queue").unwrap();
+    let w = store.create_workstream(&p.id, "Old attention").unwrap();
+    let old = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    store
+        .update_run(&old.id, |r| {
+            r.status = drover::state::RunStatus::Unknown;
+            r.launch_prompt_outcome = Some(drover::state::InputOutcome::DeliveryUnknown);
+        })
+        .unwrap();
+    for _ in 0..55 {
+        store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    }
+    drop(store);
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let recent = get(&h, &cookie, "/api/run-summaries/v1?limit=2");
+    assert!(recent["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["id"] != old.id));
+    let attention = get(&h, &cookie, "/api/run-summaries/v1?attention=true&limit=2");
+    assert_eq!(attention["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(attention["runs"][0]["id"], old.id);
+    assert_eq!(
+        attention["runs"][0]["launch_prompt_outcome"],
+        "delivery_unknown"
+    );
+}
+
+#[test]
+fn run_summary_workstream_page_can_open_old_history_without_paging_other_workstreams() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("Scopes").unwrap();
+    let old_ws = store.create_workstream(&p.id, "Old").unwrap();
+    let recent_ws = store.create_workstream(&p.id, "Recent").unwrap();
+    let old = store
+        .create_run(&old_ws.id, "claude", "/tmp", "demo")
+        .unwrap();
+    for _ in 0..55 {
+        store
+            .create_run(&recent_ws.id, "claude", "/tmp", "demo")
+            .unwrap();
+    }
+    drop(store);
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let page = get(
+        &h,
+        &cookie,
+        &format!("/api/run-summaries/v1?workstream_id={}&limit=2", old_ws.id),
+    );
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["runs"][0]["id"], old.id);
+    assert!(page["next_cursor"].is_null());
+}
+
+#[test]
+fn run_summary_search_finds_readable_names_beyond_the_recent_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("Search").unwrap();
+    let w = store.create_workstream(&p.id, "History").unwrap();
+    let old = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    store
+        .name_run(&old.id, drover::state::AgentKind::Review, Some("Old audit"))
+        .unwrap();
+    for _ in 0..55 {
+        store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    }
+    drop(store);
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let page = get(
+        &h,
+        &cookie,
+        "/api/run-summaries/v1?search=old%20AUDIT&limit=2",
+    );
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["runs"][0]["id"], old.id);
 }

@@ -225,7 +225,18 @@ pub enum Request {
         agent_kind: crate::state::AgentKind,
         custom_name: Option<String>,
     },
-    Runs,
+    RunSummariesV1 {
+        #[serde(flatten)]
+        filter: crate::run_list::RunFilter,
+        cursor: Option<String>,
+        limit: Option<usize>,
+    },
+    RunSummaryV1 {
+        run_id: String,
+    },
+    RunDetailV1 {
+        run_id: String,
+    },
     AcknowledgeUncertainInput {
         run_id: String,
         expected: Vec<String>,
@@ -418,9 +429,17 @@ pub enum Response {
         ok: bool,
         run: RunView,
     },
-    Runs {
+    RunSummaryV1 {
         ok: bool,
-        runs: Vec<RunView>,
+        version: u8,
+        run: crate::run_list::RunSummary,
+    },
+    RunSummariesV1 {
+        ok: bool,
+        version: u8,
+        runs: Vec<crate::run_list::RunSummary>,
+        total: usize,
+        next_cursor: Option<String>,
     },
     Project {
         ok: bool,
@@ -987,22 +1006,6 @@ impl Hub {
             }
         }
     }
-    async fn run_views(&self) -> Vec<RunView> {
-        let runs = self.store.lock().unwrap().data.runs.clone();
-        let mut snapshots = BTreeMap::new();
-        for run in &runs {
-            if !snapshots.contains_key(&run.host) {
-                snapshots.insert(run.host.clone(), self.host_panes(&run.host).await);
-            }
-        }
-        let mut views = Vec::new();
-        for run in runs {
-            let panes = &snapshots[&run.host];
-            views.push(self.view(run, panes).await);
-        }
-        views
-    }
-
     fn recorded_run(&self, id: &str) -> Result<Run> {
         self.store
             .lock()
@@ -2533,9 +2536,136 @@ impl Hub {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
-            Request::Runs => Response::Runs {
-                ok: true,
-                runs: self.run_views().await,
+            Request::RunSummariesV1 {
+                cursor,
+                limit,
+                filter,
+            } => {
+                let selected = {
+                    let store = self.store.lock().unwrap();
+                    let pending: HashSet<_> = store
+                        .data
+                        .questions
+                        .iter()
+                        .filter(|q| q.status != QuestionStatus::Delivered)
+                        .map(|q| q.run_id.as_str())
+                        .collect();
+                    let attention_ids: HashSet<String> = if filter.attention {
+                        store
+                            .data
+                            .runs
+                            .iter()
+                            .filter(|r| {
+                                pending.contains(r.id.as_str())
+                                    || r.attention_since_ms.is_some()
+                                    || r.awaiting_owner.is_some()
+                                    || !r.unacknowledged_input_ids().is_empty()
+                                    || store.data.host_outages.contains_key(&r.host)
+                                    || store.data.hosts.iter().any(|h| {
+                                        h.id == r.host
+                                            && h.link_status
+                                                .as_ref()
+                                                .is_some_and(|s| s.state != HostState::Connected)
+                                    })
+                            })
+                            .map(|r| r.id.clone())
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    let search = filter.search.as_deref().unwrap_or("").trim().to_lowercase();
+                    let search_matches = (!search.is_empty()).then(|| {
+                        store
+                            .data
+                            .runs
+                            .iter()
+                            .filter(|r| {
+                                let workstream = store
+                                    .data
+                                    .workstreams
+                                    .iter()
+                                    .find(|w| w.id == r.workstream_id);
+                                let project = workstream.and_then(|w| {
+                                    store.data.projects.iter().find(|p| p.id == w.project_id)
+                                });
+                                std::iter::once(r.display_name())
+                                    .chain(std::iter::once(r.id.clone()))
+                                    .chain(
+                                        workstream
+                                            .into_iter()
+                                            .flat_map(|w| [w.name.clone(), w.slug.clone()]),
+                                    )
+                                    .chain(
+                                        project
+                                            .into_iter()
+                                            .flat_map(|p| [p.name.clone(), p.slug.clone()]),
+                                    )
+                                    .any(|name| name.to_lowercase().contains(&search))
+                            })
+                            .map(|r| r.id.clone())
+                            .collect::<HashSet<_>>()
+                    });
+                    crate::run_list::select(
+                        &store.data.runs,
+                        cursor.as_deref(),
+                        limit,
+                        &filter,
+                        search_matches.as_ref(),
+                        filter.attention.then_some(&attention_ids),
+                    )
+                    .map(|page| {
+                        (
+                            page.indices
+                                .iter()
+                                .map(|&i| store.data.runs[i].clone())
+                                .collect::<Vec<_>>(),
+                            page.total,
+                            page.next_cursor,
+                        )
+                    })
+                };
+                match selected {
+                    Err(e) => err(e),
+                    Ok((runs, total, next_cursor)) => {
+                        let mut summaries = Vec::new();
+                        let mut snapshots = BTreeMap::new();
+                        for run in runs {
+                            let host = run.host.clone();
+                            if !snapshots.contains_key(&host) {
+                                snapshots.insert(host.clone(), self.host_panes(&host).await);
+                            }
+                            summaries.push(self.view(run, &snapshots[&host]).await.into());
+                        }
+                        Response::RunSummariesV1 {
+                            ok: true,
+                            version: 1,
+                            runs: summaries,
+                            total,
+                            next_cursor,
+                        }
+                    }
+                }
+            }
+            Request::RunSummaryV1 { run_id } => match self.recorded_run(&run_id) {
+                Ok(run) => {
+                    let panes = self.host_panes(&run.host).await;
+                    Response::RunSummaryV1 {
+                        ok: true,
+                        version: 1,
+                        run: self.view(run, &panes).await.into(),
+                    }
+                }
+                Err(e) => err(e),
+            },
+            Request::RunDetailV1 { run_id } => match self.recorded_run(&run_id) {
+                Ok(run) => {
+                    let panes = self.host_panes(&run.host).await;
+                    Response::RunView {
+                        ok: true,
+                        run: self.view(run, &panes).await,
+                    }
+                }
+                Err(e) => err(e),
             },
             Request::AdoptPane {
                 agent_kind,

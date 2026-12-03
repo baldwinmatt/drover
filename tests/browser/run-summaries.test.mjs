@@ -1,0 +1,50 @@
+import {activate,setValue} from './actions.mjs';
+// Real Chrome/hub: compact polling, explicit details, pagination, old attention.
+import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
+import {spawn} from 'node:child_process';
+import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {join,resolve,dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
+assert(chrome,'no Chrome found');
+const dir=mkdtempSync(join(tmpdir(),'d37-'));
+const prompt='PRIVATE_LAUNCH_TEXT_'.repeat(100);
+const runs=Array.from({length:56},(_,i)=>({id:'run_'+i,custom_name:i===2?'Old audit':null,workstream_id:'w',cli:'claude',cwd:dir,status:i===0?'unknown':'failed',detail:'Retained historical run',herdr_session:'demo',pane_id:null,terminal_id:null,created_ms:i+1,launch_prompt_outcome:i===0?'delivery_unknown':null,launch:{workstream_id:'w',workflow_id:'wf',workflow_revision:1,workflow_name:'History',host:'local',cwd:dir,cli:'claude',model:null,instructions:prompt,prompt,final_prompt:prompt}}));
+writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'History',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'All runs',priority:'now'},{id:'old',project_id:'p',name:'Old workstream',priority:'now'}],runs:runs.map(r=>r.id==='run_1'?{...r,workstream_id:'old',launch:{...r.launch,workstream_id:'old'}}:r),questions:[]}));
+writeFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'old-history-reference',at_ms:Date.now(),kind:'run_launched',actor:'owner',project_id:'p',project_name:'History',workstream_id:'w',workstream_name:'All runs',run_id:'run_3',artifact_id:null,reference:null,outcome:null})+'\n');
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
+let browser;
+try {
+ for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub failed');await new Promise(r=>setTimeout(r,100));}
+ browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),requests=[],errors=[];
+ await page.bringToFront();
+ page.on('request',r=>requests.push(new URL(r.url()).pathname));page.on('pageerror',e=>errors.push(String(e)));
+ const observePolling=async()=>{const before=requests.filter(path=>path==='/api/run-summaries/v1').length,deadline=Date.now()+10000;while(Date.now()<deadline){if(requests.filter(path=>path==='/api/run-summaries/v1').length>=before+4)return;await new Promise(resolve=>setTimeout(resolve,100));}assert.fail('visible page did not poll summary pages');};
+ await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+ await page.waitForSelector('[data-run="run_55"]');
+ await page.waitForSelector('[data-workstream-history] [data-sel="run:run_3"]',{timeout:3000});
+ await page.waitForFunction(()=>document.querySelector('[data-workstream-history] [data-sel="run:run_3"]')?.textContent==='Agent 3',{timeout:3000});
+ assert(requests.includes('/api/run-summaries/v1'),'polling must request compact summaries');
+ assert(!requests.includes('/api/runs'),'polling requested the legacy full list');
+ assert(!requests.some(p=>p.endsWith('/detail/v1')),'unopened run details fetched eagerly');
+ assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',e=>e.length),1,'older uncertainty vanished from attention');
+ await observePolling();
+ assert(!requests.some(p=>p.endsWith('/detail/v1')),'background polling fetched details');
+ await activate(page,'[data-run="run_55"]');await page.waitForSelector('[data-final-prompt]');
+ assert.equal(await page.$eval('[data-final-prompt]',e=>e.textContent),prompt);
+ const details=requests.filter(p=>p.endsWith('/detail/v1')).length;assert.equal(details,1);
+ await observePolling();
+ assert.equal(requests.filter(p=>p.endsWith('/detail/v1')).length,details,'polling refetched immutable launch payload');
+ await page.type('#filter','Old audit');await page.waitForSelector('#rail .desktop-tree [data-sel="ws:w"]',{visible:true,timeout:3000});
+ await setValue(page,'#filter','');
+ await activate(page,'#rail .desktop-tree [data-sel="ws:old"]');await page.waitForSelector('[data-run="run_1"]',{timeout:3000});
+ await activate(page,'#rail .desktop-tree [data-sel="ws:w"]');await page.waitForSelector('[data-load-more-runs]');await activate(page,'[data-load-more-runs]');await page.waitForSelector('[data-run="run_2"]');
+ assert.equal(await page.$$eval('#detail [data-run]',e=>e.length),55,'pagination hid or duplicated retained history');
+ assert.deepEqual(errors,[]);console.log('run summaries browser passed: compact polling, cached explicit details, complete pagination and old attention');
+} finally {if(browser)await browser.close();if(hub.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}rmSync(dir,{recursive:true,force:true});}

@@ -1,3 +1,4 @@
+import {clickStable} from './actions.mjs';
 // Drives the host view, the grouped host warning and a remote launch in
 // headless Chrome: a real hub, a real spoke, the SSH relay through a fake ssh,
 // and the synthetic fake Herdr. Run `cargo build` first, then `npm test`.
@@ -55,27 +56,27 @@ try {
   // The host view lists each host and its state.
   await page.waitForSelector('#rail [data-sel="host:linux"]', { visible: true });
   await page.waitForFunction(() => /Connected/.test(document.querySelector('#rail [data-sel="host:linux"]').innerText), { timeout: 15000 });
-  await page.click('#rail [data-sel="host:linux"]');
+  await clickStable(page, '#rail [data-sel="host:linux"]');
   await page.waitForSelector('#detail [data-host-state="connected"]', { visible: true });
   assert.match(await page.$eval('#detail', e => e.innerText), /fakehost[\s\S]*Connected[\s\S]*spoke_/);
   assert.match(await page.$eval('#rail', e => e.innerText), /nothing needs you/);
 
   // Launch on the remote host from a workstream.
   await page.type('#project-name', 'Demo');
-  await page.click('#project-form button');
+  await clickStable(page, '#project-form button');
   await page.waitForSelector('#rail [data-sel^="proj:"]', { visible: true });
-  await page.click('#rail [data-sel^="proj:"]');
+  await clickStable(page, '#rail [data-sel^="proj:"]');
   await page.type('input[placeholder="New workstream name"]', 'feat');
-  await page.click('[data-newws] button');
+  await clickStable(page, '[data-newws] button');
   await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true });
-  await page.click('#rail [data-sel^="ws:"]');
+  await clickStable(page, '#rail [data-sel^="ws:"]');
   await page.waitForSelector('select[data-key="host"]', { visible: true });
   await page.select('select[data-key="host"]', 'linux');
   await page.type('input[placeholder^="Absolute working"]', dir);
   await click('Launch agent');
   await page.waitForSelector('#detail .item[data-run]', { visible: true });
   const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
-  await page.click(`#detail .item[data-run="${runId}"]`);
+  await clickStable(page, `#detail .item[data-run="${runId}"]`);
   await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
   assert.match(await page.$eval('#detail', e => e.innerText), /host linux/);
   await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
@@ -101,7 +102,7 @@ try {
   const qid=asked.result.content[0].text.match(/q_[a-f0-9]+/)[0];
 
   // Opening the warning shows the host with Dismiss. Dismissing clears it for this outage.
-  await page.click('#rail .qrow');
+  await clickStable(page, '#rail .qrow');
   await page.waitForSelector('#detail [data-dismiss-host]', { visible: true });
   assert.match(await page.$eval('#detail', e => e.innerText), /1 run on this host keeps the last known state with controls off/);
   await click('Dismiss warning');
@@ -111,7 +112,7 @@ try {
   assert.match(await page.$eval('#rail [data-sel="host:linux"]', e => e.innerText), /Unreachable/);
 
   // The launch form will not offer an unreachable host.
-  await page.click('#rail [data-sel^="ws:"]');
+  await clickStable(page, '#rail [data-sel^="ws:"]');
   await page.waitForSelector('select[data-key="host"]', { visible: true });
   assert.equal(await page.$eval('select[data-key="host"] option[value="linux"]', o => o.disabled), true);
 
@@ -120,7 +121,7 @@ try {
   await page.waitForFunction(() => /Connected/.test(document.querySelector('#rail [data-sel="host:linux"]').innerText), { timeout: 15000 });
   await page.waitForSelector(`#detail .item[data-run="${runId}"] [data-verification="verified"]`, { timeout: 15000 });
 
-  await page.waitForSelector(`#rail [data-sel="q:${qid}"]`,{timeout:15000});await page.click(`#rail [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
+  await page.waitForSelector(`#rail [data-sel="q:${qid}"]`,{timeout:15000});await clickStable(page, `#rail [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
   const answer=await tool('drover_get_answer',{question_id:qid,wait_seconds:10});assert.equal(answer.result.isError,false);assert.match(answer.result.content[0].text,/blue/);
   await page.waitForFunction(id=>!document.querySelector(`#rail [data-sel="q:${id}"]`),{timeout:15000},qid);
 

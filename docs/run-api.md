@@ -1,0 +1,33 @@
+# Run summaries and details (version 1)
+
+Run retention is unchanged. Every durable run remains available; pagination changes transfer and browsing, not deletion, archive state, or history. Full `Run` records, frozen launch instructions, source previews and ledger semantics remain unchanged in durable state.
+
+## Owner API
+
+The authenticated loopback HTTP API and local hub socket expose explicit version 1 operations:
+
+| HTTP | Hub request `op` | Result |
+| --- | --- | --- |
+| `GET /api/run-summaries/v1` | `run_summaries_v1` | `{ok, version:1, runs, total, next_cursor}` |
+| `GET /api/runs/:id/summary/v1` | `run_summary_v1`, with `run_id` | `{ok, version:1, run}` |
+| `GET /api/runs/:id/detail/v1` | `run_detail_v1`, with `run_id` | `{ok, run}` containing the complete `RunView` |
+
+Summary pages accept `limit` (default 50, range 1–200), optional `cursor`, and optional `workstream_id`, `host`, `map_id`, `search`, and `attention` filters. Socket requests put these fields alongside `op`. Search matches readable run names/IDs and project/workstream friendly names and slugs, case-insensitively. Omit optional filters or use the exact same filters on continuation requests.
+
+`RunSummary` contains run identity, readable naming, list/status text, host/pane/conversation identifiers, source navigation metadata, report/attention timestamps, uncertainty evidence, trust-decision metadata and fresh verification/control availability. It excludes `launch` and `source_preview`, including all duplicated instructions, task prompts and final prompts. Obtain those only from the single-run detail operation. Summary projection and live verification are restricted to the requested page; source membership/order validation reads compact metadata rather than cloning or serializing every full run.
+
+Pages order by creation time descending, breaking ties by permanent run ID descending. A cursor fixes the durable run prefix observed on the first page. Runs appended later appear in a new traversal, without displacing records in an existing traversal. Names, status, reports and verification can update while the same run identities retain their page positions. A rename that changes which records match a search invalidates that cursor; start a fresh traversal. The cursor validates its version, source prefix, ordering metadata and filters. It also works after hub restart when that prefix is preserved. Invalid or replaced-source cursors are refused; restart from the first page rather than silently appending incompatible results. Cursors are opaque, bounded strings, not owner-editable offsets.
+
+`total` counts the filtered historical population in the fixed prefix. With `attention=true`, pages scan that population but return only currently actionable/attention-associated runs: pending questions or saved answers, uncertain inputs, stored native-attention observations and affected host outages. Thus `total` is not an attention-item count. Continue until `next_cursor` is null, including after an empty result page. Attention conditions remain live and a fresh traversal picks up newly actionable runs. Priority admission and attention age still follow the existing queue rules; this endpoint does not create or acknowledge attention.
+
+## Browser behavior
+
+Polling reads compact pages for the current view plus an independent attention traversal. Workstream/host/map views query their own history, so old work is accessible without paging unrelated runs. The rail shows loaded/total counts and an explicit Load older runs action. The existing filter queries all retained names, independently of the current history page. Older actionable runs remain eligible for Needs you without loading historical pages first.
+
+Opening a run immediately displays its compact status, uncertainty and verified controls while obtaining saved launch/source details on demand. An eight-entry in-memory detail cache retains frozen launch/source settings; subsequent polling overlays fresh summary/verification data and does not refetch full prompts. An opened older run receives a cheap single-run summary even outside loaded pages. Visible history and artifact references also resolve missing run labels through cheap single-run summaries; their links remain clickable without loading prompts or unrelated history. Owner actions still go through the existing handlers and fresh backend identity checks. Explicit action responses can update cached details. Details failures have a visible retry. Run records, question delivery, source confirmation, adoption/reconciliation and history retention are unchanged.
+
+## Migration and compatibility
+
+The old unpaginated `Request::Runs` and `GET /api/runs` operations are retired, rather than silently returning a different shape. No unpaginated full-list compatibility path remains: the UI, doctor's run-scoped probe, process tests, browser tests and local/mixed acceptance harnesses have migrated. An old HTTP list request is unsupported; use the versioned routes. Tests and consumers needing launch contents request the specific run's details explicitly. No persisted run records are removed or rewritten by this API migration.
+
+The MCP bridge has no owner run-list tool/caller: its scoped report/question/answer operations and catalog remain unchanged. Doctor uses `Overview` for socket connectivity and `RunSummaryV1` for its selected run, avoiding a full-list or full-prompt probe. Spoke protocol **4** and its version handshake, request/reply envelopes, run preparation, offline outbox, sync and answer delivery are unchanged. No new summary/detail operation is forwarded to or substituted for a spoke operation. Hub owner API versioning is explicit in the new operation/route names; remote compatibility continues through the existing protocol.

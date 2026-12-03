@@ -54,7 +54,7 @@ echo $! >${remoteState}/owned-spoke.pid
  await api('/projects/'+p+'/execution',{default_host:linuxLocal?'local':'linux',checkouts:linuxLocal?{local:remoteCheckout}:{linux:remoteCheckout}});const map=(await api('/projects/'+p+'/maps',{host:linuxLocal?'local':'linux',path:remoteMap,workstream_id:w})).map.id;
  await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${p}"]`);await page.click(`#rail [data-sel="proj:${p}"]`);await page.waitForSelector(`#rail [data-sel="map:${map}"]`);await page.click(`#rail [data-sel="map:${map}"]`);
  const first='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(first);await page.$eval(first,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');await click('Claim and dispatch');await page.waitForSelector('#detail [data-status]',{timeout:20000});
- const waitRun=async predicate=>{for(let i=0;i<180;i++){const runs=(await api('/runs')).runs,run=runs.at(-1);if(run?.awaiting_owner==='trust_folder'&&!run.trust_request_id){
+ const waitRun=async predicate=>{for(let i=0;i<180;i++){const runs=(await api('/run-summaries/v1')).runs,run=runs[0];if(run?.awaiting_owner==='trust_folder'&&!run.trust_request_id){
  throw Error('Native startup approval is not addressable by Drover. Pretrust this explicitly synthetic checkout through the owner-operated pane, then rerun; no approval keys were sent.');
  }if(run?.trust_request_id){await page.evaluate(id=>{const b=document.querySelector('[data-trust="'+id+'"][data-allow="true"]');if(b)b.click();},run.id);}if(run&&predicate(run))return run;if(run?.status==='failed')throw Error(run.detail);await pause(1000);}throw Error('run wait timed out');};
  const mapRun=await waitRun(r=>r.reported_status?.includes('map_fixture_ready'));
@@ -62,7 +62,7 @@ echo $! >${remoteState}/owned-spoke.pid
  await waitRun(r=>r.id===mapRun.id&&r.reported_status?.includes('map_received_green'));assert.match(remote('cat',remoteFixture+'/issues/01-agent-ask.md'),/Status: claimed/);assert.match(remote('cat',remoteFixture+'/issues/04-external.md'),/Status: claimed/);
  await api('/artifacts/attach',{scope:{kind:'workstream',id:w},reference:{kind:'file',host:linuxLocal?'local':'linux',path:remoteFixture+'/proposal.md'},group:'doc',title:'Release proposal with open comment'});
  await page.click(`#rail [data-sel="ws:${w}"]`);await page.waitForSelector('[data-read-document]');await page.click('[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');await click('Confirm document launch');
- const docRun=await waitRun(r=>r.source_preview?.source.kind==='document'&&r.reported_status?.startsWith('Ready for instructions:'));
+ const docRun=await waitRun(r=>r.source?.kind==='document'&&r.reported_status?.startsWith('Ready for instructions:'));
  assert.match(docRun.reported_status,/green/i);assert.match(docRun.reported_status,/comment|supersed|obsolete|blue/i);
  await page.waitForSelector('#questions [data-status="waiting"]',{timeout:60000});const q=(await api('/questions')).questions.find(q=>q.run_id===docRun.id&&q.status==='waiting');assert(q,'document agent did not ask direction');
  await api('/questions/'+q.id+'/answer',{answer:q.choices.length?q.choices[0]:'The synthetic demo is complete. Stop without changing files.'});

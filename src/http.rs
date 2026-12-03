@@ -71,7 +71,9 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/projects/:id/workstreams", post(create_workstream))
         .route("/panes", get(panes))
         .route("/host-warning/dismiss", post(dismiss_host_warning))
-        .route("/runs", get(runs))
+        .route("/run-summaries/v1", get(run_summaries))
+        .route("/runs/:id/detail/v1", get(run_detail))
+        .route("/runs/:id/summary/v1", get(run_summary))
         .route("/hosts", get(hosts))
         .route("/hosts/:id/dismiss", post(dismiss_host))
         .route("/hosts/:id/rebind", post(rebind_host))
@@ -205,10 +207,6 @@ async fn overview(State(app): State<Shared>) -> Response {
 }
 async fn panes(State(app): State<Shared>) -> Response {
     forward(&app, Request::Panes).await
-}
-
-async fn runs(State(app): State<Shared>) -> Response {
-    forward(&app, Request::Runs).await
 }
 
 async fn hosts(State(app): State<Shared>) -> Response {
@@ -920,4 +918,40 @@ async fn launch_source(State(app): State<Shared>, Json(b): Json<SourceLaunchBody
 }
 async fn source_launch_status(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::SourceLaunchStatus { request_id: id }).await
+}
+
+#[derive(Deserialize)]
+struct RunPageQuery {
+    #[serde(default)]
+    attention: bool,
+    workstream_id: Option<String>,
+    host: Option<String>,
+    map_id: Option<String>,
+    search: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+async fn run_summaries(State(app): State<Shared>, Query(q): Query<RunPageQuery>) -> Response {
+    forward(
+        &app,
+        Request::RunSummariesV1 {
+            filter: crate::run_list::RunFilter {
+                attention: q.attention,
+                workstream_id: q.workstream_id,
+                host: q.host,
+                map_id: q.map_id,
+                search: q.search,
+            },
+            cursor: q.cursor,
+            limit: q.limit,
+        },
+    )
+    .await
+}
+async fn run_detail(State(app): State<Shared>, Path(run_id): Path<String>) -> Response {
+    forward(&app, Request::RunDetailV1 { run_id }).await
+}
+
+async fn run_summary(State(app): State<Shared>, Path(run_id): Path<String>) -> Response {
+    forward(&app, Request::RunSummaryV1 { run_id }).await
 }

@@ -1,5 +1,6 @@
 // Two owner tabs must not erase each other's uncertain workflow confirmation.
 import puppeteer from 'puppeteer-core';
+import {activate,setValue} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
 import {guardRequest} from './request-interception.mjs';
 import {spawn} from 'node:child_process';
@@ -23,23 +24,23 @@ try {
  await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await loginWhenReady(a,readFileSync(join(dir,'auth-token'),'utf8').trim());await a.waitForSelector('[data-workflow-preview]');
  // B loads before A writes anything: this is the stale-array interleaving from review.
  const b=await browser.newPage();b.on('pageerror',e=>errors.push(String(e)));await b.goto(`http://127.0.0.1:${port}/#ws:wb`);await loginWhenReady(b,readFileSync(join(dir,'auth-token'),'utf8').trim());await b.waitForSelector('[data-workflow-preview]');
- const prepare=async(page,text)=>{await page.bringToFront();await page.$eval('[aria-label="Task prompt"]',(e,text)=>{e.value=text;e.dispatchEvent(new Event('input',{bubbles:true}));},text);await page.$eval('[data-workflow-preview] button',e=>e.click());await page.waitForSelector('[data-preview]');};
+ const prepare=async(page,text)=>{await page.bringToFront();await setValue(page,'[aria-label="Task prompt"]',text);await activate(page,'[data-workflow-preview] button');await page.waitForSelector('[data-preview]');};
  await prepare(b,'Task B');await prepare(a,'Task A');
  let acceptedA=null;
  await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
   if(request.url().endsWith('/workflow-runs')) {const cookies=await a.cookies();const response=await fetch(request.url(),{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookies.map(c=>c.name+'='+c.value).join(';')},body:request.postData()});acceptedA=(await response.json()).run;return request.abort('failed');}
   await request.continue();
  }));
- await a.$eval('[data-confirm-launch]',e=>e.click());await a.waitForFunction(()=>document.getElementById('banner').innerText.includes('Launch outcome unknown'),{polling:100});assert(acceptedA?.id);const keyA='drover.pendingConfirmation:'+acceptedA.workflow_request_id;
+ await activate(a,'[data-confirm-launch]');await a.waitForFunction(()=>document.getElementById('banner').innerText.includes('Launch outcome unknown'),{polling:100});assert(acceptedA?.id);const keyA='drover.pendingConfirmation:'+acceptedA.workflow_request_id;
  assert(await a.evaluate(key=>!!localStorage.getItem(key),keyA));
  // B creates and then removes only B's registry entry. A must remain intact.
- await b.bringToFront();await b.$eval('[data-confirm-launch]',e=>e.click());await b.waitForSelector('[data-launch-settings]');assert(await b.evaluate(key=>!!localStorage.getItem(key),keyA));
- await a.bringToFront();await a.reload();await a.waitForSelector('[data-pending-launch]');assert.equal(await a.$('[data-workflow-preview]'),null);assert.match(await a.$eval('[data-approved-prompt]',e=>e.innerText),/Task A/);await a.$eval('[data-reconcile-launch]',e=>e.click());await a.waitForSelector('[data-launch-settings]');assert.equal(await a.evaluate(()=>sel),'run:'+acceptedA.id);
- const runs=await a.evaluate(async()=>(await(await fetch('/api/runs')).json()).runs);assert.equal(runs.filter(r=>r.workstream_id==='wa').length,1);assert.equal(runs.filter(r=>r.workstream_id==='wb').length,1);assert.equal(await a.evaluate(key=>localStorage.getItem(key),keyA),null);
+ await b.bringToFront();await activate(b,'[data-confirm-launch]');await b.waitForSelector('[data-launch-settings]');assert(await b.evaluate(key=>!!localStorage.getItem(key),keyA));
+ await a.bringToFront();await a.reload();await a.waitForSelector('[data-pending-launch]');assert.equal(await a.$('[data-workflow-preview]'),null);assert.match(await a.$eval('[data-approved-prompt]',e=>e.innerText),/Task A/);await activate(a,'[data-reconcile-launch]');await a.waitForSelector('[data-launch-settings]');assert.equal(await a.evaluate(()=>sel),'run:'+acceptedA.id);
+ const runs=await a.evaluate(async()=>(await(await fetch('/api/run-summaries/v1')).json()).runs);assert.equal(runs.filter(r=>r.workstream_id==='wa').length,1);assert.equal(runs.filter(r=>r.workstream_id==='wb').length,1);assert.equal(await a.evaluate(key=>localStorage.getItem(key),keyA),null);
  // Updating one pending key also leaves unrelated entries untouched. Legacy data
  // migrates to per-request keys instead of being discarded by an application update.
  const existing={request_id:'other-pending',origin_id:'wb',workstream_id:'wb',checked_missing:false};await b.evaluate(p=>localStorage.setItem('drover.pendingConfirmation:'+p.request_id,JSON.stringify(p)),existing);
  const legacy={request_id:'legacy-pending',origin_id:'wa',workstream_id:'wa',checked_missing:false};await a.evaluate(p=>localStorage.setItem('drover.pendingConfirmations',JSON.stringify([p])),legacy);await a.evaluate(()=>go('ws:wa'));await a.reload();await a.waitForSelector('[data-pending-launch]');assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:other-pending')).request_id),'other-pending');assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:legacy-pending')).request_id),'legacy-pending');assert.equal(await a.evaluate(()=>localStorage.getItem('drover.pendingConfirmations')),null);
- await a.$eval('[data-reconcile-launch]',e=>e.click());await a.waitForFunction(()=>document.getElementById('banner').innerText.includes('No accepted run'));assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:other-pending')).checked_missing),false);assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:legacy-pending')).checked_missing),true);
+ await activate(a,'[data-reconcile-launch]');await a.waitForFunction(()=>document.getElementById('banner').innerText.includes('No accepted run'));assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:other-pending')).checked_missing),false);assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:legacy-pending')).checked_missing),true);
  assert.deepEqual(errors,[]);console.log('confirmation tabs test passed: unrelated successful launch preserves uncertain request, reload reconciliation, per-key updates and legacy migration');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

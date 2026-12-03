@@ -1,3 +1,4 @@
+import {activate,setValue} from './actions.mjs';
 // Ticket 12: migration, independent names/slugs, scoped errors and defaults.
 // Optional --live-herdr runs the same browser demo against an isolated real TUI.
 import puppeteer from 'puppeteer-core';
@@ -27,8 +28,8 @@ try {
  if(live) await page.waitForFunction(()=>D.hosts.find(h=>h.id==='local')?.state==='connected'&&!D.panes.error,{polling:100});
  console.log(await browser.version());
  const api=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return {ok:r.ok,...await r.json()};},path,body);
- const set=async(selector,value)=>page.$eval(selector,(e,v)=>{e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));},value);
- const click=selector=>page.$eval(selector,e=>e.click());
+ const set=(selector,value)=>setValue(page,selector,value);
+ const click=selector=>activate(page,selector);
  assert.equal(await page.evaluate(()=>proj('p1').slug),'cafe');assert.equal(await page.evaluate(()=>proj('p2').slug),'cafe-2');
  await page.evaluate(()=>go('proj:p1'));
  await set('[data-identity] [aria-label="Friendly name"]','Renamed café');await click('[data-identity] button');await page.waitForFunction(()=>proj('p1').name==='Renamed café');assert.equal(await page.evaluate(()=>proj('p1').slug),'cafe');
@@ -37,13 +38,13 @@ try {
  assert.equal((await api('/references/resolve',{reference:'cafe'})).ok,false);assert.equal((await api('/references/resolve',{reference:'renamed/task'})).workstream.id,'w1');
  await set('#filter','renamed');assert(await page.$('#rail .desktop-tree [data-sel="proj:p1"]'));assert.equal(await page.$('#rail .desktop-tree [data-sel="proj:p2"]'),null);await set('#filter','');
  await set('[data-execution] [aria-label="Project default host"]','local');await set('[data-execution] [aria-label="Local project checkout"]',dir+'/new-checkout');await click('[data-execution] button');await page.waitForFunction(()=>proj('p1').checkouts.local?.endsWith('/new-checkout'),{polling:100});
- assert.deepEqual((await api('/runs')).runs.find(r=>r.id==='r1').launch,{agent_kind:'none',...historical});
+ assert.deepEqual((await api('/runs/r1/detail/v1')).run.launch,{agent_kind:'none',...historical});
  await page.evaluate(()=>go('ws:w1'));await set('[data-identity] [aria-label="Friendly name"]','Renamed task');await set('[data-identity] [aria-label="Slug"]','new-task');await click('[data-identity] button');await page.waitForFunction(()=>wsOf('w1').slug==='new-task');
  await set('#filter','new-task');assert(await page.$('#rail .desktop-tree [data-sel="ws:w1"]'));await set('#filter','');
  await set('#project-name','Typed project');await set('[aria-label="New project slug"]','typed');await click('#project-form button');await page.waitForFunction(()=>D.projects.some(p=>p.slug==='typed'));
  assert.equal((await api('/projects',{name:'Duplicate',slug:'typed'})).ok,false);assert.equal((await api('/projects',{name:'Bad',slug:'UPPER'})).ok,false);
  await page.evaluate(()=>go('proj:p1'));await set('[aria-label="New workstream name"]','Typed task');await set('[aria-label="New workstream slug"]','typed-task');await click('[data-newws] button');await page.waitForFunction(()=>D.workstreams.some(w=>w.slug==='typed-task'));
  assert.equal((await api('/projects/p1/workstreams',{name:'Duplicate',slug:'typed-task'})).ok,false);assert.equal((await api('/projects/p2/workstreams',{name:'Other',slug:'typed-task'})).ok,true);
- await stop();await start();await login();assert.equal(await page.evaluate(()=>proj('p1').slug),'renamed');assert.equal(await page.evaluate(()=>proj('p1').name),'Renamed café');assert.equal(await page.evaluate(()=>wsOf('w1').slug),'new-task');assert.deepEqual((await api('/runs')).runs.find(r=>r.id==='r1').launch,{agent_kind:'none',...historical});assert.deepEqual(errors,[]);
+ await stop();await start();await login();assert.equal(await page.evaluate(()=>proj('p1').slug),'renamed');assert.equal(await page.evaluate(()=>proj('p1').name),'Renamed café');assert.equal(await page.evaluate(()=>wsOf('w1').slug),'new-task');assert.deepEqual((await api('/runs/r1/detail/v1')).run.launch,{agent_kind:'none',...historical});assert.deepEqual(errors,[]);
  console.log(`names browser demo passed (${live?'real isolated Herdr':'synthetic Herdr'}): deterministic upgrade, independent rename, stale reference refusal, typed creation/collisions, scoped slugs, filter, defaults, immutable historical launch and restart`);
 }catch(e){console.error(e);throw e;}finally{await browser?.close();await stop();if(server?.exitCode===null)server.kill();rmSync(dir,{recursive:true,force:true});}

@@ -1,3 +1,4 @@
+import {clickStable} from './actions.mjs';
 // Real Chrome + real hub + synthetic tracker, documents and panes.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
@@ -26,16 +27,16 @@ try{
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
  await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name',{visible:true});
  const api=async(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,{method:b===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(JSON.stringify(v));return v;},path,body);
- const waitForRunning=async()=>page.waitForSelector('#detail [data-status="running"]').catch(async e=>{console.error('planning launch did not reach running',await page.$eval('#banner',e=>e.innerText),((await api('/runs')).runs??[]).map(({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})=>({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})));throw e;});
+ const waitForRunning=async()=>page.waitForSelector('#detail [data-status="running"]').catch(async e=>{console.error('planning launch did not reach running',await page.$eval('#banner',e=>e.innerText),((await api('/run-summaries/v1')).runs??[]).map(({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})=>({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})));throw e;});
  // A map and its owner decisions can be tracked before any workstream exists.
  mkdirSync(join(checkout,'independent'));mkdirSync(join(checkout,'independent/issues'));
  writeFileSync(join(checkout,'independent/map.md'),'# Before destinations\n');writeFileSync(join(checkout,'independent/issues/01-choice.md'),'# Choose first\nType: task\nStatus: open\nOwner decision: yes\n');
  for(let n=6;n<=12;n++)writeFileSync(join(checkout,`independent/issues/${n}-context.md`),`# Context ${n}\nType: research\nStatus: resolved\n`);
  const empty=(await api('/projects',{name:'No workstream yet'})).project.id;
- await api('/projects/'+empty+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${empty}"]`);await page.click(`#rail [data-sel="proj:${empty}"]`);
+ await api('/projects/'+empty+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${empty}"]`);await clickStable(page, `#rail [data-sel="proj:${empty}"]`);
  assert.equal(await page.$eval('[data-register-map] button',b=>b.disabled),false);await page.type('input[placeholder^="Checkout-relative"]','independent/map.md');await click('Register map');await page.waitForSelector('#rail .map');
  const emptyMap=(await api('/planning')).planning.maps.find(m=>m.project_id===empty);assert.equal(emptyMap.default_workstream_id,null);
- await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ await clickStable(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
  // Observation timestamps must not collapse the open map form or replace its focused input.
  await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.focus('[data-update-map] input');
  const sameForm=await page.evaluate(async()=>{
@@ -58,7 +59,7 @@ try{
  await page.focus('[data-map-decision] textarea');
  const projectPoint=await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
  await page.mouse.move(projectPoint.x,projectPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-register-map]');
- await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ await clickStable(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
  // Every positive cancellation path must release a deferred render without a mouseup.
  for(const release of ['blur','pointercancel','lostpointercapture']) {
   await page.evaluate(mid=>go('map:'+mid),emptyMap.id);
@@ -124,10 +125,10 @@ try{
  assert(await page.evaluate(key=>!!localStorage.getItem(key),unrelatedKey),'discard must remove only the selected record');
  assert.doesNotMatch(readFileSync(join(checkout,'independent/issues/02-pending.md'),'utf8'),/Answer for original authority/);
  const project=(await api('/projects',{name:'Planning project'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Source work'})).workstream.id;
- await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await page.click(`#rail [data-sel="proj:${project}"]`);if(await page.$eval(`#rail [data-sel="proj:${project}"]`,e=>e.getAttribute('aria-expanded')==='false'))await page.click(`#rail [data-sel="proj:${project}"] [data-tog]`);
+ await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await clickStable(page, `#rail [data-sel="proj:${project}"]`);if(await page.$eval(`#rail [data-sel="proj:${project}"]`,e=>e.getAttribute('aria-expanded')==='false'))await clickStable(page, `#rail [data-sel="proj:${project}"] [data-tog]`);
  await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForFunction(()=>[...document.querySelectorAll('#rail .map')].some(e=>e.innerText.includes('Browser map')));const map=(await api('/planning')).planning.maps.find(m=>m.project_id===project).id;
  await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);await click('−');await page.waitForFunction(()=>!document.querySelector('#rail [data-sel^="map-decision:"]'));assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);await click('+');await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);
- await page.click(`#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
+ await clickStable(page, `#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
  // Restore the build ticket for the later dispatch-frontier scenario.
  writeFileSync(join(checkout,'issues/03-ticket.md'),'# Ticket 3\nType: build\nStatus: open\nBlocked by: 1\n\n## Demo\nSynthetic task only.\n');
  await api('/maps/'+map+'/refresh',{});await page.evaluate(()=>refresh(true));
@@ -136,11 +137,11 @@ try{
  await page.setRequestInterception(true);let dropped=false;
  const intercept=guardRequest(interceptionErrors,async req=>{if(!dropped&&req.url().endsWith('/api/source-launches')&&req.method()==='POST'){dropped=true;const response=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert(response.ok);await response.json();await req.abort('failed');}else await req.continue();});page.on('request',intercept);
  await click('Claim and dispatch');await page.waitForSelector('[data-check-source]');assert(dropped);await page.reload();await page.waitForSelector('[data-check-source]');await click('Check accepted run');await waitForRunning();page.off('request',intercept);await page.setRequestInterception(false);
- const runs=(await api('/runs')).runs;assert.equal(runs.length,1);const run=runs[0].id;assert.equal(readFileSync(log,'utf8').match(/tab create/g).length,1);assert.match(readFileSync(join(checkout,'issues/01-ticket.md'),'utf8'),/Status: claimed/);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
+ const runs=(await api('/run-summaries/v1')).runs;assert.equal(runs.length,1);const run=runs[0].id;assert.equal(readFileSync(log,'utf8').match(/tab create/g).length,1);assert.match(readFileSync(join(checkout,'issues/01-ticket.md'),'utf8'),/Status: claimed/);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
  // A structured question from the exact run can be answered and delivered while the map keeps the claim.
  const bridge=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(dir,'state/hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(bridge);let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',d=>{buffer+=d;const line=buffer.split('\n').find(l=>l.includes('"id":1'));if(line)resolve(JSON.parse(line));}));bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Which fixture option?',choices:['blue','green'],wait_seconds:30}}})+'\n');await page.waitForSelector('#questions [data-status="waiting"]');await click('green');assert.match((await reply).result.content[0].text,/green/);bridge.kill();
  // Explicit decisions use project priority, resolve through source and add map context exactly once.
- await page.click(`#rail [data-sel="map-decision:${map}:5"]`);await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
+ await clickStable(page, `#rail [data-sel="map-decision:${map}:5"]`);await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
  // A structured no-write stale refusal restores an editable answer and permits a fresh ID.
  const staleIds=[];const observeDecision=req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST')staleIds.push(JSON.parse(req.postData()).request_id);};page.on('request',observeDecision);
  const staleResponse=page.waitForResponse(r=>r.url().endsWith('/decisions/5')&&r.request().method()==='POST');await page.evaluate(()=>banner(''));
@@ -172,10 +173,10 @@ try{
  // Resolve an actual background refresh while the owner is pressing the row.
  // The original node must survive through click dispatch, not just pointerup.
  const workstreamPoint=await page.$eval(`#rail [data-sel="ws:${ws}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
- await page.mouse.move(workstreamPoint.x,workstreamPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-read-document]');await page.click('[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);
+ await page.mouse.move(workstreamPoint.x,workstreamPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-read-document]');await clickStable(page, '[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);
  // Resolved dependencies no longer appear as blockers on an eligible frontier ticket.
  writeFileSync(join(checkout,'issues/01-ticket.md'),'# Ticket 1\nType: build\nStatus: resolved\n');
- await page.click(`#rail [data-sel="map:${map}"]`);await click('Refresh map');
+ await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
  await page.waitForSelector('[data-map-ticket="3"][data-ticket-state="frontier"] [data-source-preview]');
  assert.doesNotMatch(await page.$eval('[data-map-ticket="3"]',e=>e.innerText),/blocked by/);
  // Clearing a configured default sends null and retains the registered map.
@@ -206,6 +207,6 @@ try{
  await updateSource('ui-retarget/map.md');await page.waitForFunction(()=>!document.getElementById('detail').innerText.includes('Source unavailable'));const accepted=(await api('/planning')).planning.maps.find(m=>m.id===map);assert.notEqual(accepted.location_binding,pinned.location_binding);assert.equal(accepted.registration_revision,pinned.registration_revision+1);
  await updateSource('map.md');await page.waitForFunction(()=>!document.getElementById('detail').innerText.includes('Source unavailable'));
  // Unavailable source retains the last known view but no dispatch button.
- rmSync(join(checkout,'map.md'));await page.click(`#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
+ rmSync(join(checkout,'map.md'));await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
  assert.deepEqual(errors,[]);console.log('planning browser test passed: map source, project decision priority, claim before launch, lost reply/reload replay, structured answer, document seed, inaccessible source');
 }finally{chmodSync(checkout,0o700);for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

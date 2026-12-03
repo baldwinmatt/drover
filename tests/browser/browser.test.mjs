@@ -1,3 +1,4 @@
+import {clickStable} from './actions.mjs';
 // Drives the web UI in headless Chrome against a real `drover hub` and the
 // synthetic fake Herdr. Run `cargo build` first, then `npm ci && npm test`.
 // CHROME_PATH overrides the Chrome executable.
@@ -44,20 +45,20 @@ try {
 
   // Create a project and a workstream from the rail and project page.
   await page.type('#project-name', 'Demo');
-  await page.click('#project-form button');
+  await clickStable(page, '#project-form button');
   await page.waitForSelector('#rail [data-sel^="proj:"]', { visible: true });
-  await page.click('#rail [data-sel^="proj:"]');
+  await clickStable(page, '#rail [data-sel^="proj:"]');
   const wsField = 'input[placeholder="New workstream name"]';
   await page.waitForSelector(wsField, { visible: true });
   await page.type(wsField, 'feat');
-  await page.click('[data-newws] button');
+  await clickStable(page, '[data-newws] button');
   await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true });
-  await page.click('#rail [data-sel^="ws:"]');
+  await clickStable(page, '#rail [data-sel^="ws:"]');
   // Priority buttons, keys, boundaries, stable sorting and reload persistence.
   const priority = value => page.waitForFunction(v => document.querySelector(`#detail [data-priority="${v}"]`) && document.querySelector('#detail [data-priority-step][aria-disabled="false"]'), {}, value);
   const focusedPriority = step => page.waitForFunction(s => document.activeElement.getAttribute('data-priority-step') === s && !document.activeElement.disabled, {}, step);
   await priority('next');
-  await page.click('[aria-label="Raise workstream priority"]');
+  await clickStable(page, '[aria-label="Raise workstream priority"]');
   await priority('now');
   assert.equal(await page.$eval('[aria-label="Raise workstream priority"]', b => b.disabled), true);
   await focusedPriority('1');
@@ -78,8 +79,8 @@ try {
   await priority('later');
   await page.reload();
   await priority('later');
-  await page.click('#detail .crumb [data-sel^="proj:"]');
-  await page.click('[aria-label="Raise project priority"]');
+  await clickStable(page, '#detail .crumb [data-sel^="proj:"]');
+  await clickStable(page, '[aria-label="Raise project priority"]');
   await priority('now');
   await focusedPriority('1');
   await page.keyboard.press('-');
@@ -96,7 +97,7 @@ try {
   await page.keyboard.up('Control');
   await priority('next');
   await page.type(wsField, 'second');
-  await page.click('[data-newws] button');
+  await clickStable(page, '[data-newws] button');
   await page.waitForFunction(() => document.querySelectorAll('#rail .desktop-tree .row.ws').length === 2);
   assert.deepEqual(await page.$$eval('#rail .desktop-tree .row.ws .t', rows => rows.map(r => r.textContent)), ['second', 'feat']);
   // Select by visible label because priority sorting changes rail order.
@@ -109,7 +110,7 @@ try {
   await page.keyboard.press('-');
   await priority('later');
   // Ticket 22 gates Needs you below next; return this run to the queue before the question demo.
-  await page.click('[aria-label="Raise workstream priority"]');
+  await clickStable(page, '[aria-label="Raise workstream priority"]');
   await priority('next');
   const cwdInput = 'input[placeholder^="Absolute working"]';
   await page.waitForSelector(cwdInput, { visible: true });
@@ -122,7 +123,7 @@ try {
   await page.waitForSelector('#detail .item[data-run]', { visible: true });
   const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
   assert.match(runId, /^run_[0-9a-f]{12}$/);
-  await page.click(`#detail .item[data-run="${runId}"]`);
+  await clickStable(page, `#detail .item[data-run="${runId}"]`);
   await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
   const head = await page.$eval('#detail', e => e.innerText);
   assert.match(head, /feat[\s\S]*claude[\s\S]*Claude Code is ready/);
@@ -133,7 +134,7 @@ try {
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question: 'Which color?', choices: ['red', 'blue'] } } }) + '\n');
   await page.waitForSelector('#rail .qrow', { visible: true, timeout: 15000 });
   assert.match(await page.$eval('#rail', e => e.innerText), /NEEDS YOU[\s\S]*Question[\s\S]*Which color\?/i);
-  await page.click('#rail .qrow');
+  await clickStable(page, '#rail .qrow');
   await page.waitForSelector('#questions [data-status="waiting"]', { visible: true });
   assert.match(await page.$eval('#questions', e => e.innerText), /Waiting for owner[\s\S]*Which color\?/);
   await click('blue');
@@ -141,7 +142,7 @@ try {
   assert.match(answer.result.content[0].text, /blue/);
   // Delivered clears the item from Needs you; the confirmation stays on the run.
   await page.waitForFunction(() => !document.querySelector('#rail .qrow'), { timeout: 15000 });
-  await page.click(`#rail [data-sel="run:${runId}"]`);
+  await clickStable(page, `#rail [data-sel="run:${runId}"]`);
   await page.waitForSelector('#questions [data-status="delivered"]', { timeout: 15000 });
   assert.match(await page.$eval('#questions', e => e.innerText), /Delivered[\s\S]*Answer: blue/);
   mcp.kill();
@@ -164,7 +165,7 @@ try {
   await page.waitForSelector('#detail strong[data-status="running"]', { visible: true, timeout: 15000 });
 
   // A relative directory is refused with a visible message and no new run.
-  await page.click('#detail .crumb a[data-sel^="ws:"]');
+  await clickStable(page, '#detail .crumb a[data-sel^="ws:"]');
   await page.waitForSelector(cwdInput, { visible: true });
   await page.$eval(cwdInput, i => { i.value = ''; });
   await page.type(cwdInput, 'relative/dir');
@@ -174,16 +175,16 @@ try {
 
   // Adopt the already running Claude pane: the run shows verified controls.
   await page.waitForSelector('button[data-pane="w1:p1"]', { visible: true });
-  await page.click('button[data-pane="w1:p1"]');
+  await clickStable(page, 'button[data-pane="w1:p1"]');
   await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
   const adopted = await page.$eval('#detail .item[data-run]:has([data-verification="verified"])', r => r.innerText);
   assert.match(adopted, /Adopted a running pane \(adopted\)[\s\S]*Verified/);
-  await page.click('#detail .item[data-run]:has([data-verification="verified"])');
+  await clickStable(page, '#detail .item[data-run]:has([data-verification="verified"])');
   await page.waitForSelector('#detail [data-focus]', { visible: true });
   await click('Focus pane');
   // Tracked panes disappear from the adopt list. A stale rendered action
   // still receives the same refusal and cannot create another run.
-  await page.click('#detail .crumb a[data-sel^="ws:"]');
+  await clickStable(page, '#detail .crumb a[data-sel^="ws:"]');
   await page.waitForFunction(() => !document.querySelector('button[data-pane="w1:p1"]'));
   assert.equal(await page.$('button[data-pane="w1:p1"]'), null);
   await page.$eval('#detail', detail => {

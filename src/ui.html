@@ -120,7 +120,7 @@ async function api(path, opts = {}) {
   if (!res.ok) { const error=new Error((body && body.error) || res.statusText); error.definitive = res.status >= 400 && res.status < 500 && ![408,429].includes(res.status); throw error; }
   return body;
 }
-const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
+const post = async (path, body) => { const value=await api(path, { method: 'POST', body: JSON.stringify(body ?? {}) }); if(value?.run && Object.hasOwn(value.run,'launch')) rememberRunDetail(value.run); return value; };
 
 // ---- state --------------------------------------------------------------------
 let historyView = { workstream_id: null, history: null };
@@ -128,9 +128,71 @@ let historyGeneration = 0;
 const historyRequests = new Map();
 let historyPage = {workstream_id:null,cursor:null,previous:[],report_day:null,parent:null};
 let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [], planning: {maps:[],project_workstreams:{}} };
+let runPageCount=1, searchPageCount=1, runFilterTimer=null, runNextCursor=null, runTotal=0, listedRunCount=0;
+const runDetails=new Map(), runDetailRequests=new Map(), runDetailErrors=new Map();
+const linkedSummaryRequests=new Map(), missingRunSummaries=new Set();
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '', host: 'local' };
-const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => D.runs.find(r => r.id === id);
+const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => {const summary=D.runs.find(r=>r.id===id), detail=runDetails.get(id);return detail ? {...detail,...summary} : summary;};
+function fetchLinkedSummary(id) {
+  if(!linkedSummaryRequests.has(id)) {
+    const task=api('/runs/'+encodeURIComponent(id)+'/summary/v1').then(value=>value.run).catch(error=>{if(error.definitive)missingRunSummaries.add(id);return null;}).finally(()=>linkedSummaryRequests.delete(id));
+    linkedSummaryRequests.set(id,task);
+  }
+  return linkedSummaryRequests.get(id);
+}
+function runReferenceLink(id,makeLink=lnk) {
+  const run=runOf(id);
+  if(!run&&!missingRunSummaries.has(id)) void fetchLinkedSummary(id).then(summary=>{
+    if(summary&&!runOf(id)&&document.querySelector(`[data-run-reference="${CSS.escape(id)}"]`)){D.runs.push(summary);if(pointerRenderHeld)deferredRender=true;else for(const link of document.querySelectorAll(`[data-run-reference="${CSS.escape(id)}"]`))link.textContent=runName(summary);}
+  });
+  return makeLink('run:'+id,run ? runName(run) : id).replace('<a ',`<a data-run-reference="${esc(id)}" `);
+}
+function rememberRunDetail(run) {
+  const previous=runDetails.get(run.id);runDetails.delete(run.id);runDetails.set(run.id,{...previous,...run});runDetailErrors.delete(run.id);
+  while(runDetails.size>8) runDetails.delete(runDetails.keys().next().value);
+}
+function requestRunDetail(id) {
+  if(runDetails.has(id)||runDetailRequests.has(id)||runDetailErrors.has(id))return;
+  const task=api('/runs/'+encodeURIComponent(id)+'/detail/v1').then(value=>{rememberRunDetail(value.run);if(sel==='run:'+id||sel==='t:'+id){expandFor(sel);updateRunDetails(id);}}).catch(error=>{runDetailErrors.set(id,error.message);if(sel==='run:'+id||sel==='t:'+id)updateRunDetails(id);}).finally(()=>runDetailRequests.delete(id));
+  runDetailRequests.set(id,task);
+}
+function loadingRun(id) {
+  requestRunDetail(id);
+  return runDetailErrors.has(id) ? `<p>Run details unavailable: ${esc(runDetailErrors.get(id))}</p><button class="b" data-retry-run-detail="${esc(id)}">Retry details</button>` : '<p>Loading run details…</p>';
+}
+function runListScope() {
+  const [kind,...parts]=sel.split(':'),id=parts.join(':'),q=new URLSearchParams();
+  if(kind==='ws')q.set('workstream_id',id);
+  if(kind==='host'||kind==='h')q.set('host',id);
+  if(kind==='map'||kind==='map-decision')q.set('map_id',parts[0]);
+  return q.toString();
+}
+async function readSummaryPages(query,pages) {
+  const runs=[];let cursor=null,total=0;
+  for(let page=0;page<pages;page++) {
+    const value=await api('/run-summaries/v1?limit=50'+(query?'&'+query:'')+(cursor?'&cursor='+encodeURIComponent(cursor):''));
+    runs.push(...value.runs);total=value.total;cursor=value.next_cursor;
+    if(!cursor)break;
+  }
+  return {runs,total,next_cursor:cursor};
+}
+async function readRunPages() {
+  const listed=await readSummaryPages(runListScope(),runPageCount);
+  const search=(drafts.filter||'').trim();
+  const matching=search ? await readSummaryPages('search='+encodeURIComponent(search),searchPageCount) : null;
+  // Attention spans retained history independently of the browsing/filter window.
+  const attention=await readSummaryPages('attention=true',Infinity);
+  const summaries=new Map([...listed.runs,...(matching?.runs??[]),...attention.runs].map(r=>[r.id,r]));
+  const references=new Set([...document.querySelectorAll('[data-run-reference]')].map(e=>e.dataset.runReference));
+  await Promise.all([...references].filter(id=>!summaries.has(id)&&!missingRunSummaries.has(id)).map(async id=>{const run=await fetchLinkedSummary(id);if(run)summaries.set(id,run);}));
+  const [kind,...parts]=sel.split(':'),id=parts.join(':');
+  if((kind==='run'||kind==='t')&&!summaries.has(id)) {
+    try {const value=await api('/runs/'+encodeURIComponent(id)+'/summary/v1');summaries.set(id,value.run);} catch(error) {if(!error.definitive)throw error;}
+  }
+  const visible=matching??listed;
+  return {runs:[...summaries.values()],total:visible.total,next_cursor:visible.next_cursor,listed_count:visible.runs.length};
+}
 const mapOf = id => D.planning.maps.find(m=>m.id===id);
 const hostOf = (id) => D.hosts.find(h => h.id === id);
 const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
@@ -286,6 +348,7 @@ function rail() {
   h += '</div>';
   h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(matchesWorkstream).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.filter(p=>hit(p.name)||hit(p.slug ?? '')||D.workstreams.some(w=>w.project_id===p.id&&matchesWorkstream(w))).map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-sel="proj:${esc(p.id)}">${esc(p.name)}</div>`).join('')}</div>`;
   h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><input data-key="project-slug" placeholder="Slug (optional)" aria-label="New project slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Create project</button></form>`;
+  h += `<p class="muted">${listedRunCount} of ${runTotal} retained runs in this view loaded.</p>${runNextCursor ? '<button class="b" data-load-more-runs>Load older runs</button><p class="muted">Load older runs to include more history in lists and filtering. Needs you includes older actionable runs automatically.</p>' : ''}`;
   $('rail').innerHTML = h;
 }
 
@@ -314,7 +377,7 @@ function artifactTypeControls(a,attachment) {
 function artifactCard(a, attachment) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;
-  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${artifactTypeControls(a,attachment)}${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>lnk('run:'+id,runName(runOf(id))) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')).join(', ')}</p>` : ''}${attachment && a.group==='doc' ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
+  return `<div class="card" data-artifact="${esc(a.id)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : esc(a.title)}</strong><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${artifactTypeControls(a,attachment)}${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>runReferenceLink(id) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')).join(', ')}</p>` : ''}${attachment && a.group==='doc' ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div>`;
 }
 function artifactPanel(scope) {
   const key=scope.kind+':'+scope.id, attachments=(D.artifact_data?.attachments ?? []).filter(a=>a.active && a.scope.kind===scope.kind && a.scope.id===scope.id);
@@ -332,10 +395,21 @@ function kindSelect(key, value='none', inherit=false) {
 }
 function runCrumb(r) { const w = wsOf(r.workstream_id); if (!w) return ''; return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
 function sourceCrumb(r) {
-  const source=r.source_preview?.source;if(!source) return '';
+  const source=r.source ?? r.source_preview?.source;if(!source) return '';
   return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
 }
 function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in v1.1' : ''}` : 'Unverified target; controls unavailable'; }
+function updateRunDetails(id) {
+  const section=document.querySelector(`[data-run-details="${CSS.escape(id)}"]`);
+  if(!section){render();return;}
+  if(pointerRenderHeld){deferredRender=true;return;}
+  section.innerHTML=savedRunDetails(runOf(id));
+}
+function savedRunDetails(r) {
+  if(!runDetails.has(r.id))return loadingRun(r.id);
+  return `   ${r.launch ? `<p data-launch-prompt>Initial task: ${r.launch_prompt_outcome === 'submitted' ? 'submitted to the verified pane (receipt is not confirmed)' : r.launch_prompt_outcome === 'delivery_unknown' ? 'Delivery unknown; inspect the pane before taking further action' : r.launch_prompt_outcome ?? 'not submitted'}</p><h3>Launch settings</h3><dl class="kv" data-launch-settings><dt>Workflow</dt><dd>${esc(r.launch.workflow_name)} · revision ${r.launch.workflow_revision}</dd><dt>Host</dt><dd>${esc(r.launch.host)}</dd><dt>CLI / model</dt><dd>${esc(r.launch.cli)} / ${esc(r.launch.model ?? 'CLI default')}</dd><dt>Directory</dt><dd>${esc(r.launch.cwd)}</dd></dl><pre style="white-space:pre-wrap" data-final-prompt>${esc(r.launch.final_prompt)}</pre>` : ''}
+`;
+}
 function runPanel(r) {
   const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
@@ -352,7 +426,7 @@ function runPanel(r) {
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
    ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
    <p class="mono" data-herdr-target>${esc(targetLabel(r.herdr_target))}</p>
-   ${r.launch ? `<p data-launch-prompt>Initial task: ${r.launch_prompt_outcome === 'submitted' ? 'submitted to the verified pane (receipt is not confirmed)' : r.launch_prompt_outcome === 'delivery_unknown' ? 'Delivery unknown; inspect the pane before taking further action' : r.launch_prompt_outcome ?? 'not submitted'}</p><h3>Launch settings</h3><dl class="kv" data-launch-settings><dt>Workflow</dt><dd>${esc(r.launch.workflow_name)} · revision ${r.launch.workflow_revision}</dd><dt>Host</dt><dd>${esc(r.launch.host)}</dd><dt>CLI / model</dt><dd>${esc(r.launch.cli)} / ${esc(r.launch.model ?? 'CLI default')}</dd><dt>Directory</dt><dd>${esc(r.launch.cwd)}</dd></dl><pre style="white-space:pre-wrap" data-final-prompt>${esc(r.launch.final_prompt)}</pre>` : ''}
+   <section data-run-details="${esc(r.id)}">${savedRunDetails(r)}</section>
    <h3>Verification</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd></dl>
    <h3>Reported artifacts</h3>${[...new Set((D.artifact_data?.reports ?? []).filter(a=>a.run_id===r.id).map(a=>a.artifact_id))].map(id=>'<p class="muted">Reported</p>'+artifactCard(artifactOf(id),null)).join('') || '<p class="muted">None reported.</p>'}
    <h3>Questions ${qs.length}</h3><div id="questions">${qs.length ? qs.map(q => qcard(q, false)).join('') : '<div class="muted">No questions from this agent.</div>'}</div>`;
@@ -391,7 +465,7 @@ function historyPanel(w) {
     body = warning + navigation + (value.entries.length ? `<ol class="history-list">${value.entries.map(e => {
       const date = new Date(e.at_ms), validDate = Number.isFinite(date.getTime()), stamp = validDate ? date.toISOString() : '';
       const label = e.report_count == null ? e.label : `${e.report_count} ${e.report_count === 1 ? 'report' : 'reports'} · ${validDate ? stamp.slice(0,10)+' (UTC)' : 'date unavailable'}`;
-      const links = [...e.run_ids.map(id => runOf(id) ? link('run:'+id,runName(runOf(id))) + ' ' + kindTag(runOf(id)) : esc(id)), ...e.artifact_ids.map(id => artifactOf(id) ? link('artifact:'+id,artifactOf(id).title || id) : esc(id))];
+      const links = [...e.run_ids.map(id => runReferenceLink(id,link) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')), ...e.artifact_ids.map(id => artifactOf(id) ? link('artifact:'+id,artifactOf(id).title || id) : esc(id))];
       return `<li class="card" data-history-entry="${esc(e.id)}"${e.report_count == null ? '' : ` data-report-count="${e.report_count}"`}><strong>${esc(label)}</strong><p class="muted"><time datetime="${stamp}">${esc(validDate ? date.toLocaleString() : 'Date unavailable')}</time>${links.length ? ' · '+links.join(' · ') : ''}</p>${e.report_day == null ? '' : `<button class="b" data-history-action="reports" data-history-current="${esc(value.current_cursor ?? '')}" data-history-day="${e.report_day}" data-history-cursor="${esc(e.report_cursor)}">Show all ${e.report_count} reports</button>`}</li>`;
     }).join('')}</ol>` : '<p class="muted">No recorded history for this workstream.</p>');
   }
@@ -558,7 +632,7 @@ function mapPanel(map,selectedTicket) {
  const snapshot=map.snapshot,ws=map.default_workstream_id;
  let h=`<div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><p>Authoritative source: ${esc(map.source.host)}:${esc(map.source.path)} · ${snapshot?'last valid '+ago(snapshot.read_ms)+' ago':'not yet read'}</p><button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button>${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; last valid state is shown.</div>`:''}`;
  for(const number of map.retired_numbers??[])h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;
- for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'&&t.reason==='needs owner decision'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>r.source_preview?.source.kind==='map'&&r.source_preview.source.map_id===map.id&&r.source_preview.source.ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
+ for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'&&t.reason==='needs owner decision'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>(r.source ?? r.source_preview?.source)?.kind==='map'&&(r.source ?? r.source_preview?.source).map_id===map.id&&(r.source ?? r.source_preview?.source).ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
  if(sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}))||(!map.unavailable&&t.status==='open'&&t.reason===null&&!t.owner_decision))h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
  const decisions=decisionPendings(map.id,t.number),authority=decisionAuthority(map);
  for(const decision of decisions)h+=pendingDecisionForm(map.id,t.number,decision);
@@ -614,7 +688,7 @@ function detail() {
   else if (t === 'map' && mapOf(id)) h=mapPanel(mapOf(id));
   else if (t === 'map-decision') {const [mid,num]=id.split(':');if(mapOf(mid)) h=mapPanel(mapOf(mid),Number(num));}
   else if(t==='document') h=documentPanel(id);
-  else if (t === 'run' && runOf(id)) h = runPanel(runOf(id));
+  else if (t === 'run') h = runOf(id) ? runPanel(runOf(id)) : loadingRun(id);
   else if (t === 'ws' && wsOf(id)) h = wsPanel(wsOf(id));
   else if (t === 'proj' && proj(id)) h = projPanel(proj(id));
   else if (t === 'host' && hostOf(id)) h = hostPanel(hostOf(id));
@@ -677,7 +751,7 @@ function expandFor(s) {
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
   if(['map','map-decision'].includes(t) && mapOf(r[0])) open.add(mapOf(r[0]).project_id);
 }
-const go = (s) => { clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;sourceGeneration++;sourcePreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
+const go = (s) => { const priorScope=runListScope();clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;sourceGeneration++;sourcePreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s);if(priorScope!==runListScope()){runPageCount=1;void refresh(true);} render(); void refreshHistory(); };
 
 // ---- data ---------------------------------------------------------------------
 let refreshing=0,refreshGeneration=0;
@@ -686,7 +760,7 @@ async function refresh(force) {
   refreshing++;
   const generation=++refreshGeneration;
   try {
-    const [o, r, q, p, hs, a, planning] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning')]);
+    const [o, r, q, p, hs, a, planning] = await Promise.all([api('/overview'), readRunPages(), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning')]);
     if(generation!==refreshGeneration) return;
     const next = { planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const ledgerWarning = $('ledger-warning');
@@ -695,7 +769,7 @@ async function refresh(force) {
     const s = JSON.stringify(next,(key,value)=>['last_checked_ms','read_ms','last_seen_ms','last_sync_ms','last_success_ms'].includes(key)?undefined:value);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
-    D = next;
+    D = next;runTotal=r.total;runNextCursor=r.next_cursor;listedRunCount=r.listed_count;
     if (force || s !== sig) { sig = s; if(sourcePreview && !sourceStillCurrent(sourcePreview.expected)) {sourceGeneration++;sourcePreview=null;} render(); }
     $('session').classList.toggle('bad', !!p.error);
     if (hubDown) { hubDown = false; banner(''); }
@@ -721,6 +795,8 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-include-archived]'))) {drafts.includeArchived=t.checked;return render();}
   if((t=c('[data-restore-run]'))) return act(()=>post('/runs/'+encodeURIComponent(t.dataset.restoreRun)+'/restore',{}),'Restore refused','lifecycle:'+t.dataset.restoreRun);
   if((t=c('[data-archive-run]'))) {const anyway=t.dataset.anyway==='true';if(anyway&&!confirm('Gone is not finished. Archive anyway preserves this unfinished run, its claim, artifacts and history. It never exits a pane or resolves a ticket. Continue?'))return;return act(()=>post('/runs/'+encodeURIComponent(t.dataset.archiveRun)+'/archive',{anyway}),'Archive refused','lifecycle:'+t.dataset.archiveRun);}
+  if((t=c('[data-load-more-runs]'))) {if((drafts.filter||'').trim())searchPageCount++;else runPageCount++;return refresh(true);}
+  if((t=c('[data-retry-run-detail]'))) {runDetailErrors.delete(t.dataset.retryRunDetail);return render();}
   if((t=c('[data-read-document]'))) return go('document:'+t.dataset.readDocument);
   if((t=c('[data-discard-decision]'))) {if(confirm('Discard this saved answer? This removes local recovery text only. Inspect the original source before recording another decision.')) {localStorage.removeItem(t.dataset.discardDecision);render();}return;}
   if((t=c('[data-release-retired]'))) {const [id,number]=t.dataset.releaseRetired.split(':');return act(()=>post('/maps/'+encodeURIComponent(id)+'/retired/'+number+'/release',{registration_revision:Number(t.dataset.registration)}),'Ticket release refused');}
@@ -781,7 +857,7 @@ document.addEventListener('submit', (e) => {
   if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { agent_kind:drafts['launch-kind:'+t] || 'none', cwd, cli: drafts.cli ?? 'claude', host: drafts.host || 'local' }); try {localStorage.setItem('drover.cwd', cwd);} catch {} }, 'Launch refused','launch:'+t); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
-document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if(k.startsWith('source:')) {sourceGeneration++;sourcePreview=null;document.querySelector('[data-source-confirmation]')?.remove();} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });
+document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if(k.startsWith('source:')) {sourceGeneration++;sourcePreview=null;document.querySelector('[data-source-confirmation]')?.remove();} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') {render();searchPageCount=1;clearTimeout(runFilterTimer);runFilterTimer=setTimeout(()=>refresh(true),200);} });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else {previewGeneration++;launchPreview=null;m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');
