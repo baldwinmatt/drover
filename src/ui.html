@@ -664,9 +664,14 @@ async function refresh(force) {
     void refreshHistory();
   } catch (err) { if (err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } } finally {refreshing--;}
 }
-async function act(fn, refusal) {
-  try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return false; }
-  await refresh(true); return true;
+const actionBusy = new Set();
+async function act(fn, refusal, key) {
+  if(key && actionBusy.has(key)) return false;
+  if(key) actionBusy.add(key);
+  try {
+    try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return false; }
+    await refresh(true); return true;
+  } finally {if(key) actionBusy.delete(key);}
 }
 
 // ---- events -------------------------------------------------------------------
@@ -694,7 +699,7 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');
   if ((t = c('[data-dismiss-host][data-remote]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.dismissHost)}/dismiss`,{outage:Number(t.dataset.outage)}), 'Dismiss refused');
-  if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`,{spoke_id:t.dataset.spoke}), 'Rebind refused');
+  if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`,{spoke_id:t.dataset.spoke}), 'Rebind refused','rebind:'+t.dataset.rebindHost);
   if ((t = c('[data-focus]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');
   if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
     return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane, agent_kind:drafts['adopt-kind:'+w] || 'none' }), 'Adopt refused'); }
@@ -726,7 +731,7 @@ document.addEventListener('submit', (e) => {
   if ((t=f.dataset.identity)) { const kind=f.dataset.kind,key='identity:'+kind+':'+t+':';return act(async()=>{await post('/'+(kind==='project'?'projects':'workstreams')+'/'+encodeURIComponent(t)+'/edit',{name:read(key+'name'),slug:read(key+'slug')});delete drafts[key+'name'];delete drafts[key+'slug'];},'Edit refused'); }
   if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name, slug: drafts['project-slug'] || null }); drafts['project-name'] = ''; drafts['project-slug']=''; }, 'Create refused'); }
   if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name, slug:drafts['ws-slug:'+t] || null }); drafts[k] = ''; drafts['ws-slug:'+t]=''; open.add(t); }, 'Create refused'); }
-  if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { agent_kind:drafts['launch-kind:'+t] || 'none', cwd, cli: drafts.cli ?? 'claude', host: drafts.host || 'local' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused'); }
+  if ((t = f.dataset.launch)) { const cwd = drafts.cwd; return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { agent_kind:drafts['launch-kind:'+t] || 'none', cwd, cli: drafts.cli ?? 'claude', host: drafts.host || 'local' }); localStorage.setItem('drover.cwd', cwd); }, 'Launch refused','launch:'+t); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
 document.addEventListener('input', (e) => { const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[k] = e.target.value; if(k.startsWith('source:')) {sourceGeneration++;sourcePreview=null;document.querySelector('[data-source-confirmation]')?.remove();} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') render(); });

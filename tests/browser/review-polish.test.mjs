@@ -44,8 +44,9 @@ try {
  const staleB=await a.evaluate(()=>launchPreview);
  await a.evaluate(()=>go('ws:wa'));
  await set('[data-key="launch:wa:workstream"]','wb');await preview('Cross-workstream accepted task');
- let accepted=null,confirmationPosts=0;
+ let accepted=null,confirmationPosts=0;const heldLaunches=[];let holdPlainLaunch=false;
  await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
+  if(holdPlainLaunch && /\/workstreams\/[^/]+\/runs$/.test(new URL(request.url()).pathname)) {heldLaunches.push(request);return;}
   if(request.url().endsWith('/workflow-runs')) {
    confirmationPosts++;
    const cookies=await a.cookies();const response=await fetch(request.url(),{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookies.map(c=>c.name+'='+c.value).join(';')},body:request.postData()});
@@ -67,6 +68,12 @@ try {
  assert.equal(await a.$eval('[aria-label="Task prompt"]',e=>e.value),'','reconciliation must clear the accepted origin task');
  await a.evaluate(()=>go('ws:wb'));
  assert.equal(await a.$eval('[aria-label="Task prompt"]',e=>e.value),'Unrelated B draft','target drafts belong to their own form');
+ // Double-submit of the plain form is one owner action while it is in flight.
+ await set('[aria-label="Working directory"]',dir);holdPlainLaunch=true;
+ await a.$eval('[data-launch]',async form=>{form.requestSubmit();form.requestSubmit();await new Promise(r=>setTimeout(r,200));});
+ assert.equal(heldLaunches.length,1,'duplicate plain launch was posted while the first was pending');
+ holdPlainLaunch=false;await heldLaunches[0].continue();
+ await a.waitForFunction(()=>D.runs.length===3);
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
