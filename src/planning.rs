@@ -243,7 +243,9 @@ pub fn valid_id(id: &str) -> Result<()> {
 pub(crate) fn relative(raw: &str) -> Result<&Path> {
     let p = Path::new(raw);
     ensure!(
-        !raw.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_))),
+        !raw.is_empty()
+            && !raw.chars().any(char::is_control)
+            && p.components().all(|c| matches!(c, Component::Normal(_))),
         "map path must be checkout-relative without dot or parent components"
     );
     ensure!(
@@ -263,6 +265,11 @@ fn source_path(checkout: &str, raw: &str) -> Result<PathBuf> {
     ensure!(
         path.starts_with(&root),
         "map source escapes its project checkout"
+    );
+    ensure!(
+        path.to_str()
+            .is_some_and(|p| !p.chars().any(char::is_control)),
+        "map source path must be UTF-8 without control characters"
     );
     Ok(path)
 }
@@ -379,6 +386,10 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
         {
             continue;
         }
+        ensure!(
+            !name.chars().any(char::is_control),
+            "ticket filename contains control characters: {name:?}"
+        );
         ensure!(tickets.len() < MAX_TICKETS, "map exceeds 128 tickets");
         let number = num
             .parse::<u32>()
@@ -1302,6 +1313,26 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn dispatch_sources_reject_control_bytes_in_ticket_and_map_paths() {
+        let dir = fixture();
+        let ticket = dir.path().join("issues/02-ticket.md");
+        for name in ["02-bad\u{1b}[201~.md", "02-bad\u{8}.md"] {
+            let bad = dir.path().join("issues").join(name);
+            std::fs::rename(&ticket, &bad).unwrap();
+            assert!(
+                snapshot_at(dir.path().to_str().unwrap(), "map.md").is_err(),
+                "control bytes reached a dispatch ticket path"
+            );
+            std::fs::rename(&bad, &ticket).unwrap();
+        }
+        std::fs::rename(dir.path().join("map.md"), dir.path().join("map\u{8}.md")).unwrap();
+        assert!(
+            snapshot_at(dir.path().to_str().unwrap(), "map\u{8}.md").is_err(),
+            "control bytes reached a dispatch map path"
+        );
+    }
+
     #[test]
     fn owner_decision_pointer_uses_the_same_trimmed_answer_as_the_ticket() {
         let dir = fixture();
