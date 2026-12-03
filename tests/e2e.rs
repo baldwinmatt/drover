@@ -55,6 +55,48 @@ fn a_panicking_readiness_check_reaps_its_child() {
     assert!(!alive, "startup panic left its child alive");
 }
 
+struct ReadOnlyDirectory {
+    path: std::path::PathBuf,
+    permissions: std::fs::Permissions,
+}
+impl ReadOnlyDirectory {
+    fn new(path: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        Self {
+            path: path.into(),
+            permissions,
+        }
+    }
+}
+impl Drop for ReadOnlyDirectory {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::set_permissions(&self.path, self.permissions.clone()) {
+            eprintln!("could not restore fixture permissions: {e}");
+        }
+    }
+}
+
+#[test]
+fn permission_fault_modes_are_restored_after_a_panic() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let before = std::fs::metadata(path).unwrap().permissions();
+    let _ = std::panic::catch_unwind(|| {
+        let _restore = ReadOnlyDirectory::new(path);
+        panic!("synthetic partial-write assertion");
+    });
+    let after = std::fs::metadata(path).unwrap().permissions().mode();
+    std::fs::set_permissions(path, before.clone()).unwrap();
+    assert_eq!(
+        after,
+        before.mode(),
+        "panic left checkout permissions changed"
+    );
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -4463,7 +4505,10 @@ fn timed_out_decision_worker_cannot_write_after_confirmed_no_write_refusal() {
 
 #[test]
 fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority() {
-    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping chmod-based partial-write injection: root bypasses directory permissions; run as an unprivileged user");
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     planning_fixture(root.path());
     std::os::unix::fs::symlink(root.path().join("map.md"), root.path().join("alias.md")).unwrap();
@@ -4482,14 +4527,14 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
     let tracked = get(&h, &c, "/api/planning")["planning"]["maps"][0].clone();
     let body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"destination-stable","answer":"Original answer survives destination edits"});
     std::fs::write(root.path().join("map.md.drover-lock"), "").unwrap();
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let readonly = ReadOnlyDirectory::new(root.path());
     let (_, partial) = post(
         &h,
         &c,
         &format!("/api/maps/{map}/decisions/5"),
         &body.to_string(),
     );
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(readonly);
     assert_eq!(partial["outcome"]["kind"], "uncertain", "{partial}");
     assert!(
         std::fs::read_to_string(root.path().join("issues/05-ticket.md"))
@@ -4595,7 +4640,10 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
 
 #[test]
 fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
-    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping chmod-based partial-write injection: root bypasses directory permissions; run as an unprivileged user");
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("a");
     let b = root.path().join("b");
@@ -4621,14 +4669,14 @@ fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
     // Leave a genuine partial decision on A before its alias moves to readable B.
     let decision = serde_json::json!({"authority":decision_authority(&initial),"revision":initial["snapshot"]["revision"],"request_id":"return-to-original","answer":"Complete only the original source"});
     std::fs::write(a.join("map.md.drover-lock"), "").unwrap();
-    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let readonly = ReadOnlyDirectory::new(&a);
     let (_, partial) = post(
         &h,
         &c,
         &format!("/api/maps/{map}/decisions/5"),
         &decision.to_string(),
     );
-    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(readonly);
     assert_eq!(partial["outcome"]["kind"], "uncertain", "{partial}");
     std::fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(b.join("map.md"), &alias).unwrap();
