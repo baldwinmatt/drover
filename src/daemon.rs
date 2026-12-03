@@ -4140,7 +4140,7 @@ esac
         bytes.push(b'\n');
         client.write_all(&bytes).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !calls.exists() {
+            while std::fs::read_to_string(&calls).ok().as_deref() != Some("keys\n") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
