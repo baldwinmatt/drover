@@ -2078,20 +2078,39 @@ impl Hub {
                 cwd,
                 cli,
                 host,
-            } => match self.launch_configured(
-                &workstream_id,
-                LaunchSelection {
-                    cwd: &cwd,
-                    cli: &cli,
-                    host: host.as_deref().unwrap_or(LOCAL_HOST),
-                    agent_kind,
-                },
-                None,
-                None,
-            ) {
-                Ok(run) => Response::Run { ok: true, run },
-                Err(e) => err(e),
-            },
+            } => {
+                let host = host.as_deref().unwrap_or(LOCAL_HOST);
+                if host != LOCAL_HOST {
+                    let endpoint = match self.herdr_for(host) {
+                        Ok(endpoint) => endpoint,
+                        Err(e) => return err(e),
+                    };
+                    match endpoint.directory_exists(cwd.trim()).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return err(anyhow::anyhow!(
+                                "working directory does not exist on host {host}: {}",
+                                cwd.trim()
+                            ))
+                        }
+                        Err(e) => return err(anyhow::anyhow!(e.message)),
+                    }
+                }
+                match self.launch_configured(
+                    &workstream_id,
+                    LaunchSelection {
+                        cwd: &cwd,
+                        cli: &cli,
+                        host,
+                        agent_kind,
+                    },
+                    None,
+                    None,
+                ) {
+                    Ok(run) => Response::Run { ok: true, run },
+                    Err(e) => err(e),
+                }
+            }
             Request::Hosts => Response::Hosts {
                 ok: true,
                 hosts: self.host_views(),

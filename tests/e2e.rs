@@ -2476,8 +2476,23 @@ fn a_remote_host_is_verified_and_a_run_launches_on_it() {
     assert_eq!(host_view(&r.hub, &r.cookie, "local")["state"], "connected");
 
     let ws = workstream(&r.hub, &r.cookie);
-    // The working directory is checked on the remote host, not here.
-    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/not-on-this-machine");
+    // A connected spoke must reject a missing directory before creating a run.
+    let (st, refused) = remote_launch(
+        &r.hub,
+        &r.cookie,
+        &ws,
+        r._dir.path().join("missing").to_str().unwrap(),
+    );
+    assert_eq!(st, 400, "{refused}");
+    assert_eq!(count(&r.spoke_log, "tab create"), 0);
+    assert_eq!(
+        get(&r.hub, &r.cookie, "/api/runs")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, r._dir.path().to_str().unwrap());
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["run"]["host"], "linux");
     let id = v["run"]["id"].as_str().unwrap().to_string();
@@ -2507,7 +2522,7 @@ fn an_unreachable_host_warns_once_per_outage_and_keeps_last_known_state() {
         h["state"] == "connected"
     });
     let ws = workstream(&r.hub, &r.cookie);
-    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     let id = v["run"]["id"].as_str().unwrap().to_string();
     wait_until("the run to start", || {
         run_view(&r.hub, &r.cookie, &id)["status"] == "running"
@@ -2532,7 +2547,7 @@ fn an_unreachable_host_warns_once_per_outage_and_keeps_last_known_state() {
     let (st, e) = post(&r.hub, &r.cookie, &format!("/api/runs/{id}/focus"), "");
     assert_ne!(st, 200, "{e}");
     // A new launch is refused outright and creates no run.
-    let (st, e) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (st, e) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     assert_ne!(st, 200);
     assert!(
         e["error"].as_str().unwrap().contains("not connected"),
@@ -2601,7 +2616,7 @@ fn a_launch_whose_reply_is_lost_is_reconciled_without_a_second_launch() {
         h["state"] == "connected"
     });
     let ws = workstream(&r.hub, &r.cookie);
-    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     let id = v["run"]["id"].as_str().unwrap().to_string();
     wait_until("the spoke to start creating the tab", || {
         count(&r.spoke_log, "tab create") == 1
@@ -2658,7 +2673,7 @@ fn a_launch_refused_before_sending_is_confirmed_as_not_launched() {
     wait_host(&r.hub, &r.cookie, "the host to go unreachable", |h| {
         h["state"] == "unreachable"
     });
-    let (st, e) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (st, e) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     assert_ne!(st, 200);
     assert!(e["error"]
         .as_str()
@@ -2683,7 +2698,7 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
         .to_string();
 
     let prior_ws = workstream(&r.hub, &r.cookie);
-    let (_, prior) = remote_launch(&r.hub, &r.cookie, &prior_ws, "/srv/app");
+    let (_, prior) = remote_launch(&r.hub, &r.cookie, &prior_ws, "/tmp");
     let prior_id = prior["run"]["id"].as_str().unwrap().to_string();
     wait_until("prior run ready", || {
         run_view(&r.hub, &r.cookie, &prior_id)["status"] == "running"
@@ -2718,7 +2733,7 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
     assert_ne!(host["spoke_id"].as_str().unwrap(), first);
     // Control stays off.
     let ws = workstream(&r.hub, &r.cookie);
-    let (st, _) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (st, _) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     assert_ne!(st, 200);
 
     // An explicit rebind trusts the new spoke.
@@ -2866,7 +2881,7 @@ fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answer
     std::fs::write(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
     let ws = workstream(&r.hub, &r.cookie);
-    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     let id = v["run"]["id"].as_str().unwrap().to_string();
     wait_until("remote ready", || {
         run_view(&r.hub, &r.cookie, &id)["status"] == "running"
@@ -2973,7 +2988,7 @@ fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
     std::fs::write(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
     let ws = workstream(&r.hub, &r.cookie);
-    let (_, launched) = remote_launch(&r.hub, &r.cookie, &ws, "/srv/app");
+    let (_, launched) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
     let id = launched["run"]["id"].as_str().unwrap().to_string();
     wait_until("ready", || {
         run_view(&r.hub, &r.cookie, &id)["status"] == "running"
@@ -3278,7 +3293,7 @@ fn spoke_without_session_flag_uses_normal_endpoint_and_preserves_session_identit
         "default"
     );
     let ws = workstream(&hub, &cookie);
-    let (st, launched) = remote_launch(&hub, &cookie, &ws, "/work");
+    let (st, launched) = remote_launch(&hub, &cookie, &ws, "/tmp");
     assert_eq!(st, 200, "{launched}");
     let id = launched["run"]["id"].as_str().unwrap();
     wait_until("normal remote run", || {
