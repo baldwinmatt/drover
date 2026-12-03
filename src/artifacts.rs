@@ -184,6 +184,8 @@ pub fn repository(raw: &str) -> Result<String> {
     let parts: Vec<_> = name.split('/').collect();
     anyhow::ensure!(
         parts.len() == 2
+            && parts[0].len() <= 39
+            && parts[1].len() <= 100
             && parts.iter().all(|p| !p.is_empty()
                 && *p != "."
                 && *p != ".."
@@ -1002,6 +1004,20 @@ mod tests {
                 identify_file(&alias.parent().unwrap().join("missing.md"))
             );
         }
+    }
+
+    #[test]
+    fn repository_names_are_bounded_before_they_can_enter_state_or_ledger() {
+        assert!(repository(&format!("{}/{}", "a".repeat(39), "b".repeat(100))).is_ok());
+        assert!(repository(&format!("{}/b", "a".repeat(40))).is_err());
+        assert!(repository(&format!("a/{}", "b".repeat(101))).is_err());
+        assert!(identify(
+            ArtifactReference::Url {
+                url: format!("https://github.com/a/{}/pull/1", "b".repeat(101))
+            },
+            None
+        )
+        .is_err());
     }
 
     #[test]
