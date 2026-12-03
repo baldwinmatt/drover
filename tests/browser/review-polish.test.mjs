@@ -59,6 +59,10 @@ try {
  await a.evaluate(async p=>{await confirmWorkflow(p);},staleB);
  assert.equal(confirmationPosts,1,'stale target preview must not create another run');
  await a.$eval('[data-reconcile-launch]',e=>e.click());await a.waitForSelector('[data-launch-settings]');
+ await a.evaluate(()=>go('ws:wa'));
+ assert.equal(await a.$eval('[aria-label="Task prompt"]',e=>e.value),'','reconciliation must clear the accepted origin task');
+ await a.evaluate(()=>go('ws:wb'));
+ assert.equal(await a.$eval('[aria-label="Task prompt"]',e=>e.value),'Unrelated B draft','target drafts belong to their own form');
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

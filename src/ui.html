@@ -160,6 +160,7 @@ try {
   if(Array.isArray(legacy)) {for(const pending of legacy) if(pending?.request_id && !pendingConfirmation(pending.request_id)) savePending(pending);localStorage.removeItem('drover.pendingConfirmations');}
 } catch {}
 window.addEventListener('storage',event=>{if(event.key===null || event.key.startsWith(pendingPrefix)) render();});
+function clearLaunchDrafts(origin) {for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+origin+':')) delete drafts[key];}
 async function confirmWorkflow(preview, retry = false) {
   if (!preview || !(preview.origin_id === sel.slice(3) || (retry && preview.workstream_id === sel.slice(3))) || launchConfirmBusy) return;
   const existing=pendingConfirmation(preview.request_id);
@@ -171,7 +172,7 @@ async function confirmWorkflow(preview, retry = false) {
     const result=await post(`/workstreams/${encodeURIComponent(preview.workstream_id)}/workflow-runs`, {request_id:preview.request_id,options:preview.options,expected:preview.expected});
     if(!result?.run?.id) throw new Error('The launch response was incomplete');
     clearPending(preview.request_id);launchPreview=null;
-    for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+preview.origin_id+':')) delete drafts[key];
+    clearLaunchDrafts(preview.origin_id);
     await refresh(true);go('run:'+result.run.id);banner('');
   } catch(error) {
     if(!saved) banner('Launch not attempted: cannot save the confirmation. '+error.message);
@@ -182,7 +183,7 @@ async function confirmWorkflow(preview, retry = false) {
 async function reconcileWorkflow(requestId) {
   try {
     const result=await api('/workflow-launches/'+encodeURIComponent(requestId));
-    if(result.run) {clearPending(requestId);launchPreview=null;await refresh(true);go('run:'+result.run.id);banner('');}
+    if(result.run) {const pending=pendingConfirmation(requestId);if(pending) clearLaunchDrafts(pending.origin_id);clearPending(requestId);launchPreview=null;await refresh(true);go('run:'+result.run.id);banner('');}
     else { const pending=pendingConfirmation(requestId);if(pending) savePending({...pending,checked_missing:true});render();banner('No accepted run is recorded. Review the frozen settings before retrying this same confirmation.'); }
   } catch(error) {banner('Cannot check the launch outcome: '+error.message);}
 }
