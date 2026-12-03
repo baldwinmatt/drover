@@ -4615,7 +4615,7 @@ for line in sys.stdin:
  request=json.loads(line)
  if target=='slow': time.sleep(10)
  with Path({log:?}).open('a') as out: out.write(target+' '+request['op']+'\n')
- if request['op']=='hello': data={{'protocol':{protocol},'spoke_id':'spoke','herdr_session':'demo'}}
+ if request['op']=='hello': data={{'protocol':{protocol},'spoke_id':'spoke','herdr_session':'demo','herdr_target':{{'backend':'tui','session':'demo','socket':None,'machine':None}}}}
  else: data={{'events':[],'answer_receipts':[],'next':None}}
  print(json.dumps({{'ok':True,'data':data}}),flush=True)
 "#,
@@ -4627,6 +4627,18 @@ for line in sys.stdin:
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut hub = hub(dir.path());
         for (id, target) in [("a-slow", "slow"), ("z-healthy", "healthy")] {
+            {
+                let mut store = hub.store.lock().unwrap();
+                store.upsert_host(id, target).unwrap();
+                store
+                    .data
+                    .hosts
+                    .iter_mut()
+                    .find(|host| host.id == id)
+                    .unwrap()
+                    .herdr_target = Some(crate::herdr::HerdrTarget::tui("demo"));
+                store.save().unwrap();
+            }
             let cfg = crate::host::RemoteConfig {
                 id: id.into(),
                 target: target.into(),
