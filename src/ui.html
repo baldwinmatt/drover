@@ -742,7 +742,7 @@ document.addEventListener('keydown', (e) => {
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem]');
   if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) || document.activeElement.isContentEditable || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
-  if ((e.key === '+' || e.key === '-') && /^(proj|ws):/.test(sel)) { e.preventDefault(); return changePriority(e.key === '+' ? -1 : 1); }
+  if ((e.key === '+' || e.key === '-') && /^(proj|ws):/.test(sel)) { e.preventDefault(); if(e.repeat) return; return changePriority(e.key === '+' ? -1 : 1); }
   if (/^(BUTTON|A)$/.test(document.activeElement.tagName)) return;
   const rows = [...document.querySelectorAll('#rail [data-sel]')].filter(e=>e.getClientRects().length), i = rows.findIndex(r => r.dataset.sel === sel), k = sel.split(':').slice(1).join(':');
   if (e.key === 'j' && rows[i + 1]) go(rows[i + 1].dataset.sel); else if (e.key === 'k' && rows[i - 1]) go(rows[i - 1].dataset.sel);

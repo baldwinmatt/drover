@@ -94,6 +94,9 @@ try {
  await heldOverview.request.respond({status:200,contentType:'application/json',body:heldOverview.body});
  await a.evaluate(()=>window.oldPoll);
  assert.equal(await a.evaluate(()=>wsOf('wb').priority),'now','older poll restored stale owner state');
+ await a.evaluate(()=>{document.activeElement.blur();document.dispatchEvent(new KeyboardEvent('keydown',{key:'-',repeat:true,bubbles:true}));});
+ await new Promise(r=>setTimeout(r,300));await a.evaluate(()=>refresh(true));
+ assert.equal(await a.evaluate(()=>wsOf('wb').priority),'now','auto-repeat must not lower priority');
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
