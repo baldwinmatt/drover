@@ -826,7 +826,7 @@ pub fn seed_settings(
         );
     }
     if let Some(workflow_id) = &options.workflow_id {
-        return crate::workflow::resolve(
+        return crate::workflow::resolve_settings(
             data,
             ws,
             &crate::workflow::LaunchOptions {
@@ -1039,6 +1039,24 @@ pub fn preview(
     data: &StateData,
     request: &SourceRequest,
     options: &SourceOptions,
+    session: &str,
+) -> Result<SourcePreview> {
+    let preview = preview_settings(data, request, options, session)?;
+    if options.workflow_id.is_some()
+        && preview.settings.host == "local"
+        && !Path::new(&preview.settings.cwd).is_dir()
+    {
+        bail!(
+            "project checkout is unavailable on local: {}",
+            preview.settings.cwd
+        );
+    }
+    Ok(preview)
+}
+pub(crate) fn preview_settings(
+    data: &StateData,
+    request: &SourceRequest,
+    options: &SourceOptions,
     local_session: &str,
 ) -> Result<SourcePreview> {
     let (project, ws, host, source, prompt, label) = match request {
@@ -1192,6 +1210,17 @@ impl Store {
         expected: &SourcePreview,
         session: &str,
     ) -> Result<(crate::state::Run, bool)> {
+        if self.source_request(id).is_none() {
+            preview(&self.data, &expected.request, &expected.options, session)?;
+        }
+        self.create_preflighted_source_run(id, expected, session)
+    }
+    pub(crate) fn create_preflighted_source_run(
+        &mut self,
+        id: &str,
+        expected: &SourcePreview,
+        session: &str,
+    ) -> Result<(crate::state::Run, bool)> {
         valid_id(id)?;
         if let Some(run) = self.source_request(id) {
             ensure!(
@@ -1205,7 +1234,8 @@ impl Store {
             "execution session changed after preview"
         );
         ensure!(
-            preview(&self.data, &expected.request, &expected.options, session)? == *expected,
+            preview_settings(&self.data, &expected.request, &expected.options, session)?
+                == *expected,
             "source launch settings changed; preview again"
         );
         let l = &expected.settings;

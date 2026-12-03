@@ -5305,6 +5305,122 @@ fn filesystem_fault_shim(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn stalled_workflow_checkout_does_not_block_live_owner_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let state = dir.path().join("hub");
+    std::fs::create_dir(&state).unwrap();
+    let mut store = drover::state::Store::open(state.join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    let w = store.create_workstream(&p.id, "W").unwrap();
+    store
+        .configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), checkout.to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+    let workflow = store
+        .save_workflow(
+            &p.id,
+            None,
+            drover::workflow::WorkflowFields {
+                name: "Task".into(),
+                instructions: "Do the task".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+    let shim = filesystem_fault_shim(dir.path());
+    let h = start_with(
+        &state,
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_FS_STALL_PATH", checkout.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    std::thread::scope(|scope| {
+        let preview = scope.spawn(|| {
+            post(
+                &h,
+                &cookie,
+                &format!("/api/workstreams/{}/preview", w.id),
+                &serde_json::json!({"workflow_id":workflow.id,"prompt":"Task"}).to_string(),
+            )
+        });
+        wait_until("checkout stall to begin", || {
+            root.join("checkout.entered").exists()
+        });
+        let started = Instant::now();
+        get(&h, &cookie, "/api/overview");
+        let elapsed = started.elapsed();
+        std::fs::write(root.join("checkout.release"), "release").unwrap();
+        let (status, reply) = preview.join().unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "checkout stat blocked live requests for {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn stalled_artifact_resolution_does_not_block_live_owner_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let doc = root.join("stalled.md");
+    std::fs::write(&doc, "fixture").unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let h = start_with(
+        &dir.path().join("hub"),
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_FS_STALL_PATH", doc.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    std::thread::scope(|scope| {
+        let attaching=scope.spawn(|| post(&h,&cookie,"/api/artifacts/attach",&serde_json::json!({
+            "scope":{"kind":"workstream","id":ws},"reference":{"kind":"file","host":"local","path":doc},"title":"Doc"
+        }).to_string()));
+        wait_until("filesystem stall to begin", || {
+            root.join("stalled.md.entered").exists()
+        });
+        let started = Instant::now();
+        get(&h, &cookie, "/api/overview");
+        let elapsed = started.elapsed();
+        std::fs::write(root.join("stalled.md.release"), "release").unwrap();
+        let (status, reply) = attaching.join().unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "artifact path resolution blocked live requests for {elapsed:?}"
+        );
+    });
+}
+
+#[test]
 fn state_and_ledger_sync_parent_directories() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());

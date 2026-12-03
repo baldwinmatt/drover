@@ -86,3 +86,43 @@ static int observed_fcntl(int fd, int command, ...) {
 __attribute__((used)) static struct { const void *replacement; const void *original; }
 interpose_fcntl __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_fcntl, (const void *)fcntl };
 #endif
+
+// A bounded filesystem stall models an unavailable network mount without
+// requiring one in CI. Other paths and all state writes remain usable.
+static void stall_path(const char *path) {
+    const char *target = getenv("TEST_FS_STALL_PATH");
+    if (!target || strcmp(target, path) != 0) return;
+    char entered[4096], release[4096];
+    snprintf(entered, sizeof(entered), "%s.entered", target);
+    snprintf(release, sizeof(release), "%s.release", target);
+    int fd = open(entered, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 200 && access(release, F_OK) != 0; i++) usleep(10000);
+}
+static int stalled_lstat(const char *path, struct stat *status) {
+    stall_path(path);
+#ifdef __APPLE__
+    return lstat(path, status);
+#else
+    int (*real_lstat)(const char *, struct stat *) = dlsym(RTLD_NEXT, "lstat");
+    return real_lstat(path, status);
+#endif
+}
+static int stalled_stat(const char *path, struct stat *status) {
+    stall_path(path);
+#ifdef __APPLE__
+    return stat(path, status);
+#else
+    int (*real_stat)(const char *, struct stat *) = dlsym(RTLD_NEXT, "stat");
+    return real_stat(path, status);
+#endif
+}
+#ifdef __APPLE__
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_lstat __attribute__((section("__DATA,__interpose"))) = { (const void *)stalled_lstat, (const void *)lstat };
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_stat __attribute__((section("__DATA,__interpose"))) = { (const void *)stalled_stat, (const void *)stat };
+#else
+int lstat(const char *path, struct stat *status) { return stalled_lstat(path, status); }
+int stat(const char *path, struct stat *status) { return stalled_stat(path, status); }
+#endif

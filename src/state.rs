@@ -890,6 +890,18 @@ impl Store {
         herdr_session: &str,
         options: &crate::workflow::LaunchOptions,
     ) -> Result<(Run, bool)> {
+        if self.workflow_request(request_id).is_none() {
+            crate::workflow::resolve(&self.data, &settings.workstream_id, options)?;
+        }
+        self.create_preflighted_workflow_run(request_id, settings, herdr_session, options)
+    }
+    pub(crate) fn create_preflighted_workflow_run(
+        &mut self,
+        request_id: &str,
+        settings: crate::workflow::EffectiveLaunch,
+        herdr_session: &str,
+        options: &crate::workflow::LaunchOptions,
+    ) -> Result<(Run, bool)> {
         if request_id.is_empty()
             || request_id.len() > 100
             || !request_id
@@ -909,7 +921,9 @@ impl Store {
         }
         // Validate and insert under this store lock: a concurrent template edit
         // cannot turn a definitely rejected confirmation into a late accepted run.
-        if crate::workflow::resolve(&self.data, &settings.workstream_id, options)? != settings {
+        if crate::workflow::resolve_settings(&self.data, &settings.workstream_id, options)?
+            != settings
+        {
             bail!("launch settings changed; preview again before launching");
         }
         let mut run = self.build_run(

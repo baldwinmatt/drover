@@ -635,7 +635,7 @@ impl Hub {
         let (run, created) = if let (Some((request_id, options)), Some(settings)) =
             (confirmation, settings.as_ref())
         {
-            self.store.lock().unwrap().create_workflow_run(
+            self.store.lock().unwrap().create_preflighted_workflow_run(
                 request_id,
                 settings.clone(),
                 &server_session,
@@ -1687,16 +1687,24 @@ impl Hub {
                 artifact_id,
                 group,
                 title,
-            } => match self.store.lock().unwrap().attach_artifact(
-                scope,
-                reference,
-                artifact_id,
-                group,
-                &title,
-            ) {
-                Ok(artifact) => Response::Artifact { ok: true, artifact },
-                Err(e) => err(e),
-            },
+            } => {
+                let prepared = match reference {
+                    Some(reference) => match self.prepare_artifact(reference, group).await {
+                        Ok(prepared) => Some(prepared),
+                        Err(e) => return err(e),
+                    },
+                    None => None,
+                };
+                match self.store.lock().unwrap().attach_prepared_artifact(
+                    scope,
+                    artifact_id,
+                    &title,
+                    prepared,
+                ) {
+                    Ok(artifact) => Response::Artifact { ok: true, artifact },
+                    Err(e) => err(e),
+                }
+            }
             Request::DetachArtifact {
                 attachment_id,
                 expected_revision,
@@ -1737,15 +1745,21 @@ impl Hub {
                 group,
                 title,
                 handoff,
-            } => match self
-                .store
-                .lock()
-                .unwrap()
-                .report_artifact(&run_id, &report_id, reference, group, &title, handoff)
-            {
-                Ok(artifact) => Response::Artifact { ok: true, artifact },
-                Err(e) => err(e),
-            },
+            } => {
+                let prepared = match self.prepare_artifact(reference, group).await {
+                    Ok(prepared) => prepared,
+                    Err(e) => return err(e),
+                };
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .report_prepared_artifact(&run_id, &report_id, &title, handoff, prepared)
+                {
+                    Ok(artifact) => Response::Artifact { ok: true, artifact },
+                    Err(e) => err(e),
+                }
+            }
             Request::AcknowledgeArtifact { attention_id } => match self
                 .store
                 .lock()
@@ -1879,7 +1893,7 @@ impl Hub {
             } => {
                 let preview = {
                     let store = self.store.lock().unwrap();
-                    crate::workflow::resolve(&store.data, &workstream_id, &options)
+                    crate::workflow::resolve_settings(&store.data, &workstream_id, &options)
                 };
                 match preview {
                     Ok(preview) => match self.verify_workflow_host(&preview).await {
@@ -1922,7 +1936,7 @@ impl Hub {
                         ))
                     };
                 }
-                let settings = crate::workflow::resolve(
+                let settings = crate::workflow::resolve_settings(
                     &self.store.lock().unwrap().data,
                     &workstream_id,
                     &options,
@@ -2817,6 +2831,22 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
 }
 
 impl Hub {
+    async fn prepare_artifact(
+        &self,
+        reference: crate::artifacts::ArtifactReference,
+        group: Option<crate::artifacts::ArtifactGroup>,
+    ) -> Result<crate::artifacts::PreparedArtifact> {
+        let data = self.store.lock().unwrap().data.artifact_data.clone();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                crate::artifacts::PreparedArtifact::read(&data, reference, group)
+            }),
+        )
+        .await
+        .context("artifact filesystem preflight timed out")?
+        .context("artifact preflight worker failed")?
+    }
     fn source_binding(
         &self,
         host: &str,
@@ -3147,7 +3177,7 @@ impl Hub {
         if let crate::planning::SourceRequest::Map { map_id, .. } = request {
             self.refresh_map(map_id).await?;
         }
-        let preview = crate::planning::preview(
+        let preview = crate::planning::preview_settings(
             &self.store.lock().unwrap().data,
             request,
             options,
@@ -3215,7 +3245,7 @@ impl Hub {
             .store
             .lock()
             .unwrap()
-            .create_source_run(request_id, expected, &session)?;
+            .create_preflighted_source_run(request_id, expected, &session)?;
         if !created {
             return Ok(run);
         }

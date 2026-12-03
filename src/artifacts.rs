@@ -415,6 +415,90 @@ pub fn identify(
         }
     }
 }
+/// Filesystem observations prepared before taking the Store lock. Applying an
+/// artifact uses only these observations, including provisional alias recovery.
+pub(crate) struct PreparedArtifact {
+    reference: ArtifactReference,
+    group: Option<ArtifactGroup>,
+    resolutions: Vec<ArtifactResolution>,
+}
+struct ArtifactResolution {
+    reference: ArtifactReference,
+    group: Option<ArtifactGroup>,
+    result: std::result::Result<(ArtifactIdentity, ArtifactGroup, String), String>,
+}
+impl PreparedArtifact {
+    pub(crate) fn read(
+        data: &ArtifactData,
+        reference: ArtifactReference,
+        group: Option<ArtifactGroup>,
+    ) -> Result<Self> {
+        let primary = identify(reference.clone(), group)?;
+        let host = match &primary.0 {
+            ArtifactIdentity::File { host, .. } | ArtifactIdentity::UnresolvedFile { host, .. } => {
+                Some(host)
+            }
+            _ => None,
+        };
+        let mut refs = Vec::new();
+        for artifact in &data.artifacts {
+            if matches!(&artifact.identity, ArtifactIdentity::UnresolvedFile {host:old,..} if Some(old)==host)
+            {
+                refs.extend(
+                    artifact
+                        .references
+                        .iter()
+                        .map(|r| (r.clone(), Some(artifact.group))),
+                );
+            }
+        }
+        for report in &data.reports {
+            if matches!(&report.identity, Some(ArtifactIdentity::UnresolvedFile {host:old,..}) if Some(old)==host)
+            {
+                if let Some(reference) = &report.reference {
+                    refs.push((reference.clone(), Some(report.group)));
+                }
+            }
+        }
+        let mut resolutions: Vec<_> = refs
+            .into_iter()
+            .map(|(r, g)| {
+                let resolved = identify(r.clone(), g).map_err(|e| e.to_string());
+                ArtifactResolution {
+                    reference: r,
+                    group: g,
+                    result: resolved,
+                }
+            })
+            .collect();
+        resolutions.push(ArtifactResolution {
+            reference: reference.clone(),
+            group,
+            result: Ok(primary),
+        });
+        let prepared = Self {
+            reference,
+            group,
+            resolutions,
+        };
+        prepared.resolve(&prepared.reference, prepared.group)?;
+        Ok(prepared)
+    }
+    fn resolve(
+        &self,
+        reference: &ArtifactReference,
+        group: Option<ArtifactGroup>,
+    ) -> Result<(ArtifactIdentity, ArtifactGroup, String)> {
+        self.resolutions
+            .iter()
+            .find(|r| &r.reference == reference && r.group == group)
+            .context("artifact references changed during preflight; retry")?
+            .result
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+}
+
 /// Shared preflight for hub application and execution-host durable enqueue.
 pub(crate) fn validate_report(
     report_id: &str,
@@ -548,7 +632,16 @@ impl Store {
         group: Option<ArtifactGroup>,
         title: &str,
     ) -> Result<String> {
-        let (identity, group, access) = identify(reference.clone(), group)?;
+        let prepared = PreparedArtifact::read(&self.data.artifact_data, reference, group)?;
+        self.ensure_prepared_artifact(&prepared, title)
+    }
+    fn ensure_prepared_artifact(
+        &mut self,
+        prepared: &PreparedArtifact,
+        title: &str,
+    ) -> Result<String> {
+        let reference = prepared.reference.clone();
+        let (identity, group, access) = prepared.resolve(&reference, prepared.group)?;
         let unresolved = matches!(identity, ArtifactIdentity::UnresolvedFile { .. });
         let mut candidates = vec![];
         for artifact in &self.data.artifact_data.artifacts {
@@ -561,7 +654,8 @@ impl Store {
             let resolves_to_identity = !unresolved
                 && provisional
                 && artifact.references.iter().any(|r| {
-                    identify(r.clone(), Some(artifact.group))
+                    prepared
+                        .resolve(r, Some(artifact.group))
                         .is_ok_and(|(resolved, _, _)| resolved == identity)
                 });
             if artifact.identity == identity
@@ -688,9 +782,21 @@ impl Store {
         group: Option<ArtifactGroup>,
         title: &str,
     ) -> Result<Artifact> {
+        let prepared = reference
+            .map(|r| PreparedArtifact::read(&self.data.artifact_data, r, group))
+            .transpose()?;
+        self.attach_prepared_artifact(scope, artifact_id, title, prepared)
+    }
+    pub(crate) fn attach_prepared_artifact(
+        &mut self,
+        scope: AttachmentScope,
+        artifact_id: Option<String>,
+        title: &str,
+        prepared: Option<PreparedArtifact>,
+    ) -> Result<Artifact> {
         self.artifact_transaction(|s| {
-            let id = match (reference, artifact_id) {
-                (Some(reference), None) => s.ensure_artifact(reference, group, title)?,
+            let id = match (prepared, artifact_id) {
+                (Some(prepared), None) => s.ensure_prepared_artifact(&prepared, title)?,
                 (None, Some(id)) => s.canonical_artifact_id(&id).context("unknown artifact")?,
                 _ => bail!("provide one artifact reference or existing artifact ID"),
             };
@@ -736,8 +842,29 @@ impl Store {
         title: &str,
         handoff: bool,
     ) -> Result<Artifact> {
-        let (report_id, report_title, report_identity, report_group) =
-            validate_report(report_id, &reference, group, title, handoff)?;
+        let prepared = PreparedArtifact::read(&self.data.artifact_data, reference, group)?;
+        self.report_prepared_artifact(run_id, report_id, title, handoff, prepared)
+    }
+    pub(crate) fn report_prepared_artifact(
+        &mut self,
+        run_id: &str,
+        report_id: &str,
+        title: &str,
+        handoff: bool,
+        prepared: PreparedArtifact,
+    ) -> Result<Artifact> {
+        let reference = prepared.reference.clone();
+        let report_id = clean(report_id, 200, "report ID")?;
+        let report_title = if title.trim().is_empty() {
+            String::new()
+        } else {
+            clean(title, 300, "artifact title")?
+        };
+        let (report_identity, report_group, _) = prepared.resolve(&reference, prepared.group)?;
+        anyhow::ensure!(
+            !handoff || matches!(report_identity, ArtifactIdentity::PullRequest { .. }),
+            "handoff requires a PR artifact"
+        );
         self.artifact_transaction(|s| {
             let run = s
                 .data
@@ -790,7 +917,7 @@ impl Store {
                             .reference
                             .as_ref()
                             .map(|original| {
-                                identify(original.clone(), Some(report.group)).map(|r| r.0)
+                                prepared.resolve(original, Some(report.group)).map(|r| r.0)
                             })
                             .transpose()?
                             .unwrap_or_else(|| initial.clone())
@@ -809,7 +936,7 @@ impl Store {
                         && report.group == report_group,
                     "report ID already belongs to another report"
                 );
-                let id = s.ensure_artifact(reference.clone(), group, title)?;
+                let id = s.ensure_prepared_artifact(&prepared, title)?;
                 anyhow::ensure!(
                     s.canonical_artifact_id(&report.artifact_id).as_deref() == Some(id.as_str()),
                     "report reference changed identity"
@@ -823,7 +950,7 @@ impl Store {
                     .unwrap()
                     .clone());
             }
-            let id = s.ensure_artifact(reference.clone(), group, title)?;
+            let id = s.ensure_prepared_artifact(&prepared, title)?;
             let artifact = s
                 .data
                 .artifact_data

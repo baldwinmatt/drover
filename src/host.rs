@@ -973,7 +973,22 @@ impl Herdr {
 
     pub async fn directory_exists(&self, path: &str) -> Result<bool, HerdrError> {
         match self {
-            Self::Local(_) => Ok(std::path::Path::new(path).is_dir()),
+            Self::Local(_) => {
+                let path = path.to_owned();
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::task::spawn_blocking(move || std::path::Path::new(&path).is_dir()),
+                )
+                .await
+                .map_err(|_| HerdrError {
+                    kind: "timeout".into(),
+                    message: "directory preflight timed out".into(),
+                })?
+                .map_err(|e| HerdrError {
+                    kind: "unavailable".into(),
+                    message: format!("directory preflight worker failed: {e}"),
+                })
+            }
             Self::Remote(l) => {
                 let value = l
                     .call(

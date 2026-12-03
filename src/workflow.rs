@@ -136,6 +136,20 @@ pub fn resolve(
     workstream_id: &str,
     options: &LaunchOptions,
 ) -> Result<EffectiveLaunch> {
+    let settings = resolve_settings(data, workstream_id, options)?;
+    if settings.host == "local" && !Path::new(&settings.cwd).is_dir() {
+        bail!("project checkout is unavailable on local: {}", settings.cwd);
+    }
+    Ok(settings)
+}
+
+/// Pure settings validation for the hub's locked commit; execution-host
+/// directory preflight is performed before entering that commit.
+pub(crate) fn resolve_settings(
+    data: &StateData,
+    workstream_id: &str,
+    options: &LaunchOptions,
+) -> Result<EffectiveLaunch> {
     let workstream = data
         .workstreams
         .iter()
@@ -164,7 +178,7 @@ pub fn resolve(
         .checkouts
         .get(host)
         .context("project checkout is missing for this host; configure it on the project")?;
-    if !Path::new(cwd).is_absolute() || (host == "local" && !Path::new(cwd).is_dir()) {
+    if !Path::new(cwd).is_absolute() {
         bail!("project checkout is unavailable on {host}: {cwd}");
     }
     let cli = options
