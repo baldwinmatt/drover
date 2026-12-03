@@ -502,7 +502,7 @@ impl GitHub {
                     .artifact_data
                     .attention
                     .iter()
-                    .filter(|item| item.artifact_id == a.id)
+                    .filter(|item| item.artifact_id == a.id && item.active)
                 {
                     if !target.iter().any(|t| t.project_id == attention.project_id) {
                         let owner = data
@@ -534,6 +534,9 @@ impl GitHub {
         }
         let mut pulls = vec![];
         for ((repository, number), projects) in targets {
+            if projects.is_empty() {
+                continue;
+            }
             let result = self.pull(&repository, number).await;
             let (title, observation) = match result {
                 Ok((t, o)) => (t, Ok(o)),
@@ -1599,6 +1602,33 @@ mod tests {
             .any(|e| e.kind == "github_observed"
                 && e.outcome.as_deref() == Some("open; approvals=1")));
     }
+    #[tokio::test]
+    async fn detached_prs_without_active_attention_are_not_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        s.ensure_artifact(
+            ArtifactReference::Url {
+                url: "https://github.com/example/repo/pull/1".into(),
+            },
+            None,
+            "Merged PR",
+        )
+        .unwrap();
+        let mut merged = snapshot(false, &[], &[]);
+        merged.state = "merged".into();
+        s.data.artifact_data.artifacts[0].github = Some(merged);
+        let client = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base: "http://127.0.0.1:9".into(),
+            tokens: BTreeMap::new(),
+        };
+        let sync = client.collect(&s.data).await;
+        assert!(
+            sync.pulls.is_empty(),
+            "unattached historical PRs must not produce poll requests"
+        );
+    }
+
     #[tokio::test]
     async fn incomplete_policy_and_wrong_check_producers_never_clear_or_create_failures() {
         use axum::{
