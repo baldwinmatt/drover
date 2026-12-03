@@ -650,7 +650,7 @@ const go = (s) => { clearQueueToast();if(s!==sel) {previewGeneration++;launchPre
 // ---- data ---------------------------------------------------------------------
 let refreshing=0,refreshGeneration=0;
 async function refresh(force) {
-  if(!force&&refreshing) return;
+  if(!force&&(refreshing || document.hidden)) return;
   refreshing++;
   const generation=++refreshGeneration;
   try {
@@ -670,6 +670,7 @@ async function refresh(force) {
     void refreshHistory();
   } catch (err) { if (generation===refreshGeneration && err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } } finally {refreshing--;}
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden && !$('shell').hidden) void refresh(true);});
 const actionBusy = new Set();
 async function act(fn, refusal, key) {
   if(key && actionBusy.has(key)) return false;

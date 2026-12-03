@@ -19,7 +19,7 @@ const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--her
 let browser;
 try {
  for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
- browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const a=await browser.newPage(),errors=[];a.on('pageerror',e=>errors.push(String(e)));
+ browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const a=await browser.newPage(),errors=[];a.on('pageerror',e=>errors.push(String(e)));const observedRequests=[];a.on('request',request=>observedRequests.push(request.url()));
  await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await loginWhenReady(a,readFileSync(join(dir,'auth-token'),'utf8').trim());await a.waitForSelector('[data-workflow-preview]');
  await a.evaluate(()=>clearInterval(timer));
  const set=async(selector,value)=>a.$eval(selector,(e,v)=>{e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));},value);
@@ -123,6 +123,10 @@ try {
  await a.evaluate(()=>go('ws:wa'));
  assert.equal(await a.$eval('#queue-toast',e=>e.textContent),'','navigation must clear stale queue announcements');
  await a.evaluate(()=>changePriority(1));await a.waitForFunction(()=>!$('queue-toast').textContent,{timeout:5000});
+ const beforeHidden=observedRequests.length;
+ await a.evaluate(async()=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});await refresh(false);});
+ assert.equal(observedRequests.length,beforeHidden,'hidden tab continued polling the full run list');
+ await a.evaluate(async()=>{delete document.hidden;await refresh(true);});
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
