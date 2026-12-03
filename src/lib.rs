@@ -41,3 +41,28 @@ pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
     .sync_all()?;
     Ok(())
 }
+
+/// A transient connection or descriptor shortage must not stop the Unix server.
+pub(crate) async fn accept_unix(
+    listener: &tokio::net::UnixListener,
+) -> (tokio::net::UnixStream, tokio::net::unix::SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(connection) => return connection,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(error) => {
+                eprintln!("Unix socket accept failed: {error}; retrying after resources recover");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}

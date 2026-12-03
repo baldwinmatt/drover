@@ -444,7 +444,7 @@ pub async fn serve(listener: UnixListener, spoke: Spoke) -> Result<()> {
     let spoke = Arc::new(spoke);
     spoke.remote_mcp.start();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = crate::accept_unix(&listener).await;
         let spoke = spoke.clone();
         tokio::spawn(async move {
             if let Err(e) = serve_conn(spoke, stream).await {

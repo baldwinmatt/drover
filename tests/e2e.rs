@@ -208,6 +208,91 @@ fn free_port() -> u16 {
         .port()
 }
 
+fn configure_test_nofile_limit(command: &mut Command, env: &[(&str, &str)]) {
+    if let Some((_, limit)) = env.iter().find(|(key, _)| *key == "TEST_NOFILE_LIMIT") {
+        use std::os::unix::process::CommandExt;
+        let limit: libc::rlim_t = limit.parse().unwrap();
+        // SAFETY: only the spawned child changes its descriptor limit.
+        unsafe {
+            command.pre_exec(move || {
+                let limits = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return() {
+    use std::os::unix::net::UnixStream;
+    let mut failures = Vec::new();
+    for spoke_mode in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hub = None;
+        let mut spoke = None;
+        let (socket, child) = if spoke_mode {
+            spoke = Some(start_spoke(dir.path(), &[("TEST_NOFILE_LIMIT", "48")]));
+            let spoke = spoke.as_mut().unwrap();
+            (spoke.socket.clone(), &mut spoke.child)
+        } else {
+            hub = Some(start_with(
+                dir.path(),
+                "demo",
+                &[("TEST_NOFILE_LIMIT", "48")],
+            ));
+            (
+                dir.path().join("hub.sock"),
+                &mut hub.as_mut().unwrap().child,
+            )
+        };
+        let mut connections = Vec::new();
+        for _ in 0..80 {
+            match UnixStream::connect(&socket) {
+                Ok(stream) => connections.push(stream),
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        if child.try_wait().unwrap().is_some() {
+            failures.push(format!(
+                "{} exited after descriptor exhaustion ({} held connections)",
+                if spoke_mode { "spoke" } else { "hub" },
+                connections.len()
+            ));
+            continue;
+        }
+        drop(connections);
+        std::thread::sleep(Duration::from_millis(1200));
+        let mut socket = UnixStream::connect(socket).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(
+            socket,
+            "{}",
+            if spoke_mode {
+                r#"{"op":"hello"}"#
+            } else {
+                r#"{"op":"overview"}"#
+            }
+        )
+        .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(socket), &mut line).unwrap();
+        assert_eq!(json(&line)["ok"], true);
+        drop(hub);
+        drop(spoke);
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 fn start(dir: &std::path::Path, session: &str) -> Hub {
     start_with(dir, session, &[])
 }
@@ -245,6 +330,7 @@ fn start_selection(
     for _ in 0..5 {
         let port = free_port();
         let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+        configure_test_nofile_limit(&mut command, env);
         command
             .envs(env.iter().copied())
             .args(["hub", "--state-dir"])
@@ -2450,6 +2536,7 @@ fn start_spoke_selection(
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("spoke.sock");
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    configure_test_nofile_limit(&mut command, env);
     command
         .envs(env.iter().copied())
         .args(["spoke", "--state-dir"])

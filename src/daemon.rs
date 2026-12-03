@@ -2775,7 +2775,7 @@ pub async fn run(
     });
     tokio::spawn(monitor(hub.clone()));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = crate::accept_unix(&listener).await;
         let hub = hub.clone();
         tokio::spawn(async move {
             if let Err(e) = serve_conn(hub, stream).await {
