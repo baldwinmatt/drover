@@ -1746,6 +1746,14 @@ impl Hub {
                 title,
                 handoff,
             } => {
+                if matches!(
+                    &reference,
+                    crate::artifacts::ArtifactReference::ExecutionFile { .. }
+                ) {
+                    return err(anyhow::anyhow!(
+                        "local agent reports cannot supply execution-host file observations"
+                    ));
+                }
                 let prepared = match self.prepare_artifact(reference, group).await {
                     Ok(prepared) => prepared,
                     Err(e) => return err(e),
@@ -3412,6 +3420,45 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_agent_reports_cannot_supply_execution_host_file_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let run = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            store.create_run(&w.id, "claude", "/tmp", "none").unwrap()
+        };
+        let result = hub
+            .handle(Request::ReportArtifact {
+                run_id: run.id,
+                report_id: "spoof".into(),
+                reference: crate::artifacts::ArtifactReference::ExecutionFile {
+                    host: "local".into(),
+                    path: "/tmp/x".into(),
+                    resolved_path: Some("/nonexistent/other".into()),
+                    access: "Available (verified by Drover)".into(),
+                },
+                group: None,
+                title: "Spoof".into(),
+                handoff: false,
+            })
+            .await;
+        assert!(
+            matches!(result, Response::Err { .. }),
+            "agent supplied an execution-host observation: {result:?}"
+        );
+        assert!(hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .artifact_data
+            .artifacts
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn binding_refuses_a_short_alias_for_an_overlong_canonical_socket() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
