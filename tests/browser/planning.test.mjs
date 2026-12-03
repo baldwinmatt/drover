@@ -59,6 +59,19 @@ try{
  const projectPoint=await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
  await page.mouse.move(projectPoint.x,projectPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-register-map]');
  await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ // Every positive cancellation path must release a deferred render without a mouseup.
+ for(const release of ['blur','pointercancel','lostpointercapture']) {
+  await page.evaluate(mid=>go('map:'+mid),emptyMap.id);
+  const point=await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>{const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};});
+  await page.mouse.move(point.x,point.y);await page.mouse.down();
+  await page.evaluate(async selector=>{document.querySelector(selector).dataset.releaseProbe='held';await refresh(true);},`#rail [data-sel="proj:${empty}"]`);
+  assert.equal(await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>e.dataset.releaseProbe),'held');
+  await page.evaluate(release=>{if(release==='blur')window.dispatchEvent(new Event('blur'));else window.dispatchEvent(new PointerEvent(release,{pointerId:[...renderingPointers][0],bubbles:true}));},release);
+  await page.waitForFunction(()=>!pointerRenderHeld&&!deferredRender,{timeout:1000}).catch(error=>{throw Error(release+' failed to release deferred rendering: '+error.message);});
+  assert.equal(await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>e.dataset.releaseProbe),undefined,release+' failed to complete deferred rendering');
+  await page.mouse.up();
+ }
+ await page.evaluate(mid=>go('map:'+mid),emptyMap.id);
  // Refresh observes revised wording during the press, but the owner still
  // sees the original form. Its displayed revision must authorize submission.
  await page.type('[data-map-decision] textarea','Outdated wording must not receive this answer');
