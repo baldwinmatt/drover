@@ -5385,6 +5385,45 @@ fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
 }
 
 #[test]
+fn adopting_an_unknown_local_launch_recovers_its_live_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("hub");
+    std::fs::create_dir(&state).unwrap();
+    let mut store = drover::state::Store::open(state.join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    let w = store.create_workstream(&p.id, "W").unwrap();
+    let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    store
+        .update_run(&run.id, |r| {
+            r.status = drover::state::RunStatus::Unknown;
+            r.pane_id = Some("w1:p9".into());
+            r.terminal_id = Some("term_new".into());
+        })
+        .unwrap();
+    drop(store);
+    let panes = dir.path().join("panes");
+    std::fs::write(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","agent":"claude","agent_session":"live","agent_status":"working"}]}"#).unwrap();
+    let h = start_with(
+        &state,
+        "demo",
+        &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+    );
+    let c = login(&h);
+    let (status, reply) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{}/adopt", w.id),
+        r#"{"pane_id":"w1:p9"}"#,
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["run"]["status"], "running");
+    assert_eq!(
+        run_view(&h, &c, reply["run"]["id"].as_str().unwrap())["verification"]["state"],
+        "verified"
+    );
+}
+
+#[test]
 fn adopting_a_pane_mid_launch_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let panes = dir.path().join("panes.json");

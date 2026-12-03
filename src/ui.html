@@ -418,7 +418,7 @@ function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
   const untracked = (P?.panes ?? []).filter(p => !D.runs.some(r =>
     r.host === 'local' && r.herdr_session === P.herdr_session &&
-    ['running','launching','unknown'].includes(r.status) &&
+    ['running','launching'].includes(r.status) &&
     r.pane_id === p.pane_id && r.terminal_id === p.terminal_id &&
     (r.status !== 'running' || !r.agent_session || !p.agent_session || r.agent_session === p.agent_session)));
   const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
