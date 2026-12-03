@@ -245,6 +245,46 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     }
     checks
 }
+fn validate_probe_responses(responses: &[serde_json::Value]) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    ensure!(
+        responses.len() == 2
+            && responses
+                .iter()
+                .all(|v| v["jsonrpc"] == "2.0" && v["result"].is_object()),
+        "MCP handshake/catalog unavailable"
+    );
+    let initialize = responses
+        .iter()
+        .find(|v| v["id"] == 1)
+        .context("MCP initialize response ID missing")?;
+    let catalog = responses
+        .iter()
+        .find(|v| v["id"] == 2)
+        .context("MCP tools/list response ID missing")?;
+    ensure!(
+        initialize["result"]["protocolVersion"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "MCP protocol version missing"
+    );
+    let tools = catalog["result"]["tools"]
+        .as_array()
+        .context("MCP tools catalog missing")?;
+    for name in [
+        "drover_report_status",
+        "drover_report_artifact",
+        "drover_report_push",
+        "drover_ask_question",
+        "drover_get_answer",
+    ] {
+        ensure!(
+            tools.iter().any(|tool| tool["name"] == name),
+            "MCP tools catalog missing {name}"
+        );
+    }
+    Ok(())
+}
 async fn mcp_probe() -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
     let mut child = Command::new(std::env::current_exe()?)
@@ -264,15 +304,16 @@ async fn mcp_probe() -> anyhow::Result<()> {
         let mut input = child.stdin.take().unwrap();
         input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"doctor\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n").await?;
         let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut responses=Vec::new();
         for _ in 0..2 {
             use tokio::io::AsyncReadExt;
             let mut line = String::new();
             (&mut reader).take(65537).read_line(&mut line).await?;
             ensure!(line.len() <= 65536, "MCP probe response too large");
             let v: serde_json::Value = serde_json::from_str(&line)?;
-            ensure!(v.get("result").is_some(), "MCP handshake/catalog unavailable");
+            responses.push(v);
         }
-        Ok::<_, anyhow::Error>(())
+        validate_probe_responses(&responses)
     }).await.context("MCP probe timed out")?;
     let _ = child.kill().await;
     result
@@ -281,6 +322,24 @@ async fn mcp_probe() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mcp_probe_requires_matching_ids_and_the_actual_tool_catalog_in_either_order() {
+        use serde_json::json;
+        let initialize = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}});
+        let catalog = json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"drover_report_status"},{"name":"drover_report_artifact"},{"name":"drover_report_push"},{"name":"drover_ask_question"},{"name":"drover_get_answer"}]}});
+        validate_probe_responses(&[initialize.clone(), catalog.clone()]).unwrap();
+        validate_probe_responses(&[catalog.clone(), initialize.clone()]).unwrap();
+        for bad in [
+            json!({"jsonrpc":"2.0","id":2,"result":{"tools":[]}}),
+            json!({"jsonrpc":"2.0","id":99,"result":{"tools":[{"name":"drover_report_status"}]}}),
+            json!({"jsonrpc":"2.0","id":1,"result":{}}),
+        ] {
+            assert!(
+                validate_probe_responses(&[initialize.clone(), bad]).is_err(),
+                "unusable catalog was accepted"
+            );
+        }
+    }
     #[tokio::test]
     async fn dependency_failures_preserve_causes_without_misdiagnosing_every_cli_integration() {
         use std::os::unix::fs::PermissionsExt;

@@ -5319,13 +5319,25 @@ fn doctor_reports_missing_dependencies_checkouts_and_mcp_connections_without_wri
     for name in [
         "herdr version",
         "herdr connection",
-        "claude session integration",
+        "Herdr integration status",
         "checkout /nonexistent-checkout",
         "MCP hub socket",
         "MCP run scope",
     ] {
         assert_eq!(check(name)["ok"], false, "{name}");
     }
+    assert!(check("Herdr integration status")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("nonexistent-herdr"));
+    assert!(
+        !checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "claude session integration"),
+        "a failed query cannot diagnose an individual integration"
+    );
     assert_eq!(check("MCP stdio protocol")["ok"], true);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
