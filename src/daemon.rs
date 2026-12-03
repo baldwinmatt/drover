@@ -4130,7 +4130,13 @@ esac
         line.push(b'\n');
         w.write_all(&line).await.unwrap();
         // Let the handler start waiting, then hang up.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.active_waits.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("answer wait never registered");
         assert!(!conn.is_finished());
         drop(w);
         tokio::time::timeout(Duration::from_secs(2), conn)
@@ -4138,5 +4144,12 @@ esac
             .expect("handler kept waiting after the client hung up")
             .unwrap()
             .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while !hub.active_waits.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("abandoned answer wait remained active");
     }
 }
