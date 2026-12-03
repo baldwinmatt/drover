@@ -444,6 +444,20 @@ impl RemoteMcp {
             .is_some_and(|c| c.token == token);
         ensure!(allowed, "invalid run capability");
         let original_operation = operation.clone();
+        if ["report_artifact", "report_push"].contains(&name) {
+            let report_id = operation["report_id"]
+                .as_str()
+                .context("missing report ID")?
+                .trim();
+            let key = serde_json::to_string(&(run_id.as_str(), name, report_id))?;
+            if let Some(previous) = self.store.lock().unwrap().data.tool_reports.get(&key) {
+                ensure!(
+                    previous == &original_operation,
+                    "report ID already belongs to another payload"
+                );
+                return Ok(json!({"ok":true,"queued":true}));
+            }
+        }
         if let Request::ReportArtifact {
             reference, group, ..
         } = &mut request
@@ -629,6 +643,7 @@ impl RemoteMcp {
                         previous == &original_operation,
                         "report ID already belongs to another payload"
                     );
+                    return Ok(json!({"ok":true,"queued":true}));
                 }
                 self.capture(&run_id).await;
                 self.store.lock().unwrap().edit(|d| {
@@ -641,6 +656,7 @@ impl RemoteMcp {
                             previous == &original_operation,
                             "report ID already belongs to another payload"
                         );
+                        return Ok(());
                     }
                     d.tool_reports.insert(key, original_operation);
                     event(d, &run_id, RemotePayload::Tool { request: operation });
@@ -797,6 +813,54 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn exact_file_report_retry_keeps_its_first_durable_observation() {
+        use crate::artifacts::ArtifactReference;
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing-herdr", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        let alias = dir.path().join("current.md");
+        std::fs::write(&a, "A").unwrap();
+        std::fs::write(&b, "B").unwrap();
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        let request = || Request::ReportArtifact {
+            run_id: run.id.clone(),
+            report_id: "doc".into(),
+            reference: ArtifactReference::File {
+                host: "local".into(),
+                path: alias.to_str().unwrap().into(),
+            },
+            group: None,
+            title: "Doc".into(),
+            handoff: false,
+        };
+        mcp.agent(&token, request()).await.unwrap();
+        let first = mcp.sync(&[], &[], 0).unwrap().events;
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&b, &alias).unwrap();
+        mcp.agent(&token, request()).await.unwrap();
+        assert_eq!(
+            mcp.sync(&[], &[], 0).unwrap().events,
+            first,
+            "exact retry enqueued a changed file observation"
+        );
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&alias, &alias).unwrap();
+        assert_eq!(mcp.agent(&token, request()).await.unwrap()["queued"], true);
+        assert_eq!(mcp.sync(&[], &[], 0).unwrap().events, first);
+    }
+
     #[tokio::test]
     async fn conflicting_receipted_answer_does_not_block_sync_batch() {
         let dir = tempfile::tempdir().unwrap();
