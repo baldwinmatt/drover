@@ -1302,10 +1302,24 @@ mod tests {
             .attach_artifact(AttachmentScope::Workstream(w), Some(pr()), None, None, "")
             .is_err());
         assert!(s.data.artifact_data.artifacts.is_empty());
+        assert!(
+            s.data
+                .ledger_outbox
+                .iter()
+                .all(|e| !e.kind.starts_with("artifact_")),
+            "failed attachment left phantom outbox events"
+        );
         std::fs::remove_dir(tmp).unwrap();
         s.create_project("Later").unwrap();
         let s = Store::open(dir.path().join("state.json")).unwrap();
         assert!(s.data.artifact_data.artifacts.is_empty());
+        assert!(
+            s.ledger_events()
+                .unwrap()
+                .iter()
+                .all(|e| !e.kind.starts_with("artifact_")),
+            "failed attachment leaked into durable history"
+        );
     }
     struct RestoreSearch {
         path: PathBuf,
