@@ -142,6 +142,18 @@ pub struct SyncResult {
     pub pulls: Vec<PullUpdate>,
     pub watches: Vec<(WatchIdentity, Option<String>)>,
 }
+fn provider_title(title: &str) -> String {
+    let title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    if title.trim().is_empty() {
+        "Pull request".into()
+    } else {
+        title.trim().into()
+    }
+}
 #[derive(Clone)]
 pub struct GitHub {
     client: reqwest::Client,
@@ -383,12 +395,7 @@ impl GitHub {
         }
         .to_string();
         Ok((
-            pr["title"]
-                .as_str()
-                .unwrap_or("Pull request")
-                .chars()
-                .take(300)
-                .collect(),
+            provider_title(pr["title"].as_str().unwrap_or("Pull request")),
             PullObservation {
                 state,
                 author,
@@ -765,7 +772,8 @@ impl Store {
                     w.error = error;
                 }
             }
-            for update in sync.pulls {
+            for mut update in sync.pulls {
+                update.title = provider_title(&update.title);
                 let had_targets = !update.projects.is_empty();
                 let projects: Vec<_> = update
                     .projects
@@ -775,7 +783,7 @@ impl Store {
                 if had_targets && projects.is_empty() {
                     continue;
                 }
-                let id = s.ensure_artifact(
+                let Ok(id) = s.ensure_artifact(
                     ArtifactReference::Url {
                         url: format!(
                             "https://github.com/{}/pull/{}",
@@ -784,7 +792,11 @@ impl Store {
                     },
                     None,
                     &update.title,
-                )?;
+                ) else {
+                    // A malformed provider record must not roll back unrelated
+                    // PR observations or watch progress in this sync.
+                    continue;
+                };
                 let index = s
                     .data
                     .artifact_data
@@ -1061,6 +1073,41 @@ mod tests {
         })
         .unwrap();
     }
+    #[test]
+    fn provider_titles_cannot_poison_other_pull_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let pulls = [(1, "\u{0008}Bad\tTitle"), (2, "Good title"), (3, "\t\n")]
+            .into_iter()
+            .map(|(number, title)| PullUpdate {
+                repository: "example/repo".into(),
+                number,
+                title: title.into(),
+                observation: Ok(snapshot(false, &[], &[])),
+                projects: vec![ProjectTarget {
+                    project_id: p.id.clone(),
+                    owner_login: "owner".into(),
+                    discovered: true,
+                    watch_id: None,
+                }],
+            })
+            .collect();
+        s.apply_github(SyncResult {
+            pulls,
+            watches: vec![],
+        })
+        .unwrap();
+        let titles: Vec<_> = s
+            .data
+            .artifact_data
+            .artifacts
+            .iter()
+            .map(|a| a.title.as_str())
+            .collect();
+        assert_eq!(titles, ["BadTitle", "Good title", "Pull request"]);
+    }
+
     fn check_view(a: Option<&str>, b: Option<&str>, policy_known: bool) -> PullObservation {
         let required = BTreeSet::from([
             RequiredCheckIdentity {
