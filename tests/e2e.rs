@@ -7230,6 +7230,7 @@ fn run_summary_pages_exclude_launch_payloads_and_details_are_on_demand() {
     assert_eq!(page["runs"][0]["id"], run.id);
     assert_eq!(page["runs"][0]["completed_ms"], 41);
     assert_eq!(page["runs"][0]["archived_ms"], 42);
+    assert_eq!(page["runs"][0]["herdr_target"]["session"], "demo");
     assert!(page["runs"][0].get("launch").is_none());
     assert!(page["runs"][0].get("source_preview").is_none());
     assert!(page["runs"][0].get("verification").is_some());

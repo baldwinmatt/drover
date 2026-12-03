@@ -62,7 +62,7 @@ try {
   if(live) {
     let observed;
     for(let attempt=0;attempt<100;attempt++) {
-      observed=(await api('/runs')).body.runs.find(r=>r.id===id);
+      observed=(await api('/run-summaries/v1')).body.runs.find(r=>r.id===id);
       if(observed.pane_id) break;
       await pause(200);
     }
@@ -74,7 +74,7 @@ try {
   await start('target-replacement-does-not-exist');
   await page.reload();
   await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
-  const runs = (await api('/runs')).body.runs;
+  const runs = (await api('/run-summaries/v1')).body.runs;
   const pinned = runs.find(r=>r.id===id);
   assert.equal(pinned.herdr_target.session,selected,'restart must preserve the old run target');
   assert.equal(pinned.verification.controls.length,0,'another target cannot authorize control');

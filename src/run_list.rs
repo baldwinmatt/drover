@@ -3,6 +3,7 @@ use crate::state::*;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunSummary {
+    pub herdr_target: Option<crate::herdr::HerdrTarget>,
     pub archived_ms: Option<u64>,
     pub completed_ms: Option<u64>,
     pub agent_kind: AgentKind,
@@ -69,6 +70,7 @@ impl From<crate::daemon::RunView> for RunSummary {
     fn from(view: crate::daemon::RunView) -> Self {
         let r = view.run;
         Self {
+            herdr_target: r.herdr_target,
             archived_ms: r.archived_ms,
             completed_ms: r.completed_ms,
             agent_kind: r.agent_kind,
