@@ -2773,6 +2773,18 @@ pub async fn run(
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let validate_length = |socket: &Path| -> Result<()> {
+        // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
+        if socket.as_os_str().len() >= 100 {
+            anyhow::bail!(
+                "socket path is too long for a Unix socket ({} bytes): {}\nUse a shorter --state-dir or pass --socket with a shorter path",
+                socket.as_os_str().len(),
+                socket.display()
+            );
+        }
+        Ok(())
+    };
+    validate_length(socket)?;
     // MCP clients use the absolute canonical address, so validate and bind
     // that address before advertising a healthy hub or spoke.
     let parent = socket
@@ -2782,14 +2794,7 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
     let canonical = std::fs::canonicalize(parent)?
         .join(socket.file_name().context("socket path needs a filename")?);
     let socket = canonical.as_path();
-    // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
-    if socket.as_os_str().len() >= 100 {
-        anyhow::bail!(
-            "socket path is too long for a Unix socket ({} bytes): {}\nUse a shorter --state-dir or pass --socket with a shorter path",
-            socket.as_os_str().len(),
-            socket.display()
-        );
-    }
+    validate_length(socket)?;
     match std::fs::symlink_metadata(socket) {
         Ok(metadata) => anyhow::ensure!(
             metadata.file_type().is_socket(),
