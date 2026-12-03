@@ -1,6 +1,7 @@
 // Real Chrome + real hub + synthetic tracker, documents and panes.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {guardRequest} from './request-interception.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,realpathSync,mkdtempSync,readFileSync,writeFileSync,rmSync,mkdirSync,chmodSync,symlinkSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
@@ -8,6 +9,7 @@ import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
+const interceptionErrors=[];
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=mkdtempSync(join(realpathSync(tmpdir()),'d24-ui-')), checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
@@ -80,7 +82,7 @@ try{
  await page.type('[data-map-ticket="2"] textarea:not([readonly])','Unsent original text');
  // Hold a definitive old-authority refusal until a new-authority draft exists.
  await page.setRequestInterception(true);let heldRefusal;
- const holdRefusal=async req=>{if(req.url().endsWith('/decisions/2')&&req.method()==='POST'&&!heldRefusal){const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:JSON.stringify({...JSON.parse(req.postData()),revision:oldAuthorityMap.snapshot.revision})}),body=await r.json();assert.equal(body.outcome.kind,'refused');heldRefusal={req,body};return;}await req.continue();};page.on('request',holdRefusal);
+ const holdRefusal=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/2')&&req.method()==='POST'&&!heldRefusal){const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:JSON.stringify({...JSON.parse(req.postData()),revision:oldAuthorityMap.snapshot.revision})}),body=await r.json();assert.equal(body.outcome.kind,'refused');heldRefusal={req,body};return;}await req.continue();});page.on('request',holdRefusal);
  writeFileSync(join(checkout,'independent/map.md'),readFileSync(join(checkout,'independent/map.md'),'utf8')+'\nExternal update before old answer\n');await page.$eval('[data-map-ticket="2"] [data-decision-authority]',f=>f.requestSubmit());
  for(let i=0;!heldRefusal;i++){assert(i<100,'old refusal not received');await new Promise(r=>setTimeout(r,50));}
  const originalPending=await page.evaluate(map=>{const request_id=crypto.randomUUID(),storage_key='drover.mapDecision:'+map.id+':2:'+request_id,p={request_id,storage_key,answer:'Answer for original authority',revision:map.snapshot.revision,authority:{registration:map.source,registration_revision:map.registration_revision,checkout:map.snapshot.checkout,location:map.snapshot.location}};localStorage.setItem(storage_key,JSON.stringify(p));const orphan_id=crypto.randomUUID(),orphan_key='drover.mapDecision:'+map.id+':3:'+orphan_id;localStorage.setItem(orphan_key,JSON.stringify({...p,request_id:orphan_id,storage_key:orphan_key,answer:'Answer for absent original ticket'}));return p;},oldAuthorityMap);
@@ -107,7 +109,7 @@ try{
  const form='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(form);await page.$eval(form,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/exact ticket 01[\s\S]*drover_ask_question/);
  // Hub accepts dispatch, browser loses reply. Reload must retain a recovery action even though tracker is now claimed.
  await page.setRequestInterception(true);let dropped=false;
- const intercept=async req=>{if(!dropped&&req.url().endsWith('/api/source-launches')&&req.method()==='POST'){dropped=true;const response=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert(response.ok);await response.json();await req.abort('failed');}else await req.continue();};page.on('request',intercept);
+ const intercept=guardRequest(interceptionErrors,async req=>{if(!dropped&&req.url().endsWith('/api/source-launches')&&req.method()==='POST'){dropped=true;const response=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert(response.ok);await response.json();await req.abort('failed');}else await req.continue();});page.on('request',intercept);
  await click('Claim and dispatch');await page.waitForSelector('[data-check-source]');assert(dropped);await page.reload();await page.waitForSelector('[data-check-source]');await click('Check accepted run');await waitForRunning();page.off('request',intercept);await page.setRequestInterception(false);
  const runs=(await api('/runs')).runs;assert.equal(runs.length,1);const run=runs[0].id;assert.equal(readFileSync(log,'utf8').match(/tab create/g).length,1);assert.match(readFileSync(join(checkout,'issues/01-ticket.md'),'utf8'),/Status: claimed/);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
  // A structured question from the exact run can be answered and delivered while the map keeps the claim.
@@ -123,7 +125,7 @@ try{
  // Commit the ticket Answer, fail the map pointer, lose that response, then reload.
  writeFileSync(join(checkout,'map.md.drover-lock'),'');chmodSync(checkout,0o500);
  await page.setRequestInterception(true);let decisionReplyLost=false;const decisionIds=[];
- const decisionIntercept=async req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST'){decisionIds.push(JSON.parse(req.postData()).request_id);if(!decisionReplyLost){decisionReplyLost=true;const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert.equal(r.status,200);assert.equal((await r.json()).outcome.kind,'uncertain');await req.abort('failed');return;}}await req.continue();};page.on('request',decisionIntercept);
+ const decisionIntercept=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST'){decisionIds.push(JSON.parse(req.postData()).request_id);if(!decisionReplyLost){decisionReplyLost=true;const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert.equal(r.status,200);assert.equal((await r.json()).outcome.kind,'uncertain');await req.abort('failed');return;}}await req.continue();});page.on('request',decisionIntercept);
  await page.$eval('[data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-decision]')?.innerText.includes('Retry saved decision'));
  assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');assert.notEqual(staleIds[0],decisionIds[0]);
  assert.match(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),/Status: resolved/);assert.doesNotMatch(readFileSync(join(checkout,'map.md'),'utf8'),/Use the fixture choice/);
@@ -179,4 +181,4 @@ try{
  // Unavailable source retains the last known view but no dispatch button.
  rmSync(join(checkout,'map.md'));await page.click(`#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
  assert.deepEqual(errors,[]);console.log('planning browser test passed: map source, project decision priority, claim before launch, lost reply/reload replay, structured answer, document seed, inaccessible source');
-}finally{chmodSync(checkout,0o700);for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});}
+}finally{chmodSync(checkout,0o700);for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

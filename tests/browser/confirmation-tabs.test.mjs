@@ -1,6 +1,7 @@
 // Two owner tabs must not erase each other's uncertain workflow confirmation.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {guardRequest} from './request-interception.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -8,6 +9,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+const interceptionErrors=[];
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=mkdtempSync(join(tmpdir(),'d22-tabs-'));
@@ -24,10 +26,10 @@ try {
  const prepare=async(page,text)=>{await page.bringToFront();await page.$eval('[aria-label="Task prompt"]',(e,text)=>{e.value=text;e.dispatchEvent(new Event('input',{bubbles:true}));},text);await page.$eval('[data-workflow-preview] button',e=>e.click());await page.waitForSelector('[data-preview]');};
  await prepare(b,'Task B');await prepare(a,'Task A');
  let acceptedA=null;
- await a.setRequestInterception(true);a.on('request',async request=>{
+ await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
   if(request.url().endsWith('/workflow-runs')) {const cookies=await a.cookies();const response=await fetch(request.url(),{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookies.map(c=>c.name+'='+c.value).join(';')},body:request.postData()});acceptedA=(await response.json()).run;return request.abort('failed');}
   await request.continue();
- });
+ }));
  await a.$eval('[data-confirm-launch]',e=>e.click());await a.waitForFunction(()=>document.getElementById('banner').innerText.includes('Launch outcome unknown'),{polling:100});assert(acceptedA?.id);const keyA='drover.pendingConfirmation:'+acceptedA.workflow_request_id;
  assert(await a.evaluate(key=>!!localStorage.getItem(key),keyA));
  // B creates and then removes only B's registry entry. A must remain intact.
@@ -40,4 +42,4 @@ try {
  const legacy={request_id:'legacy-pending',origin_id:'wa',workstream_id:'wa',checked_missing:false};await a.evaluate(p=>localStorage.setItem('drover.pendingConfirmations',JSON.stringify([p])),legacy);await a.evaluate(()=>go('ws:wa'));await a.reload();await a.waitForSelector('[data-pending-launch]');assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:other-pending')).request_id),'other-pending');assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:legacy-pending')).request_id),'legacy-pending');assert.equal(await a.evaluate(()=>localStorage.getItem('drover.pendingConfirmations')),null);
  await a.$eval('[data-reconcile-launch]',e=>e.click());await a.waitForFunction(()=>document.getElementById('banner').innerText.includes('No accepted run'));assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:other-pending')).checked_missing),false);assert.equal(await a.evaluate(()=>JSON.parse(localStorage.getItem('drover.pendingConfirmation:legacy-pending')).checked_missing),true);
  assert.deepEqual(errors,[]);console.log('confirmation tabs test passed: unrelated successful launch preserves uncertain request, reload reconciliation, per-key updates and legacy migration');
-} finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});}
+} finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

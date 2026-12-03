@@ -1,6 +1,7 @@
 // Ticket 22: workflow revisions, preview and priority queue through real Chrome.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {guardRequest} from './request-interception.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -8,6 +9,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+const interceptionErrors=[];
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=mkdtempSync(join(tmpdir(),'d22-ui-'));const outagePath=join(dir,'host-outage');const setOutage=active=>active?writeFileSync(outagePath,'offline'):rmSync(outagePath,{force:true});
@@ -23,7 +25,7 @@ try{
  let delayPreview=false, loseConfirmation=false, dropConfirmation=false;
  const heldPreviews=[],confirmationAttempts=[];let lostRun=null,droppedRequest=null;
  await page.setRequestInterception(true);
- page.on('request',async request=>{
+ page.on('request',guardRequest(interceptionErrors,async request=>{
   const url=new URL(request.url());
   if(url.pathname.endsWith('/workflow-runs')) confirmationAttempts.push(JSON.parse(request.postData()));
   if(dropConfirmation && url.pathname.endsWith('/workflow-runs')) {dropConfirmation=false;droppedRequest=JSON.parse(request.postData());return request.abort('failed');}
@@ -33,7 +35,7 @@ try{
    loseConfirmation=false;lostRun=JSON.parse(body).run;return request.abort('failed');
   }
   await request.continue();
- });
+ }));
  const releasePreview=async()=>{const held=heldPreviews.shift();const response=page.waitForResponse(r=>r.url()===held.request.url());await held.request.respond({status:held.status,contentType:'application/json',body:held.body});await response;await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));};
  const waitHeld=async()=>{const deadline=Date.now()+10000;while(!heldPreviews.length){assert(Date.now()<deadline);await new Promise(r=>setTimeout(r,10));}};
  await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
@@ -72,4 +74,4 @@ try{
  await page.evaluate(()=>go('ws:wnow'));await set('[aria-label="Task prompt"]','Stale unaccepted task');await click('[data-workflow-preview] button');await page.waitForSelector('[data-preview]');dropConfirmation=true;await click('[data-confirm-launch]');await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('Launch outcome unknown'));
  await page.evaluate(async fid=>{const f=D.workflows.find(f=>f.id===fid);await post('/projects/p/workflows',{workflow_id:fid,name:f.name,instructions:'Third instructions',cli:f.cli,model:f.model,host:f.host});},fid);await click('[data-reconcile-launch]');await page.waitForSelector('[data-retry-confirmation]');await click('[data-retry-confirmation]');await page.waitForSelector('[data-workflow-preview]');assert.match(await page.$eval('#banner',e=>e.innerText),/Launch refused/);await click('[data-workflow-preview] button');await page.waitForSelector('[data-preview]');assert.match(await page.$eval('[data-preview]',e=>e.innerText),/revision 3[\s\S]*Third instructions/);
  assert.deepEqual(errors,[]);console.log('workflow browser test passed: durable host lifecycle, dropped-request/reply recovery, global phone order, draft isolation, stale preview races, lost-response reconciliation, priority queue and immutable revisions');
-}finally{await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});}
+}finally{await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

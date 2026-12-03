@@ -4,7 +4,7 @@
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -128,5 +128,11 @@ try {
   console.log('remote browser test passed');
 } finally {
   await browser?.close();
-  bridge?.kill(); hub.kill(); spoke.kill();
+  await Promise.all([bridge,hub,spoke].filter(Boolean).map(async child=>{
+    if(child.exitCode!==null||child.signalCode!==null)return;
+    const exited=new Promise(resolve=>child.once('exit',resolve));child.kill();await exited;
+  }));
+  rmSync(dir,{recursive:true,force:true});
 }
+
+assert(!existsSync(dir), "remote browser suite left its temporary directory behind");
