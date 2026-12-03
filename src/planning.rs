@@ -500,30 +500,46 @@ fn replace(path: &Path, text: &str) -> Result<()> {
     result
 }
 fn status_text(text: &str, status: &str, claim: Option<&str>) -> Result<String> {
-    let split = text.find("\n## ").unwrap_or(text.len());
-    let (header, body) = text.split_at(split);
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len() + 64);
     let mut replaced = false;
-    for line in header.lines() {
-        if line.starts_with("Drover claim:") {
+    let mut header = true;
+    for segment in text.split_inclusive('\n') {
+        let line = segment
+            .strip_suffix("\r\n")
+            .or_else(|| segment.strip_suffix('\n'))
+            .unwrap_or(segment);
+        let ending = &segment[line.len()..];
+        if line.starts_with("## ") {
+            header = false;
+        }
+        if header && line.starts_with("Drover claim:") {
             continue;
         }
-        if line.starts_with("Status:") && !replaced {
-            out.push_str(&format!("Status: {status}\n"));
-            if let Some(token) = claim {
-                out.push_str(&format!("Drover claim: {token}\n"));
+        if header && !replaced && line.starts_with("Status:") {
+            let value = &line["Status:".len()..];
+            let leading = value.len() - value.trim_start().len();
+            let trailing = value.len() - value.trim_end().len();
+            if ending.is_empty() {
+                if let Some(token) = claim {
+                    out.push_str(&format!("Drover claim: {token}\n"));
+                }
+            }
+            out.push_str("Status:");
+            out.push_str(&value[..leading]);
+            out.push_str(status);
+            out.push_str(&value[value.len() - trailing..]);
+            out.push_str(ending);
+            if !ending.is_empty() {
+                if let Some(token) = claim {
+                    out.push_str(&format!("Drover claim: {token}{ending}"));
+                }
             }
             replaced = true;
         } else {
-            out.push_str(line);
-            out.push('\n');
+            out.push_str(segment);
         }
     }
     ensure!(replaced, "ticket status disappeared");
-    out.push_str(body.trim_start_matches('\n'));
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
     Ok(out)
 }
 
@@ -1285,6 +1301,45 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn claim_and_release_preserve_unrelated_markdown_bytes() {
+        let dir = fixture();
+        let checkout = dir.path().to_str().unwrap().to_owned();
+        let file = dir.path().join("issues/02-ticket.md");
+        for (index, text) in [
+            "# Ticket\nType: build\nStatus: open\n\n## Demo\nKeep prose.\n",
+            "# Ticket\r\nType: build\r\nStatus: open\r\n\r\n## Demo\r\nKeep prose.\r\n",
+            "# Ticket\nType: build\r\nStatus:  open  \r\n\n## Demo\nKeep prose.",
+            "# Ticket\nType: build\nStatus: open",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let token = format!("roundtrip{index}");
+            std::fs::write(&file, text).unwrap();
+            execute_sync(SourceOperation::Claim {
+                checkout: checkout.clone(),
+                path: "map.md".into(),
+                ticket: 2,
+                revision: read(dir.path()).revision,
+                token: token.clone(),
+            })
+            .unwrap();
+            execute_sync(SourceOperation::Release {
+                checkout: checkout.clone(),
+                path: "map.md".into(),
+                ticket: 2,
+                token: token.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                text,
+                "claim/release rewrote unrelated whitespace"
+            );
+        }
+    }
+
     #[test]
     fn draft_names_are_ignored_and_invalid_ticket_numbers_name_the_file() {
         let dir = fixture();
