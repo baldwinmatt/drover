@@ -2715,6 +2715,15 @@ pub async fn run(
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    // MCP clients use the absolute canonical address, so validate and bind
+    // that address before advertising a healthy hub or spoke.
+    let parent = socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical = std::fs::canonicalize(parent)?
+        .join(socket.file_name().context("socket path needs a filename")?);
+    let socket = canonical.as_path();
     // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
     if socket.as_os_str().len() >= 100 {
         anyhow::bail!(
@@ -3279,6 +3288,26 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn binding_refuses_a_short_alias_for_an_overlong_canonical_socket() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let long = dir.path().join("a".repeat(110));
+        std::fs::create_dir(&long).unwrap();
+        let alias = dir.path().join("short");
+        std::os::unix::fs::symlink(&long, &alias).unwrap();
+        let result = bind(&alias.join("hub.sock"));
+        assert!(
+            result.is_err(),
+            "canonical MCP socket address cannot fit sockaddr_un"
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("shorter --state-dir"));
+        assert!(!long.join("hub.sock").exists());
+    }
+
     #[tokio::test]
     async fn binding_preserves_non_socket_paths_and_replaces_only_stale_sockets() {
         use std::os::unix::fs::symlink;
