@@ -330,9 +330,8 @@ function projectWorkflows(p) {
 }
 function launchOptions(w) {
   const key='launch:'+w.id+':', workflowId = valueOf(key+'workflow', D.workflows.find(f => f.project_id === w.project_id)?.id ?? '');
-  const f = D.workflows.find(f => f.id === workflowId);
   const option = name => valueOf(key+name, '');
-  return { agent_kind:option('kind')||null, workflow_id:workflowId, ...(option('host') ? {host:option('host')} : {}), ...(option('cli') ? {cli:option('cli')} : {}), ...(Object.hasOwn(drafts,key+'model') ? {model:option('model')} : {}), instructions:valueOf(key+'instructions', f?.instructions ?? ''), prompt:option('prompt') };
+  return { agent_kind:option('kind')||null, workflow_id:workflowId, ...(option('host') ? {host:option('host')} : {}), ...(option('cli') ? {cli:option('cli')} : {}), ...(Object.hasOwn(drafts,key+'model') ? {model:option('model')} : {}), ...(Object.hasOwn(drafts,key+'instructions') ? {instructions:option('instructions')} : {}), prompt:option('prompt') };
 }
 function workflowLauncher(w) {
   const fs=D.workflows.filter(f=>f.project_id===w.project_id), key='launch:'+w.id+':';
@@ -710,7 +709,7 @@ document.addEventListener('submit', (e) => {
   if ((t=f.dataset.runName)) return act(async()=>{await post('/runs/'+encodeURIComponent(t)+'/name',{agent_kind:read('run-kind:'+t),custom_name:read('run-name:'+t)});delete drafts['run-kind:'+t];delete drafts['run-name:'+t];},'Name change refused');
   if ((t=f.dataset.workflow)) { const draftId=t==='new' ? 'new:'+f.dataset.project : t, optional=key=>read(key+':'+draftId)||null; return act(async()=>{await post(`/projects/${encodeURIComponent(f.dataset.project)}/workflows`,{workflow_id:t==='new'?null:t,name:read('wf-name:'+draftId),instructions:read('wf-instructions:'+draftId),agent_kind:optional('wf-kind'),cli:optional('wf-cli'),model:optional('wf-model'),host:optional('wf-host')});for(const i of f.querySelectorAll('[data-key]')) delete drafts[i.dataset.key];},'Workflow refused'); }
   if ((t=f.dataset.workflowPreview)) {
-    const w=wsOf(t), key='launch:'+t+':';for(const i of f.querySelectorAll('[data-key]')) if(!i.dataset.key.endsWith(':model') || Object.hasOwn(drafts,i.dataset.key)) drafts[i.dataset.key]=i.value;
+    const w=wsOf(t), key='launch:'+t+':';for(const i of f.querySelectorAll('[data-key]')) if(Object.hasOwn(drafts,i.dataset.key) || i.value!==(i.dataset.default??'')) drafts[i.dataset.key]=i.value;
     const options=launchOptions(w),target=read(key+'workstream'),generation=++previewGeneration,selection=sel;
     launchPreview=null;
     return act(async()=>{const result=await post(`/workstreams/${encodeURIComponent(target)}/preview`,options);if(generation===previewGeneration && sel===selection) launchPreview={origin_id:t,workstream_id:target,options,expected:result.preview,request_id:crypto.randomUUID()};},'Preview refused');
