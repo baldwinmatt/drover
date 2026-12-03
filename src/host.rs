@@ -276,6 +276,9 @@ impl Link {
             }
             (old, current.clone())
         };
+        if old == next {
+            return Ok(());
+        }
         if let Err(e) = (self.save_status)(&next) {
             *self.status.lock().unwrap() = old;
             return Err(e);
@@ -1136,6 +1139,24 @@ done
                 Box::new(|_| Ok(())),
             )
         }
+    }
+    #[test]
+    fn unchanged_link_status_does_not_checkpoint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = writes.clone();
+        let link = Link::new(
+            config(),
+            None,
+            None,
+            Box::new(|_| Ok(())),
+            Box::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        link.update_status(|_| Ok(())).unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
     #[tokio::test]
     async fn a_cached_healthy_connection_recovers_after_a_parallel_connection_is_lost() {

@@ -444,7 +444,20 @@ impl Store {
         let previous = self.data.artifact_data.clone();
         let previous_pushes = self.data.push_reports.clone();
         let result = action(self).and_then(|value| {
-            self.save()?;
+            let mut durable = self.data.artifact_data.clone();
+            for next in &mut durable.watches {
+                if let Some(old) = previous.watches.iter().find(|w| w.id == next.id) {
+                    if next.last_sync_ms.is_some() && old.last_sync_ms.is_some() {
+                        next.last_sync_ms = old.last_sync_ms;
+                    }
+                    if next.last_success_ms.is_some() && old.last_success_ms.is_some() {
+                        next.last_success_ms = old.last_success_ms;
+                    }
+                }
+            }
+            if durable != previous || self.data.push_reports != previous_pushes {
+                self.save()?;
+            }
             Ok(value)
         });
         if result.is_err() {

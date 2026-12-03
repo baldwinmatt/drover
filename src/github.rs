@@ -1077,6 +1077,33 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn unchanged_github_poll_timestamps_do_not_rewrite_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let identity = s.data.artifact_data.watches[0].identity();
+        s.apply_github(SyncResult {
+            pulls: vec![],
+            watches: vec![(identity.clone(), None)],
+        })
+        .unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.apply_github(SyncResult {
+            pulls: vec![],
+            watches: vec![(identity, None)],
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[test]
     fn provider_titles_cannot_poison_other_pull_updates() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path().join("state.json")).unwrap();

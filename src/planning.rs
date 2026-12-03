@@ -909,6 +909,9 @@ impl Store {
                 return Err(e);
             }
         };
+        if self.data == old {
+            return Ok(result);
+        }
         if let Err(e) = self.save() {
             self.data = old;
             return Err(e);
@@ -965,7 +968,6 @@ impl Store {
                 &m.source == expected_source,
                 "map registration changed during refresh"
             );
-            m.last_checked_ms = now_ms();
             match result {
                 Ok(mut next) => {
                     if m.location_binding.as_ref().is_some_and(|bound| bound != &next.location) {
@@ -1014,6 +1016,14 @@ impl Store {
                                 t.decision_since_ms = Some(now_ms());
                             }
                         }
+                    }
+                    if let Some(old) = &m.snapshot {
+                        let read_ms = next.read_ms;
+                        next.read_ms = old.read_ms;
+                        if &next != old {next.read_ms = read_ms;}
+                    }
+                    if m.snapshot.as_ref() != Some(&next) || m.unavailable.is_some() {
+                        m.last_checked_ms = now_ms();
                     }
                     m.snapshot = Some(next);
                     m.unavailable = None;
@@ -1648,6 +1658,47 @@ mod tests {
         assert_eq!(text.matches("Use the synthetic choice").count(), 1);
         assert_eq!(read(d.path()).tickets[4].status, "resolved");
     }
+    #[test]
+    fn unchanged_map_polls_do_not_rewrite_state() {
+        let d = fixture();
+        let state = d.path().join("state.json");
+        let mut s = Store::open(&state).unwrap();
+        let p = s.create_project("P").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        s.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id,
+            source: source.clone(),
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+        });
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let before = std::fs::metadata(&state).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().modified().unwrap(),
+            before
+        );
+        s.planning_edit(|_| Ok(())).unwrap();
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
     #[test]
     fn temporarily_missing_ticket_recovers_after_restart_without_allowing_reuse() {
         let d = fixture();
