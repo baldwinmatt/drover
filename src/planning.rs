@@ -608,11 +608,12 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
-            let t = current
-                .tickets
-                .iter()
-                .find(|t| t.number == *ticket)
-                .context("ticket no longer exists")?;
+            let Some(t) = current.tickets.iter().find(|t| t.number == *ticket) else {
+                return Ok(SourceReply {
+                    snapshot: Some(current),
+                    readable: true,
+                });
+            };
             if t.status == "claimed" && t.claim.as_deref() == Some(token) {
                 let file = Path::new(checkout).join(&t.path);
                 replace(&file, &status_text(&read_text(&file)?, "open", None)?)?;
@@ -1275,6 +1276,38 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn releasing_a_deleted_ticket_is_complete_and_still_cancels_late_claims() {
+        let dir = fixture();
+        let checkout = dir.path().to_str().unwrap().to_owned();
+        let claim = SourceOperation::Claim {
+            checkout: checkout.clone(),
+            path: "map.md".into(),
+            ticket: 2,
+            revision: read(dir.path()).revision,
+            token: "gone".into(),
+        };
+        execute_sync(claim.clone()).unwrap();
+        std::fs::remove_file(dir.path().join("issues/02-ticket.md")).unwrap();
+        let released = execute_sync(SourceOperation::Release {
+            checkout,
+            path: "map.md".into(),
+            ticket: 2,
+            token: "gone".into(),
+        })
+        .unwrap();
+        assert!(!released
+            .snapshot
+            .unwrap()
+            .tickets
+            .iter()
+            .any(|t| t.number == 2));
+        assert!(execute_sync(claim)
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled"));
+    }
+
     #[test]
     fn decision_identity_uses_host_spoke_and_canonical_source_not_transport_aliases() {
         let source = MapSource {
