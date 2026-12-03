@@ -105,16 +105,22 @@ impl Bridge {
             serde_json::from_value(args.get("reference").cloned().unwrap_or(Value::Null))?;
         let group = args
             .get("group")
+            .filter(|value| !value.is_null())
             .cloned()
             .map(serde_json::from_value)
             .transpose()?;
+        let handoff = match args.get("handoff") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            _ => anyhow::bail!("handoff must be a boolean"),
+        };
         self.daemon(Request::ReportArtifact {
             run_id: self.run.clone(),
             report_id: args["report_id"].as_str().unwrap_or("").into(),
             reference,
             group,
             title: args["title"].as_str().unwrap_or("").into(),
-            handoff: args["handoff"].as_bool().unwrap_or(false),
+            handoff,
         })
         .await
     }
@@ -452,6 +458,27 @@ pub fn launch_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn artifact_handoff_is_strict_and_null_group_is_optional() {
+        let bridge = Bridge {
+            socket: "/nonexistent-mcp-test.sock".into(),
+            run: "run".into(),
+            token: None,
+        };
+        for handoff in [json!("true"), json!(1), json!([]), json!({})] {
+            let error=bridge.artifact(&json!({"report_id":"r","reference":{"kind":"url","url":"https://github.com/o/r/pull/1"},"handoff":handoff})).await.unwrap_err();
+            assert!(
+                error.to_string().contains("handoff must be a boolean"),
+                "{error:#}"
+            );
+        }
+        let error=bridge.artifact(&json!({"report_id":"r","reference":{"kind":"url","url":"https://example.test/doc"},"group":null,"handoff":null})).await.unwrap_err();
+        assert!(
+            error.to_string().contains("hub daemon unreachable"),
+            "null option failed parsing before transport: {error:#}"
+        );
+    }
+
     #[test]
     fn launch_setup_scopes_each_cli_to_the_exact_command_socket_and_run() {
         let dir = tempfile::tempdir().unwrap();
