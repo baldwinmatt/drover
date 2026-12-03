@@ -74,6 +74,14 @@ try {
  assert.equal(heldLaunches.length,1,'duplicate plain launch was posted while the first was pending');
  holdPlainLaunch=false;await heldLaunches[0].continue();
  await a.waitForFunction(()=>D.runs.length===3);
+ // Browser cache failure after acceptance must not claim launch refusal.
+ const cacheFailure=await a.evaluate(async()=>{
+  const original=Storage.prototype.setItem;Storage.prototype.setItem=function(){throw new DOMException('blocked','SecurityError');};
+  try {document.querySelector('[data-launch]').requestSubmit();await new Promise(r=>setTimeout(r,300));}
+  finally {Storage.prototype.setItem=original;}
+  await refresh(true);return {count:D.runs.length,banner:$('banner').textContent};
+ });
+ assert.equal(cacheFailure.count,4);assert.doesNotMatch(cacheFailure.banner,/Launch refused/);
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
