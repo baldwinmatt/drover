@@ -593,6 +593,7 @@ fn label(event: &LedgerEvent) -> &'static str {
         "github_observed" => "PR observation updated",
         "push_evidence" => "Push evidence observed",
         "native_decision" => "Native approval outcome updated",
+        "input_uncertainty_acknowledged" => "Uncertain input acknowledged by owner",
         "priority_changed" => match event.outcome.as_deref() {
             Some("now") => "Priority changed to now",
             Some("next") => "Priority changed to next",

@@ -105,6 +105,9 @@ pub struct Run {
     pub workflow_request_id: Option<String>,
     #[serde(default)]
     pub launch_prompt_outcome: Option<InputOutcome>,
+    /// Owner acknowledgements suppress reminders, never prove delivery or permit retry.
+    #[serde(default)]
+    pub delivery_acknowledgements: std::collections::BTreeSet<String>,
     /// Age of the current native attention item, independent of run launch age.
     #[serde(default)]
     pub attention_since_ms: Option<u64>,
@@ -149,6 +152,23 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn uncertain_input_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids = std::collections::BTreeSet::new();
+        if self.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown) {
+            ids.insert("initial_task".into());
+        }
+        if let Some(decision) = &self.trust_decision {
+            if decision.outcome == InputOutcome::DeliveryUnknown {
+                ids.insert(format!("trust:{}", decision.request_id));
+            }
+        }
+        ids
+    }
+    pub fn unacknowledged_input_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids = self.uncertain_input_ids();
+        ids.retain(|id| !self.delivery_acknowledgements.contains(id));
+        ids
+    }
     pub fn display_name(&self) -> String {
         self.custom_name
             .clone()
@@ -698,6 +718,7 @@ impl Store {
             source_preview: None,
             workflow_request_id: None,
             launch_prompt_outcome: None,
+            delivery_acknowledgements: Default::default(),
             attention_since_ms: None,
             launch: launch.clone(),
             id: format!("run_{}", crate::random_hex(6)),
@@ -1042,6 +1063,26 @@ impl Store {
 
     /// Initial intent is transactional: a failed save means no input may be
     /// sent, and later saves must not invent an attempt that never occurred.
+    pub fn acknowledge_uncertain_inputs(&mut self, id: &str, expected: &[String]) -> Result<Run> {
+        let run = self
+            .data
+            .runs
+            .iter()
+            .find(|run| run.id == id)
+            .context("unknown run")?;
+        let ids: std::collections::BTreeSet<_> = expected.iter().cloned().collect();
+        anyhow::ensure!(
+            !ids.is_empty()
+                && ids.len() <= 2
+                && ids.len() == expected.len()
+                && ids == run.uncertain_input_ids(),
+            "uncertain input changed; refresh and inspect the current request before acknowledging"
+        );
+        if run.delivery_acknowledgements == ids {
+            return Ok(run.clone());
+        }
+        self.update_run(id, |run| run.delivery_acknowledgements = ids)
+    }
     pub fn begin_trust_decision(&mut self, id: &str, request_id: &str, allow: bool) -> Result<Run> {
         let index = self
             .data

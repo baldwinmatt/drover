@@ -2394,6 +2394,100 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
 }
 
 #[test]
+fn owner_can_acknowledge_exact_uncertain_inputs_without_resending_or_claiming_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    let w = store.create_workstream(&p.id, "W").unwrap();
+    let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    store
+        .update_run(&run.id, |r| {
+            r.status = drover::state::RunStatus::Unknown;
+            r.launch_prompt_outcome = Some(drover::state::InputOutcome::DeliveryUnknown);
+            r.trust_decision = Some(drover::state::TrustDecision {
+                request_id: "request-a".into(),
+                allow: true,
+                outcome: drover::state::InputOutcome::DeliveryUnknown,
+            });
+        })
+        .unwrap();
+    drop(store);
+    let mut h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let path = format!("/api/runs/{}/uncertainty/ack", run.id);
+    let request = serde_json::json!({"expected":["initial_task","trust:request-a"]}).to_string();
+    let response = req(
+        h.port,
+        "POST",
+        &path,
+        &format!("127.0.0.1:{}", h.port),
+        Some(&cookie),
+        Some(&request),
+    );
+    assert_eq!(
+        response.0, 200,
+        "owner cannot acknowledge an inspected uncertain input"
+    );
+    let acknowledged = run_view(&h, &cookie, &run.id);
+    assert_eq!(
+        acknowledged["delivery_acknowledgements"],
+        serde_json::json!(["initial_task", "trust:request-a"])
+    );
+    assert_eq!(acknowledged["launch_prompt_outcome"], "delivery_unknown");
+    assert_eq!(
+        acknowledged["trust_decision"]["outcome"],
+        "delivery_unknown"
+    );
+    assert_eq!(post(&h, &cookie, &path, &request).0, 200);
+    let events = get(&h, &cookie, "/api/ledger");
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "input_uncertainty_acknowledged")
+            .count(),
+        1
+    );
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    drop(h);
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&store.data.runs[0]).unwrap()["delivery_acknowledgements"],
+        serde_json::json!(["initial_task", "trust:request-a"])
+    );
+    store
+        .update_run(&run.id, |r| {
+            r.trust_decision.as_mut().unwrap().request_id = "request-b".into()
+        })
+        .unwrap();
+    drop(store);
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    assert_eq!(
+        post(&h, &cookie, &path, &request).0,
+        400,
+        "a stale acknowledgement hid a new uncertain request"
+    );
+    assert_eq!(
+        run_view(&h, &cookie, &run.id)["trust_decision"]["outcome"],
+        "delivery_unknown"
+    );
+    assert_eq!(count(&log, "agent send-keys"), 0);
+    assert_eq!(count(&log, "agent prompt"), 0);
+}
+
+#[test]
 fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
@@ -6404,8 +6498,21 @@ fn one_github_sync_has_a_deadline_and_retains_watch_diagnostics() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut request = [0; 4096];
-            stream.read(&mut request).unwrap();
+            {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut total = 0;
+                loop {
+                    let mut line = String::new();
+                    let read = reader.read_line(&mut line).unwrap();
+                    assert!(read > 0, "fixture request ended before its headers");
+                    total += read;
+                    assert!(total <= 65536, "fixture request headers too large");
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+            }
             stream.set_nonblocking(true).unwrap();
             let until = Instant::now() + Duration::from_secs(14);
             while Instant::now() < until {

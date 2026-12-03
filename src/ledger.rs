@@ -351,6 +351,23 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 None,
             ));
         }
+        if !r.delivery_acknowledgements.is_empty()
+            && old.map(|previous| &previous.delivery_acknowledgements)
+                != Some(&r.delivery_acknowledgements)
+        {
+            out.push(event(
+                new,
+                "input_uncertainty_acknowledged",
+                "owner",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                Some("acknowledged; delivery remains unknown".into()),
+            ));
+        }
         if r.trust_decision.is_some()
             && old.and_then(|o| o.trust_decision.as_ref()) != r.trust_decision.as_ref()
         {

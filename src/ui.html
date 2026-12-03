@@ -209,13 +209,15 @@ async function changePriority(step) {
 
 // Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
 // is confirmed), and native requests (with Open pane when this mode cannot address them). Oldest first.
+const uncertainInputIds = r => [...(r.launch_prompt_outcome==='delivery_unknown'?['initial_task']:[]),...(r.trust_decision?.outcome==='delivery_unknown'?['trust:'+r.trust_decision.request_id]:[])].sort();
+const unacknowledgedInputs = r => uncertainInputIds(r).filter(id=>!(r.delivery_acknowledgements??[]).includes(id));
 function allNeeds() {
   const items = [];
   for(const map of D.planning.maps) for(const ticket of map.snapshot?.tickets ?? []) if(ticket.owner_decision && ticket.status==='open' && ticket.reason==='needs owner decision') items.push({id:'map-decision:'+map.id+':'+ticket.number,kind:'map',map,ticket,project_id:map.project_id,ms:ticket.decision_since_ms ?? map.snapshot.read_ms});
   for (const q of D.questions) if (q.status !== 'delivered') items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
   for (const r of D.runs) {
-    const uncertain = r.trust_decision?.outcome === 'delivery_unknown' || r.launch_prompt_outcome === 'delivery_unknown';
-    if (uncertain || (r.awaiting_owner && r.status === 'launching') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
+    const uncertain = unacknowledgedInputs(r).length>0;
+    if (uncertain || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
   for (const h of D.hosts) if (h.warning) items.push({ id: "h:" + h.id, kind: "host", host: h, ms: h.down_since_ms || 0 });
@@ -317,6 +319,7 @@ function runPanel(r) {
    <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}
    ${r.trust_request_id ? `<div class="actions"><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="true">Trust folder</button><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="false">Exit</button></div>` : ''}
+   ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p><button class="b" data-ack-uncertain="${esc(r.id)}" data-inputs="${esc(JSON.stringify(uncertainInputIds(r)))}">Acknowledge after inspecting</button></div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
    ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
@@ -624,7 +627,7 @@ function render() {
   deferredRender = false;
   deferredHistorySections.clear();
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const disclosures=[...document.querySelectorAll('details[data-disclosure][open]')].map(e=>e.dataset.disclosure);
@@ -705,6 +708,7 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
+  if((t=c('[data-ack-uncertain]'))) {if(!confirm('Acknowledge this uncertain input after inspecting the pane? This clears its reminder. Delivery remains unknown and no input will be resent.')) return;return act(()=>post('/runs/'+encodeURIComponent(t.dataset.ackUncertain)+'/uncertainty/ack',{expected:JSON.parse(t.dataset.inputs)}),'Acknowledgement refused','uncertainty:'+t.dataset.ackUncertain);}
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');
   if ((t = c('[data-dismiss-host][data-remote]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.dismissHost)}/dismiss`,{outage:Number(t.dataset.outage)}), 'Dismiss refused');
   if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`,{spoke_id:t.dataset.spoke}), 'Rebind refused','rebind:'+t.dataset.rebindHost);

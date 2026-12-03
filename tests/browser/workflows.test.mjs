@@ -73,5 +73,15 @@ try{
  const runs=await page.evaluate(async()=>{const r=await(await fetch('/api/runs')).json();return r.runs.filter(x=>x.launch);});assert.equal(runs.length,2);assert.equal(runs[0].launch.final_prompt,'First instructions\n\nFirst task');assert.equal(runs[1].launch.final_prompt,'Second instructions\n\nSecond task');await page.evaluate(id=>go('run:'+id),runs[0].id);assert.match(await page.$eval('[data-launch-settings]',e=>e.innerText),/revision 1[\s\S]*claude/);await page.reload();await page.waitForSelector('[data-launch-settings]');assert.match(await page.$eval('[data-final-prompt]',e=>e.innerText),/First instructions/);
  await page.evaluate(()=>go('ws:wnow'));await set('[aria-label="Task prompt"]','Stale unaccepted task');await click('[data-workflow-preview] button');await page.waitForSelector('[data-preview]');dropConfirmation=true;await click('[data-confirm-launch]');await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('Launch outcome unknown'));
  await page.evaluate(async fid=>{const f=D.workflows.find(f=>f.id===fid);await post('/projects/p/workflows',{workflow_id:fid,name:f.name,instructions:'Third instructions',cli:f.cli,model:f.model,host:f.host});},fid);await click('[data-reconcile-launch]');await page.waitForSelector('[data-retry-confirmation]');await click('[data-retry-confirmation]');await page.waitForSelector('[data-workflow-preview]');assert.match(await page.$eval('#banner',e=>e.innerText),/Launch refused/);await click('[data-workflow-preview] button');await page.waitForSelector('[data-preview]');assert.match(await page.$eval('[data-preview]',e=>e.innerText),/revision 3[\s\S]*Third instructions/);
+ // Acknowledgement clears only the reminder, retaining an unknown outcome.
+ await page.evaluate(()=>go('run:runcertain'));
+ assert(await page.$('[data-ack-uncertain]'),'uncertain input needs an explicit owner acknowledgement');
+ page.once('dialog',dialog=>dialog.accept());await click('[data-ack-uncertain]');
+ await page.waitForFunction(()=>!allNeeds().some(n=>n.run?.id==='runcertain'));
+ assert.equal(await page.evaluate(()=>runOf('runcertain').launch_prompt_outcome),'delivery_unknown');
+ await page.reload();await page.waitForSelector('[data-run-id]');
+ assert.equal(await page.$('[data-ack-uncertain]'),null);
+ assert.equal(await page.evaluate(()=>allNeeds().some(n=>n.run?.id==='runcertain')),false);
+ assert.equal(await page.evaluate(()=>runOf('runcertain').launch_prompt_outcome),'delivery_unknown');
  assert.deepEqual(errors,[]);console.log('workflow browser test passed: durable host lifecycle, dropped-request/reply recovery, global phone order, draft isolation, stale preview races, lost-response reconciliation, priority queue and immutable revisions');
 }finally{await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

@@ -77,6 +77,10 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/runs/:id/focus", post(focus_run))
         .route("/runs/:id/name", post(name_run))
         .route("/runs/:id/trust", post(decide_trust))
+        .route(
+            "/runs/:id/uncertainty/ack",
+            post(acknowledge_uncertain_input),
+        )
         .route("/questions", get(questions))
         .route("/questions/:id/answer", post(answer_question))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
@@ -462,6 +466,24 @@ async fn set_workstream_priority(
 
 fn default_cli() -> String {
     "claude".into()
+}
+#[derive(Deserialize)]
+struct UncertaintyBody {
+    expected: Vec<String>,
+}
+async fn acknowledge_uncertain_input(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<UncertaintyBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::AcknowledgeUncertainInput {
+            run_id: id,
+            expected: body.expected,
+        },
+    )
+    .await
 }
 #[derive(Deserialize)]
 struct TrustBody {

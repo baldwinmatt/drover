@@ -114,6 +114,7 @@ mod tests {
             source_preview: None,
             workflow_request_id: None,
             launch_prompt_outcome: None,
+            delivery_acknowledgements: Default::default(),
             attention_since_ms: None,
             launch: None,
             id: "run_1".into(),

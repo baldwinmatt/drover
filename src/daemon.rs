@@ -200,6 +200,10 @@ pub enum Request {
         custom_name: Option<String>,
     },
     Runs,
+    AcknowledgeUncertainInput {
+        run_id: String,
+        expected: Vec<String>,
+    },
     DecideTrust {
         run_id: String,
         request_id: String,
@@ -822,14 +826,12 @@ impl Hub {
                         && p.agent_status.as_deref() == Some("blocked")
                 })
             });
-        let uncertain = run.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown)
-            || run
-                .trust_decision
-                .as_ref()
-                .is_some_and(|d| d.outcome == InputOutcome::DeliveryUnknown);
+        let uncertain = !run.unacknowledged_input_ids().is_empty();
         let active = uncertain
-            || run.awaiting_owner.is_some()
-            || (native_blocked && verification.state == crate::verify::VerificationState::Verified);
+            || (run.status == RunStatus::Launching
+                && run.awaiting_owner.is_some()
+                && verification.state == crate::verify::VerificationState::Verified)
+            || native_blocked;
         if (active && run.attention_since_ms.is_none())
             || (!active && panes.is_ok() && run.attention_since_ms.is_some())
         {
@@ -896,12 +898,15 @@ impl Hub {
                                     && p.agent_status.as_deref() == Some("blocked")
                             })
                     });
-                let uncertain = run.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown)
-                    || run
-                        .trust_decision
-                        .as_ref()
-                        .is_some_and(|d| d.outcome == InputOutcome::DeliveryUnknown);
-                let active = uncertain || run.awaiting_owner.is_some() || native;
+                let uncertain = !run.unacknowledged_input_ids().is_empty();
+                let waiting = run.status == RunStatus::Launching
+                    && run.awaiting_owner.is_some()
+                    && endpoint_valid
+                    && panes.as_ref().is_ok_and(|live| {
+                        verify(run, live, &session).state
+                            == crate::verify::VerificationState::Verified
+                    });
+                let active = uncertain || waiting || native;
                 ((active && run.attention_since_ms.is_none())
                     || (!active && panes.is_ok() && run.attention_since_ms.is_some()))
                 .then(|| (run.id.clone(), active.then(crate::state::now_ms)))
@@ -2214,6 +2219,15 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::AcknowledgeUncertainInput { run_id, expected } => match self
+                .store
+                .lock()
+                .unwrap()
+                .acknowledge_uncertain_inputs(&run_id, &expected)
+            {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(error) => err(error),
+            },
             Request::DecideTrust {
                 run_id,
                 request_id,
