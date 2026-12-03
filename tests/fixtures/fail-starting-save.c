@@ -1,3 +1,6 @@
+#ifndef __APPLE__
+#define _GNU_SOURCE
+#endif
 // Filesystem fault boundaries for e2e regressions. Interposition keeps fault
 // injection out of production code. macOS sync_all uses F_FULLFSYNC.
 #include <errno.h>
@@ -125,4 +128,13 @@ interpose_stat __attribute__((section("__DATA,__interpose"))) = { (const void *)
 #else
 int lstat(const char *path, struct stat *status) { return stalled_lstat(path, status); }
 int stat(const char *path, struct stat *status) { return stalled_stat(path, status); }
+#endif
+
+#ifndef __APPLE__
+// Recent Linux Rust uses statx rather than stat/lstat for metadata probes.
+int statx(int dirfd, const char *path, int flags, unsigned int mask, struct statx *status) {
+    stall_path(path);
+    int (*real_statx)(int, const char *, int, unsigned int, struct statx *) = dlsym(RTLD_NEXT, "statx");
+    return real_statx(dirfd, path, flags, mask, status);
+}
 #endif

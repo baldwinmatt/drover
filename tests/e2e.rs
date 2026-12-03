@@ -4921,14 +4921,19 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
     let replacement = root.path().join("replacement-boundary");
     std::fs::create_dir_all(replacement.join("issues")).unwrap();
     std::fs::write(replacement.join("map.md"), "# Different source\n").unwrap();
-    for entry in std::fs::read_dir(root.path().join("issues")).unwrap() {
-        let file = entry.unwrap();
-        std::fs::copy(
-            file.path(),
-            replacement.join("issues").join(file.file_name()),
-        )
-        .unwrap();
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let destination = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::create_dir(&destination).unwrap();
+                copy_tree(&entry.path(), &destination);
+            } else {
+                std::fs::copy(entry.path(), destination).unwrap();
+            }
+        }
     }
+    copy_tree(&root.path().join("issues"), &replacement.join("issues"));
     std::fs::remove_file(root.path().join("alias.md")).unwrap();
     std::os::unix::fs::symlink(replacement.join("map.md"), root.path().join("alias.md")).unwrap();
     let (_, retarget) = post(&h, &c, &format!("/api/maps/{map}/refresh"), "{}");
