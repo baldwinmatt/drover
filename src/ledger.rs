@@ -478,7 +478,7 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
     }
     for a in &new.artifact_data.attention {
         let old = old.artifact_data.attention.iter().find(|o| o.id == a.id);
-        if old.is_none() {
+        if old.is_none() && (a.active || a.kind == "handoff") {
             out.push(event(
                 new,
                 if a.kind == "handoff" {
@@ -589,7 +589,11 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 .iter()
                 .find(|o| o.id == a.id)
                 .and_then(|o| o.github.as_ref())
-                != Some(current)
+                .is_none_or(|previous| {
+                    previous.state != current.state
+                        || previous.approved_reviews.len() != current.approved_reviews.len()
+                        || previous.requested_reviewers != current.requested_reviewers
+                })
             {
                 let scopes: Vec<_> = new
                     .artifact_data

@@ -160,6 +160,20 @@ pub struct GitHub {
     base: String,
     tokens: BTreeMap<String, String>,
 }
+fn tokens_from_bytes(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    let supplied: BTreeMap<String, String> =
+        serde_json::from_slice(bytes).context("invalid GitHub token file")?;
+    let mut tokens = BTreeMap::new();
+    for (owner, token) in supplied {
+        let owner = owner.to_ascii_lowercase();
+        anyhow::ensure!(
+            !tokens.contains_key(&owner),
+            "duplicate GitHub token owner: {owner}"
+        );
+        tokens.insert(owner, token);
+    }
+    Ok(tokens)
+}
 impl GitHub {
     pub fn configured() -> Result<Self> {
         let base = std::env::var("DROVER_GITHUB_API_BASE")
@@ -175,26 +189,25 @@ impl GitHub {
                         && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))),
             "GitHub API must be api.github.com or an isolated loopback test server"
         );
-        let tokens: BTreeMap<String, String> =
-            if let Ok(path) = std::env::var("DROVER_GITHUB_TOKENS_FILE") {
-                use std::os::unix::fs::PermissionsExt;
-                let meta = std::fs::metadata(&path).context("cannot read GitHub token file")?;
-                anyhow::ensure!(
-                    meta.permissions().mode() & 0o077 == 0,
-                    "GitHub token file must be private (0600)"
-                );
-                let tokens = serde_json::from_slice(
-                    &std::fs::read(path).context("cannot read GitHub token file")?,
-                )
-                .context("invalid GitHub token file")?;
-                anyhow::ensure!(
-                    url.host_str() == Some("api.github.com"),
-                    "credentials cannot be sent to a test API"
-                );
-                tokens
-            } else {
-                BTreeMap::new()
-            };
+        let tokens: BTreeMap<String, String> = if let Ok(path) =
+            std::env::var("DROVER_GITHUB_TOKENS_FILE")
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&path).context("cannot read GitHub token file")?;
+            anyhow::ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "GitHub token file must be private (0600)"
+            );
+            let tokens =
+                tokens_from_bytes(&std::fs::read(path).context("cannot read GitHub token file")?)?;
+            anyhow::ensure!(
+                url.host_str() == Some("api.github.com"),
+                "credentials cannot be sent to a test API"
+            );
+            tokens
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
@@ -430,10 +443,14 @@ impl GitHub {
                 .await
             {
                 Ok(pulls) => {
+                    let mut seen = BTreeSet::new();
                     for pull in pulls {
                         let Some(number) = pull["number"].as_u64() else {
                             continue;
                         };
+                        if !seen.insert(number) {
+                            continue;
+                        }
                         let authored = pull["user"]["login"]
                             .as_str()
                             .is_some_and(|s| s.eq_ignore_ascii_case(&watch.owner_login));
@@ -728,7 +745,7 @@ impl Store {
                 && owner_login.len() <= 100
                 && owner_login
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "provide the owner's GitHub login"
         );
         self.artifact_transaction(|s| {
@@ -874,6 +891,7 @@ impl Store {
                                 a.artifact_id == id
                                     && a.project_id == project
                                     && a.kind == "review_requested"
+                                    && a.active
                                     && a.provider_watch_id == watch_id
                             }))
                     {
@@ -1075,6 +1093,72 @@ mod tests {
             watches: vec![],
         })
         .unwrap();
+    }
+    #[test]
+    fn displayed_owner_keys_select_tokens_and_case_collisions_are_refused() {
+        let tokens = tokens_from_bytes(br#"{"My-Org":"private-value"}"#).unwrap();
+        assert_eq!(
+            tokens.get("my-org").map(String::as_str),
+            Some("private-value")
+        );
+        let error = tokens_from_bytes(br#"{"My-Org":"one","my-org":"two"}"#).unwrap_err();
+        assert!(error.to_string().contains("duplicate"));
+        assert!(!error.to_string().contains("one"));
+        assert!(!error.to_string().contains("two"));
+    }
+    #[test]
+    fn enterprise_managed_owners_can_register_repository_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "Alice_Octocorp", true)
+            .unwrap();
+        assert_eq!(
+            s.data.artifact_data.watches[0].owner_login,
+            "alice_octocorp"
+        );
+    }
+    #[test]
+    fn reopened_pull_requests_restore_pending_review_attention() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(true, &[], &[])));
+        let first = s.data.artifact_data.attention[0].id.clone();
+        let mut closed = snapshot(true, &[], &[]);
+        closed.state = "closed".into();
+        apply(&mut s, &p.id, Ok(closed));
+        assert!(s.data.artifact_data.attention.iter().all(|a| !a.active));
+        apply(&mut s, &p.id, Ok(snapshot(true, &[], &[])));
+        let active: Vec<_> = s
+            .data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| a.active)
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert_ne!(active[0].id, first);
+    }
+    #[test]
+    fn routine_check_progress_does_not_append_indistinguishable_history_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        apply(&mut s, &p.id, Ok(snapshot(false, &[], &[])));
+        let before = s.ledger_events().unwrap().len();
+        let mut changed = snapshot(false, &[], &[]);
+        changed
+            .pending_required_checks
+            .insert(RequiredCheckIdentity {
+                context: "build".into(),
+                app_id: None,
+            });
+        changed.check_access_error = true;
+        changed.head_sha = "next-head".into();
+        apply(&mut s, &p.id, Ok(changed));
+        let events = s.ledger_events().unwrap();
+        assert!(!events[before..].iter().any(|e| e.kind == "github_observed"));
     }
     #[test]
     fn unchanged_github_poll_timestamps_do_not_rewrite_state() {
@@ -1629,6 +1713,51 @@ mod tests {
             .any(|e| e.kind == "github_observed"
                 && e.outcome.as_deref() == Some("open; approvals=1")));
     }
+    #[tokio::test]
+    async fn repeated_pull_on_a_pagination_boundary_has_one_watch_target() {
+        use axum::{http::Uri, Json, Router};
+        async fn fixture(uri: Uri) -> Json<Value> {
+            if uri.path().ends_with("/pulls") {
+                let pulls = if uri.query().is_some_and(|q| q.contains("page=2")) {
+                    vec![
+                        serde_json::json!({"number":100,"requested_reviewers":[{"login":"owner"}]}),
+                    ]
+                } else {
+                    (1..=100).map(|number| serde_json::json!({"number":number,"requested_reviewers":if number == 100 {vec![serde_json::json!({"login":"owner"})]} else {vec![]}})).collect()
+                };
+                Json(serde_json::json!(pulls))
+            } else {
+                Json(serde_json::json!({}))
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(fixture))
+                .await
+                .unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+        };
+        let sync = github.collect(&s.data).await;
+        server.abort();
+        assert_eq!(sync.pulls.len(), 1);
+        assert_eq!(sync.pulls[0].number, 100);
+        assert_eq!(
+            sync.pulls[0].projects.len(),
+            1,
+            "one watch must not create duplicate review occurrences"
+        );
+    }
+
     #[tokio::test]
     async fn detached_prs_without_active_attention_are_not_polled() {
         let dir = tempfile::tempdir().unwrap();
