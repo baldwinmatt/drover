@@ -15,6 +15,7 @@ assert(chrome, 'Chrome required');
 const dir = mkdtempSync(join(tmpdir(), 'drover-targets-'));
 const live = process.env.DROVER_LIVE_HERDR_SESSION;
 const selected = live || 'demo';
+const cli = process.env.DROVER_TARGET_DEMO_CLI || 'claude';
 const herdr = live ? 'herdr' : join(root, 'tests/fixtures/fake-herdr.sh');
 const port = await new Promise(res => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
 const base = `http://127.0.0.1:${port}`;
@@ -42,7 +43,7 @@ try {
   },{path,body});
   const project = (await api('/projects',{name:'Target demo'})).body.project;
   const ws = (await api(`/projects/${project.id}/workstreams`,{name:'Pinned run'})).body.workstream;
-  const launch = await api(`/workstreams/${ws.id}/runs`,{cli:'claude',cwd:root,host:'local'});
+  const launch = await api(`/workstreams/${ws.id}/runs`,{cli,cwd:root,host:'local'});
   assert.equal(launch.status,200,JSON.stringify(launch));
   const id = launch.body.run.id;
   assert.deepEqual(launch.body.run.herdr_target,{backend:'tui',session:selected,socket:null,machine:null});
@@ -89,7 +90,7 @@ try {
   await start(selected);
   await page.reload();
   await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
-  const refused=await api(`/workstreams/${ws.id}/runs`,{cli:'claude',cwd:root,host:'local'});
+  const refused=await api(`/workstreams/${ws.id}/runs`,{cli,cwd:root,host:'local'});
   assert.notEqual(refused.status,200);
   assert.match(JSON.stringify(refused.body),/Core.*unsupported/i);
   await page.waitForSelector(`#rail .proj[data-sel="proj:${project.id}"]`,{visible:true});
