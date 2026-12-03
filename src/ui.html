@@ -529,7 +529,7 @@ function mapPanel(map,selectedTicket) {
  for(const number of decisionTicketNumbers(map.id).filter(n=>!snapshot?.tickets.some(t=>t.number===n))) {
   h+=`<div class="card"><h3>Saved decision for original ticket ${number}</h3><p>The original ticket is not in the current map. Its saved answer still belongs to its original authority.</p>${decisionPendings(map.id,number).map(p=>pendingDecisionForm(map.id,number,p)).join('')}</div>`;
  }
- h+=`<details><summary>Update authoritative map location</summary><form class="card" data-update-map="${esc(map.id)}"><label>Host<select data-key="mapedit:${esc(map.id)}:host" data-default="${esc(map.source.host)}">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('mapedit:'+map.id+':path','Checkout-relative map path',map.source.path)}<label>Default workstream<select data-key="mapedit:${esc(map.id)}:workstream" data-default="${esc(map.default_workstream_id)}"><option value="">No default workstream</option>${wsOptions(map.project_id,map.default_workstream_id)}</select></label><button class="b">Update map source</button></form></details>`;
+ h+=`<details data-disclosure="map-location:${esc(map.id)}"><summary>Update authoritative map location</summary><form class="card" data-update-map="${esc(map.id)}"><label>Host<select data-key="mapedit:${esc(map.id)}:host" data-default="${esc(map.source.host)}">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('mapedit:'+map.id+':path','Checkout-relative map path',map.source.path)}<label>Default workstream<select data-key="mapedit:${esc(map.id)}:workstream" data-default="${esc(map.default_workstream_id)}"><option value="">No default workstream</option>${wsOptions(map.project_id,map.default_workstream_id)}</select></label><button class="b">Update map source</button></form></details>`;
  return h;
 }
 function documentPanel(id) {
@@ -620,14 +620,16 @@ function render() {
   const fsel = !key && a && a.dataset && ['answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
+  const disclosures=[...document.querySelectorAll('details[data-disclosure][open]')].map(e=>e.dataset.disclosure);
   const sr = $('rail').scrollTop, sd = $('detail').scrollTop;
   $('shell').dataset.m = m;
   rail(); detail();
+  for(const id of disclosures) {const e=document.querySelector(`details[data-disclosure="${CSS.escape(id)}"]`);if(e)e.open=true;}
   for (const i of document.querySelectorAll('[data-key]')) i.value = valueOf(i.dataset.key, i.dataset.default ?? (i.dataset.key === 'cli' ? 'claude' : ''));
   $('rail').scrollTop = sr; $('detail').scrollTop = sd;
   if(historyFocus) { const section = document.querySelector(`[data-workstream-history="${CSS.escape(historyScope)}"]`);(section?.querySelector(historyFocus) || section?.querySelector('[data-history-title]'))?.focus({preventScroll:true}); }
-  else if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus(); }
-  if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus(); try { i.setSelectionRange(...caret); } catch {} } }
+  else if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus({preventScroll:true}); }
+  if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus({preventScroll:true}); try { i.setSelectionRange(...caret); } catch {} } }
 }
 // Expand the tree so the selected row is visible.
 function expandFor(s) {
@@ -649,10 +651,11 @@ async function refresh(force) {
     const ledgerWarning = $('ledger-warning');
     ledgerWarning.textContent = o.ledger_error || '';
     ledgerWarning.hidden = !o.ledger_error;
-    const s = JSON.stringify(next);
+    const s = JSON.stringify(next,(key,value)=>['last_checked_ms','read_ms','last_seen_ms','last_sync_ms','last_success_ms'].includes(key)?undefined:value);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;
     $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
-    if (force || s !== sig) { sig = s; D = next; if(sourcePreview && !sourceStillCurrent(sourcePreview.expected)) {sourceGeneration++;sourcePreview=null;} render(); }
+    D = next;
+    if (force || s !== sig) { sig = s; if(sourcePreview && !sourceStillCurrent(sourcePreview.expected)) {sourceGeneration++;sourcePreview=null;} render(); }
     $('session').classList.toggle('bad', !!p.error);
     if (hubDown) { hubDown = false; banner(''); }
     void refreshHistory();

@@ -28,11 +28,30 @@ try{
  // A map and its owner decisions can be tracked before any workstream exists.
  mkdirSync(join(checkout,'independent'));mkdirSync(join(checkout,'independent/issues'));
  writeFileSync(join(checkout,'independent/map.md'),'# Before destinations\n');writeFileSync(join(checkout,'independent/issues/01-choice.md'),'# Choose first\nType: task\nStatus: open\nOwner decision: yes\n');
+ for(let n=6;n<=12;n++)writeFileSync(join(checkout,`independent/issues/${n}-context.md`),`# Context ${n}\nType: research\nStatus: resolved\n`);
  const empty=(await api('/projects',{name:'No workstream yet'})).project.id;
  await api('/projects/'+empty+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${empty}"]`);await page.click(`#rail [data-sel="proj:${empty}"]`);
  assert.equal(await page.$eval('[data-register-map] button',b=>b.disabled),false);await page.type('input[placeholder^="Checkout-relative"]','independent/map.md');await click('Register map');await page.waitForSelector('#rail .map');
  const emptyMap=(await api('/planning')).planning.maps.find(m=>m.project_id===empty);assert.equal(emptyMap.default_workstream_id,null);
  await page.click(`#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ // Observation timestamps must not collapse the open map form or replace its focused input.
+ await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.focus('[data-update-map] input');
+ const sameForm=await page.evaluate(async()=>{
+  const input=document.activeElement, originalFetch=window.fetch;
+  try {
+   window.fetch=async(...args)=>{const response=await originalFetch(...args);if(args[0]==='/api/planning'){const body=await response.json();for(const map of body.planning.maps){map.last_checked_ms+=1000;if(map.snapshot)map.snapshot.read_ms+=1000;}return new Response(JSON.stringify(body),{status:response.status,headers:response.headers});}return response;};
+   await refresh();return input===document.activeElement;
+  }finally{window.fetch=originalFetch;}
+ });
+ assert(sameForm,'timestamp-only poll replaced the focused map input');
+ assert(await page.$eval('[data-update-map]',f=>f.closest('details').open),'timestamp-only poll collapsed the map form');
+ await page.evaluate(()=>render());
+ assert(await page.$eval('[data-update-map]',f=>f.closest('details').open),'a meaningful rerender collapsed the map form');
+ // Restoring focus during a real render must preserve the owner's reading position.
+ await page.focus('[data-map-decision] textarea');
+ const scroll=await page.evaluate(()=>{const detail=document.getElementById('detail');if(detail.scrollHeight<=detail.clientHeight)throw Error('scroll regression needs overflowing content');detail.scrollTop=detail.scrollHeight;const before=detail.scrollTop;if(before<500)throw Error('scroll fixture is too short');render();return {before,after:detail.scrollTop};});
+ assert.equal(scroll.after,scroll.before,'restored focus scrolled the detail pane');
+ await page.$eval('[data-update-map]',f=>f.closest('details').open=false);
  // Ordinary textarea blur must not release the pressed rail node early.
  await page.focus('[data-map-decision] textarea');
  const projectPoint=await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
