@@ -5270,6 +5270,21 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
     let dir = tempfile::tempdir().unwrap();
     let spoke = start_spoke(&dir.path().join("spoke"), &[]);
     let log = dir.path().join("ssh-args");
+    use std::os::unix::fs::PermissionsExt;
+    let known_hosts = dir.path().join("known_hosts");
+    let original = "fakehost ssh-ed25519 SYNTHETIC_KEY\n";
+    std::fs::write(&known_hosts, original).unwrap();
+    let ssh = dir.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nexec '{}' -o 'UserKnownHostsFile={}' \"$@\"\n",
+            FAKE_SSH,
+            known_hosts.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args([
             "doctor",
@@ -5282,7 +5297,7 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
             "--host",
             "fakehost",
             "--ssh-bin",
-            FAKE_SSH,
+            ssh.to_str().unwrap(),
             "--remote-drover",
             env!("CARGO_BIN_EXE_drover"),
             "--spoke-socket",
@@ -5293,10 +5308,20 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
         .unwrap();
     let checks: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(diagnostic(&checks, "SSH spoke connection")["ok"], true);
+    assert_eq!(diagnostic(&checks, "herdr version")["ok"], true);
+    assert_eq!(
+        diagnostic(&checks, "claude session integration")["ok"],
+        true
+    );
     let args = std::fs::read_to_string(log).unwrap();
     assert!(args.contains("-o StrictHostKeyChecking=yes"));
     assert!(args.contains("-o UpdateHostKeys=no"));
-    assert!(!dir.path().join("known_hosts").exists());
+    assert!(args.contains(&format!("UserKnownHostsFile={}", known_hosts.display())));
+    assert_eq!(
+        std::fs::read_to_string(known_hosts).unwrap(),
+        original,
+        "doctor changed SSH trust"
+    );
 }
 
 #[test]

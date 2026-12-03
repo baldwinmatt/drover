@@ -6,6 +6,12 @@
 # While the file $FAKE_HERDR_TRUST exists, `agent start` is blocked on Claude Code's
 # trust dialog, which `agent read` shows.
 # Every call is appended to $FAKE_HERDR_LOG when set.
+# Global diagnostics use no session selector.
+if [ "$1" = "--version" ]; then echo 'herdr 0.9.5'; exit 0; fi
+if [ "$1 $2" = "integration status" ]; then
+  printf 'claude: current (synthetic fixture)\ncodex: current (synthetic fixture)\nopencode: current (synthetic fixture)\n'
+  exit 0
+fi
 [ "$1" = "--session" ] || { echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2; }
 session=$2; shift 2
 if [ -n "$FAKE_HERDR_LOG" ]; then
