@@ -80,7 +80,8 @@ async fn output(bin: &str, args: &[&str]) -> anyhow::Result<String> {
             bytes.len() <= 65536,
             "dependency output exceeds diagnostic limit"
         );
-        ensure!(child.wait().await?.success(), "dependency command failed");
+        let status = child.wait().await?;
+        ensure!(status.success(), "dependency command failed ({status})");
         Ok::<_, anyhow::Error>(String::from_utf8_lossy(&bytes).into_owned())
     })
     .await
@@ -92,10 +93,12 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     let mut checks = vec![];
     checks.push(match output(&o.herdr_bin, &["--version"]).await {
         Ok(v) => check("herdr version", true, v.trim()),
-        Err(_) => check(
+        Err(error) => check(
             "herdr version",
             false,
-            "Install Herdr separately, or select its executable with --herdr-bin",
+            format!(
+                "{error:#}. Install Herdr separately, or select its executable with --herdr-bin"
+            ),
         ),
     });
     let clients = if o.cli.is_empty() {
@@ -103,7 +106,17 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     } else {
         o.cli
     };
-    let integrations = output(&o.herdr_bin, &["integration", "status"]).await.ok();
+    let integrations = match output(&o.herdr_bin, &["integration", "status"]).await {
+        Ok(status) => Some(status),
+        Err(error) => {
+            checks.push(check(
+                "Herdr integration status",
+                false,
+                format!("{error:#}. Check Herdr before diagnosing individual CLI integrations"),
+            ));
+            None
+        }
+    };
     for cli in clients {
         checks.push(match output(&cli, &["--version"]).await {
             Ok(v) => check(
@@ -111,12 +124,15 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
                 true,
                 v.trim().chars().take(200).collect::<String>(),
             ),
-            Err(_) => check(
+            Err(error) => check(
                 format!("{cli} version"),
                 false,
-                format!("Install {cli} separately and sign in before launching"),
+                format!("{error:#}. Install {cli} separately and sign in before launching"),
             ),
         });
+        if integrations.is_none() {
+            continue;
+        }
         let status = integrations
             .as_ref()
             .and_then(|s| s.lines().find(|l| l.starts_with(&format!("{cli}:"))));
@@ -127,20 +143,25 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     }
     checks.push(match HerdrClient::new(&o.herdr_bin, &o.herdr_session).panes().await {
         Ok(_) => check("herdr connection", true, "Selected session responds (read-only snapshot)"),
-        Err(_) => check("herdr connection", false, "Start the selected Herdr instance; check --herdr-session. No fallback was attempted"),
+        Err(error) => check("herdr connection", false, format!("{}. Check the selected Herdr instance and --herdr-session. No fallback was attempted",error.message)),
     });
     for path in o.checkout {
-        let valid = path.is_absolute()
-            && path.is_dir()
-            && std::fs::read_dir(&path).is_ok()
-            && std::fs::metadata(path.join(".")).is_ok();
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(path.is_absolute(), "checkout must be an absolute path");
+            anyhow::ensure!(
+                std::fs::metadata(&path)?.is_dir(),
+                "checkout is not a directory"
+            );
+            std::fs::read_dir(&path)?;
+            std::fs::metadata(path.join("."))?;
+            Ok(())
+        })();
         checks.push(check(
             format!("checkout {}", path.display()),
-            valid,
-            if valid {
-                "Readable and traversable absolute directory"
-            } else {
-                "Create/fix the checkout on its execution host and configure that absolute path"
+            result.is_ok(),
+            match result {
+                Ok(()) => "Readable and traversable absolute directory".into(),
+                Err(error) => format!("{error:#}. Create/fix the checkout on its execution host"),
             },
         ));
     }
@@ -181,7 +202,10 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     }
     // Check the actual installed binary's stdio handshake/catalog without
     // invoking any tool or writing a run. Connection is checked above separately.
-    checks.push(check("MCP stdio protocol", mcp_probe().await.is_ok(), "Read-only initialize/tools-list prerequisite probe only; this does not establish any agent client connection"));
+    checks.push(match mcp_probe().await {
+        Ok(())=>check("MCP stdio protocol",true,"Read-only initialize/tools-list prerequisite probe only; this does not establish any agent client connection"),
+        Err(error)=>check("MCP stdio protocol",false,format!("{error:#}. Read-only initialize/tools-list prerequisite probe failed")),
+    });
     if let Some(target) = o.host {
         let cfg = RemoteConfig {
             id: "doctor".into(),
@@ -190,12 +214,13 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             remote_drover: o.remote_drover,
             spoke_socket: o.spoke_socket,
         };
-        let valid = cfg.validate().is_ok();
-        let link = Link::diagnostic(cfg);
-        let ok = valid && link.ping().await;
-        checks.push(check("SSH spoke connection", ok, if ok {
-            "SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID"
-        } else { "Check BatchMode SSH, host keys, remote Drover executable and running spoke/socket. Doctor does not change SSH trust" }));
+        match cfg.validate() {
+            Err(error)=>checks.push(check("SSH spoke connection",false,format!("{error:#}. Check the SSH target and remote executable; doctor does not change SSH trust"))),
+            Ok(())=> {
+                let link=Link::diagnostic(cfg);let ok=link.ping().await;
+                checks.push(check("SSH spoke connection",ok,if ok {"SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID".into()} else {format!("{}. Check BatchMode SSH, host keys, remote Drover executable and running spoke/socket. Doctor does not change SSH trust",link.status().detail)}));
+            }
+        }
     }
     checks
 }
@@ -230,4 +255,56 @@ async fn mcp_probe() -> anyhow::Result<()> {
     }).await.context("MCP probe timed out")?;
     let _ = child.kill().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn dependency_failures_preserve_causes_without_misdiagnosing_every_cli_integration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = dir.path().join("herdr");
+        std::fs::write(&herdr,"#!/bin/sh\ncase \"$1\" in --version) exit 7;; integration) exit 9;; *) echo '{\"error\":{\"message\":\"synthetic endpoint outage\"}}' >&2; exit 1;; esac\n").unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let checks = diagnose(Options {
+            herdr_bin: herdr.to_str().unwrap().into(),
+            herdr_session: "demo".into(),
+            cli: vec![dir.path().join("missing-cli").to_str().unwrap().into()],
+            checkout: vec![],
+            socket: None,
+            run: None,
+            host: Some("-invalid-target".into()),
+            ssh_bin: "unused".into(),
+            remote_drover: "drover".into(),
+            spoke_socket: None,
+        })
+        .await;
+        let detail = |name: &str| {
+            checks
+                .iter()
+                .find(|c| c.check == name)
+                .unwrap()
+                .detail
+                .as_str()
+        };
+        assert!(
+            detail("herdr version").contains("7"),
+            "{}",
+            detail("herdr version")
+        );
+        assert!(
+            detail("herdr connection").contains("synthetic endpoint outage"),
+            "{}",
+            detail("herdr connection")
+        );
+        assert!(detail("Herdr integration status").contains("9"));
+        assert!(
+            !checks
+                .iter()
+                .any(|c| c.check.ends_with("session integration")),
+            "failed status command is not proof of a missing CLI integration"
+        );
+        assert!(detail("SSH spoke connection").contains("invalid"));
+    }
 }
