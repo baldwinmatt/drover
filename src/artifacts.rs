@@ -835,7 +835,9 @@ impl Store {
                 .context("unknown attachment")?;
             anyhow::ensure!(
                 a.revision == expected_revision
-                    || (!a.active && expected_revision.checked_add(1) == Some(a.revision)),
+                    || (!a.active
+                        && a.actor == "owner"
+                        && expected_revision.checked_add(1) == Some(a.revision)),
                 "attachment changed; refresh before detaching"
             );
             if a.active {
@@ -1087,6 +1089,29 @@ mod tests {
             url: "https://github.com/Example/Repo/pull/12/files?ignored=true#discussion".into(),
         }
     }
+    #[test]
+    fn automatic_attachment_retirement_is_not_an_owner_detach_retry() {
+        let (_dir, mut store, _, workstream, _) = setup();
+        store
+            .attach_artifact(
+                AttachmentScope::Workstream(workstream),
+                Some(pr()),
+                None,
+                None,
+                "PR",
+            )
+            .unwrap();
+        let attachment = &mut store.data.artifact_data.attachments[0];
+        attachment.active = false;
+        attachment.actor = "drover".into();
+        attachment.revision += 1;
+        let id = attachment.id.clone();
+        assert!(
+            store.detach_artifact(&id, 1).is_err(),
+            "automatic duplicate retirement falsely acknowledged an owner detach"
+        );
+    }
+
     #[test]
     fn github_creation_and_diff_links_are_not_pull_request_identities() {
         for path in ["new/feature", "12.diff", "12.patch"] {
