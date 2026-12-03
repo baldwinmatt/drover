@@ -652,6 +652,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             ..
         } => {
             valid_id(request_id)?;
+            let trimmed_answer = answer.trim();
             let t = current
                 .tickets
                 .iter()
@@ -660,7 +661,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             let file = Path::new(checkout).join(&t.path);
             let text = read_text(&file)?;
             let prefix = format!("<!-- drover-decision:{ticket}:{request_id}:");
-            let marker = format!("{prefix}{} -->", digest(answer.trim().as_bytes()));
+            let marker = format!("{prefix}{} -->", digest(trimmed_answer.as_bytes()));
             let cancelled = map.with_extension(format!(
                 "md.drover-decision-cancelled.{ticket}.{request_id}"
             ));
@@ -692,13 +693,13 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         "ticket is not waiting for an owner decision"
                     );
                     ensure!(
-                        !answer.trim().is_empty() && answer.chars().count() <= 4000,
+                        !trimmed_answer.is_empty() && answer.chars().count() <= 4000,
                         "decision answer must contain 1 to 4000 characters"
                     );
                     let text = format!(
                         "{}\n## Answer\n\n{}\n\n{marker}\n",
                         status_text(&text, "resolved", None)?,
-                        answer.trim()
+                        trimmed_answer
                     );
                     updated_ticket = Some(text);
                 }
@@ -706,7 +707,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 let mut body = read_text(&map)?;
                 if !body.contains(&marker) {
                     let name = file.file_name().unwrap().to_string_lossy();
-                    let gist: String = answer
+                    let gist: String = trimmed_answer
                         .lines()
                         .next()
                         .unwrap_or("")
@@ -1301,6 +1302,33 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn owner_decision_pointer_uses_the_same_trimmed_answer_as_the_ticket() {
+        let dir = fixture();
+        let snapshot = read(dir.path());
+        execute_sync(SourceOperation::Resolve {
+            checkout: dir.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            location: snapshot.location,
+            ticket: 5,
+            revision: snapshot.revision,
+            request_id: "trimmed".into(),
+            answer: "\n   Use green\n".into(),
+        })
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(dir.path().join("map.md"))
+                .unwrap()
+                .contains(" · Use green "),
+            "decision map pointer omitted its summary"
+        );
+        assert!(
+            std::fs::read_to_string(dir.path().join("issues/05-ticket.md"))
+                .unwrap()
+                .contains("## Answer\n\nUse green\n")
+        );
+    }
+
     #[test]
     fn claim_and_release_preserve_unrelated_markdown_bytes() {
         let dir = fixture();
