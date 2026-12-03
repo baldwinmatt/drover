@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,11 +155,17 @@ fn provider_title(title: &str) -> String {
         title.trim().into()
     }
 }
+#[derive(Default)]
+pub(crate) struct Session {
+    limited: BTreeMap<String, u64>,
+    bodies: BTreeMap<(String, String), (String, Value)>,
+}
 #[derive(Clone)]
 pub struct GitHub {
     client: reqwest::Client,
     base: String,
     tokens: BTreeMap<String, String>,
+    session: Arc<Mutex<Session>>,
 }
 fn tokens_from_bytes(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
     let supplied: BTreeMap<String, String> =
@@ -173,6 +180,14 @@ fn tokens_from_bytes(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
         tokens.insert(owner, token);
     }
     Ok(tokens)
+}
+fn rate_limit_error(until: u64) -> anyhow::Error {
+    let display = std::time::UNIX_EPOCH
+        .checked_add(Duration::from_secs(until))
+        .filter(|_| until <= 253402300799)
+        .map(httpdate::fmt_http_date)
+        .unwrap_or_else(|| format!("Unix time {until}"));
+    anyhow::anyhow!("GitHub rate limited until {display}; polling suspended")
 }
 impl GitHub {
     pub fn configured() -> Result<Self> {
@@ -218,15 +233,55 @@ impl GitHub {
             client: client.build()?,
             base: base.trim_end_matches('/').into(),
             tokens,
+            session: Default::default(),
         })
     }
+    pub(crate) fn with_session(mut self, session: Arc<Mutex<Session>>) -> Self {
+        self.session = session;
+        self
+    }
+    fn credential_scope(&self, repository: &str) -> String {
+        let token = self
+            .tokens
+            .get(repository.split('/').next().unwrap_or(""))
+            .map(String::as_bytes)
+            .unwrap_or_default();
+        let digest = ring::digest::digest(&ring::digest::SHA256, token);
+        format!(
+            "{}:{}",
+            self.base,
+            digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
     async fn response(&self, repository: &str, path: &str) -> Result<reqwest::Response> {
+        let scope = self.credential_scope(repository);
+        let now = now_ms() / 1000;
+        {
+            let mut session = self.session.lock().unwrap();
+            session.limited.retain(|_, until| *until > now);
+            if let Some(until) = session.limited.get(&scope) {
+                return Err(rate_limit_error(*until));
+            }
+        }
         let mut request = self
             .client
             .get(format!("{}{}", self.base, path))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "drover");
+        if let Some((etag, _)) = self
+            .session
+            .lock()
+            .unwrap()
+            .bodies
+            .get(&(scope.clone(), path.to_owned()))
+        {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
             request = request.bearer_auth(token);
         }
@@ -234,37 +289,104 @@ impl GitHub {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| {
+                s.parse::<u64>().ok().or_else(|| {
+                    httpdate::parse_http_date(s)
+                        .ok()
+                        .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs().saturating_sub(now))
+                })
+            });
+        let exhausted = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v == "0");
+        let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || exhausted
+            || (retry.is_some() && response.status() == reqwest::StatusCode::FORBIDDEN);
+        if limited {
+            let reset = response
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let until = reset
+                .max(now.saturating_add(retry.unwrap_or_else(|| {
+                    if reset > now {
+                        reset - now
+                    } else {
+                        60
+                    }
+                })))
+                .max(now + 1);
+            let mut session = self.session.lock().unwrap();
+            session.limited.insert(scope, until);
+            if !response.status().is_success() {
+                return Err(rate_limit_error(until));
+            }
+        }
         anyhow::ensure!(
-            !response.status().is_redirection(),
+            !response.status().is_redirection()
+                || response.status() == reqwest::StatusCode::NOT_MODIFIED,
             "GitHub repository moved; attach the new PR URL or update its watch"
         );
         Ok(response)
     }
-    async fn get(&self, repository: &str, path: &str) -> Result<Value> {
+    async fn json(&self, repository: &str, path: &str) -> Result<Option<Value>> {
+        let key = (self.credential_scope(repository), path.to_owned());
         let response = self.response(repository, path).await?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return self
+                .session
+                .lock()
+                .unwrap()
+                .bodies
+                .get(&key)
+                .map(|(_, value)| Some(value.clone()))
+                .context("GitHub returned not-modified without a cached observation");
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            self.session.lock().unwrap().bodies.remove(&key);
+            return Ok(None);
+        }
         anyhow::ensure!(
             response.status().is_success(),
             "GitHub returned HTTP {}",
             response.status().as_u16()
         );
-        response
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let value: Value = response
             .json()
             .await
-            .context("GitHub returned invalid JSON")
+            .context("GitHub returned invalid JSON")?;
+        let mut session = self.session.lock().unwrap();
+        session.bodies.remove(&key);
+        if let Some(etag) = etag.filter(|_| value.to_string().len() <= 256 * 1024) {
+            if session.bodies.len() >= 128 {
+                if let Some(first) = session.bodies.keys().next().cloned() {
+                    session.bodies.remove(&first);
+                }
+            }
+            session.bodies.insert(key, (etag, value.clone()));
+        }
+        Ok(Some(value))
+    }
+    async fn get(&self, repository: &str, path: &str) -> Result<Value> {
+        self.json(repository, path)
+            .await?
+            .context("GitHub returned HTTP 404")
     }
     async fn policy(&self, repository: &str, path: &str) -> Result<Option<Value>> {
-        let response = self.response(repository, path).await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        anyhow::ensure!(
-            response.status().is_success(),
-            "GitHub policy unavailable (HTTP {})",
-            response.status().as_u16()
-        );
-        Ok(Some(
-            response.json().await.context("invalid GitHub policy")?,
-        ))
+        self.json(repository, path).await
     }
     async fn policy_pages(&self, repository: &str, path: &str) -> Result<Option<Value>> {
         let mut all = Vec::new();
@@ -1727,6 +1849,161 @@ mod tests {
                 && e.outcome.as_deref() == Some("open; approvals=1")));
     }
     #[tokio::test]
+    async fn http_date_retry_after_preserves_the_reported_reset_time() {
+        use axum::{http::StatusCode, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "Thu, 01 Jan 2099 00:00:00 GMT")],
+                        "limited",
+                    )
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let error = github
+            .get("example/repo", "/pr")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        assert!(
+            error.contains("2099"),
+            "HTTP-date Retry-After was ignored: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_github_requests_reuse_the_cached_body_on_not_modified() {
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let count = conditional.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(
+                        |State(count): State<Arc<AtomicUsize>>, headers: HeaderMap| async move {
+                            if headers
+                                .get("if-none-match")
+                                .is_some_and(|h| h == "\"version-1\"")
+                            {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                StatusCode::NOT_MODIFIED.into_response()
+                            } else {
+                                (
+                                    [(axum::http::header::ETAG, "\"version-1\"")],
+                                    Json(serde_json::json!({"state":"open"})),
+                                )
+                                    .into_response()
+                            }
+                        },
+                    )
+                    .with_state(count),
+            )
+            .await
+            .unwrap()
+        });
+        let first = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base: base.clone(),
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let initial = first.get("example/repo", "/pr").await.unwrap();
+        let next = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: first.session.clone(),
+        };
+        assert_eq!(next.get("example/repo", "/pr").await.unwrap(), initial);
+        server.abort();
+        assert_eq!(
+            conditional.load(Ordering::SeqCst),
+            1,
+            "next poll did not send If-None-Match"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limited_credentials_stop_requests_until_the_reported_reset() {
+        use axum::{extract::State, http::StatusCode, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(|State(calls): State<Arc<AtomicUsize>>| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FORBIDDEN,
+                            [("retry-after", "60"), ("x-ratelimit-remaining", "0")],
+                            "rate limited",
+                        )
+                    })
+                    .with_state(count),
+            )
+            .await
+            .unwrap()
+        });
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let first = github
+            .get("example/repo", "/first")
+            .await
+            .unwrap_err()
+            .to_string();
+        let second = github
+            .get("example/other", "/second")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        assert!(first.contains("rate limited until"), "{first}");
+        assert!(second.contains("rate limited until"), "{second}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "rate-limited credentials kept making requests"
+        );
+    }
+
+    #[tokio::test]
     async fn moved_repositories_offer_a_new_url_hint_without_following_redirects() {
         use axum::{
             http::{header, StatusCode},
@@ -1756,6 +2033,7 @@ mod tests {
                 .unwrap(),
             base,
             tokens: BTreeMap::new(),
+            session: Default::default(),
         };
         let error = github
             .get("example/repo", "/repos/example/repo/pulls/1")
@@ -1806,6 +2084,7 @@ mod tests {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base,
             tokens: BTreeMap::new(),
+            session: Default::default(),
         };
         let sync = github.collect(&s.data).await;
         server.abort();
@@ -1837,6 +2116,7 @@ mod tests {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base: "http://127.0.0.1:9".into(),
             tokens: BTreeMap::new(),
+            session: Default::default(),
         };
         let sync = client.collect(&s.data).await;
         assert!(
@@ -1936,6 +2216,7 @@ mod tests {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base: format!("http://{address}"),
             tokens: BTreeMap::new(),
+            session: Default::default(),
         };
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path().join("state.json")).unwrap();

@@ -437,6 +437,7 @@ struct Hub {
     host_observations: tokio::sync::Mutex<()>,
     host_snapshot: Mutex<Option<Result<Vec<Pane>, HerdrError>>>,
     github_observations: tokio::sync::Mutex<()>,
+    github_session: Arc<Mutex<crate::github::Session>>,
     source_launches: tokio::sync::Mutex<()>,
     source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_waits: Mutex<HashMap<String, usize>>,
@@ -601,7 +602,28 @@ impl Hub {
                 return Err(error);
             }
         };
-        let sync = client.collect(&data).await;
+        let client = client.with_session(self.github_session.clone());
+        let sync = match tokio::time::timeout(Duration::from_secs(20), client.collect(&data)).await
+        {
+            Ok(sync) => sync,
+            Err(_) => {
+                let message =
+                    "GitHub sync deadline exceeded (20 seconds); last-known observations retained";
+                self.store
+                    .lock()
+                    .unwrap()
+                    .apply_github(crate::github::SyncResult {
+                        pulls: Vec::new(),
+                        watches: data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .map(|watch| (watch.identity(), Some(message.into())))
+                            .collect(),
+                    })?;
+                anyhow::bail!(message);
+            }
+        };
         self.store.lock().unwrap().apply_github(sync)
     }
     /// Validate, record the run as `launching`, and finish the launch in the
@@ -2696,6 +2718,7 @@ pub async fn run(
         host_observations: tokio::sync::Mutex::new(()),
         host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
+        github_session: Default::default(),
         source_launches: tokio::sync::Mutex::new(()),
         source_observations: Mutex::new(HashMap::new()),
         active_waits: Mutex::new(HashMap::new()),
@@ -3625,6 +3648,7 @@ mod tests {
             host_observations: tokio::sync::Mutex::new(()),
             host_snapshot: Mutex::new(None),
             github_observations: tokio::sync::Mutex::new(()),
+            github_session: Default::default(),
             source_launches: tokio::sync::Mutex::new(()),
             source_observations: Mutex::new(HashMap::new()),
             active_waits: Mutex::new(HashMap::new()),

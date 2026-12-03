@@ -6114,6 +6114,61 @@ fn spoke_agent_state_syncs_its_parent_before_acknowledging() {
 }
 
 #[test]
+fn one_github_sync_has_a_deadline_and_retains_watch_diagnostics() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            stream.read(&mut request).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_secs(14);
+            while Instant::now() < until {
+                match stream.peek(&mut [0]) {
+                    Ok(0) => return,
+                    Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return,
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stream.set_nonblocking(false).unwrap();
+            let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    for repo in ["example/a", "example/b"] {
+        store.watch_repository(&p.id, repo, "owner", true).unwrap();
+    }
+    drop(store);
+    let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
+    let cookie = login(&h);
+    let start = Instant::now();
+    let response = post(&h, &cookie, "/api/github/refresh", "{}");
+    let elapsed = start.elapsed();
+    fixture.join().unwrap();
+    assert_eq!(
+        response.0, 400,
+        "a sync exceeding its budget must report the deadline"
+    );
+    assert!(
+        elapsed < Duration::from_secs(24),
+        "sync monopolized observation for {elapsed:?}"
+    );
+    for watch in get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(watch["error"].as_str().unwrap().contains("deadline"));
+    }
+}
+
+#[test]
 fn loopback_github_fixtures_bypass_ambient_proxies() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
