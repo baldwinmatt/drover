@@ -5820,6 +5820,109 @@ fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
 }
 
 #[test]
+fn doctor_displays_stored_core_and_pinned_tui_targets_separately_from_its_probe() {
+    use drover::herdr::{HerdrBackend, HerdrTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("Target diagnostics").unwrap();
+    let ws = store.create_workstream(&project.id, "Runs").unwrap();
+    let core = store
+        .create_run(&ws.id, "codex", "/tmp", "core-demo")
+        .unwrap();
+    let pinned = store
+        .create_run(&ws.id, "codex", "/tmp", "pinned-elsewhere")
+        .unwrap();
+    let missing = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+    store
+        .update_run(&core.id, |run| {
+            run.herdr_target = Some(HerdrTarget {
+                backend: HerdrBackend::Core,
+                session: "core-demo".into(),
+                socket: Some("/tmp/core-demo.sock".into()),
+                machine: None,
+            });
+            run.status = drover::state::RunStatus::Running;
+        })
+        .unwrap();
+    store
+        .update_run(&pinned.id, |run| {
+            run.status = drover::state::RunStatus::Running
+        })
+        .unwrap();
+    store
+        .update_run(&missing.id, |run| {
+            run.herdr_target = None;
+            run.status = drover::state::RunStatus::Running;
+        })
+        .unwrap();
+    drop(store);
+    let _hub = start(dir.path(), "demo");
+    let socket = dir.path().join("hub.sock");
+    let inspect = |run: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+        command.args([
+            "doctor",
+            "--cli",
+            "codex",
+            "--herdr-bin",
+            FAKE_HERDR,
+            "--socket",
+            socket.to_str().unwrap(),
+        ]);
+        if let Some(run) = run {
+            command.args(["--run", run]);
+        }
+        let output = command.output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let checks = inspect(Some(&core.id));
+    let target = diagnostic(&checks, "run Herdr target");
+    assert_eq!(target["ok"], false);
+    let detail = target["detail"].as_str().unwrap();
+    for expected in ["core", "core-demo", "/tmp/core-demo.sock", "unsupported"] {
+        assert!(detail.contains(expected), "{checks}");
+    }
+    assert_eq!(diagnostic(&checks, "run target verification")["ok"], false);
+    let probe = diagnostic(&checks, "standalone TUI probe target")["detail"]
+        .as_str()
+        .unwrap();
+    assert!(
+        probe.contains("session default") && probe.contains("does not identify or retarget"),
+        "{checks}"
+    );
+    let checks = inspect(Some(&pinned.id));
+    assert!(
+        diagnostic(&checks, "run Herdr target")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pinned-elsewhere"),
+        "{checks}"
+    );
+    assert_eq!(diagnostic(&checks, "run target verification")["ok"], false);
+    assert!(
+        diagnostic(&checks, "run target verification")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("differs"),
+        "{checks}"
+    );
+    let checks = inspect(Some(&missing.id));
+    assert_eq!(diagnostic(&checks, "run Herdr target")["ok"], false);
+    assert!(diagnostic(&checks, "run Herdr target")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no standalone probe target was substituted"));
+    let checks = inspect(None);
+    assert!(
+        diagnostic(&checks, "hub Herdr target: local")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("demo"),
+        "{checks}"
+    );
+}
+
+#[test]
 fn doctor_rejects_a_listable_checkout_that_cannot_be_traversed() {
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
     let dir = tempfile::tempdir().unwrap();

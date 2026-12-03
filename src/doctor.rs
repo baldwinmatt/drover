@@ -53,6 +53,25 @@ fn check(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Check 
         detail: detail.into(),
     }
 }
+fn stored_target_check(name: impl Into<String>, value: Option<&serde_json::Value>) -> Check {
+    match value
+        .and_then(|value| serde_json::from_value::<crate::herdr::HerdrTarget>(value.clone()).ok())
+    {
+        Some(target) => {
+            let result = target.ensure_supported();
+            let detail = format!("Stored target: {}. {}", serde_json::to_string(&target).unwrap(),
+                result.as_ref().map(|_| "Supported backend and nonempty session; live endpoint matching is checked separately".to_string())
+                    .unwrap_or_else(|error| format!("{error:#}")));
+            check(name, result.is_ok(), detail)
+        }
+        None => check(
+            name,
+            false,
+            "Stored target unavailable or unverified; no standalone probe target was substituted",
+        ),
+    }
+}
+
 /// Bound subprocess output as well as elapsed time; never show raw settings.
 async fn output(bin: &str, args: &[&str]) -> anyhow::Result<String> {
     use anyhow::{ensure, Context};
@@ -91,10 +110,10 @@ async fn output(bin: &str, args: &[&str]) -> anyhow::Result<String> {
 }
 pub async fn diagnose(o: Options) -> Vec<Check> {
     let mut checks = vec![check(
-        "herdr target",
+        "standalone TUI probe target",
         true,
         format!(
-            "tui · session {} · socket selected by session · machine local to execution host",
+            "Explicit standalone probe selection: tui · session {} · socket selected by session · machine local to execution host. This does not identify or retarget a stored hub/run target",
             o.herdr_session
         ),
     )];
@@ -197,6 +216,27 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             Err(error) => (false, format!("Hub connectivity probe timed out: {error}")),
         };
         checks.push(check("MCP hub socket", connected, detail));
+        if connected && o.run.is_none() {
+            let hosts = tokio::time::timeout(
+                Duration::from_secs(5),
+                daemon::call(&socket, &daemon::Request::Hosts),
+            )
+            .await;
+            match hosts {
+                Ok(Ok(value)) if value["ok"] == true && value["hosts"].is_array() => {
+                    for host in value["hosts"].as_array().unwrap() {
+                        checks.push(stored_target_check(
+                            format!(
+                                "hub Herdr target: {}",
+                                host["id"].as_str().unwrap_or("unknown host")
+                            ),
+                            host.get("herdr_target"),
+                        ));
+                    }
+                }
+                _ => checks.push(stored_target_check("hub Herdr target", None)),
+            }
+        }
         if let Some(id) = o.run {
             let runs = match tokio::time::timeout(
                 Duration::from_secs(5),
@@ -211,6 +251,13 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
                 .as_ref()
                 .and_then(|v| v["runs"].as_array())
                 .and_then(|rs| rs.iter().find(|r| r["id"] == id));
+            checks.push(stored_target_check(
+                "run Herdr target",
+                run.and_then(|run| run.get("herdr_target")),
+            ));
+            checks.push(check("run target verification", run.is_some_and(|run| run["verification"]["state"] == "verified"),
+                run.map(|run| format!("Stored run on host {}: {}. {}. The standalone TUI probe uses session {} independently", run["host"].as_str().unwrap_or("unknown"), run["verification"]["state"].as_str().unwrap_or("unknown"), run["verification"]["reason"].as_str().unwrap_or("No live verification available"), o.herdr_session))
+                    .unwrap_or_else(|| "Run lookup unavailable; stored target and live verification remain unverified".into())));
             let available = run.is_some_and(|r| {
                 r["host"] == "local"
                     && r["adopted"] == false
