@@ -192,6 +192,9 @@ function priorityControls(item, kind) {
   const rank = PRIORITIES.indexOf(item.priority);
   return `<div class="actions" aria-label="Priority"><span>Priority: <strong data-priority="${esc(item.priority)}">${esc(item.priority)}</strong></span><button class="b" data-priority-step="-1" aria-label="Raise ${kind} priority" aria-disabled="${priorityBusy || rank === 0}" ${rank === 0 ? 'disabled' : ''}>+</button><button class="b" data-priority-step="1" aria-label="Lower ${kind} priority" aria-disabled="${priorityBusy || rank === PRIORITIES.length - 1}" ${rank === PRIORITIES.length - 1 ? 'disabled' : ''}>−</button></div>`;
 }
+let queueToastTimer=null;
+function clearQueueToast() {clearTimeout(queueToastTimer);$('queue-toast').textContent='';}
+function showQueueToast(message) {clearQueueToast();$('queue-toast').textContent=message;queueToastTimer=setTimeout(clearQueueToast,3000);}
 async function changePriority(step) {
   const [kind, id] = sel.split(':'), item = kind === 'proj' ? proj(id) : kind === 'ws' ? wsOf(id) : null;
   if (!item || priorityBusy) return;
@@ -201,7 +204,7 @@ async function changePriority(step) {
   priorityBusy = true;
   render();
   try { changed = await act(() => post(`/${kind === 'proj' ? 'projects' : 'workstreams'}/${encodeURIComponent(id)}/priority`, { priority: PRIORITIES[rank] }), 'Priority change refused'); }
-  finally { priorityBusy = false; render(); const delta = needs().length - before; if(changed) $('queue-toast').textContent = `Priority updated · ${needs().length} in Needs you (${delta >= 0 ? '+' : ''}${delta})`; }
+  finally { priorityBusy = false; render(); const delta = needs().length - before; if(changed) showQueueToast(`Priority updated · ${needs().length} in Needs you (${delta >= 0 ? '+' : ''}${delta})`); }
 }
 
 // Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
@@ -238,7 +241,7 @@ function rail() {
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
     const [label, chip] = KIND[n.kind];
-    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${n.run ? esc(runName(n.run)) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${n.affected} runs affected` : n.kind==='map' ? `${n.map.snapshot.title} · ${n.ticket.number}: ${n.ticket.title}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${n.run ? kindTag(n.run) + ' · ' + esc(n.run.cli) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div></div>`;
+    h += `<div class="qrow" role="treeitem" tabindex="0" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${n.run ? esc(runName(n.run)) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${plural(n.affected,'run')} affected` : n.kind==='map' ? `${n.map.snapshot.title} · ${n.ticket.number}: ${n.ticket.title}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${n.run ? kindTag(n.run) + ' · ' + esc(n.run.cli) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div></div>`;
   }
   h += `<div class="row muted" id="hidden-needs">${A.length - N.length} items hidden below next</div>`;
   h += `<div class="sec"><span>Hosts</span><span>${D.hosts.length}</span></div>`;
@@ -523,7 +526,7 @@ function mapPanel(map,selectedTicket) {
  const snapshot=map.snapshot,ws=map.default_workstream_id;
  let h=`<div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><p>Authoritative source: ${esc(map.source.host)}:${esc(map.source.path)} · ${snapshot?'last valid '+ago(snapshot.read_ms)+' ago':'not yet read'}</p><button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button>${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; last valid state is shown.</div>`:''}`;
  for(const number of map.retired_numbers??[])h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;
- for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>r.source_preview?.source.kind==='map'&&r.source_preview.source.map_id===map.id&&r.source_preview.source.ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
+ for(const t of snapshot?.tickets??[]){const state=t.status==='resolved'?'done':t.owner_decision&&t.status==='open'&&t.reason==='needs owner decision'?'needs your decision':t.status==='open'&&t.reason===null?'frontier':t.reason??'frontier',runs=D.runs.filter(r=>r.source_preview?.source.kind==='map'&&r.source_preview.source.map_id===map.id&&r.source_preview.source.ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><h3>${t.number} · ${esc(t.title)}</h3><p>${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</p>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
  if(sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}))||(!map.unavailable&&t.status==='open'&&t.reason===null&&!t.owner_decision))h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
  const decisions=decisionPendings(map.id,t.number),authority=decisionAuthority(map);
  for(const decision of decisions)h+=pendingDecisionForm(map.id,t.number,decision);
@@ -543,7 +546,7 @@ function documentPanel(id) {
 }
 function localHostPanel() {
   const outage=D.panes?.outage, affected=(D.panes?.affected_run_ids ?? []).map(runOf).filter(Boolean);
-  return `<h2>Local execution host</h2>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${affected.length} runs affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,runName(r))}</p>`).join('')}`;
+  return `<h2>Local execution host</h2>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${plural(affected.length,'run')} affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,runName(r))}</p>`).join('')}`;
 }
 function needPanel(n) {
   if(n.kind==='map') return mapPanel(n.map,n.ticket.number);
@@ -642,7 +645,7 @@ function expandFor(s) {
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
   if(['map','map-decision'].includes(t) && mapOf(r[0])) open.add(mapOf(r[0]).project_id);
 }
-const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;sourceGeneration++;sourcePreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
+const go = (s) => { clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;sourceGeneration++;sourcePreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
 
 // ---- data ---------------------------------------------------------------------
 let refreshing=0,refreshGeneration=0;
@@ -753,7 +756,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus], #detail .primary:not(:disabled)'); if (a) { e.preventDefault(); a.focus(); } }
 });
 
-function showLogin() { clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'shell', 'keys']) $(id).hidden = true; }
+function showLogin() { clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'shell', 'keys']) $(id).hidden = true; }
 async function start() {
   $('login').hidden = true; for (const id of ['top', 'shell', 'keys']) $(id).hidden = false;
   await refresh(true);

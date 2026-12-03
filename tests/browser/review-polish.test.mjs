@@ -111,6 +111,18 @@ try {
   document.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}));
  });
  await a.waitForFunction(()=>$('rail').textContent.includes('Updated context menu'));
+ await a.evaluate(()=>{
+  D.runs=D.runs.slice(0,1);D.panes={error:{message:'offline'},outage:{id:'singular',started_ms:1,dismissed:false},affected_run_ids:[D.runs[0].id]};
+  go('host:local');
+ });
+ assert.match(await a.$eval('#rail [data-sel="host:local"]',e=>e.textContent),/1 run affected/);
+ assert.match(await a.$eval('#detail',e=>e.textContent),/1 run affected/);
+ await a.evaluate(()=>refresh(true));
+ await a.evaluate(async()=>{go('ws:wb');await changePriority(1);});
+ assert.match(await a.$eval('#queue-toast',e=>e.textContent),/Priority updated/);
+ await a.evaluate(()=>go('ws:wa'));
+ assert.equal(await a.$eval('#queue-toast',e=>e.textContent),'','navigation must clear stale queue announcements');
+ await a.evaluate(()=>changePriority(1));await a.waitForFunction(()=>!$('queue-toast').textContent,{timeout:5000});
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

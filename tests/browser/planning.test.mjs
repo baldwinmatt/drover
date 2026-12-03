@@ -14,7 +14,7 @@ const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=mkdtempSync(join(realpathSync(tmpdir()),'d24-ui-')), checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
 writeFileSync(join(checkout,'map.md'),'# Browser map\n\n## Decisions so far\n');
-for(const [number,status,extra] of [[1,'open',''],[2,'open',''],[3,'open','Blocked by: 1\n'],[4,'claimed',''],[5,'open','Owner decision: yes\n']])writeFileSync(join(checkout,`issues/0${number}-ticket.md`),`# Ticket ${number}\nType: build\nStatus: ${status}\n${extra}\n## Demo\nSynthetic task only.\n`);
+for(const [number,status,extra] of [[1,'open',''],[2,'open',''],[3,'open','Blocked by: 1\nOwner decision: yes\n'],[4,'claimed',''],[5,'open','Owner decision: yes\n']])writeFileSync(join(checkout,`issues/0${number}-ticket.md`),`# Ticket ${number}\nType: build\nStatus: ${status}\n${extra}\n## Demo\nSynthetic task only.\n`);
 const document=join(checkout,'proposal.md');writeFileSync(document,'# Release color\nThe old prose proposes blue.\n\n## Open comment thread\nOwner (open): blue is superseded; use green.\n');
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const panes=join(dir,'panes.json'),log=join(dir,'calls');writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p9',terminal_id:'term_new',workspace_id:'w1',agent:'claude',agent_session:'planning-session',agent_status:'idle'}]}));
@@ -127,7 +127,10 @@ try{
  await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await page.click(`#rail [data-sel="proj:${project}"]`);if(await page.$eval(`#rail [data-sel="proj:${project}"]`,e=>e.getAttribute('aria-expanded')==='false'))await page.click(`#rail [data-sel="proj:${project}"] [data-tog]`);
  await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForFunction(()=>[...document.querySelectorAll('#rail .map')].some(e=>e.innerText.includes('Browser map')));const map=(await api('/planning')).planning.maps.find(m=>m.project_id===project).id;
  await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);await click('−');await page.waitForFunction(()=>!document.querySelector('#rail [data-sel^="map-decision:"]'));assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);await click('+');await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);
- await page.click(`#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"][data-ticket-state="blocked by unresolved tickets"]');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
+ await page.click(`#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
+ // Restore the build ticket for the later dispatch-frontier scenario.
+ writeFileSync(join(checkout,'issues/03-ticket.md'),'# Ticket 3\nType: build\nStatus: open\nBlocked by: 1\n\n## Demo\nSynthetic task only.\n');
+ await api('/maps/'+map+'/refresh',{});await page.evaluate(()=>refresh(true));
  const form='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(form);await page.$eval(form,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/exact ticket 01[\s\S]*drover_ask_question/);
  // Hub accepts dispatch, browser loses reply. Reload must retain a recovery action even though tracker is now claimed.
  await page.setRequestInterception(true);let dropped=false;
@@ -137,18 +140,20 @@ try{
  // A structured question from the exact run can be answered and delivered while the map keeps the claim.
  const bridge=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(dir,'state/hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(bridge);let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',d=>{buffer+=d;const line=buffer.split('\n').find(l=>l.includes('"id":1'));if(line)resolve(JSON.parse(line));}));bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Which fixture option?',choices:['blue','green'],wait_seconds:30}}})+'\n');await page.waitForSelector('#questions [data-status="waiting"]');await click('green');assert.match((await reply).result.content[0].text,/green/);bridge.kill();
  // Explicit decisions use project priority, resolve through source and add map context exactly once.
- await page.click(`#rail [data-sel="map-decision:${map}:5"]`);await page.type('[data-map-decision] textarea','Use the fixture choice');
+ await page.click(`#rail [data-sel="map-decision:${map}:5"]`);await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
  // A structured no-write stale refusal restores an editable answer and permits a fresh ID.
  const staleIds=[];const observeDecision=req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST')staleIds.push(JSON.parse(req.postData()).request_id);};page.on('request',observeDecision);
- writeFileSync(join(checkout,'issues/02-ticket.md'),'# Other ticket changed\nType: build\nStatus: open\n');await page.$eval('[data-map-decision]',f=>f.requestSubmit());
- await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('No decision files were written')&&document.querySelector('[data-map-decision] textarea')?.readOnly===false&&document.querySelector('[data-map-decision] textarea')?.value==='Use the fixture choice');
+ const staleResponse=page.waitForResponse(r=>r.url().endsWith('/decisions/5')&&r.request().method()==='POST');await page.evaluate(()=>banner(''));
+ writeFileSync(join(checkout,'issues/02-ticket.md'),'# Other ticket changed\nType: build\nStatus: open\n');await page.$eval('[data-map-ticket="5"] [data-map-decision]',f=>f.requestSubmit());
+ await staleResponse;
+ await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('No decision files were written')&&document.querySelector('[data-map-ticket="5"] [data-map-decision] textarea')?.readOnly===false&&document.querySelector('[data-map-ticket="5"] [data-map-decision] textarea')?.value==='Use the fixture choice');
  assert.equal(staleIds.length,1);assert.doesNotMatch(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),/## Answer/);
- await page.reload();await page.waitForSelector('[data-map-decision] textarea:not([readonly])');await page.type('[data-map-decision] textarea','Use the fixture choice');
+ await page.reload();await page.waitForSelector('[data-map-ticket="5"] [data-map-decision] textarea:not([readonly])');await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
  // Commit the ticket Answer, fail the map pointer, lose that response, then reload.
  writeFileSync(join(checkout,'map.md.drover-lock'),'');chmodSync(checkout,0o500);
  await page.setRequestInterception(true);let decisionReplyLost=false;const decisionIds=[];
  const decisionIntercept=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST'){decisionIds.push(JSON.parse(req.postData()).request_id);if(!decisionReplyLost){decisionReplyLost=true;const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert.equal(r.status,200);assert.equal((await r.json()).outcome.kind,'uncertain');await req.abort('failed');return;}}await req.continue();});page.on('request',decisionIntercept);
- await page.$eval('[data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-decision]')?.innerText.includes('Retry saved decision'));
+ await page.$eval('[data-map-ticket="5"] [data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-ticket="5"] [data-map-decision]')?.innerText.includes('Retry saved decision'));
  assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');assert.notEqual(staleIds[0],decisionIds[0]);
  assert.match(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),/Status: resolved/);assert.doesNotMatch(readFileSync(join(checkout,'map.md'),'utf8'),/Use the fixture choice/);
  const partialAuthority=(await api('/planning')).planning.maps.find(m=>m.id===map).registration_revision;
@@ -161,7 +166,7 @@ try{
  const second=await browser.newPage();await second.goto(page.url());await second.waitForSelector('[data-frozen-decision]');
  const competing=await second.evaluate(mid=>{const key=Object.keys(localStorage).find(k=>k.startsWith('drover.mapDecision:'+mid+':5:')),p=JSON.parse(localStorage.getItem(key)),request_id=crypto.randomUUID(),storage_key=key.slice(0,key.lastIndexOf(':')+1)+request_id;localStorage.setItem(storage_key,JSON.stringify({...p,request_id,storage_key,answer:'Competing tab answer'}));return request_id;},map);
  await second.reload();await second.waitForSelector(`[data-decision-request="${competing}"]`);await second.$eval(`[data-decision-request="${competing}"]`,f=>f.requestSubmit());await second.waitForFunction(id=>!document.querySelector(`[data-decision-request="${id}"]`),{},competing);await second.close();
- assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');await click('Retry saved decision');await page.waitForFunction(()=>!document.querySelector('[data-map-decision]'));page.off('request',observeDecision);
+ assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');await click('Retry saved decision');await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="5"] [data-map-decision]'));page.off('request',observeDecision);
  page.off('request',decisionIntercept);await page.setRequestInterception(false);assert.equal(decisionIds.length,2);assert.equal(decisionIds[0],decisionIds[1]);assert.equal(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8').match(/Use the fixture choice/g).length,1);assert.equal(readFileSync(join(checkout,'map.md'),'utf8').match(/Use the fixture choice/g).length,1);
  await api('/artifacts/attach',{scope:{kind:'workstream',id:ws},reference:{kind:'file',host:'local',path:document},group:'doc',title:'Proposal'});
  // Resolve an actual background refresh while the owner is pressing the row.
