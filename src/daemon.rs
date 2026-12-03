@@ -583,7 +583,25 @@ impl Hub {
         {
             return Ok(());
         }
-        let sync = crate::github::GitHub::configured()?.collect(&data).await;
+        let client = match crate::github::GitHub::configured() {
+            Ok(client) => client,
+            Err(error) => {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .apply_github(crate::github::SyncResult {
+                        pulls: Vec::new(),
+                        watches: data
+                            .artifact_data
+                            .watches
+                            .iter()
+                            .map(|watch| (watch.identity(), Some(format!("{error:#}"))))
+                            .collect(),
+                    })?;
+                return Err(error);
+            }
+        };
+        let sync = client.collect(&data).await;
         self.store.lock().unwrap().apply_github(sync)
     }
     /// Validate, record the run as `launching`, and finish the launch in the
@@ -2761,8 +2779,10 @@ pub async fn run(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if observing.refresh_github().await.is_err() {
-                eprintln!("GitHub refresh unavailable; last-known observations retained");
+            if let Err(error) = observing.refresh_github().await {
+                eprintln!(
+                    "GitHub refresh unavailable; last-known observations retained: {error:#}"
+                );
             }
         }
     });

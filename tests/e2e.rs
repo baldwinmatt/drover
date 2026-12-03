@@ -6114,6 +6114,39 @@ fn spoke_agent_state_syncs_its_parent_before_acknowledging() {
 }
 
 #[test]
+fn github_configuration_failures_are_visible_on_every_watch() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens.json");
+    std::fs::write(&tokens, r#"{"example":"PRIVATE_TOKEN_MUST_NOT_APPEAR"}"#).unwrap();
+    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let state = dir.path().join("hub");
+    std::fs::create_dir(&state).unwrap();
+    let mut store = drover::state::Store::open(state.join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    for repo in ["example/a", "example/b"] {
+        store.watch_repository(&p.id, repo, "owner", true).unwrap();
+    }
+    drop(store);
+    let h = start_with(
+        &state,
+        "demo",
+        &[("DROVER_GITHUB_TOKENS_FILE", tokens.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    assert_eq!(post(&h, &cookie, "/api/github/refresh", "{}").0, 400);
+    let data = get(&h, &cookie, "/api/artifacts");
+    for watch in data["artifact_data"]["watches"].as_array().unwrap() {
+        let error = watch["error"]
+            .as_str()
+            .expect("watch hid the configuration failure");
+        assert!(error.contains("0600"), "{error}");
+        assert!(!error.contains("PRIVATE_TOKEN"));
+        assert!(watch["last_sync_ms"].is_u64());
+    }
+}
+
+#[test]
 fn state_and_ledger_sync_parent_directories() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
