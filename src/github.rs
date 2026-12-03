@@ -320,18 +320,25 @@ impl GitHub {
                 &format!("/repos/{repository}/rules/branches/{encoded}"),
             )
             .await;
-        // GitHub can return 404 for either absence or insufficient visibility.
-        // Only an independently observed unprotected branch makes absence known.
+        // A ruleset may protect a branch with classic protection explicitly
+        // disabled. That proves only classic absence, never ruleset absence.
         let needs_absence_check = matches!(protection, Ok(None)) || matches!(rules, Ok(None));
-        let absent_known = needs_absence_check
-            && self
-                .get(
-                    repository,
-                    &format!("/repos/{repository}/branches/{encoded}"),
-                )
-                .await
-                .is_ok_and(|branch| branch["protected"] == false);
-        let policy = required_checks(protection, rules, absent_known);
+        let branch = if needs_absence_check {
+            self.get(
+                repository,
+                &format!("/repos/{repository}/branches/{encoded}"),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let unprotected = branch.as_ref().is_some_and(|b| b["protected"] == false);
+        let classic_absent = unprotected
+            || branch
+                .as_ref()
+                .is_some_and(|b| b["protection"]["enabled"] == false);
+        let policy = required_checks(protection, rules, classic_absent, unprotected);
         let (known, required) = match policy {
             Ok(required) => (true, required),
             Err(_) => (false, BTreeSet::new()),
@@ -539,7 +546,8 @@ impl GitHub {
 fn required_checks(
     protection: Result<Option<Value>>,
     rules: Result<Option<Value>>,
-    absent_known: bool,
+    classic_absent: bool,
+    rules_absent: bool,
 ) -> Result<BTreeSet<RequiredCheckIdentity>> {
     let mut required = BTreeSet::new();
     match protection? {
@@ -571,7 +579,7 @@ fn required_checks(
                 }
             }
         }
-        None => anyhow::ensure!(absent_known, "classic policy absence is unverified"),
+        None => anyhow::ensure!(classic_absent, "classic policy absence is unverified"),
     }
     match rules? {
         Some(rules) => {
@@ -595,7 +603,7 @@ fn required_checks(
                 }
             }
         }
-        None => anyhow::ensure!(absent_known, "ruleset policy absence is unverified"),
+        None => anyhow::ensure!(rules_absent, "ruleset policy absence is unverified"),
     }
     Ok(required)
 }
@@ -1571,7 +1579,7 @@ mod tests {
                 if case == 1 {
                     status = StatusCode::FORBIDDEN;
                     serde_json::json!({})
-                } else if case == 3 || case == 4 {
+                } else if case == 3 || case == 4 || case == 13 {
                     status = StatusCode::NOT_FOUND;
                     serde_json::json!({})
                 } else if case == 8 || case == 9 || case == 11 || case == 12 {
@@ -1594,13 +1602,17 @@ mod tests {
                     } else {
                         serde_json::json!(vec![serde_json::json!({"type":"non_status_rule"}); 100])
                     }
-                } else if case == 8 || case == 9 {
+                } else if case == 8 || case == 9 || case == 13 {
                     serde_json::json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":if case==9 {8}else{7}}]}}])
                 } else {
                     serde_json::json!([])
                 }
             } else if path.ends_with("/branches/main") {
-                serde_json::json!({"protected":case!=3})
+                if case == 13 {
+                    serde_json::json!({"protected":true,"protection":{"enabled":false}})
+                } else {
+                    serde_json::json!({"protected":case!=3})
+                }
             } else if path.ends_with("/check-runs") {
                 if case == 10 {
                     status = StatusCode::FORBIDDEN;
@@ -1690,6 +1702,13 @@ mod tests {
                 context: "build".into(),
                 app_id: Some(8)
             }));
+        case.store(13, Ordering::SeqCst);
+        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        assert!(
+            observed.required_checks_known,
+            "ruleset-only protected branches expose their required checks"
+        );
+        assert_eq!(observed.failing_required_checks.len(), 1);
         case.store(11, Ordering::SeqCst);
         let observed = client.pull("example/repo", 1).await.unwrap().1;
         assert!(observed.required_checks_known);
