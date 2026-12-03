@@ -141,6 +141,7 @@ impl Journal {
         f.write_all(&serde_json::to_vec_pretty(&self.entries)?)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
+        crate::sync_parent(&self.path)?;
         Ok(())
     }
 }

@@ -5944,6 +5944,69 @@ fn stalled_artifact_resolution_does_not_block_live_owner_requests() {
     });
 }
 
+fn spoke_sync_fixture(check_agent_state: bool) {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let log = dir.path().join("directory-syncs");
+    let spoke = start_spoke(
+        &dir.path().join("spoke"),
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_DIR_SYNC_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let call = |request: serde_json::Value| {
+        let mut socket = UnixStream::connect(&spoke.socket).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        writeln!(socket, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).unwrap();
+        json(&line)
+    };
+    let request = if check_agent_state {
+        let id = call(serde_json::json!({"op":"hello"}))["data"]["spoke_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut store = drover::state::Store::open(dir.path().join("hub.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let mut run = store.create_run(&ws.id, "claude", "/tmp", "demo").unwrap();
+        run.spoke_id = Some(id);
+        serde_json::json!({"op":"prepare_run", "run":run})
+    } else {
+        serde_json::json!({"op":"create_tab", "request_id":"sync-check", "workspace":"demo", "cwd":"/tmp", "label":"sync-check"})
+    };
+    let before = count(&log, "directory sync");
+    let reply = call(request);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        count(&log, "directory sync") > before,
+        "acknowledged spoke save did not sync the parent directory"
+    );
+}
+
+#[test]
+fn spoke_journal_syncs_its_parent_before_acknowledging() {
+    spoke_sync_fixture(false);
+}
+
+#[test]
+fn spoke_agent_state_syncs_its_parent_before_acknowledging() {
+    spoke_sync_fixture(true);
+}
+
 #[test]
 fn state_and_ledger_sync_parent_directories() {
     let dir = tempfile::tempdir().unwrap();
