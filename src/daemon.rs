@@ -2100,6 +2100,14 @@ impl Hub {
                         Ok(endpoint) => endpoint,
                         Err(e) => return err(e),
                     };
+                    if let Herdr::Remote(link) = &endpoint {
+                        if !link.is_connected() {
+                            return err(anyhow::anyhow!(
+                                "host {host} is not connected, so nothing was launched: {}",
+                                link.status().detail
+                            ));
+                        }
+                    }
                     match endpoint.directory_exists(cwd.trim()).await {
                         Ok(true) => {}
                         Ok(false) => {

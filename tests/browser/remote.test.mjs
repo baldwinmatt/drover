@@ -71,7 +71,7 @@ try {
   await page.click('#rail [data-sel^="ws:"]');
   await page.waitForSelector('select[data-key="host"]', { visible: true });
   await page.select('select[data-key="host"]', 'linux');
-  await page.type('input[placeholder^="Absolute working"]', '/srv/not-on-this-machine');
+  await page.type('input[placeholder^="Absolute working"]', dir);
   await click('Launch agent');
   await page.waitForSelector('#detail .item[data-run]', { visible: true });
   const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
