@@ -3966,7 +3966,12 @@ fn remote_map_operations_claim_only_the_authoritative_spoke_checkout() {
         spoke_dir.path(),
         &[("FAKE_HERDR_CLAIM_CHECK", claim.to_str().unwrap())],
     );
-    let h = start_remote_hub(state.path(), &spoke, &[]);
+    let log = state.path().join("source-actions");
+    let h = start_remote_hub(
+        state.path(),
+        &spoke,
+        &[("FAKE_SSH_SOURCE_LOG", log.to_str().unwrap())],
+    );
     let c = login(&h);
     wait_host(&h, &c, "spoke connected", |v| v["state"] == "connected");
     let (p, w) = planning_project(&h, &c, root.path(), "linux");
@@ -3984,6 +3989,15 @@ fn remote_map_operations_claim_only_the_authoritative_spoke_checkout() {
     assert!(std::fs::read_to_string(claim)
         .unwrap()
         .contains("Drover claim: remote-map"));
+    let actions = std::fs::read_to_string(log).unwrap_or_default();
+    assert!(
+        actions.lines().any(|action| action == "read_map"),
+        "read_map did not cross the spoke relay: {actions}"
+    );
+    assert!(
+        actions.lines().any(|action| action == "claim"),
+        "claim did not cross the spoke relay: {actions}"
+    );
 }
 
 #[test]

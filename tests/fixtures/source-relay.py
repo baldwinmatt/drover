@@ -5,6 +5,10 @@ child = subprocess.Popen(['sh', '-c', 'exec ' + sys.argv[1]], stdin=subprocess.P
 try:
     for line in sys.stdin.buffer:
         req = json.loads(line)
+        source_log = os.environ.get('FAKE_SSH_SOURCE_LOG')
+        if req.get('op') == 'source' and source_log:
+            with open(source_log, 'a') as log:
+                log.write(req.get('operation', {}).get('action', 'missing') + '\n')
         claim_hold_path = os.environ.get('FAKE_SSH_CLAIM_HOLD')
         if req.get('op') == 'source' and req.get('operation', {}).get('action') == 'claim' and claim_hold_path:
             hold = pathlib.Path(claim_hold_path)
