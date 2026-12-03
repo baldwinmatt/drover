@@ -727,7 +727,7 @@ impl Store {
             .find(|h| h.id == host)
             .and_then(|h| h.herdr_target.clone())
             .or_else(|| {
-                (host == LOCAL_HOST).then(|| crate::herdr::HerdrTarget::tui(herdr_session))
+                (host == LOCAL_HOST).then(|| crate::herdr::HerdrTarget::tui(session))
             });
         run.spoke_id = self
             .data
