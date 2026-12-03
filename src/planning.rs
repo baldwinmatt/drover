@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_FILE: u64 = 64 * 1024;
@@ -500,6 +500,54 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
         tickets,
     })
 }
+fn ensure_state_directory(path: &Path) -> Result<()> {
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => crate::sync_parent(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    ensure!(
+        std::fs::symlink_metadata(path)?.file_type().is_dir(),
+        "planning state directory must not be a symlink or non-directory"
+    );
+    Ok(())
+}
+fn ignored_state_directory(parent: &Path) -> Result<PathBuf> {
+    let path = parent.join(".drover-planning");
+    ensure_state_directory(&path)?;
+    let ignore = path.join(".gitignore");
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&ignore)
+    {
+        Ok(mut file) => {
+            file.write_all(b"*\n")?;
+            file.sync_all()?;
+            crate::sync_parent(&ignore)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
+            read_text(&ignore)?.lines().any(|line| line == "*"),
+            "planning state directory is not ignored"
+        ),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(path)
+}
+fn map_sidecar_path(map: &Path, name: &str) -> PathBuf {
+    map.parent()
+        .unwrap()
+        .join(".drover-planning")
+        .join(map.file_name().unwrap())
+        .join(name)
+}
+fn prepare_map_sidecars(map: &Path) -> Result<()> {
+    let root = ignored_state_directory(map.parent().context("map has no parent")?)?;
+    ensure_state_directory(&root.join(map.file_name().context("map has no filename")?))
+}
+
 struct SourceLock(File);
 impl SourceLock {
     fn acquire(map: &Path, root: &Path) -> Result<Self> {
@@ -509,7 +557,7 @@ impl SourceLock {
             issues.starts_with(root),
             "ticket directory escapes checkout"
         );
-        let path = issues.join(".drover-lock");
+        let path = ignored_state_directory(&issues)?.join("lock");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -661,10 +709,15 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             ..
         } => {
             valid_id(token)?;
+            let cancelled = map_sidecar_path(&map, &format!("cancelled.{token}"));
             ensure!(
-                !map.with_extension(format!("md.drover-cancelled.{token}"))
+                !cancelled
                     .try_exists()
-                    .context("cannot inspect claim cancellation marker")?,
+                    .context("cannot inspect claim cancellation marker")?
+                    && !map
+                        .with_extension(format!("md.drover-cancelled.{token}"))
+                        .try_exists()
+                        .context("cannot inspect legacy claim cancellation marker")?,
                 "claim token was cancelled; it cannot be acquired again"
             );
             let t = current
@@ -694,7 +747,8 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             // A timed-out worker may still reach Claim later. The cancellation
             // precedes observing/releasing the ticket and is durable under the
             // same lock, so that worker can never reverse this compensation.
-            let cancelled = map.with_extension(format!("md.drover-cancelled.{token}"));
+            prepare_map_sidecars(&map)?;
+            let cancelled = map_sidecar_path(&map, &format!("cancelled.{token}"));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -705,7 +759,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 Ok(mut file) => {
                     file.write_all(b"cancelled\n")?;
                     file.sync_all()?;
-                    File::open(map.parent().unwrap())?.sync_all()?;
+                    crate::sync_parent(&cancelled)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
@@ -747,10 +801,12 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             } else {
                 format!("{prefix}{} -->", decision_digest(trimmed_answer.as_bytes()))
             };
-            let cancelled = map.with_extension(format!(
+            let cancelled =
+                map_sidecar_path(&map, &format!("decision-cancelled.{ticket}.{request_id}"));
+            let legacy_cancelled = map.with_extension(format!(
                 "md.drover-decision-cancelled.{ticket}.{request_id}"
             ));
-            if cancelled.try_exists()? {
+            if cancelled.try_exists()? || legacy_cancelled.try_exists()? {
                 return Err(DecisionRefused(
                     "decision request was refused before writing; refresh and review again".into(),
                 )
@@ -825,6 +881,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 Err(e) if !text.contains(&prefix) => {
                     // A refusal is definitive only after all earlier/later workers
                     // with this request ID are prevented from writing under this lock.
+                    prepare_map_sidecars(&map)?;
                     let mut file = OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -833,7 +890,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         .open(&cancelled)?;
                     file.write_all(b"refused before writing\n")?;
                     file.sync_all()?;
-                    File::open(map.parent().unwrap())?.sync_all()?;
+                    crate::sync_parent(&cancelled)?;
                     return Err(DecisionRefused(e.to_string()).into());
                 }
                 Err(e) => return Err(e),
@@ -1387,6 +1444,87 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn planning_sidecars_are_git_ignored_and_legacy_cancellations_still_apply() {
+        use std::process::Command;
+        let dir = fixture();
+        assert!(Command::new("git")
+            .args(["-c", "init.templateDir=", "init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let untracked = || {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "core.excludesFile=/dev/null",
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                ])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let before = untracked();
+        let checkout = dir.path().to_str().unwrap().to_owned();
+        for token in ["first", "second", "third"] {
+            execute_sync(SourceOperation::Claim {
+                checkout: checkout.clone(),
+                path: "map.md".into(),
+                ticket: 2,
+                revision: read(dir.path()).revision,
+                token: token.into(),
+            })
+            .unwrap();
+            execute_sync(SourceOperation::Release {
+                checkout: checkout.clone(),
+                path: "map.md".into(),
+                ticket: 2,
+                token: token.into(),
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            untracked(),
+            before,
+            "planning lock/cancellation files leaked into git status"
+        );
+        std::fs::write(
+            dir.path().join("map.md.drover-cancelled.legacy"),
+            "cancelled",
+        )
+        .unwrap();
+        assert!(execute_sync(SourceOperation::Claim {
+            checkout: checkout.clone(),
+            path: "map.md".into(),
+            ticket: 2,
+            revision: read(dir.path()).revision,
+            token: "legacy".into()
+        })
+        .is_err());
+        std::fs::write(
+            dir.path().join("map.md.drover-decision-cancelled.5.legacy"),
+            "cancelled",
+        )
+        .unwrap();
+        let snapshot = read(dir.path());
+        assert!(execute_sync(SourceOperation::Resolve {
+            checkout,
+            path: "map.md".into(),
+            location: snapshot.location,
+            ticket: 5,
+            revision: snapshot.revision,
+            request_id: "legacy".into(),
+            answer: "Old refusal".into()
+        })
+        .unwrap_err()
+        .is::<DecisionRefused>());
+    }
+
     #[test]
     fn legacy_marker_hashes_match_the_persisted_rust_195_vectors() {
         for (answer, expected) in [

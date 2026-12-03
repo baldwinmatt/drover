@@ -32,7 +32,7 @@ drover tracker claim --checkout /absolute/checkout --map .scratch/feature/map.md
 drover tracker release --checkout /absolute/checkout --map .scratch/feature/map.md --ticket 3 --token unique-dispatch-id
 ```
 
-Claim writers must use this operation so the map's advisory lock serializes them. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released. Release also writes a durable per-token cancellation beside the map under the same lock, so a late timed-out claim worker cannot reacquire it. Preserve these cancellation files while a worker could remain in flight.
+Claim writers must use this operation so maps sharing the same canonical issues directory serialize their writes. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released. Release also writes a durable per-token cancellation under the same lock, so a late timed-out claim worker cannot reacquire it. Locks and cancellation files live in Git-ignored `.drover-planning` directories. Older cancellation sidecars beside the map remain recognized; preserve both forms while a worker could remain in flight.
 
 ## Documents
 
