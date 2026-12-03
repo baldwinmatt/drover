@@ -454,7 +454,9 @@ impl Link {
     }
     fn mark_down_as_serial(&self, state: HostState, detail: &str, observed: Option<&str>) {
         if let Err(e) = self.update_status_serial(|s| {
-            if s.down_since_ms.is_none() {
+            if s.down_since_ms.is_none()
+                || (state == HostState::IdentityMismatch && s.state != HostState::IdentityMismatch)
+            {
                 s.outage += 1;
                 s.down_since_ms = Some(now_ms());
             }
@@ -1154,6 +1156,27 @@ done
                 Box::new(|_| Ok(())),
             )
         }
+    }
+    #[test]
+    fn a_dismissed_connection_outage_does_not_hide_a_new_identity_mismatch() {
+        let link = Link::new(
+            config(),
+            Some("original".into()),
+            None,
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        link.mark_down_as_serial(HostState::Unreachable, "offline", None);
+        let outage = link.status().outage;
+        link.dismiss(outage).unwrap();
+        link.mark_down_as_serial(
+            HostState::IdentityMismatch,
+            "different spoke",
+            Some("replacement"),
+        );
+        let status = link.status();
+        assert_ne!(status.dismissed_outage, Some(status.outage));
+        assert!(status.outage > outage);
     }
     #[test]
     fn unchanged_link_status_does_not_checkpoint() {

@@ -830,13 +830,19 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
 
     // Same pane ID, new terminal: reused. No controls, and focus is refused
     // without reaching Herdr.
-    std::fs::write(&panes, snapshot("term_other", "sess-1", "claude")).unwrap();
+    let mut other = json(&snapshot("term_other", "sess-1", "claude"));
+    other["result"]["panes"][0]["agent_status"] = serde_json::json!("blocked");
+    std::fs::write(&panes, other.to_string()).unwrap();
     let before = std::fs::read_to_string(&log)
         .unwrap()
         .matches("agent focus")
         .count();
     let rv = run_view(&h2, &cookie2, &id);
     assert_eq!(rv["verification"]["state"], "reused");
+    assert_eq!(
+        rv["native_blocked"], false,
+        "a reused pane is not this run’s native request"
+    );
     assert_eq!(rv["verification"]["controls"], serde_json::json!([]));
     let (st, v) = post(&h2, &cookie2, &format!("/api/runs/{id}/focus"), "");
     assert_eq!(st, 400);
@@ -3134,6 +3140,14 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
         h["state"] == "connected"
     });
     let bound = host_view(&r.hub, &r.cookie, "linux")["spoke_id"].clone();
+    let old_view = run_view(&r.hub, &r.cookie, &prior_id);
+    assert!(
+        old_view["verification"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("different or unverified spoke"),
+        "{old_view}"
+    );
     assert_ne!(bound, first.as_str());
     assert!(
         run_view(&r.hub, &r.cookie, &prior_id)["verification"]["controls"]

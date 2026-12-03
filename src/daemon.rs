@@ -763,18 +763,24 @@ impl Hub {
     }
 
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
-        let endpoint = self.endpoint_for_run(&run).ok();
-        let session = endpoint.as_ref().map(Herdr::session).unwrap_or_default();
         let verification = match panes {
-            Ok(p) => verify(&run, p, &session),
+            Ok(p) => match self.endpoint_for_run(&run) {
+                Ok(endpoint) => verify(&run, p, &endpoint.session()),
+                Err(error) => crate::verify::Verification {
+                    state: crate::verify::VerificationState::Unverified,
+                    reason: format!("{error:#}"),
+                    controls: Vec::new(),
+                },
+            },
             Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
         };
-        let native_blocked = panes.as_ref().ok().is_some_and(|p| {
-            p.iter().any(|p| {
-                Some(&p.pane_id) == run.pane_id.as_ref()
-                    && p.agent_status.as_deref() == Some("blocked")
-            })
-        });
+        let native_blocked = verification.state == crate::verify::VerificationState::Verified
+            && panes.as_ref().ok().is_some_and(|p| {
+                p.iter().any(|p| {
+                    Some(&p.pane_id) == run.pane_id.as_ref()
+                        && p.agent_status.as_deref() == Some("blocked")
+                })
+            });
         let uncertain = run.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown)
             || run
                 .trust_decision
