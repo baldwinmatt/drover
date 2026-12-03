@@ -180,6 +180,26 @@ fn a_partial_mcp_line_has_a_deadline_instead_of_hanging_the_suite() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
+#[test]
+fn fake_herdr_logging_survives_an_orphaned_lock_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    std::fs::create_dir(dir.path().join("calls.lock")).unwrap();
+    let output = Command::new(FAKE_HERDR)
+        .args(["--session", "demo", "api", "snapshot"])
+        .env("FAKE_HERDR_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "orphaned fixture log lock blocked snapshots: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_to_string(log)
+        .unwrap()
+        .contains("demo api snapshot"));
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

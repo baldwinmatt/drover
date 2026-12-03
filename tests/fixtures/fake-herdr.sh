@@ -15,21 +15,9 @@ fi
 [ "$1" = "--session" ] || { echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2; }
 session=$2; shift 2
 if [ -n "$FAKE_HERDR_LOG" ]; then
-  # Shell builtins may append a multiline argument in several writes. Serialize
-  # only this synthetic log record so concurrent snapshot/prompt calls cannot
-  # splice into each other's payload. Never wait indefinitely on a stale lock.
-  log_lock="${FAKE_HERDR_LOG}.lock"
-  attempts=0
-  while ! mkdir "$log_lock" 2>/dev/null; do
-    attempts=$((attempts + 1))
-    [ "$attempts" -lt 200 ] || { echo 'synthetic log lock unavailable' >&2; exit 1; }
-    sleep 0.01
-  done
-  trap 'rmdir "$log_lock" 2>/dev/null' 0
-  trap 'rmdir "$log_lock" 2>/dev/null; exit 1' 1 2 15
-  printf '%s\n' "$session $*" >> "$FAKE_HERDR_LOG"
-  rmdir "$log_lock"
-  trap - 0 1 2 15
+  # Kernel-owned advisory locks survive cancellation without leaving a stale
+  # directory that poisons every later snapshot in this fixture.
+  python3 "$(dirname "$0")/append-herdr-log.py" "$FAKE_HERDR_LOG" "$session $*" || exit 1
 fi
 if [ "$session" != "demo" ] && [ "$session" != "$FAKE_HERDR_ALLOW_SESSION" ]; then
   echo "no running herdr server for session '$session'" >&2; exit 1
