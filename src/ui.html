@@ -165,15 +165,17 @@ async function confirmWorkflow(preview, retry = false) {
   const existing=pendingConfirmation(preview.request_id);
   if(retry ? !existing?.checked_missing || !existing.options || !existing.expected : pendingConfirmations().some(p=>p.origin_id===preview.origin_id)) return;
   launchConfirmBusy=true;
-  savePending({...existing,...preview,checked_missing:false});render();
+  let saved=false;
   try {
+    savePending({...existing,...preview,checked_missing:false});saved=true;render();
     const result=await post(`/workstreams/${encodeURIComponent(preview.workstream_id)}/workflow-runs`, {request_id:preview.request_id,options:preview.options,expected:preview.expected});
     if(!result?.run?.id) throw new Error('The launch response was incomplete');
     clearPending(preview.request_id);launchPreview=null;
     for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+preview.origin_id+':')) delete drafts[key];
     await refresh(true);go('run:'+result.run.id);banner('');
   } catch(error) {
-    if(error.definitive) {clearPending(preview.request_id);launchPreview=null;banner('Launch refused: '+error.message);}
+    if(!saved) banner('Launch not attempted: cannot save the confirmation. '+error.message);
+    else if(error.definitive) {clearPending(preview.request_id);launchPreview=null;banner('Launch refused: '+error.message);}
     else banner('Launch outcome unknown. Check the accepted run before starting another launch.');
   } finally {launchConfirmBusy=false;render();}
 }

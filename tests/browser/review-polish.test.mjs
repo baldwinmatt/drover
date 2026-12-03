@@ -1,0 +1,42 @@
+// Pass B owner-action regressions through real Chrome and a real hub.
+import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
+import {guardRequest} from './request-interception.mjs';
+import {spawn} from 'node:child_process';
+import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve,dirname} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+const interceptionErrors=[];
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
+const dir=mkdtempSync(join(tmpdir(),'pass-b-polish-'));
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'Polish',default_host:'local',checkouts:{local:dir}}],workstreams:[{id:'wa',project_id:'p',name:'Work A'},{id:'wb',project_id:'p',name:'Work B'}],workflows:[{id:'f',project_id:'p',revision:1,name:'Template',instructions:'Read only'}]}));
+const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
+let browser;
+try {
+ for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
+ browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const a=await browser.newPage(),errors=[];a.on('pageerror',e=>errors.push(String(e)));
+ await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await loginWhenReady(a,readFileSync(join(dir,'auth-token'),'utf8').trim());await a.waitForSelector('[data-workflow-preview]');
+ await a.evaluate(()=>clearInterval(timer));
+ const set=async(selector,value)=>a.$eval(selector,(e,v)=>{e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));},value);
+ const preview=async(text)=>{await set('[aria-label="Task prompt"]',text);await a.$eval('[data-workflow-preview] button',e=>e.click());await a.waitForSelector('[data-preview]');};
+ await preview('Storage quota task');
+ const storageFailure=await a.evaluate(async()=>{
+  const original=Storage.prototype.setItem;
+  Storage.prototype.setItem=function(){throw new DOMException('Quota exceeded','QuotaExceededError');};
+  try {await confirmWorkflow(launchPreview);} catch(error) {return {escaped:String(error),busy:launchConfirmBusy};}
+  finally {Storage.prototype.setItem=original;}
+  return {escaped:null,busy:launchConfirmBusy,banner:$('banner').textContent};
+ });
+ assert.equal(storageFailure.escaped,null,'storage refusal escaped the action handler');
+ assert.equal(storageFailure.busy,false);
+ assert.match(storageFailure.banner,/not attempted|cannot save/i);
+ assert.equal(await a.evaluate(()=>D.runs.length),0);
+ await a.$eval('[data-confirm-launch]',e=>e.click());await a.waitForSelector('[data-launch-settings]');
+ assert.deepEqual(errors,[]);
+ console.log('review polish browser regressions passed');
+} finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
