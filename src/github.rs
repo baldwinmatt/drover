@@ -233,6 +233,26 @@ impl GitHub {
             response.json().await.context("invalid GitHub policy")?,
         ))
     }
+    async fn policy_pages(&self, repository: &str, path: &str) -> Result<Option<Value>> {
+        let mut all = Vec::new();
+        for page in 1..=100 {
+            let Some(value) = self
+                .policy(repository, &format!("{path}?per_page=100&page={page}"))
+                .await?
+            else {
+                anyhow::ensure!(page == 1, "a later GitHub policy page was unavailable");
+                return Ok(None);
+            };
+            let items = value
+                .as_array()
+                .context("GitHub policy page was incomplete")?;
+            all.extend(items.iter().cloned());
+            if items.len() < 100 {
+                return Ok(Some(Value::Array(all)));
+            }
+        }
+        bail!("GitHub policy exceeds the observation page limit")
+    }
     async fn paged(&self, repository: &str, path: &str, field: Option<&str>) -> Result<Vec<Value>> {
         let mut all = vec![];
         for page in 1..=100 {
@@ -295,7 +315,7 @@ impl GitHub {
             )
             .await;
         let rules = self
-            .policy(
+            .policy_pages(
                 repository,
                 &format!("/repos/{repository}/rules/branches/{encoded}"),
             )
@@ -1554,7 +1574,7 @@ mod tests {
                 } else if case == 3 || case == 4 {
                     status = StatusCode::NOT_FOUND;
                     serde_json::json!({})
-                } else if case == 8 || case == 9 {
+                } else if case == 8 || case == 9 || case == 11 || case == 12 {
                     serde_json::json!({"contexts":[],"checks":[]})
                 } else {
                     serde_json::json!({"contexts":["build"],"checks":[{"context":"build","app_id":7}]})
@@ -1563,6 +1583,17 @@ mod tests {
                 if case == 2 {
                     status = StatusCode::FORBIDDEN;
                     serde_json::json!({})
+                } else if case == 11 || case == 12 {
+                    if uri.query().is_some_and(|q| q.contains("page=2")) {
+                        if case == 12 {
+                            status = StatusCode::FORBIDDEN;
+                            serde_json::json!({})
+                        } else {
+                            serde_json::json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":7}]}}])
+                        }
+                    } else {
+                        serde_json::json!(vec![serde_json::json!({"type":"non_status_rule"}); 100])
+                    }
                 } else if case == 8 || case == 9 {
                     serde_json::json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build","integration_id":if case==9 {8}else{7}}]}}])
                 } else {
@@ -1659,6 +1690,20 @@ mod tests {
                 context: "build".into(),
                 app_id: Some(8)
             }));
+        case.store(11, Ordering::SeqCst);
+        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        assert!(observed.required_checks_known);
+        assert_eq!(
+            observed.failing_required_checks.len(),
+            1,
+            "required rule on page two must be observed"
+        );
+        case.store(12, Ordering::SeqCst);
+        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        assert!(
+            !observed.required_checks_known,
+            "a failing later rules page must not claim verified policy"
+        );
         server.abort();
     }
     #[test]
