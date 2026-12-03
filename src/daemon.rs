@@ -2933,8 +2933,33 @@ impl Hub {
         ws: Option<&str>,
     ) -> Result<crate::planning::TrackedMap> {
         let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
+        crate::planning::valid_id(&id)?;
         let observation = self.observation_lock(&id);
-        let _observation = observation.lock().await;
+        let result = {
+            let _observation = observation.lock().await;
+            self.register_map_locked(id.clone(), project, host, path, ws)
+                .await
+        };
+        drop(observation);
+        if result.is_err() {
+            let mut locks = self.source_observations.lock().unwrap();
+            if locks
+                .get(&id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                locks.remove(&id);
+            }
+        }
+        result
+    }
+    async fn register_map_locked(
+        &self,
+        id: String,
+        project: &str,
+        host: &str,
+        path: &str,
+        ws: Option<&str>,
+    ) -> Result<crate::planning::TrackedMap> {
         crate::planning::relative(path)?;
         let checkout = {
             let store = self.store.lock().unwrap();
@@ -3078,7 +3103,23 @@ impl Hub {
             }
         }
     }
+    fn require_map(&self, id: &str) -> Result<()> {
+        crate::planning::valid_id(id)?;
+        anyhow::ensure!(
+            self.store
+                .lock()
+                .unwrap()
+                .data
+                .planning
+                .maps
+                .iter()
+                .any(|m| m.id == id),
+            "unknown map"
+        );
+        Ok(())
+    }
     async fn refresh_map(&self, id: &str) -> Result<crate::planning::TrackedMap> {
+        self.require_map(id)?;
         let observation = self.observation_lock(id);
         let _observation = observation.lock().await;
         self.refresh_map_locked(id).await
@@ -3142,6 +3183,7 @@ impl Hub {
         request_id: String,
         answer: String,
     ) -> Result<crate::planning::TrackedMap> {
+        self.require_map(id)?;
         let observation = self.observation_lock(id);
         let _observation = observation.lock().await;
         {
@@ -3908,6 +3950,53 @@ fi
             history.await.unwrap(),
             Response::WorkstreamHistory { ok: true, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn rejected_map_requests_do_not_retain_observation_locks_or_accept_ambiguous_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        for n in 0..100 {
+            assert!(hub.refresh_map(&format!("missing_{n}")).await.is_err());
+            assert!(hub
+                .register_map(
+                    Some(format!("failed_{n}")),
+                    "missing-project",
+                    "local",
+                    "map.md",
+                    None
+                )
+                .await
+                .is_err());
+        }
+        assert!(
+            hub.source_observations.lock().unwrap().is_empty(),
+            "refused map requests retained locks"
+        );
+        let project = {
+            let mut s = hub.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            s.configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+            p.id
+        };
+        std::fs::create_dir(dir.path().join("issues")).unwrap();
+        std::fs::write(dir.path().join("map.md"), "# Map\n").unwrap();
+        assert!(hub
+            .register_map(
+                Some("ambiguous:id".into()),
+                &project,
+                "local",
+                "map.md",
+                None
+            )
+            .await
+            .is_err());
+        assert!(hub.store.lock().unwrap().data.planning.maps.is_empty());
     }
 
     #[tokio::test]
