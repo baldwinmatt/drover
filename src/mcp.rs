@@ -452,6 +452,52 @@ pub fn launch_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_setup_scopes_each_cli_to_the_exact_command_socket_and_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("/test/drover with spaces");
+        let socket = dir.path().join("socket with spaces and \"quotes\"");
+        let expected = json!(["mcp", "--socket", socket, "--run", "run-fixture"]);
+        for cli in ["claude", "codex", "opencode"] {
+            let (args, env) = launch_setup(dir.path(), exe, &socket, "run-fixture", cli).unwrap();
+            let (command, actual) = match cli {
+                "claude" => {
+                    let path = &args[args.iter().position(|s| s == "--mcp-config").unwrap() + 1];
+                    let config: Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    let server = &config["mcpServers"]["drover"];
+                    (server["command"].clone(), server["args"].clone())
+                }
+                "codex" => {
+                    let settings: HashMap<_, _> = args
+                        .chunks_exact(2)
+                        .map(|pair| {
+                            assert_eq!(pair[0], "-c");
+                            let (key, value) = pair[1].split_once('=').unwrap();
+                            (key, value)
+                        })
+                        .collect();
+                    (
+                        serde_json::from_str(settings["mcp_servers.drover.command"]).unwrap(),
+                        serde_json::from_str(settings["mcp_servers.drover.args"]).unwrap(),
+                    )
+                }
+                _ => {
+                    let config: Value = serde_json::from_str(
+                        env[0].strip_prefix("OPENCODE_CONFIG_CONTENT=").unwrap(),
+                    )
+                    .unwrap();
+                    let command = config["mcp"]["servers"]["drover"]["command"]
+                        .as_array()
+                        .unwrap();
+                    (command[0].clone(), Value::Array(command[1..].to_vec()))
+                }
+            };
+            assert_eq!(command, json!(exe), "{cli}");
+            assert_eq!(actual, expected, "{cli}");
+        }
+    }
+
     #[tokio::test]
     async fn queued_artifact_push_and_status_tools_do_not_claim_hub_application() {
         let dir = tempfile::tempdir().unwrap();

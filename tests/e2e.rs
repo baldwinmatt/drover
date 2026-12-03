@@ -906,14 +906,19 @@ impl McpClient {
     fn from_config(path: &str) -> Self {
         let cfg = json(&std::fs::read_to_string(path).unwrap());
         let s = &cfg["mcpServers"]["drover"];
-        let mut child = Command::new(s["command"].as_str().unwrap())
-            .args(
-                s["args"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|a| a.as_str().unwrap()),
-            )
+        Self::from_command(
+            s["command"].as_str().unwrap(),
+            &s["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    }
+    fn from_command(command: &str, args: &[String]) -> Self {
+        let mut child = Command::new(command)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1460,15 +1465,84 @@ fn all_cli_adapters_launch_report_and_answer_with_scoped_mcp() {
             assert!(Instant::now() < deadline, "{r}");
             std::thread::sleep(Duration::from_millis(50));
         }
-        let cfgdir = dir.path().join("test-mcp");
-        drover::mcp::launch_args(
-            &cfgdir,
-            std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
-            &dir.path().join("hub.sock"),
-            id,
-        )
-        .unwrap();
-        let mut mcp = McpClient::from_config(cfgdir.join(format!("{id}.json")).to_str().unwrap());
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let start = calls
+            .lines()
+            .find(|line| line.contains(&format!("agent start {id} ")))
+            .unwrap();
+        let mut mcp = if cli == "claude" {
+            let config = start
+                .split("--mcp-config ")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            McpClient::from_config(config)
+        } else {
+            let (command, args) = if cli == "codex" {
+                let command: String = serde_json::from_str(
+                    start
+                        .split("mcp_servers.drover.command=")
+                        .nth(1)
+                        .unwrap()
+                        .split(" -c ")
+                        .next()
+                        .unwrap(),
+                )
+                .unwrap();
+                let args: Vec<String> = serde_json::from_str(
+                    start
+                        .split("mcp_servers.drover.args=")
+                        .nth(1)
+                        .unwrap()
+                        .split(" -c ")
+                        .next()
+                        .unwrap(),
+                )
+                .unwrap();
+                (command, args)
+            } else {
+                let config: serde_json::Value = serde_json::from_str(
+                    calls
+                        .lines()
+                        .find(|line| line.contains("tab create") && line.contains(id))
+                        .unwrap()
+                        .split("OPENCODE_CONFIG_CONTENT=")
+                        .nth(1)
+                        .unwrap(),
+                )
+                .unwrap();
+                let command = config["mcp"]["servers"]["drover"]["command"]
+                    .as_array()
+                    .unwrap();
+                (
+                    command[0].as_str().unwrap().to_owned(),
+                    command[1..]
+                        .iter()
+                        .map(|a| a.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            };
+            let expected: Vec<String> = vec![
+                "mcp".into(),
+                "--socket".into(),
+                dir.path()
+                    .join("hub.sock")
+                    .canonicalize()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                "--run".into(),
+                id.into(),
+            ];
+            assert_eq!(
+                args, expected,
+                "actual launched MCP command has the wrong scope for {cli}"
+            );
+            McpClient::from_command(&command, &args)
+        };
         assert!(
             !mcp.tool(
                 "drover_report_status",
