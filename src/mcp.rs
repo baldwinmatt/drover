@@ -6,7 +6,7 @@
 
 use crate::daemon::{call, Request};
 use crate::state::{Question, QuestionStatus};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,7 +100,7 @@ impl Bridge {
         }
     }
 
-    async fn artifact(&self, args: &Value) -> Result<Value> {
+    fn artifact_request(&self, args: &Value) -> Result<Request> {
         let reference =
             serde_json::from_value(args.get("reference").cloned().unwrap_or(Value::Null))?;
         let group = args
@@ -114,16 +114,33 @@ impl Bridge {
             Some(Value::Bool(value)) => *value,
             _ => anyhow::bail!("handoff must be a boolean"),
         };
-        self.daemon(Request::ReportArtifact {
+        anyhow::ensure!(
+            !matches!(
+                &reference,
+                crate::artifacts::ArtifactReference::ExecutionFile { .. }
+            ),
+            "execution-host observations cannot be supplied by the agent"
+        );
+        let (report_id, title, _, _) = crate::artifacts::validate_report(
+            args["report_id"].as_str().unwrap_or(""),
+            &reference,
+            group,
+            args["title"].as_str().unwrap_or(""),
+            handoff,
+        )?;
+        Ok(Request::ReportArtifact {
             run_id: self.run.clone(),
-            report_id: args["report_id"].as_str().unwrap_or("").into(),
+            report_id,
             reference,
             group,
-            title: args["title"].as_str().unwrap_or("").into(),
+            title,
             handoff,
         })
-        .await
     }
+    async fn artifact(&self, args: &Value) -> Result<Value> {
+        self.daemon(self.artifact_request(args)?).await
+    }
+
     async fn question(&self, req: Request) -> Result<Question> {
         let v = self.daemon(req).await?;
         Ok(serde_json::from_value(
@@ -184,6 +201,18 @@ impl Bridge {
                 ))
             }
             "drover_report_status" => {
+                let artifacts = args
+                    .get("artifacts")
+                    .map(|artifacts| {
+                        artifacts
+                            .as_array()
+                            .context("artifacts must be an array")?
+                            .iter()
+                            .map(|artifact| self.artifact_request(artifact))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 let result = self
                     .daemon(Request::ReportStatus {
                         run_id: self.run.clone(),
@@ -191,13 +220,41 @@ impl Bridge {
                     })
                     .await?;
                 let mut queued = result["queued"] == true;
-                if let Some(artifacts) = args.get("artifacts") {
-                    for artifact in artifacts
-                        .as_array()
-                        .ok_or_else(|| anyhow::anyhow!("artifacts must be an array"))?
-                    {
-                        queued |= self.artifact(artifact).await?["queued"] == true;
+                let mut outcomes = Vec::new();
+                let mut failed = false;
+                for artifact in artifacts {
+                    let id = match &artifact {
+                        Request::ReportArtifact { report_id, .. } => report_id.clone(),
+                        _ => unreachable!(),
+                    };
+                    match self.daemon(artifact).await {
+                        Ok(result) => {
+                            queued |= result["queued"] == true;
+                            outcomes.push(format!(
+                                "{id}: {}",
+                                if result["queued"] == true {
+                                    "queued durably"
+                                } else {
+                                    "reported"
+                                }
+                            ));
+                        }
+                        Err(error) => {
+                            failed = true;
+                            outcomes.push(format!("{id}: refused ({error:#})"));
+                        }
                     }
+                }
+                if failed {
+                    anyhow::bail!(
+                        "Status {}. Artifact results: {}",
+                        if result["queued"] == true {
+                            "queued durably"
+                        } else {
+                            "reported"
+                        },
+                        outcomes.join("; ")
+                    );
                 }
                 Ok((
                     if queued {

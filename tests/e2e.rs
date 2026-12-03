@@ -1456,6 +1456,86 @@ fn priorities_default_validate_and_survive_restart() {
 }
 
 #[test]
+fn status_artifact_syntax_is_preflighted_before_any_report_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let c = login(&h);
+    let w = workstream(&h, &c);
+    let (status, reply) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{w}/runs"),
+        &serde_json::json!({"cwd":dir.path()}).to_string(),
+    );
+    assert_eq!(status, 200);
+    let run = reply["run"]["id"].as_str().unwrap();
+    wait_until("reporting run", || {
+        run_view(&h, &c, run)["status"] == "running"
+    });
+    let configs = dir.path().join("mcp-test");
+    drover::mcp::launch_args(
+        &configs,
+        std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
+        &dir.path().join("hub.sock"),
+        run,
+    )
+    .unwrap();
+    let mut mcp = McpClient::from_config(configs.join(format!("{run}.json")).to_str().unwrap());
+    let good = |id: &str| serde_json::json!({"report_id":id,"reference":{"kind":"url","url":format!("https://example.test/{id}")}});
+    let (error,_)=mcp.tool("drover_report_status",serde_json::json!({"message":"PR ready","artifacts":[good("one"),{"report_id":"bad","reference":{"kind":"url","url":"ftp://bad.example/x"}},good("two")]}));
+    assert!(error);
+    assert!(
+        run_view(&h, &c, run)["reported_status"].is_null(),
+        "invalid artifact syntax partially saved the status"
+    );
+    assert!(get(&h, &c, "/api/artifacts")["artifact_data"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(
+        mcp.tool(
+            "drover_report_status",
+            serde_json::json!({"message":"Bad array","artifacts":{}})
+        )
+        .0
+    );
+    assert!(run_view(&h, &c, run)["reported_status"].is_null());
+    assert!(
+        !mcp.tool(
+            "drover_report_status",
+            serde_json::json!({"message":"Ready","artifacts":[good("one"),good("two")]})
+        )
+        .0
+    );
+    assert_eq!(
+        get(&h, &c, "/api/artifacts")["artifact_data"]["artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut conflict = good("one");
+    conflict["reference"]["url"] = serde_json::json!("https://example.test/conflict");
+    let (error,summary)=mcp.tool("drover_report_status",serde_json::json!({"message":"Runtime partial","artifacts":[good("three"),conflict,good("four")]}));
+    assert!(error);
+    assert_eq!(
+        get(&h, &c, "/api/artifacts")["artifact_data"]["artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4,
+        "runtime refusal silently dropped later artifacts"
+    );
+    assert!(
+        summary.contains("Status reported")
+            && summary.contains("three")
+            && summary.contains("four")
+            && summary.contains("one"),
+        "partial result did not explain what applied: {summary}"
+    );
+}
+
+#[test]
 fn all_cli_adapters_launch_report_and_answer_with_scoped_mcp() {
     for cli in ["claude", "codex", "opencode"] {
         let dir = tempfile::tempdir().unwrap();
