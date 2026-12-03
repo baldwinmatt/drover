@@ -562,7 +562,8 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             valid_id(token)?;
             ensure!(
                 !map.with_extension(format!("md.drover-cancelled.{token}"))
-                    .exists(),
+                    .try_exists()
+                    .context("cannot inspect claim cancellation marker")?,
                 "claim token was cancelled; it cannot be acquired again"
             );
             let t = current
@@ -1276,6 +1277,25 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn a_claim_cannot_bypass_an_unreadable_cancellation_marker() {
+        let dir = fixture();
+        let marker = dir.path().join("map.md.drover-cancelled.cancelled");
+        std::os::unix::fs::symlink(&marker, &marker).unwrap();
+        assert!(
+            execute_sync(SourceOperation::Claim {
+                checkout: dir.path().to_str().unwrap().into(),
+                path: "map.md".into(),
+                ticket: 2,
+                revision: read(dir.path()).revision,
+                token: "cancelled".into()
+            })
+            .is_err(),
+            "stat failure bypassed the cancellation barrier"
+        );
+        assert_eq!(read(dir.path()).tickets[1].status, "open");
+    }
+
     #[test]
     fn releasing_a_deleted_ticket_is_complete_and_still_cancels_late_claims() {
         let dir = fixture();
