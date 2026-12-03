@@ -1149,7 +1149,8 @@ impl Store {
                     "report ID already belongs to another report"
                 );
                 let id = s.ensure_prepared_artifact(&prepared, title)?;
-                s.classify_artifact(&id, declared_type, detection.clone())?;
+                // An exact retry may refresh source evidence, but must not replay an older declaration over a newer report.
+                s.classify_artifact(&id, None, detection.clone())?;
                 anyhow::ensure!(
                     s.canonical_artifact_id(&report.artifact_id).as_deref() == Some(id.as_str()),
                     "report reference changed identity"
@@ -1385,6 +1386,28 @@ mod tests {
             .unwrap();
         assert_eq!(again.id, map.id);
         assert_eq!(again.classification.effective(), ArtifactType::Doc);
+        let replay = s
+            .report_typed_artifact(
+                &run,
+                "map",
+                reference.clone(),
+                None,
+                "Map",
+                false,
+                Some(ArtifactType::Doc),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            replay.classification.declared,
+            Some(ArtifactType::Map),
+            "replaying an older report must not undo a newer declaration"
+        );
+        assert_eq!(
+            replay.classification.owner_override,
+            Some(ArtifactType::Doc)
+        );
+
         assert_eq!(s.data.artifact_data.artifacts.len(), 1);
         assert_eq!(s.data.artifact_data.attachments.len(), 1);
         assert!(s.data.planning.maps.is_empty());
