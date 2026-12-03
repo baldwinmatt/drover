@@ -227,10 +227,15 @@ impl GitHub {
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
             request = request.bearer_auth(token);
         }
-        request
+        let response = request
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("GitHub connection failed"))
+            .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+        anyhow::ensure!(
+            !response.status().is_redirection(),
+            "GitHub repository moved; attach the new PR URL or update its watch"
+        );
+        Ok(response)
     }
     async fn get(&self, repository: &str, path: &str) -> Result<Value> {
         let response = self.response(repository, path).await?;
@@ -827,9 +832,14 @@ impl Store {
                 let old = s.data.artifact_data.artifacts[index].github.clone();
                 let mut current = match update.observation {
                     Ok(o) => o,
-                    Err(_) => {
+                    Err(error) => {
                         s.data.artifact_data.artifacts[index].access =
-                            "GitHub unverified or inaccessible".into();
+                            if error.contains("repository moved") {
+                                "GitHub repository moved; attach the new PR URL or update its watch"
+                                    .into()
+                            } else {
+                                "GitHub unverified or inaccessible".into()
+                            };
                         continue;
                     }
                 };
@@ -1713,6 +1723,53 @@ mod tests {
             .any(|e| e.kind == "github_observed"
                 && e.outcome.as_deref() == Some("open; approvals=1")));
     }
+    #[tokio::test]
+    async fn moved_repositories_offer_a_new_url_hint_without_following_redirects() {
+        use axum::{
+            http::{header, StatusCode},
+            Router,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(|| async {
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, "https://other.example/private")],
+                        "moved",
+                    )
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        let github = GitHub {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+        };
+        let error = github
+            .get("example/repo", "/repos/example/repo/pulls/1")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        assert!(error.contains("repository moved"), "{error}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        apply(&mut s, &p.id, Err(error));
+        assert!(s.data.artifact_data.artifacts[0]
+            .access
+            .contains("attach the new PR URL"));
+    }
+
     #[tokio::test]
     async fn repeated_pull_on_a_pagination_boundary_has_one_watch_target() {
         use axum::{http::Uri, Json, Router};
