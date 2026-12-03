@@ -3776,13 +3776,19 @@ fi
             })
             .await
             .unwrap();
-            let again = hub(dir.path());
+            let mut again = hub(dir.path());
+            Arc::get_mut(&mut again).unwrap().herdr =
+                HerdrClient::new(script.to_str().unwrap(), "none");
             assert!(
                 !again.recorded_run(&id).unwrap().detail.contains("restart"),
                 "Submitted must not retain timeout instructions"
             );
             again.resume_first_prompt(&id);
-            tokio::task::yield_now().await;
+            assert!(
+                again.resuming_prompts.lock().unwrap().is_empty(),
+                "Submitted prompt admitted another recovery task"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
         }
     }
