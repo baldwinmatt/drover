@@ -168,17 +168,38 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            daemon::call(&socket, &daemon::Request::Runs),
+            daemon::call(&socket, &daemon::Request::Overview),
         )
         .await;
-        let runs = match result {
-            Ok(Ok(v)) if v["ok"] == true => Some(v),
-            _ => None,
+        let (connected, detail) = match result {
+            Ok(Ok(value)) if value["ok"] == true => (
+                true,
+                "Hub socket responds; use the per-run generated MCP config on this host".into(),
+            ),
+            Ok(Ok(value)) => (
+                false,
+                format!(
+                    "Hub refused connectivity probe: {}",
+                    value["error"].as_str().unwrap_or("invalid reply")
+                ),
+            ),
+            Ok(Err(error)) => (
+                false,
+                format!("{error:#}. Start the hub and use its generated socket configuration"),
+            ),
+            Err(error) => (false, format!("Hub connectivity probe timed out: {error}")),
         };
-        checks.push(check("MCP hub socket", runs.is_some(), if runs.is_some() {
-            "Hub socket responds; use the per-run generated MCP config on this host"
-        } else { "Start the hub and use the socket in the generated MCP config. Remote runs use their execution-host spoke socket" }));
+        checks.push(check("MCP hub socket", connected, detail));
         if let Some(id) = o.run {
+            let runs = match tokio::time::timeout(
+                Duration::from_secs(5),
+                daemon::call(&socket, &daemon::Request::Runs),
+            )
+            .await
+            {
+                Ok(Ok(value)) if value["ok"] == true => Some(value),
+                _ => None,
+            };
             let run = runs
                 .as_ref()
                 .and_then(|v| v["runs"].as_array())

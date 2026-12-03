@@ -5384,6 +5384,42 @@ fn diagnostic<'a>(checks: &'a serde_json::Value, name: &str) -> &'a serde_json::
 }
 
 #[test]
+fn doctor_hub_connectivity_does_not_depend_on_herdr_snapshot_latency() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("slow-herdr");
+    std::fs::write(
+        &slow,
+        format!(
+            "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ]; then sleep 6; fi\nexec '{}' \"$@\"\n",
+            FAKE_HERDR
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    let w = store.create_workstream(&p.id, "W").unwrap();
+    let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    store
+        .update_run(&run.id, |r| r.status = drover::state::RunStatus::Running)
+        .unwrap();
+    drop(store);
+    let _hub = start_bin(dir.path(), "demo", slow.to_str().unwrap(), &[]);
+    let start = Instant::now();
+    let checks = doctor_output(&["--socket", dir.path().join("hub.sock").to_str().unwrap()]);
+    assert_eq!(
+        diagnostic(&checks, "MCP hub socket")["ok"],
+        true,
+        "{checks}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "hub connectivity waited for Herdr"
+    );
+}
+
+#[test]
 fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let panes = dir.path().join("panes.json");
