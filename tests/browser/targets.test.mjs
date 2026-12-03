@@ -1,6 +1,7 @@
 // A real Chrome/hub boundary; set DROVER_LIVE_HERDR_SESSION to an isolated
 // running Herdr session with a workspace to repeat against the actual TUI.
 import puppeteer from 'puppeteer-core';
+import {clickStable} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
@@ -48,14 +49,14 @@ try {
   const id = launch.body.run.id;
   assert.deepEqual(launch.body.run.herdr_target,{backend:'tui',session:selected,socket:null,machine:null});
   await page.waitForSelector(`#rail .proj[data-sel="proj:${project.id}"]`,{visible:true});
-  if(await page.$eval(`#rail .proj[data-sel="proj:${project.id}"]`, e=>e.getAttribute('aria-expanded'))==='false') await page.click(`#rail [data-tog="${project.id}"]`);
+  if(await page.$eval(`#rail .proj[data-sel="proj:${project.id}"]`, e=>e.getAttribute('aria-expanded'))==='false') await clickStable(page,`#rail [data-tog="${project.id}"]`);
   await page.waitForSelector(`#rail .ws:not(.phone-workstream)[data-sel="ws:${ws.id}"]`,{visible:true});
-  await page.click(`#rail .ws:not(.phone-workstream)[data-sel="ws:${ws.id}"]`);
+  await clickStable(page,`#rail .ws:not(.phone-workstream)[data-sel="ws:${ws.id}"]`);
   await page.waitForSelector(`#detail [data-run="${id}"]`);
-  await page.click(`#detail [data-run="${id}"]`);
+  await clickStable(page,`#detail [data-run="${id}"]`);
   await page.waitForSelector('#detail [data-herdr-target]');
   assert.match(await page.$eval('#detail [data-herdr-target]',e=>e.textContent),new RegExp(`tui.*session ${selected}`));
-  await page.click('[data-sel="host:local"]');
+  await clickStable(page,'[data-sel="host:local"]');
   await page.waitForSelector('#detail [data-herdr-target]');
   assert.match(await page.$eval('#detail [data-herdr-target]',e=>e.textContent),new RegExp(`session ${selected}`));
   // Stop before editing persisted state; never race the hub's transactions.
@@ -94,11 +95,11 @@ try {
   assert.notEqual(refused.status,200);
   assert.match(JSON.stringify(refused.body),/Core.*unsupported/i);
   await page.waitForSelector(`#rail .proj[data-sel="proj:${project.id}"]`,{visible:true});
-  if(await page.$eval(`#rail .proj[data-sel="proj:${project.id}"]`, e=>e.getAttribute('aria-expanded'))==='false') await page.click(`#rail [data-tog="${project.id}"]`);
+  if(await page.$eval(`#rail .proj[data-sel="proj:${project.id}"]`, e=>e.getAttribute('aria-expanded'))==='false') await clickStable(page,`#rail [data-tog="${project.id}"]`);
   await page.waitForSelector(`#rail .ws:not(.phone-workstream)[data-sel="ws:${ws.id}"]`,{visible:true});
-  await page.click(`#rail .ws:not(.phone-workstream)[data-sel="ws:${ws.id}"]`);
+  await clickStable(page,`#rail .ws:not(.phone-workstream)[data-sel="ws:${ws.id}"]`);
   await page.waitForSelector(`#detail [data-run="${id}"]`);
-  await page.click(`#detail [data-run="${id}"]`);
+  await clickStable(page,`#detail [data-run="${id}"]`);
   await page.waitForSelector('#detail [data-herdr-target]');
   assert.match(await page.$eval('#detail [data-herdr-target]',e=>e.textContent),/core.*unsupported in v1.1/);
   assert.equal((await page.$$('#detail [data-focus]')).length,0);
