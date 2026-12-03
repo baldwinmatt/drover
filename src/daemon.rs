@@ -480,6 +480,33 @@ fn cli_label(cli: &str) -> &str {
     }
 }
 
+/// A dropped connection cancels native delivery. Preserve its uncertainty in
+/// the live hub as well as on restart, without permitting another send.
+struct TrustDelivery<'a> {
+    store: &'a Mutex<Store>,
+    run_id: &'a str,
+}
+impl Drop for TrustDelivery<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.store.lock() {
+            let sending = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == self.run_id)
+                .and_then(|r| r.trust_decision.as_ref())
+                .is_some_and(|d| d.outcome == InputOutcome::Sending);
+            if sending {
+                if let Err(e) = store.update_run(self.run_id, |r| {
+                    r.trust_decision.as_mut().unwrap().outcome.submitted(false);
+                }) {
+                    eprintln!("could not preserve interrupted trust delivery: {e:#}");
+                }
+            }
+        }
+    }
+}
+
 fn trust_id(run: &Run, screen: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -866,6 +893,10 @@ impl Hub {
             .lock()
             .unwrap()
             .begin_trust_decision(run_id, request_id, allow)?;
+        let _delivery = TrustDelivery {
+            store: &self.store,
+            run_id,
+        };
         let sent = self.herdr.send_keys(pane, &keys).await.is_ok();
         let updated = self.store.lock().unwrap().update_run(run_id, |r| {
             r.trust_decision.as_mut().unwrap().outcome.submitted(sent)
@@ -3749,6 +3780,74 @@ fi
             .unwrap()
             .unavailable
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn disconnected_trust_decision_becomes_delivery_unknown_without_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let calls = dir.path().join("keys");
+        let screen = "Directory: /tmp\nQuick safety check: Is this a project you created?\n\n ❯ No, exit\n   Yes, I trust this folder\n";
+        std::fs::write(&bin, format!(r#"#!/bin/sh
+case "$3 $4" in
+'api snapshot') echo '{{"panes":[{{"pane_id":"p","terminal_id":"t","agent":"claude","agent_status":"blocked"}}]}}';;
+'agent read') cat <<'SCREEN'
+{screen}SCREEN
+;;
+'agent send-keys') echo keys >> '{}'; sleep 4; echo '{{"result":{{}}}}';;
+esac
+"#, calls.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        let run = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            let run = store.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.pane_id = Some("p".into());
+                    r.terminal_id = Some("t".into());
+                    r.awaiting_owner = Some("trust_folder".into());
+                })
+                .unwrap()
+        };
+        let request_id = trust_id(&run, screen);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let conn = tokio::spawn(serve_conn(hub.clone(), server));
+        let request = Request::DecideTrust {
+            run_id: run.id.clone(),
+            request_id: request_id.clone(),
+            allow: true,
+        };
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        bytes.push(b'\n');
+        client.write_all(&bytes).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !calls.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), conn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hub.recorded_run(&run.id)
+                .unwrap()
+                .trust_decision
+                .unwrap()
+                .outcome,
+            InputOutcome::DeliveryUnknown
+        );
+        hub.decide_trust(&run.id, &request_id, true).await.unwrap();
+        assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 1);
     }
 
     #[tokio::test]
