@@ -2642,19 +2642,13 @@ pub async fn run(
     let planning = hub.clone();
     tokio::spawn(async move {
         loop {
-            let ids: Vec<_> = planning
-                .store
-                .lock()
-                .unwrap()
-                .data
-                .planning
-                .maps
-                .iter()
-                .map(|m| m.id.clone())
-                .collect();
-            for id in ids {
-                let _ = planning.refresh_map(&id).await;
-            }
+            planning.refresh_maps().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let planning = hub.clone();
+    tokio::spawn(async move {
+        loop {
             if let Ok(_idle) = planning.source_launches.try_lock() {
                 let unstarted: Vec<_> = planning
                     .store
@@ -2968,6 +2962,29 @@ impl Hub {
             .unwrap()
             .observe_map(&id, &source, observed)
     }
+    async fn refresh_maps(self: &Arc<Self>) {
+        let mut hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for map in &self.store.lock().unwrap().data.planning.maps {
+            hosts
+                .entry(map.source.host.clone())
+                .or_default()
+                .push(map.id.clone());
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for ids in hosts.into_values() {
+            let hub = self.clone();
+            tasks.spawn(async move {
+                for id in ids {
+                    let _ = hub.refresh_map(&id).await;
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(e) = result {
+                std::panic::resume_unwind(e.into_panic());
+            }
+        }
+    }
     async fn refresh_map(&self, id: &str) -> Result<crate::planning::TrackedMap> {
         let observation = self.observation_lock(id);
         let _observation = observation.lock().await;
@@ -2993,7 +3010,16 @@ impl Hub {
                 .cloned();
             (map, checkout)
         };
-        let result = if current_checkout.as_ref() != Some(&map.source.checkout) {
+        let result = if map.source.host != LOCAL_HOST
+            && self
+                .remotes
+                .get(&map.source.host)
+                .is_none_or(|link| !link.is_connected())
+        {
+            Err(anyhow::anyhow!(
+                "source execution host is unavailable; waiting for the host monitor"
+            ))
+        } else if current_checkout.as_ref() != Some(&map.source.checkout) {
             Err(anyhow::anyhow!(
                 "project checkout changed; update the map registration explicitly"
             ))
@@ -3825,6 +3851,71 @@ fi
             .unwrap()
             .unavailable
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_map_host_does_not_delay_another_hosts_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let p = {
+            let mut s = hub.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            s.configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+            p.id
+        };
+        for name in ["slow", "healthy"] {
+            std::fs::create_dir_all(dir.path().join(name).join("issues")).unwrap();
+            std::fs::write(dir.path().join(name).join("map.md"), "# Original\n").unwrap();
+        }
+        let first = hub
+            .register_map(None, &p, "local", "slow/map.md", None)
+            .await
+            .unwrap();
+        let second = hub
+            .register_map(None, &p, "local", "healthy/map.md", None)
+            .await
+            .unwrap();
+        // Different source hosts; the first observation is deliberately stalled.
+        hub.store.lock().unwrap().data.planning.maps[0].source.host = "slow-host".into();
+        let gate = hub.observation_lock(&first.id);
+        let held = gate.lock().await;
+        std::fs::write(dir.path().join("healthy/map.md"), "# Updated\n").unwrap();
+        let polling = hub.clone();
+        let task = tokio::spawn(async move {
+            polling.refresh_maps().await;
+        });
+        let updated = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                if hub
+                    .store
+                    .lock()
+                    .unwrap()
+                    .data
+                    .planning
+                    .maps
+                    .iter()
+                    .find(|m| m.id == second.id)
+                    .unwrap()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .title
+                    == "Updated"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        drop(held);
+        task.await.unwrap();
+        assert!(updated.is_ok(), "a stalled host delayed a healthy map poll");
     }
 
     #[tokio::test]
