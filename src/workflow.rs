@@ -125,7 +125,10 @@ pub(crate) fn validate_model(cli: &str, model: &str) -> Result<()> {
             .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty()),
         _ => false,
     };
-    if !compatible || model.len() > 200 || model.chars().any(char::is_whitespace) {
+    if !compatible
+        || model.len() > 200
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         bail!("model {model:?} is incompatible with {cli}; select a compatible model or use the CLI default");
     }
     Ok(())
@@ -188,7 +191,11 @@ pub(crate) fn resolve_settings(
         .unwrap_or("claude");
     supported_cli(cli)?;
     if options.model.is_none()
-        && workflow.fields.model.is_some()
+        && workflow
+            .fields
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.is_empty())
         && workflow.fields.cli.as_deref().is_some_and(|c| c != cli)
     {
         bail!("the workflow model belongs to a different CLI; select a compatible model or use the CLI default");
@@ -240,6 +247,64 @@ pub(crate) fn resolve_settings(
 mod tests {
     use super::*;
     use crate::state::Store;
+    #[test]
+    fn workflow_models_with_control_bytes_are_refused_before_launch() {
+        for (cli, model) in [
+            ("claude", "claude-test"),
+            ("codex", "gpt-test"),
+            ("opencode", "provider/model"),
+        ] {
+            for control in ['\0', '\u{1b}', '\u{7f}'] {
+                let fields = WorkflowFields {
+                    name: "Task".into(),
+                    cli: Some(cli.into()),
+                    model: Some(format!("{model}{control}")),
+                    ..Default::default()
+                };
+                assert!(
+                    validate_fields(&fields).is_err(),
+                    "accepted {cli} model with control {control:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_saved_model_does_not_prevent_a_cli_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        store
+            .configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        let workflow = store
+            .save_workflow(
+                &p.id,
+                None,
+                WorkflowFields {
+                    name: "Task".into(),
+                    cli: Some("claude".into()),
+                    model: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let options = LaunchOptions {
+            workflow_id: workflow.id,
+            cli: Some("codex".into()),
+            prompt: "Task".into(),
+            ..Default::default()
+        };
+        let launch = resolve(&store.data, &w.id, &options).unwrap();
+        assert_eq!(launch.cli, "codex");
+        assert_eq!(launch.model, None);
+    }
+
     #[test]
     fn resolves_precedence_models_and_project_scope() {
         let dir = tempfile::tempdir().unwrap();
