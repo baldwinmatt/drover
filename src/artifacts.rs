@@ -342,17 +342,31 @@ pub fn identify(
                     && url.password().is_none(),
                 "use an HTTP(S) URL without embedded credentials"
             );
-            if url.host_str() == Some("github.com") {
+            if url.scheme() == "https"
+                && matches!(url.host_str(), Some("github.com" | "www.github.com"))
+                && url.port_or_known_default() == Some(443)
+            {
                 let p: Vec<_> = url.path().trim_matches('/').split('/').collect();
                 if p.len() >= 4 && p[2] == "pull" {
-                    let number = p[3].parse::<u64>().context("invalid pull request number")?;
-                    anyhow::ensure!(number > 0, "invalid pull request number");
-                    let repository = repository(&format!("{}/{}", p[0], p[1]))?;
-                    return Ok((
-                        ArtifactIdentity::PullRequest { repository, number },
-                        ArtifactGroup::Pr,
-                        "Unverified".into(),
-                    ));
+                    let digits = |value: &str| {
+                        !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+                    };
+                    let numbered = digits(p[3]);
+                    let link = (p[3] == "new" && p.len() > 4)
+                        || [".diff", ".patch"]
+                            .iter()
+                            .any(|suffix| p[3].strip_suffix(suffix).is_some_and(digits));
+                    anyhow::ensure!(numbered || link, "invalid pull request number");
+                    if numbered {
+                        let number = p[3].parse::<u64>().context("invalid pull request number")?;
+                        anyhow::ensure!(number > 0, "invalid pull request number");
+                        let repository = repository(&format!("{}/{}", p[0], p[1]))?;
+                        return Ok((
+                            ArtifactIdentity::PullRequest { repository, number },
+                            ArtifactGroup::Pr,
+                            "Unverified".into(),
+                        ));
+                    }
                 }
             }
             let group = group.unwrap_or(ArtifactGroup::Link);
@@ -1073,6 +1087,41 @@ mod tests {
             url: "https://github.com/Example/Repo/pull/12/files?ignored=true#discussion".into(),
         }
     }
+    #[test]
+    fn github_creation_and_diff_links_are_not_pull_request_identities() {
+        for path in ["new/feature", "12.diff", "12.patch"] {
+            let (identity, group, _) = identify(
+                ArtifactReference::Url {
+                    url: format!("https://github.com/o/r/pull/{path}"),
+                },
+                Some(ArtifactGroup::Link),
+            )
+            .unwrap();
+            assert!(matches!(identity, ArtifactIdentity::Url { .. }));
+            assert_eq!(group, ArtifactGroup::Link);
+        }
+        for url in [
+            "http://github.com:8080/o/r/pull/1",
+            "http://github.com/o/r/pull/1",
+        ] {
+            assert!(matches!(
+                identify(ArtifactReference::Url { url: url.into() }, None)
+                    .unwrap()
+                    .0,
+                ArtifactIdentity::Url { .. }
+            ));
+        }
+        for suffix in ["nope", "0", "+5"] {
+            assert!(identify(
+                ArtifactReference::Url {
+                    url: format!("https://github.com/o/r/pull/{suffix}")
+                },
+                None
+            )
+            .is_err());
+        }
+    }
+
     #[test]
     fn identities_share_prs_and_resolve_local_file_aliases_without_merging_hosts() {
         let (a, _, _) = identify(pr(), None).unwrap();
