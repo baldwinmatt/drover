@@ -241,7 +241,28 @@ pub(crate) fn resolved_local_path(path: &Path) -> Result<PathBuf> {
             Err(e) => return Err(e).context("cannot resolve artifact path"),
         }
     }
-    Ok(resolved)
+    // realpath supplies the volume's canonical case and Unicode spelling.
+    // Preserve missing tails so reporting a not-yet-created file is stable.
+    let mut prefix = resolved;
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::canonicalize(&prefix) {
+            Ok(mut canonical) => {
+                canonical.extend(tail.into_iter().rev());
+                return Ok(canonical);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(
+                    prefix
+                        .file_name()
+                        .context("artifact has no existing path prefix")?
+                        .to_os_string(),
+                );
+                prefix.pop();
+            }
+            Err(e) => return Err(e).context("cannot canonicalize artifact path"),
+        }
+    }
 }
 fn local_file_access(path: &Path) -> Result<&'static str> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -945,6 +966,44 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn case_and_unicode_aliases_share_existing_prefix_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().join("Café");
+        std::fs::create_dir(&canonical).unwrap();
+        std::fs::write(canonical.join("Plan.md"), "fixture").unwrap();
+        let aliases = [
+            dir.path().join("café/plan.md"),
+            dir.path().join("Cafe\u{301}/Plan.md"),
+        ];
+        for alias in aliases {
+            if !alias.exists() {
+                eprintln!("filesystem does not equate alias {}", alias.display());
+                continue;
+            }
+            let identify_file = |path: &Path| {
+                identify(
+                    ArtifactReference::File {
+                        host: "local".into(),
+                        path: path.to_str().unwrap().into(),
+                    },
+                    None,
+                )
+                .unwrap()
+                .0
+            };
+            assert_eq!(
+                identify_file(&canonical.join("Plan.md")),
+                identify_file(&alias)
+            );
+            // A missing tail still inherits the canonical spelling of its existing directory.
+            assert_eq!(
+                identify_file(&canonical.join("missing.md")),
+                identify_file(&alias.parent().unwrap().join("missing.md"))
+            );
+        }
+    }
+
     #[test]
     fn a_missing_local_file_keeps_its_resolved_identity_when_it_appears() {
         let dir = tempfile::tempdir().unwrap();
