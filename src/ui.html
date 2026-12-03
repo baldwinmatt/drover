@@ -111,7 +111,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 
 // ---- API ----------------------------------------------------------------------
 async function api(path, opts = {}) {
-  const res = await fetch('/api' + path, { credentials: 'same-origin', ...opts, headers: opts.body ? { 'content-type': 'application/json' } : {} });
+  const res = await fetch('/api' + path, { credentials: 'same-origin', signal:AbortSignal.timeout(35000), ...opts, headers: opts.body ? { 'content-type': 'application/json' } : {} });
   let body = null;
   try { body = await res.json(); } catch {}
   if (res.status === 401 && path !== '/login') { showLogin(); throw new Error('not authenticated'); }
@@ -639,7 +639,10 @@ function expandFor(s) {
 const go = (s) => { if(s!==sel) {previewGeneration++;launchPreview=null;sourceGeneration++;sourcePreview=null;historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s); render(); void refreshHistory(); };
 
 // ---- data ---------------------------------------------------------------------
+let refreshing=0;
 async function refresh(force) {
+  if(!force&&refreshing) return;
+  refreshing++;
   try {
     const [o, r, q, p, hs, a, planning] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning')]);
     const next = { planning:planning.planning, artifact_data:a.artifact_data, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
@@ -653,7 +656,7 @@ async function refresh(force) {
     $('session').classList.toggle('bad', !!p.error);
     if (hubDown) { hubDown = false; banner(''); }
     void refreshHistory();
-  } catch (err) { if (err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } }
+  } catch (err) { if (err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } } finally {refreshing--;}
 }
 async function act(fn, refusal) {
   try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated') return; await refresh(true); banner(refusal + ': ' + err.message); return false; }

@@ -435,6 +435,7 @@ struct Hub {
     answered: tokio::sync::Notify,
     interactions: tokio::sync::Mutex<()>,
     host_observations: tokio::sync::Mutex<()>,
+    host_snapshot: Mutex<Option<Result<Vec<Pane>, HerdrError>>>,
     github_observations: tokio::sync::Mutex<()>,
     source_launches: tokio::sync::Mutex<()>,
     source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -2247,8 +2248,29 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Panes => {
-                let _observation = self.host_observations.lock().await;
-                let (panes, error) = match self.herdr.panes().await {
+                let snapshot = match self.host_observations.try_lock() {
+                    Ok(_observation) => {
+                        let snapshot = self.herdr.panes().await;
+                        *self.host_snapshot.lock().unwrap() = Some(snapshot.clone());
+                        snapshot
+                    }
+                    Err(_) => {
+                        // Wait for this observation and share its result. Waiting
+                        // readers never start another expensive Herdr process.
+                        let _observation = self.host_observations.lock().await;
+                        self.host_snapshot
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| {
+                                Err(HerdrError {
+                                    kind: "cancelled".into(),
+                                    message: "the pane observation was interrupted".into(),
+                                })
+                            })
+                    }
+                };
+                let (panes, error) = match snapshot {
                     Ok(p) => (Some(p), None),
                     Err(e) => (None, Some(e)),
                 };
@@ -2618,6 +2640,7 @@ pub async fn run(
         answered: tokio::sync::Notify::new(),
         interactions: tokio::sync::Mutex::new(()),
         host_observations: tokio::sync::Mutex::new(()),
+        host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
         source_launches: tokio::sync::Mutex::new(()),
         source_observations: Mutex::new(HashMap::new()),
@@ -2769,15 +2792,28 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
 
 /// One-shot client used by the HTTP service.
 pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Value> {
-    let mut stream = UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("hub daemon unreachable at {}", socket.display()))?;
-    let mut line = serde_json::to_vec(req)?;
-    line.push(b'\n');
-    stream.write_all(&line).await?;
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).await?;
-    serde_json::from_str(&reply).context("daemon sent invalid JSON")
+    let value = serde_json::to_value(req)?;
+    // Owner HTTP calls have a deadline. MCP answer waits keep their requested
+    // long-poll duration, plus transport grace, instead of being cut short.
+    let grace = Duration::from_secs(30);
+    let deadline = if value["op"] == "wait_answer" {
+        Duration::from_millis(value["wait_ms"].as_u64().unwrap_or(0)).saturating_add(grace)
+    } else {
+        grace
+    };
+    tokio::time::timeout(deadline, async {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("hub daemon unreachable at {}", socket.display()))?;
+        let mut line = serde_json::to_vec(&value)?;
+        line.push(b'\n');
+        stream.write_all(&line).await?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).await?;
+        serde_json::from_str(&reply).context("daemon sent invalid JSON")
+    })
+    .await
+    .context("hub daemon response timed out")?
 }
 
 impl Hub {
@@ -3429,6 +3465,7 @@ mod tests {
             answered: tokio::sync::Notify::new(),
             interactions: tokio::sync::Mutex::new(()),
             host_observations: tokio::sync::Mutex::new(()),
+            host_snapshot: Mutex::new(None),
             github_observations: tokio::sync::Mutex::new(()),
             source_launches: tokio::sync::Mutex::new(()),
             source_observations: Mutex::new(HashMap::new()),
@@ -3916,6 +3953,45 @@ fi
         drop(held);
         task.await.unwrap();
         assert!(updated.is_ok(), "a stalled host delayed a healthy map poll");
+    }
+
+    #[tokio::test]
+    async fn concurrent_pane_requests_share_one_slow_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let log = dir.path().join("snapshots");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho snapshot >> '{}'\nsleep 0.2\necho '{{\"panes\":[]}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let hub = hub.clone();
+            tasks.spawn(async move { hub.handle(Request::Panes).await });
+        }
+        tokio::time::timeout(Duration::from_millis(700), async {
+            while let Some(result) = tasks.join_next().await {
+                assert!(matches!(
+                    result.unwrap(),
+                    Response::Panes {
+                        panes: Some(_),
+                        error: None,
+                        ..
+                    }
+                ));
+            }
+        })
+        .await
+        .expect("pane polls queued a separate slow snapshot per request");
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
     }
 
     #[tokio::test]
