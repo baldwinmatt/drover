@@ -351,6 +351,8 @@ pub enum Response {
     Artifacts {
         ok: bool,
         artifact_data: crate::artifacts::ArtifactData,
+        #[serde(default)]
+        map_associations: crate::artifacts::ArtifactMapAssociations,
     },
     ArtifactMapPreview {
         ok: bool,
@@ -1948,10 +1950,7 @@ impl Hub {
                     .source_request(&request_id)
                     .cloned(),
             },
-            Request::Artifacts => Response::Artifacts {
-                ok: true,
-                artifact_data: self.store.lock().unwrap().data.artifact_data.clone(),
-            },
+            Request::Artifacts => self.artifact_response(),
             Request::AttachArtifact {
                 scope,
                 reference,
@@ -2126,10 +2125,7 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::RefreshGitHub => match self.refresh_github().await {
-                Ok(()) => Response::Artifacts {
-                    ok: true,
-                    artifact_data: self.store.lock().unwrap().data.artifact_data.clone(),
-                },
+                Ok(()) => self.artifact_response(),
                 Err(e) => err(e),
             },
             Request::WorkstreamHistory {
@@ -3288,6 +3284,48 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
 }
 
 impl Hub {
+    fn artifact_response(&self) -> Response {
+        let (artifact_data, contexts, maps) = {
+            let s = self.store.lock().unwrap();
+            (
+                s.data.artifact_data.clone(),
+                s.artifact_map_contexts(),
+                s.data.planning.maps.clone(),
+            )
+        };
+        let mut map_associations = crate::artifacts::ArtifactMapAssociations::new();
+        for context in contexts {
+            // Use the same verified binding as source operations. A cached host label
+            // cannot carry a map across a rebind, session change or checkout edit.
+            let Ok(current) = self.source_binding(
+                &context.host,
+                context.checkout.clone(),
+                context.path.clone(),
+            ) else {
+                continue;
+            };
+            if let Some(map) = maps.iter().find(|m| {
+                m.unavailable.is_none()
+                    && crate::planning::same_source_host(&m.source, &current)
+                    && m.source.checkout == current.checkout
+                    && m.source.herdr_session == current.herdr_session
+                    && m.location_binding.as_deref() == Some(context.path.as_str())
+                    && m.snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.location == context.path)
+            }) {
+                map_associations
+                    .entry(context.artifact_id)
+                    .or_default()
+                    .insert(context.project_id, map.id.clone());
+            }
+        }
+        Response::Artifacts {
+            ok: true,
+            artifact_data,
+            map_associations,
+        }
+    }
     async fn prepare_artifact(
         &self,
         reference: crate::artifacts::ArtifactReference,
@@ -4279,6 +4317,101 @@ mod tests {
             resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    #[tokio::test]
+    async fn artifact_map_associations_require_current_checkout_session_and_valid_source_snapshot()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let folder = dir.path().join(".scratch/effort");
+        std::fs::create_dir_all(folder.join("issues")).unwrap();
+        let path = folder.join("map.md");
+        std::fs::write(&path, "# A map\n").unwrap();
+        let (project, artifact) = {
+            let mut s = h.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            s.data
+                .projects
+                .iter_mut()
+                .find(|x| x.id == p.id)
+                .unwrap()
+                .checkouts
+                .insert(LOCAL_HOST.into(), dir.path().to_string_lossy().into());
+            let a = s
+                .attach_artifact(
+                    crate::artifacts::AttachmentScope::Project(p.id.clone()),
+                    Some(crate::artifacts::ArtifactReference::File {
+                        host: LOCAL_HOST.into(),
+                        path: path.to_string_lossy().into(),
+                    }),
+                    None,
+                    None,
+                    "Map",
+                )
+                .unwrap();
+            (p.id, a.id)
+        };
+        let map = h
+            .register_map(None, &project, LOCAL_HOST, ".scratch/effort/map.md", None)
+            .await
+            .unwrap();
+        let association = || {
+            let Response::Artifacts {
+                map_associations, ..
+            } = h.artifact_response()
+            else {
+                panic!("wrong response")
+            };
+            map_associations
+                .get(&artifact)
+                .and_then(|m| m.get(&project))
+                .cloned()
+        };
+        assert_eq!(association(), Some(map.id.clone()));
+        {
+            let mut s = h.store.lock().unwrap();
+            s.data
+                .projects
+                .iter_mut()
+                .find(|x| x.id == project)
+                .unwrap()
+                .checkouts
+                .insert(LOCAL_HOST.into(), "/another-checkout".into());
+        }
+        assert_eq!(association(), None);
+        {
+            let mut s = h.store.lock().unwrap();
+            s.data
+                .projects
+                .iter_mut()
+                .find(|x| x.id == project)
+                .unwrap()
+                .checkouts
+                .insert(LOCAL_HOST.into(), dir.path().to_string_lossy().into());
+            s.data
+                .planning
+                .maps
+                .iter_mut()
+                .find(|m| m.id == map.id)
+                .unwrap()
+                .source
+                .herdr_session = "another-session".into();
+        }
+        assert_eq!(association(), None);
+        {
+            let mut s = h.store.lock().unwrap();
+            let m = s
+                .data
+                .planning
+                .maps
+                .iter_mut()
+                .find(|m| m.id == map.id)
+                .unwrap();
+            m.source.herdr_session = "none".into();
+            m.unavailable = Some("source could not be validated".into());
+        }
+        assert_eq!(association(), None);
     }
 
     fn unsent_workflow(hub: &Hub) -> String {

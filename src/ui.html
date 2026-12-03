@@ -304,11 +304,11 @@ function qcard(q, withRun) {
 }
 function artifactOf(id) { return D.artifact_data?.artifacts.find(a=>a.id===id || a.aliases?.includes(id)); }
 function artifactType(a) {const c=a.classification??{};return c.owner_override??(c.detected?.verified?c.detected.artifact_type:'doc');}
-function artifactMap(a) {return D.planning?.maps.find(m=>m.source.host===a.identity.host && m.location_binding===a.identity.path);}
-function artifactProject(a,attachment) {if(attachment)return attachment.scope.kind==='project'?attachment.scope.id:wsOf(attachment.scope.id)?.project_id;return a.source_runs.map(runOf).find(Boolean)?.project_id??(D.artifact_data?.attachments??[]).filter(x=>x.active&&x.artifact_id===a.id).map(x=>x.scope.kind==='project'?x.scope.id:wsOf(x.scope.id)?.project_id).find(Boolean);}
+function artifactMap(a,attachment) {const id=D.artifact_map_associations?.[a.id]?.[artifactProject(a,attachment)];return id?mapOf(id):null;}
+function artifactProject(a,attachment) {if(attachment)return attachment.scope.kind==='project'?attachment.scope.id:wsOf(attachment.scope.id)?.project_id;return wsOf(a.source_runs.map(runOf).find(Boolean)?.workstream_id)?.project_id??(D.artifact_data?.attachments??[]).filter(x=>x.active&&x.artifact_id===a.id).map(x=>x.scope.kind==='project'?x.scope.id:wsOf(x.scope.id)?.project_id).find(Boolean);}
 function artifactTypeControls(a,attachment) {
  if(a.group==='pr')return '';
- const c=a.classification??{},type=artifactType(a),tracked=type==='map'&&artifactMap(a),project=artifactProject(a,attachment),possible=!c.detected?.verified&&c.declared==='map';
+ const c=a.classification??{},type=artifactType(a),tracked=type==='map'&&artifactMap(a,attachment),project=artifactProject(a,attachment),possible=!c.detected?.verified&&c.declared==='map';
  return `<p data-artifact-type="${esc(type)}">${tracked?'Tracked map':type==='map'?'Map':'Doc'}${possible?' · Possible map — source unverified':''}${c.owner_override?' · Owner type override':''}</p>${c.detected?`<p class="muted" data-artifact-detection>${esc(c.detected.reason)} · ${ago(c.detected.observed_ms)}</p>`:''}<form data-artifact-type-form="${esc(a.id)}"><label>Artifact type<select data-key="artifact-type:${esc(a.id)}" data-default="${esc(c.owner_override??'auto')}"><option value="auto">Automatic</option><option value="doc">Doc</option><option value="map">Map</option></select></label><button class="b">Save type</button></form>${tracked?lnk('map:'+tracked.id,'Tracked map'):type==='map'&&project&&a.identity.kind==='file'?`<button class="b" data-register-artifact-map="${esc(a.id)}" data-project="${esc(project)}">Register as tracked map</button>`:type==='map'?'<p class="muted">Registration needs a verified file attached to a project with a configured checkout.</p>':''}`;
 }
 function artifactCard(a, attachment) {
@@ -688,7 +688,7 @@ async function refresh(force) {
   try {
     const [o, r, q, p, hs, a, planning] = await Promise.all([api('/overview'), api('/runs'), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning')]);
     if(generation!==refreshGeneration) return;
-    const next = { planning:planning.planning, artifact_data:a.artifact_data, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
+    const next = { planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const ledgerWarning = $('ledger-warning');
     ledgerWarning.textContent = o.ledger_error || '';
     ledgerWarning.hidden = !o.ledger_error;

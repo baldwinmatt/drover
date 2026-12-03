@@ -163,9 +163,9 @@ pub fn detect_file(host: &str, raw: &str) -> ArtifactDetection {
             .read_to_string(&mut text)?;
         anyhow::ensure!(text.len() <= 65536, "source exceeds 64 KiB");
         let parts: Vec<_> = path.components().collect();
-        let location = parts
-            .windows(3)
-            .any(|w| w[0].as_os_str() == ".scratch" && w[2].as_os_str() == "map.md")
+        let location = parts.len() >= 3
+            && parts[parts.len() - 3].as_os_str() == ".scratch"
+            && parts[parts.len() - 1].as_os_str() == "map.md"
             && path.parent().is_some_and(|p| p.join("issues").is_dir());
         let marked = text.lines().any(|l| l.trim() == "Label: wayfinder:map");
         Ok((
@@ -251,6 +251,16 @@ pub struct ArtifactData {
     pub reports: Vec<ArtifactReport>,
     pub attention: Vec<ArtifactAttention>,
     pub watches: Vec<crate::github::RepositoryWatch>,
+}
+
+/// Associations are a view of current source identity, never durable artifact identity.
+pub type ArtifactMapAssociations = BTreeMap<String, BTreeMap<String, String>>;
+pub(crate) struct ArtifactMapContext {
+    pub artifact_id: String,
+    pub project_id: String,
+    pub host: String,
+    pub checkout: String,
+    pub path: String,
 }
 
 fn clean(raw: &str, max: usize, label: &str) -> Result<String> {
@@ -644,6 +654,62 @@ pub(crate) fn validate_report(
     Ok((report_id, title, identity, group))
 }
 impl Store {
+    pub(crate) fn artifact_map_contexts(&self) -> Vec<ArtifactMapContext> {
+        let mut contexts = Vec::new();
+        for artifact in &self.data.artifact_data.artifacts {
+            if artifact.classification.effective() != ArtifactType::Map {
+                continue;
+            }
+            let ArtifactIdentity::File { host, path } = &artifact.identity else {
+                continue;
+            };
+            let mut projects = BTreeSet::new();
+            for attachment in self
+                .data
+                .artifact_data
+                .attachments
+                .iter()
+                .filter(|a| a.active && a.artifact_id == artifact.id)
+            {
+                if let Ok((project, _)) = attachment.scope.attribution(&self.data) {
+                    projects.insert(project);
+                }
+            }
+            for run in self
+                .data
+                .runs
+                .iter()
+                .filter(|r| artifact.source_runs.contains(&r.id))
+            {
+                if let Some(ws) = self
+                    .data
+                    .workstreams
+                    .iter()
+                    .find(|w| w.id == run.workstream_id)
+                {
+                    projects.insert(ws.project_id.clone());
+                }
+            }
+            for project_id in projects {
+                if let Some(checkout) = self
+                    .data
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .and_then(|p| p.checkouts.get(host))
+                {
+                    contexts.push(ArtifactMapContext {
+                        artifact_id: artifact.id.clone(),
+                        project_id,
+                        host: host.clone(),
+                        path: path.clone(),
+                        checkout: checkout.clone(),
+                    });
+                }
+            }
+        }
+        contexts
+    }
     pub fn artifact_transaction<T>(
         &mut self,
         action: impl FnOnce(&mut Self) -> Result<T>,
@@ -1432,6 +1498,37 @@ mod tests {
                 None
             )
             .is_err());
+    }
+    #[test]
+    fn ancestor_named_map_does_not_classify_a_descendant_document_as_a_map() {
+        let (dir, mut s, _, _, run) = setup();
+        let notes = dir.path().join(".scratch/effort/map.md/notes");
+        std::fs::create_dir_all(notes.join("issues")).unwrap();
+        let file = notes.join("spec.md");
+        std::fs::write(&file, "# A specification, not a map\n").unwrap();
+        let artifact = s
+            .report_typed_artifact(
+                &run,
+                "descendant",
+                ArtifactReference::File {
+                    host: "local".into(),
+                    path: file.to_string_lossy().into(),
+                },
+                None,
+                "Spec",
+                false,
+                Some(ArtifactType::Doc),
+                None,
+            )
+            .unwrap();
+        assert!(artifact.classification.detected.as_ref().unwrap().verified);
+        assert_eq!(artifact.classification.effective(), ArtifactType::Doc);
+        std::fs::write(&file, "# Explicit map\nLabel: wayfinder:map\n").unwrap();
+        assert_eq!(
+            detect_file("local", file.to_str().unwrap()).artifact_type,
+            ArtifactType::Map,
+            "an explicit marker remains independent of location"
+        );
     }
     #[test]
     fn source_detection_is_bounded_and_never_reads_another_hosts_file() {
