@@ -2981,7 +2981,28 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
 
     // The binding is saved with the hub's state.
     let state = std::fs::read_to_string(r._dir.path().join("hub/state.json")).unwrap();
-    assert!(state.contains(bound.as_str().unwrap()), "{state}");
+    let state = json(&state);
+    let host = state["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "linux")
+        .unwrap();
+    assert_eq!(
+        host["spoke_id"], bound,
+        "rebind did not persist the authoritative pin"
+    );
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+    r.hub = start_remote_hub(
+        &r._dir.path().join("hub"),
+        &r.spoke,
+        &[("FAKE_SSH_PIDFILE", r.pids.to_str().unwrap())],
+    );
+    r.cookie = login(&r.hub);
+    wait_host(&r.hub, &r.cookie, "rebound identity after restart", |h| {
+        h["state"] == "connected" && h["spoke_id"] == bound
+    });
     second.kill().ok();
     second.wait().ok();
 }
