@@ -7183,6 +7183,8 @@ fn run_summary_pages_exclude_launch_payloads_and_details_are_on_demand() {
     store
         .update_run(&run.id, |r| {
             r.status = drover::state::RunStatus::Failed;
+            r.completed_ms = Some(41);
+            r.archived_ms = Some(42);
             r.source_preview = Some(drover::planning::SourcePreview {
                 request: drover::planning::SourceRequest::Document {
                     attachment_id: "attachment".into(),
@@ -7226,6 +7228,8 @@ fn run_summary_pages_exclude_launch_payloads_and_details_are_on_demand() {
     assert_eq!(page["version"], 1);
     assert_eq!(page["total"], 1);
     assert_eq!(page["runs"][0]["id"], run.id);
+    assert_eq!(page["runs"][0]["completed_ms"], 41);
+    assert_eq!(page["runs"][0]["archived_ms"], 42);
     assert!(page["runs"][0].get("launch").is_none());
     assert!(page["runs"][0].get("source_preview").is_none());
     assert!(page["runs"][0].get("verification").is_some());
