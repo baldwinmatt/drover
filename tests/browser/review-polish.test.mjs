@@ -37,6 +37,28 @@ try {
  assert.match(storageFailure.banner,/not attempted|cannot save/i);
  assert.equal(await a.evaluate(()=>D.runs.length),0);
  await a.$eval('[data-confirm-launch]',e=>e.click());await a.waitForSelector('[data-launch-settings]');
+ // A pending cross-workstream confirmation protects its target too.
+ await a.evaluate(()=>go('ws:wb'));await preview('Unrelated B draft');
+ const staleB=await a.evaluate(()=>launchPreview);
+ await a.evaluate(()=>go('ws:wa'));
+ await set('[data-key="launch:wa:workstream"]','wb');await preview('Cross-workstream accepted task');
+ let accepted=null,confirmationPosts=0;
+ await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
+  if(request.url().endsWith('/workflow-runs')) {
+   confirmationPosts++;
+   const cookies=await a.cookies();const response=await fetch(request.url(),{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookies.map(c=>c.name+'='+c.value).join(';')},body:request.postData()});
+   accepted=(await response.json()).run;return request.abort('failed');
+  }
+  await request.continue();
+ }));
+ await a.$eval('[data-confirm-launch]',e=>e.click());await a.waitForFunction(()=>$('banner').textContent.includes('Launch outcome unknown'));
+ assert(accepted?.id);
+ await a.evaluate(()=>go('ws:wb'));
+ assert(await a.$('[data-pending-launch]'),'target page must show its uncertain confirmation');
+ assert.equal(await a.$('[data-workflow-preview]'),null);
+ await a.evaluate(async p=>{await confirmWorkflow(p);},staleB);
+ assert.equal(confirmationPosts,1,'stale target preview must not create another run');
+ await a.$eval('[data-reconcile-launch]',e=>e.click());await a.waitForSelector('[data-launch-settings]');
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

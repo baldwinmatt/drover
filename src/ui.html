@@ -161,9 +161,9 @@ try {
 } catch {}
 window.addEventListener('storage',event=>{if(event.key===null || event.key.startsWith(pendingPrefix)) render();});
 async function confirmWorkflow(preview, retry = false) {
-  if (!preview || preview.origin_id !== sel.slice(3) || launchConfirmBusy) return;
+  if (!preview || !(preview.origin_id === sel.slice(3) || (retry && preview.workstream_id === sel.slice(3))) || launchConfirmBusy) return;
   const existing=pendingConfirmation(preview.request_id);
-  if(retry ? !existing?.checked_missing || !existing.options || !existing.expected : pendingConfirmations().some(p=>p.origin_id===preview.origin_id)) return;
+  if(retry ? !existing?.checked_missing || !existing.options || !existing.expected : pendingConfirmations().some(p=>[p.origin_id,p.workstream_id].some(id=>id===preview.origin_id || id===preview.workstream_id))) return;
   launchConfirmBusy=true;
   let saved=false;
   try {
@@ -338,7 +338,7 @@ function launchOptions(w) {
 function workflowLauncher(w) {
   const fs=D.workflows.filter(f=>f.project_id===w.project_id), key='launch:'+w.id+':';
   if(!fs.length) return `<p class="muted">Create workflows and configure the checkout on ${lnk('proj:'+w.project_id,'the project')} to launch reusable tasks.</p>`;
-  const pending=pendingConfirmations().find(p=>p.origin_id===w.id);
+  const pending=pendingConfirmations().find(p=>p.origin_id===w.id || p.workstream_id===w.id);
   if(pending) return `<div class="card warn" data-pending-launch><h3>Launch outcome unknown</h3><p>The confirmation may have been accepted. Check its recorded run before starting another launch.</p>${pending.expected ? `<h3>Approved launch</h3><p>Workstream: ${esc(wsOf(pending.expected.workstream_id)?.name ?? pending.expected.workstream_id)} · ${esc(pending.expected.workflow_name)} · revision ${pending.expected.workflow_revision}</p><p>${esc(pending.expected.host)} · ${esc(pending.expected.cli)} · ${esc(pending.expected.model ?? 'CLI default')}</p><p class="mono">${esc(pending.expected.cwd)}</p><pre style="white-space:pre-wrap" data-approved-prompt>${esc(pending.expected.final_prompt)}</pre>` : ''}<button class="b" data-reconcile-launch="${esc(pending.request_id)}">Check accepted run</button>${pending.checked_missing && pending.options && pending.expected ? `<p>No accepted run is recorded. Retrying uses this same confirmation and frozen settings; an already accepted run will be returned without launching another.</p><button class="b" data-retry-confirmation="${esc(pending.request_id)}" ${launchConfirmBusy ? 'disabled' : ''}>Retry this confirmation</button>` : ''}</div>`;
   const o=launchOptions(w), f=fs.find(f=>f.id===o.workflow_id);
   return `<h3>Launch from workflow</h3><form class="card" data-workflow-preview="${esc(w.id)}"><label>Workstream<select data-key="${key}workstream" data-default="${esc(w.id)}" aria-label="Launch workstream">${D.workstreams.filter(x=>x.project_id===w.project_id).map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</select></label><label>Workflow<select data-key="${key}workflow" data-default="${esc(o.workflow_id)}" aria-label="Workflow">${fs.map(f=>`<option value="${esc(f.id)}">${esc(f.name)} · revision ${f.revision}</option>`).join('')}</select></label>${kindSelect(key+'kind','',true)}${field(key+'host','Host override (optional)')}${field(key+'cli','CLI override (optional)')}${field(key+'model','Model override (empty uses CLI default)', f?.model ?? '')}${field(key+'instructions','Launch instructions', f?.instructions ?? '', 'textarea')}${field(key+'prompt','Task prompt','','textarea')}<button class="b">Preview launch</button></form>
