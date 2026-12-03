@@ -113,6 +113,25 @@ pub struct Artifact {
     pub source_runs: BTreeSet<String>,
     pub github: Option<crate::github::PullObservation>,
 }
+impl Artifact {
+    /// A type observation can classify only the identity retained by this record.
+    /// A changed alias does not fail attachment or confer verification on another file.
+    fn observe_detection(&mut self, mut detection: ArtifactDetection) {
+        if let ArtifactIdentity::File { host, path }
+        | ArtifactIdentity::UnresolvedFile { host, path } = &self.identity
+        {
+            if host != &detection.host || (detection.verified && path != &detection.path) {
+                detection.host = host.clone();
+                detection.path = path.clone();
+                detection.verified = false;
+                detection.artifact_type = ArtifactType::Doc;
+                detection.reason =
+                    "Source identity changed during classification; type unverified".into();
+            }
+            self.classification.detected = Some(detection);
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactType {
@@ -772,7 +791,9 @@ impl Store {
             target.classification.declared = removed.classification.declared;
         }
         if target.classification.detected.is_none() {
-            target.classification.detected = removed.classification.detected;
+            if let Some(detection) = removed.classification.detected {
+                target.observe_detection(detection);
+            }
         }
         target.source_runs.extend(removed.source_runs);
         target.references.extend(removed.references);
@@ -911,8 +932,10 @@ impl Store {
                     }
                 }
             }
-            if let Some(detection) = local_detection {
-                artifact.classification.detected = Some(detection);
+            if let Some(detection) =
+                local_detection.or_else(|| artifact.classification.detected.clone())
+            {
+                artifact.observe_detection(detection);
             }
             return Ok(id);
         }
@@ -922,7 +945,7 @@ impl Store {
             clean(title, 300, "artifact title")?
         };
         let id = format!("artifact_{}", crate::random_hex(6));
-        self.data.artifact_data.artifacts.push(Artifact {
+        let mut artifact = Artifact {
             id: id.clone(),
             identity,
             group,
@@ -930,13 +953,14 @@ impl Store {
             access,
             source_runs: BTreeSet::new(),
             github: None,
-            classification: ArtifactClassification {
-                detected: local_detection,
-                ..Default::default()
-            },
+            classification: ArtifactClassification::default(),
             references: BTreeSet::from([reference]),
             aliases: BTreeSet::new(),
-        });
+        };
+        if let Some(detection) = local_detection {
+            artifact.observe_detection(detection);
+        }
+        self.data.artifact_data.artifacts.push(artifact);
         Ok(id)
     }
     pub(crate) fn attach_record(
@@ -946,14 +970,16 @@ impl Store {
         actor: &str,
     ) -> Result<()> {
         scope.attribution(&self.data)?;
-        anyhow::ensure!(
-            self.data
-                .artifact_data
-                .artifacts
-                .iter()
-                .any(|a| a.id == artifact_id),
-            "unknown artifact"
-        );
+        let artifact = self
+            .data
+            .artifact_data
+            .artifacts
+            .iter_mut()
+            .find(|a| a.id == artifact_id)
+            .context("unknown artifact")?;
+        if let Some(detection) = artifact.classification.detected.clone() {
+            artifact.observe_detection(detection);
+        }
         if let Some(a) = self
             .data
             .artifact_data
@@ -1015,39 +1041,6 @@ impl Store {
                 .unwrap()
                 .clone())
         })
-    }
-    pub(crate) fn classify_artifact(
-        &mut self,
-        id: &str,
-        declared: Option<ArtifactType>,
-        detection: Option<ArtifactDetection>,
-    ) -> Result<()> {
-        let a = self
-            .data
-            .artifact_data
-            .artifacts
-            .iter_mut()
-            .find(|a| a.id == id)
-            .context("unknown artifact")?;
-        if declared.is_some() {
-            a.classification.declared = declared;
-        }
-        if let Some(mut d) = detection {
-            if let ArtifactIdentity::File { host, path }
-            | ArtifactIdentity::UnresolvedFile { host, path } = &a.identity
-            {
-                if host != &d.host || (d.verified && path != &d.path) {
-                    d.host = host.clone();
-                    d.path = path.clone();
-                    d.verified = false;
-                    d.artifact_type = ArtifactType::Doc;
-                    d.reason =
-                        "Source identity changed during classification; type unverified".into();
-                }
-                a.classification.detected = Some(d);
-            }
-        }
-        Ok(())
     }
     pub fn set_artifact_type(
         &mut self,
@@ -1129,7 +1122,6 @@ impl Store {
         prepared: PreparedArtifact,
     ) -> Result<Artifact> {
         let declared_type = prepared.declared_type;
-        let detection = prepared.detection.clone();
         let reference = prepared.reference.clone();
         let report_id = clean(report_id, 200, "report ID")?;
         let report_title = if title.trim().is_empty() {
@@ -1214,9 +1206,9 @@ impl Store {
                         && report.declared_type == declared_type,
                     "report ID already belongs to another report"
                 );
+                // An exact retry refreshes identity-bound source evidence through preflight,
+                // but must not replay an older declaration over a newer report.
                 let id = s.ensure_prepared_artifact(&prepared, title)?;
-                // An exact retry may refresh source evidence, but must not replay an older declaration over a newer report.
-                s.classify_artifact(&id, None, detection.clone())?;
                 anyhow::ensure!(
                     s.canonical_artifact_id(&report.artifact_id).as_deref() == Some(id.as_str()),
                     "report reference changed identity"
@@ -1231,7 +1223,6 @@ impl Store {
                     .clone());
             }
             let id = s.ensure_prepared_artifact(&prepared, title)?;
-            s.classify_artifact(&id, declared_type, detection.clone())?;
             let artifact = s
                 .data
                 .artifact_data
@@ -1243,6 +1234,9 @@ impl Store {
                 !handoff || matches!(artifact.identity, ArtifactIdentity::PullRequest { .. }),
                 "handoff requires a PR artifact"
             );
+            if declared_type.is_some() {
+                artifact.classification.declared = declared_type;
+            }
             artifact.source_runs.insert(run_id.into());
             let artifact = artifact.clone();
             s.attach_record(&id, scope, &format!("run:{run_id}"))?;

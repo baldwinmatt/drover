@@ -6489,6 +6489,149 @@ fn stalled_workflow_checkout_does_not_block_live_owner_requests() {
 }
 
 #[test]
+fn owner_artifact_attach_and_reattach_reject_classification_from_a_retargeted_alias() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let doc = root.join("doc-a.md");
+    let map = root.join("map-b.md");
+    let alias = root.join("alias.md");
+    std::fs::write(&doc, "# A generic document\n").unwrap();
+    std::fs::write(&map, "# A map\nLabel: wayfinder:map\n").unwrap();
+    symlink(&doc, &alias).unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let h = start_with(
+        &root.join("hub"),
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_ARTIFACT_CLASSIFY_ALIAS", alias.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let project = get(&h, &cookie, "/api/overview")["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == ws)
+        .unwrap()["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scope = serde_json::json!({"kind":"project","id":project});
+    let raced_attach = || {
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&doc, &alias).unwrap();
+        let entered = root.join("alias.md.classify-entered");
+        let release = root.join("alias.md.classify-release");
+        let _ = std::fs::remove_file(&entered);
+        let _ = std::fs::remove_file(&release);
+        std::thread::scope(|threads| {
+            let attaching=threads.spawn(||post(&h,&cookie,"/api/artifacts/attach",
+                &serde_json::json!({"scope":scope,"reference":{"kind":"file","host":"local","path":alias},"group":"doc","title":"Alias document"}).to_string()));
+            wait_until(
+                "classification canonicalization after identity resolution",
+                || entered.exists(),
+            );
+            assert_eq!(std::fs::canonicalize(&alias).unwrap(), doc);
+            std::fs::remove_file(&alias).unwrap();
+            symlink(&map, &alias).unwrap();
+            std::fs::write(&release, "classification may now read B").unwrap();
+            let (status, reply) = attaching.join().unwrap();
+            assert_eq!(
+                status, 200,
+                "attachment must survive a classification race: {reply}"
+            );
+            assert_eq!(
+                reply["artifact"]["identity"]["path"],
+                doc.to_str().unwrap(),
+                "identity must have resolved to A before the alias changed"
+            );
+            reply["artifact"].clone()
+        })
+    };
+    let first = raced_attach();
+    let id = first["id"].as_str().unwrap();
+    let (status, shared) = post(
+        &h,
+        &cookie,
+        "/api/artifacts/attach",
+        &serde_json::json!({"scope":{"kind":"workstream","id":ws},"artifact_id":id}).to_string(),
+    );
+    assert_eq!(status, 200);
+    let attachment = get(&h, &cookie, "/api/artifacts")["artifact_data"]["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["scope"] == scope)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!(
+                "/api/attachments/{}/detach",
+                attachment["id"].as_str().unwrap()
+            ),
+            &serde_json::json!({"revision":attachment["revision"]}).to_string()
+        )
+        .0,
+        200
+    );
+    let reattached = raced_attach();
+    assert_eq!(reattached["id"], first["id"]);
+    let data = get(&h, &cookie, "/api/artifacts")["artifact_data"].clone();
+    assert_eq!(data["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        data["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["active"] == true)
+            .count(),
+        2
+    );
+    let (status,matching) = post(&h,&cookie,"/api/artifacts/attach",&serde_json::json!({"scope":scope,"reference":{"kind":"file","host":"local","path":map},"group":"doc","title":"Actual map"}).to_string());
+    assert_eq!(status, 200);
+    assert_eq!(
+        matching["artifact"]["classification"]["detected"]["artifact_type"],
+        "map"
+    );
+    assert_eq!(
+        matching["artifact"]["classification"]["detected"]["verified"],
+        true
+    );
+    for (stage, artifact) in [
+        ("initial owner attach", first),
+        ("shared existing-ID attachment", shared["artifact"].clone()),
+        ("owner reattach", reattached),
+    ] {
+        assert_eq!(
+            artifact["classification"]["detected"]["artifact_type"], "doc",
+            "{stage} used B's map type for document A"
+        );
+        assert_eq!(
+            artifact["classification"]["detected"]["verified"], false,
+            "{stage} falsely verified B's evidence for A"
+        );
+        assert_eq!(
+            artifact["classification"]["detected"]["path"],
+            doc.to_str().unwrap(),
+            "{stage} retained mismatched source evidence"
+        );
+    }
+}
+
+#[test]
 fn stalled_artifact_resolution_does_not_block_live_owner_requests() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

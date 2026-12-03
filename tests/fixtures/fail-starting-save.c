@@ -90,17 +90,21 @@ __attribute__((used)) static struct { const void *replacement; const void *origi
 interpose_fcntl __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_fcntl, (const void *)fcntl };
 #endif
 
+static void wait_path_gate(const char *path, const char *entered_suffix, const char *release_suffix) {
+    char entered[4096], release[4096];
+    snprintf(entered, sizeof(entered), "%s%s", path, entered_suffix);
+    snprintf(release, sizeof(release), "%s%s", path, release_suffix);
+    int fd = open(entered, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 200 && access(release, F_OK) != 0; i++) usleep(10000);
+}
+
 // A bounded filesystem stall models an unavailable network mount without
 // requiring one in CI. Other paths and all state writes remain usable.
 static void stall_path(const char *path) {
     const char *target = getenv("TEST_FS_STALL_PATH");
     if (!target || strcmp(target, path) != 0) return;
-    char entered[4096], release[4096];
-    snprintf(entered, sizeof(entered), "%s.entered", target);
-    snprintf(release, sizeof(release), "%s.release", target);
-    int fd = open(entered, O_WRONLY | O_CREAT, 0600);
-    if (fd >= 0) close(fd);
-    for (int i = 0; i < 200 && access(release, F_OK) != 0; i++) usleep(10000);
+    wait_path_gate(target, ".entered", ".release");
 }
 static int stalled_lstat(const char *path, struct stat *status) {
     stall_path(path);
@@ -137,4 +141,25 @@ int statx(int dirfd, const char *path, int flags, unsigned int mask, struct stat
     int (*real_statx)(int, const char *, int, unsigned int, struct statx *) = dlsym(RTLD_NEXT, "statx");
     return real_statx(dirfd, path, flags, mask, status);
 }
+#endif
+
+// Gate the second, content-classification realpath of an artifact alias. The
+// identity walk has already expanded the alias and canonicalized its old target.
+static char *raced_artifact_realpath(const char *path, char *resolved) {
+    const char *alias = getenv("TEST_ARTIFACT_CLASSIFY_ALIAS");
+    if (alias && strcmp(alias, path) == 0) {
+        wait_path_gate(alias, ".classify-entered", ".classify-release");
+    }
+#ifdef __APPLE__
+    return realpath(path, resolved);
+#else
+    char *(*real_realpath)(const char *, char *) = dlsym(RTLD_NEXT, "realpath");
+    return real_realpath(path, resolved);
+#endif
+}
+#ifdef __APPLE__
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_realpath __attribute__((section("__DATA,__interpose"))) = { (const void *)raced_artifact_realpath, (const void *)realpath };
+#else
+char *realpath(const char *path, char *resolved) { return raced_artifact_realpath(path, resolved); }
 #endif
