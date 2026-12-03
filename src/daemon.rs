@@ -868,6 +868,51 @@ impl Hub {
         }
     }
 
+    fn record_attention_observation(&self, host: &str, panes: &Result<Vec<Pane>, HerdrError>) {
+        let Ok(endpoint) = self.herdr_for(host) else {
+            return;
+        };
+        let session = endpoint.session();
+        let pin = match endpoint {
+            Herdr::Local(_) => None,
+            Herdr::Remote(link) => Some(link.pinned()),
+        };
+        let mut store = self.store.lock().unwrap();
+        let changes: Vec<_> = store
+            .data
+            .runs
+            .iter()
+            .filter(|run| run.host == host)
+            .filter_map(|run| {
+                let endpoint_valid = pin
+                    .as_ref()
+                    .is_none_or(|pin| run.spoke_id.is_some() && &run.spoke_id == pin);
+                let native = endpoint_valid
+                    && panes.as_ref().is_ok_and(|live| {
+                        verify(run, live, &session).state
+                            == crate::verify::VerificationState::Verified
+                            && live.iter().any(|p| {
+                                Some(&p.pane_id) == run.pane_id.as_ref()
+                                    && p.agent_status.as_deref() == Some("blocked")
+                            })
+                    });
+                let uncertain = run.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown)
+                    || run
+                        .trust_decision
+                        .as_ref()
+                        .is_some_and(|d| d.outcome == InputOutcome::DeliveryUnknown);
+                let active = uncertain || run.awaiting_owner.is_some() || native;
+                ((active && run.attention_since_ms.is_none())
+                    || (!active && panes.is_ok() && run.attention_since_ms.is_some()))
+                .then(|| (run.id.clone(), active.then(crate::state::now_ms)))
+            })
+            .collect();
+        for (id, since) in changes {
+            if let Err(error) = store.update_run(&id, |run| run.attention_since_ms = since) {
+                eprintln!("could not save observed native attention: {error:#}");
+            }
+        }
+    }
     async fn run_views(&self) -> Vec<RunView> {
         let runs = self.store.lock().unwrap().data.runs.clone();
         let mut snapshots = BTreeMap::new();
@@ -2382,6 +2427,7 @@ impl Hub {
                             })
                     }
                 };
+                self.record_attention_observation(LOCAL_HOST, &snapshot);
                 let (panes, error) = match snapshot {
                     Ok(p) => (Some(p), None),
                     Err(e) => (None, Some(e)),
@@ -2425,6 +2471,16 @@ const HOST_POLL: Duration = Duration::from_secs(2);
 /// Keep every link checked, and reconcile uncertain launches once it is back.
 async fn monitor(hub: Arc<Hub>) {
     let mut tasks = tokio::task::JoinSet::new();
+    let local = hub.clone();
+    tasks.spawn(async move {
+        loop {
+            let response = local.handle(Request::Panes).await;
+            if let Response::Err { error, .. } = response {
+                eprintln!("local host observation failed: {error}");
+            }
+            tokio::time::sleep(HOST_POLL).await;
+        }
+    });
     for (id, link) in &hub.remotes {
         let (id, link, hub) = (id.clone(), link.clone(), hub.clone());
         tasks.spawn(async move {
@@ -2449,6 +2505,8 @@ async fn monitor(hub: Arc<Hub>) {
                     }
                     hub.sync_remote_host(&id, &link).await;
                     hub.reconcile_host(&id, &link).await;
+                    let panes = hub.host_panes(&id).await;
+                    hub.record_attention_observation(&id, &panes);
                 }
                 tokio::time::sleep(HOST_POLL).await;
             }

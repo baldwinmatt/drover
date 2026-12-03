@@ -2475,6 +2475,115 @@ fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
     );
 }
 
+fn background_state(dir: &std::path::Path) -> serde_json::Value {
+    std::fs::read(dir.join("state.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(serde_json::json!({}))
+}
+
+#[test]
+fn background_local_observation_ages_native_requests_before_any_owner_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes_path = dir.path().join("panes.json");
+    let mut panes = serde_json::json!({"panes":[{"pane_id":"p1","terminal_id":"t1","agent":"claude","agent_session":"s1","agent_status":"working"},{"pane_id":"p2","terminal_id":"t2","agent":"claude","agent_session":"s2","agent_status":"working"}]});
+    std::fs::write(&panes_path, panes.to_string()).unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    let w = store.create_workstream(&p.id, "W").unwrap();
+    let mut ids = Vec::new();
+    for n in [2, 1] {
+        let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = drover::state::RunStatus::Running;
+                r.pane_id = Some(format!("p{n}"));
+                r.terminal_id = Some(format!("t{n}"));
+                r.agent_session = Some(format!("s{n}"));
+            })
+            .unwrap();
+        ids.push(run.id);
+    }
+    drop(store);
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_PANES", panes_path.to_str().unwrap())],
+    );
+    let attention = |id: &str| {
+        background_state(dir.path())["runs"]
+            .as_array()
+            .and_then(|rs| rs.iter().find(|r| r["id"] == id))
+            .and_then(|r| r["attention_since_ms"].as_u64())
+    };
+    panes["panes"][0]["agent_status"] = serde_json::json!("blocked");
+    std::fs::write(&panes_path, panes.to_string()).unwrap();
+    wait_until("background age of first native prompt", || {
+        attention(&ids[1]).is_some()
+    });
+    let first = attention(&ids[1]).unwrap();
+    assert!(attention(&ids[0]).is_none());
+    panes["panes"][1]["agent_status"] = serde_json::json!("blocked");
+    std::fs::write(&panes_path, panes.to_string()).unwrap();
+    wait_until("background age of second native prompt", || {
+        attention(&ids[0]).is_some()
+    });
+    assert!(first < attention(&ids[0]).unwrap());
+    let cookie = login(&h);
+    let views = get(&h, &cookie, "/api/runs");
+    let first_view = views["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == ids[1])
+        .unwrap();
+    assert_eq!(first_view["attention_since_ms"], first);
+}
+
+#[test]
+fn background_local_observation_separates_outages_that_recover_without_owner_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let outage = dir.path().join("offline");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_OUTAGE", outage.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    std::fs::write(&outage, "").unwrap();
+    wait_until("background local outage", || {
+        background_state(dir.path())["host_outages"]["demo"]["id"].is_string()
+    });
+    let first = background_state(dir.path())["host_outages"]["demo"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/host-warning/dismiss",
+            &serde_json::json!({"outage_id":first}).to_string()
+        )
+        .0,
+        200
+    );
+    std::fs::remove_file(&outage).unwrap();
+    wait_until("background reconnect", || {
+        background_state(dir.path())["host_outages"]["demo"].is_null()
+    });
+    std::fs::write(&outage, "").unwrap();
+    wait_until("new background outage", || {
+        background_state(dir.path())["host_outages"]["demo"]["id"]
+            .as_str()
+            .is_some_and(|id| id != first)
+    });
+    assert_eq!(
+        background_state(dir.path())["host_outages"]["demo"]["dismissed"],
+        false
+    );
+}
+
 #[test]
 fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
     let dir = tempfile::tempdir().unwrap();
