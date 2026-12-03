@@ -442,8 +442,14 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
 }
 struct SourceLock(File);
 impl SourceLock {
-    fn acquire(map: &Path) -> Result<Self> {
-        let path = map.with_extension("md.drover-lock");
+    fn acquire(map: &Path, root: &Path) -> Result<Self> {
+        let issues =
+            std::fs::canonicalize(map.parent().context("map has no parent")?.join("issues"))?;
+        ensure!(
+            issues.starts_with(root),
+            "ticket directory escapes checkout"
+        );
+        let path = issues.join(".drover-lock");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -578,7 +584,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             readable: true,
         });
     }
-    let _lock = SourceLock::acquire(&map)?;
+    let _lock = SourceLock::acquire(&map, &root)?;
     let current = snapshot_at(checkout, path)?;
     if let SourceOperation::Resolve { location, .. } = &op {
         ensure!(
@@ -1313,6 +1319,46 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn maps_sharing_an_issues_directory_serialize_claims() {
+        let dir = fixture();
+        std::fs::copy(dir.path().join("map.md"), dir.path().join("other.md")).unwrap();
+        let held = SourceLock::acquire(
+            &dir.path().join("map.md"),
+            &dir.path().canonicalize().unwrap(),
+        )
+        .unwrap();
+        let revision = snapshot_at(dir.path().to_str().unwrap(), "other.md")
+            .unwrap()
+            .revision;
+        let checkout = dir.path().to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (entered, started) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            let result = execute_sync(SourceOperation::Claim {
+                checkout,
+                path: "other.md".into(),
+                ticket: 2,
+                revision,
+                token: "other-map".into(),
+            });
+            tx.send(result).unwrap();
+        });
+        started.recv().unwrap();
+        let early = rx.recv_timeout(std::time::Duration::from_millis(500));
+        drop(held);
+        worker.join().unwrap();
+        assert!(
+            early.is_err(),
+            "another map bypassed the shared ticket lock"
+        );
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap()
+            .is_ok());
+    }
+
     #[test]
     fn dispatch_sources_reject_control_bytes_in_ticket_and_map_paths() {
         let dir = fixture();
