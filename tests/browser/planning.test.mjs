@@ -114,6 +114,15 @@ try{
  await page.reload();await page.waitForSelector(`[data-frozen-decision="${originalPending.request_id}"]`);assert.equal(await page.$eval(`[data-frozen-decision="${originalPending.request_id}"]`,e=>e.value),'Answer for original authority');
  assert.equal(await page.evaluate(key=>JSON.parse(localStorage.getItem(key)).answer,originalPending.storage_key),'Answer for original authority');assert.doesNotMatch(readFileSync(join(checkout,'independent/issues/02-pending.md'),'utf8'),/## Answer/);assert.equal(readFileSync(join(checkout,'replacement/issues/02-new-choice.md'),'utf8').match(/Answer for replacement only/g).length,1);
  await page.$eval(`[data-decision-request="${originalPending.request_id}"]`,f=>f.requestSubmit());await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('authority changed'));
+ const discard=`[data-decision-request="${originalPending.request_id}"] [data-discard-decision]`;
+ assert(await page.$(discard),'obsolete authority must offer explicit local recovery discard');
+ page.once('dialog',dialog=>dialog.dismiss());await page.$eval(discard,e=>e.click());
+ assert(await page.evaluate(key=>!!localStorage.getItem(key),originalPending.storage_key));
+ const unrelatedKey=await page.evaluate(key=>Object.keys(localStorage).find(k=>k!==key&&k.startsWith('drover.mapDecision:')),originalPending.storage_key);
+ page.once('dialog',dialog=>dialog.accept());await page.$eval(discard,e=>e.click());
+ assert.equal(await page.evaluate(key=>localStorage.getItem(key),originalPending.storage_key),null);
+ assert(await page.evaluate(key=>!!localStorage.getItem(key),unrelatedKey),'discard must remove only the selected record');
+ assert.doesNotMatch(readFileSync(join(checkout,'independent/issues/02-pending.md'),'utf8'),/Answer for original authority/);
  const project=(await api('/projects',{name:'Planning project'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Source work'})).workstream.id;
  await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await page.click(`#rail [data-sel="proj:${project}"]`);if(await page.$eval(`#rail [data-sel="proj:${project}"]`,e=>e.getAttribute('aria-expanded')==='false'))await page.click(`#rail [data-sel="proj:${project}"] [data-tog]`);
  await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForFunction(()=>[...document.querySelectorAll('#rail .map')].some(e=>e.innerText.includes('Browser map')));const map=(await api('/planning')).planning.maps.find(m=>m.project_id===project).id;
