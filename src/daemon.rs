@@ -2560,7 +2560,13 @@ impl Hub {
                                     || r.attention_since_ms.is_some()
                                     || r.awaiting_owner.is_some()
                                     || !r.unacknowledged_input_ids().is_empty()
-                                    || store.data.host_outages.contains_key(&r.host)
+                                    || (r.host == LOCAL_HOST
+                                        && r.herdr_session == self.herdr.session
+                                        && r.status != RunStatus::Failed
+                                        && store
+                                            .data
+                                            .host_outages
+                                            .contains_key(&self.herdr.session))
                                     || store.data.hosts.iter().any(|h| {
                                         h.id == r.host
                                             && h.link_status

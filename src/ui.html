@@ -406,6 +406,7 @@ function updateRunDetails(id) {
   section.innerHTML=savedRunDetails(runOf(id));
 }
 function savedRunDetails(r) {
+  r=runOf(r.id) ?? r;
   if(!runDetails.has(r.id))return loadingRun(r.id);
   return `   ${r.launch ? `<p data-launch-prompt>Initial task: ${r.launch_prompt_outcome === 'submitted' ? 'submitted to the verified pane (receipt is not confirmed)' : r.launch_prompt_outcome === 'delivery_unknown' ? 'Delivery unknown; inspect the pane before taking further action' : r.launch_prompt_outcome ?? 'not submitted'}</p><h3>Launch settings</h3><dl class="kv" data-launch-settings><dt>Workflow</dt><dd>${esc(r.launch.workflow_name)} · revision ${r.launch.workflow_revision}</dd><dt>Host</dt><dd>${esc(r.launch.host)}</dd><dt>CLI / model</dt><dd>${esc(r.launch.cli)} / ${esc(r.launch.model ?? 'CLI default')}</dd><dt>Directory</dt><dd>${esc(r.launch.cwd)}</dd></dl><pre style="white-space:pre-wrap" data-final-prompt>${esc(r.launch.final_prompt)}</pre>` : ''}
 `;

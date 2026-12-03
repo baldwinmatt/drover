@@ -7472,3 +7472,58 @@ fn run_summary_search_finds_readable_names_beyond_the_recent_page() {
     assert_eq!(page["total"], 1);
     assert_eq!(page["runs"][0]["id"], old.id);
 }
+
+#[test]
+fn run_summary_attention_keeps_old_local_outage_runs_and_excludes_other_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("Outage").unwrap();
+    let w = store
+        .create_workstream(&p.id, "Retained affected runs")
+        .unwrap();
+    let old = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+    store
+        .update_run(&old.id, |r| {
+            r.created_ms = 1;
+            r.status = drover::state::RunStatus::Running;
+        })
+        .unwrap();
+    let foreign = store
+        .create_run(&w.id, "claude", "/tmp", "other-session")
+        .unwrap();
+    store
+        .update_run(&foreign.id, |r| {
+            r.created_ms = 2;
+            r.status = drover::state::RunStatus::Running;
+        })
+        .unwrap();
+    for i in 0..55 {
+        let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.created_ms = 10 + i;
+                r.status = drover::state::RunStatus::Failed;
+            })
+            .unwrap();
+    }
+    drop(store);
+    let outage = dir.path().join("outage");
+    std::fs::write(&outage, "offline").unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_OUTAGE", outage.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let panes = get(&h, &cookie, "/api/panes");
+    assert_eq!(panes["affected_run_ids"], serde_json::json!([old.id]));
+    let recent = get(&h, &cookie, "/api/run-summaries/v1?limit=2");
+    assert!(recent["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["id"] != old.id));
+    let attention = get(&h, &cookie, "/api/run-summaries/v1?attention=true&limit=2");
+    assert_eq!(attention["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(attention["runs"][0]["id"], old.id);
+}

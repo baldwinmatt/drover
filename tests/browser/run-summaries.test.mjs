@@ -14,12 +14,13 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 assert(chrome,'no Chrome found');
 const dir=mkdtempSync(join(tmpdir(),'d37-'));
 const prompt='PRIVATE_LAUNCH_TEXT_'.repeat(100);
-const runs=Array.from({length:56},(_,i)=>({id:'run_'+i,custom_name:i===2?'Old audit':null,workstream_id:'w',cli:'claude',cwd:dir,status:i===0?'unknown':'failed',detail:'Retained historical run',herdr_session:'demo',pane_id:null,terminal_id:null,created_ms:i+1,launch_prompt_outcome:i===0?'delivery_unknown':null,launch:{workstream_id:'w',workflow_id:'wf',workflow_revision:1,workflow_name:'History',host:'local',cwd:dir,cli:'claude',model:null,instructions:prompt,prompt,final_prompt:prompt}}));
+const runs=Array.from({length:56},(_,i)=>({id:'run_'+i,custom_name:i===2?'Old audit':null,workstream_id:'w',cli:'claude',cwd:dir,status:i===0?'unknown':i===1?'running':'failed',detail:'Retained historical run',herdr_session:'demo',pane_id:null,terminal_id:null,created_ms:i+1,launch_prompt_outcome:i===0?'delivery_unknown':null,launch:{workstream_id:'w',workflow_id:'wf',workflow_revision:1,workflow_name:'History',host:'local',cwd:dir,cli:'claude',model:null,instructions:prompt,prompt,final_prompt:prompt}}));
 writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'History',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'All runs',priority:'now'},{id:'old',project_id:'p',name:'Old workstream',priority:'now'}],runs:runs.map(r=>r.id==='run_1'?{...r,workstream_id:'old',launch:{...r.launch,workstream_id:'old'}}:r),questions:[]}));
 writeFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'old-history-reference',at_ms:Date.now(),kind:'run_launched',actor:'owner',project_id:'p',project_name:'History',workstream_id:'w',workstream_name:'All runs',run_id:'run_3',artifact_id:null,reference:null,outcome:null})+'\n');
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
-const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
+const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_OUTAGE:join(dir,'outage')}});
 let browser;
+const outage=join(dir,'outage');
 try {
  for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub failed');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),requests=[],errors=[];
@@ -46,5 +47,12 @@ try {
  await activate(page,'#rail .desktop-tree [data-sel="ws:old"]');await page.waitForSelector('[data-run="run_1"]',{timeout:3000});
  await activate(page,'#rail .desktop-tree [data-sel="ws:w"]');await page.waitForSelector('[data-load-more-runs]');await activate(page,'[data-load-more-runs]');await page.waitForSelector('[data-run="run_2"]');
  assert.equal(await page.$$eval('#detail [data-run]',e=>e.length),55,'pagination hid or duplicated retained history');
+ await activate(page,'#rail [data-sel="t:run_0"]');await page.waitForSelector('[data-final-prompt]');
+ await activate(page,'#rail .desktop-tree [data-sel="ws:w"]');await page.waitForSelector('[data-run="run_55"]');
+ await activate(page,'#rail [data-sel="t:run_0"]');await page.waitForSelector('[data-final-prompt]',{timeout:3000});
+ assert.equal(await page.$eval('[data-final-prompt]',e=>e.textContent),prompt,'cached attention details vanished on reopening');
+ writeFileSync(outage,'offline');await observePolling();
+ await activate(page,'#rail [data-sel="host:local"]');await page.waitForSelector('#detail [data-sel="run:run_1"]',{timeout:3000});
+ assert.match(await page.$eval('#detail',e=>e.textContent),/2 runs affected/);
  assert.deepEqual(errors,[]);console.log('run summaries browser passed: compact polling, cached explicit details, complete pagination and old attention');
 } finally {if(browser)await browser.close();if(hub.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}rmSync(dir,{recursive:true,force:true});}
