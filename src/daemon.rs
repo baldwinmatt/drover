@@ -984,8 +984,27 @@ impl Hub {
 
     /// Saved answers wake only a verified idle instance of the recorded session.
     /// Marking before input gives at-most-once submission even after a restart.
+    fn wake_eligible(&self, run: &Run) -> bool {
+        run.host == LOCAL_HOST
+            && run.status == RunStatus::Running
+            && run.herdr_session == self.herdr.session
+            && run.agent_session.is_some()
+            && run.pane_id.is_some()
+            && run.terminal_id.is_some()
+    }
+    fn wake_pane(&self, run: &Run, panes: &[Pane]) -> Option<Pane> {
+        if !self.wake_eligible(run) || verify(run, panes, &self.herdr.session).controls.is_empty() {
+            return None;
+        }
+        panes
+            .iter()
+            .find(|p| {
+                Some(&p.pane_id) == run.pane_id.as_ref()
+                    && matches!(p.agent_status.as_deref(), Some("idle" | "done"))
+            })
+            .cloned()
+    }
     async fn wake_saved_answers(&self) {
-        let _guard = self.interactions.lock().await;
         let pending: Vec<_> = self
             .store
             .lock()
@@ -1001,34 +1020,45 @@ impl Hub {
             })
             .cloned()
             .collect();
+        let mut snapshot = None;
+        let mut woken = HashSet::new();
         for q in pending {
-            if self.active_waits.lock().unwrap().contains_key(&q.id) {
+            if self.active_waits.lock().unwrap().contains_key(&q.id) || woken.contains(&q.run_id) {
                 continue;
             }
             let Ok(run) = self.recorded_run(&q.run_id) else {
                 continue;
             };
-            if run.host != LOCAL_HOST || run.agent_session.is_none() {
+            if !self.wake_eligible(&run) {
                 continue;
             }
-            let Ok(panes) = self.herdr.panes().await else {
+            if snapshot.is_none() {
+                snapshot = Some(self.herdr.panes().await);
+            }
+            let Some(Ok(panes)) = &snapshot else {
                 continue;
             };
-            if verify(&run, &panes, &self.herdr.session)
-                .controls
-                .is_empty()
-            {
+            if self.wake_pane(&run, panes).is_none() {
                 continue;
             }
-            let Some(pane) = panes
-                .iter()
-                .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
-            else {
+            // Scanning busy or ineligible answers never holds owner admission.
+            // Once a wake is possible, re-observe under the same input gate as
+            // trust and first prompts so another send cannot stale the evidence.
+            let _guard = self.interactions.lock().await;
+            let Ok(run) = self.recorded_run(&q.run_id) else {
                 continue;
             };
-            if !matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
+            if !self.wake_eligible(&run) || self.active_waits.lock().unwrap().contains_key(&q.id) {
                 continue;
             }
+            let fresh = self.herdr.panes().await;
+            snapshot = Some(fresh.clone());
+            let Ok(panes) = fresh else {
+                continue;
+            };
+            let Some(pane) = self.wake_pane(&run, &panes) else {
+                continue;
+            };
             {
                 let mut store = self.store.lock().unwrap();
                 if !store.question(&q.id).is_some_and(|current| {
@@ -1043,14 +1073,16 @@ impl Hub {
                     continue;
                 }
             }
+            woken.insert(run.id.clone());
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
             let outcome = match self.herdr.prompt(&pane.pane_id, &prompt).await {
                 Ok(()) => InputOutcome::Submitted,
                 Err(_) => InputOutcome::DeliveryUnknown,
             };
-            if let Err(e) = self.store.lock().unwrap().set_wake_outcome(&q.id, outcome) {
-                eprintln!("could not save wake outcome: {e:#}");
+            if let Err(error) = self.store.lock().unwrap().set_wake_outcome(&q.id, outcome) {
+                eprintln!("could not save wake outcome: {error:#}");
             }
+            snapshot = None;
         }
     }
 
@@ -4215,6 +4247,115 @@ fi
             .unwrap()
             .unavailable
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn saved_answer_scan_shares_busy_snapshots_and_does_not_hold_owner_actions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let calls = dir.path().join("calls");
+        let release = dir.path().join("release");
+        let entered = dir.path().join("entered");
+        let mut hub = hub(dir.path());
+        let mut panes = Vec::new();
+        let mut first = String::new();
+        {
+            let mut s = hub.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            for n in 0..6 {
+                let run = s.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+                if n == 0 {
+                    first = run.id.clone();
+                }
+                s.update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.agent_session = Some(format!("s{n}"));
+                    r.pane_id = Some(format!("p{n}"));
+                    r.terminal_id = Some(format!("t{n}"));
+                })
+                .unwrap();
+                let q = s.ask_question(&run.id, "Question", &[]).unwrap();
+                s.answer_question(&q.id, "Answer").unwrap();
+                s.data
+                    .questions
+                    .iter_mut()
+                    .find(|q2| q2.id == q.id)
+                    .unwrap()
+                    .answered_ms = Some(0);
+                if n >= 4 {
+                    s.update_run(&run.id, |r| r.status = RunStatus::Failed)
+                        .unwrap();
+                }
+                panes.push(serde_json::json!({"pane_id":format!("p{n}"),"terminal_id":format!("t{n}"),"agent":"claude","agent_session":format!("s{n}"),"agent_status":"working"}));
+            }
+        }
+        std::fs::write(&bin,format!("#!/bin/sh\necho snapshot >> '{}'\ntouch '{}'\nfor i in $(seq 1 200); do [ -e '{}' ] && break; sleep 0.01; done\nprintf '%s\\n' '{}'\n",calls.display(),entered.display(),release.display(),serde_json::json!({"panes":panes}))).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        let worker = hub.clone();
+        let task = tokio::spawn(async move {
+            worker.wake_saved_answers().await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let action = tokio::time::timeout(
+            Duration::from_millis(100),
+            hub.decide_trust(&first, "expired-request", true),
+        )
+        .await;
+        std::fs::write(&release, "").unwrap();
+        task.await.unwrap();
+        let count = std::fs::read_to_string(&calls).unwrap().lines().count();
+        assert!(
+            action.is_ok(),
+            "busy wake scan held owner action; snapshot calls={count}"
+        );
+        assert!(action.unwrap().unwrap_err().to_string().contains("expired"));
+        assert_eq!(
+            count, 1,
+            "busy and ineligible saved answers spawned redundant snapshots"
+        );
+        {
+            let mut store = hub.store.lock().unwrap();
+            let q = store.ask_question(&first, "Second question", &[]).unwrap();
+            store.answer_question(&q.id, "Second answer").unwrap();
+            store
+                .data
+                .questions
+                .iter_mut()
+                .find(|item| item.id == q.id)
+                .unwrap()
+                .answered_ms = Some(0);
+        }
+        panes[0]["agent_status"] = serde_json::json!("idle");
+        std::fs::write(&bin,format!("#!/bin/sh\necho \"$3 $4\" >> '{}'\nif [ \"$3 $4\" = 'api snapshot' ]; then printf '%s\\n' '{}'; else echo '{{}}'; fi\n",calls.display(),serde_json::json!({"panes":panes}))).unwrap();
+        hub.wake_saved_answers().await;
+        assert_eq!(
+            hub.store
+                .lock()
+                .unwrap()
+                .data
+                .questions
+                .iter()
+                .filter(|q| q.run_id == first && q.wake_outcome.is_some())
+                .count(),
+            1,
+            "wake at most one saved question per run in one tick"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls)
+                .unwrap()
+                .matches("agent prompt")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
