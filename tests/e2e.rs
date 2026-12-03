@@ -6,16 +6,53 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 struct Hub {
-    child: Child,
+    child: ChildGuard,
     port: u16,
     token: String,
 }
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
+/// Own the process from the instant spawn succeeds, including readiness failures.
+struct ChildGuard(Child);
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
     }
+}
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+#[test]
+fn a_panicking_readiness_check_reaps_its_child() {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    let _ = std::panic::catch_unwind(move || {
+        let _child = ChildGuard(child);
+        panic!("synthetic readiness deadline");
+    });
+    // Always clean up even when verifying the unguarded, failing harness.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+    assert!(!alive, "startup panic left its child alive");
 }
 
 fn free_port() -> u16 {
@@ -80,13 +117,15 @@ fn start_selection(
                 });
             }
         }
-        let mut child = command
-            .args(["--herdr-bin", bin, "--listen"])
-            .arg(format!("127.0.0.1:{port}"))
-            .args(extra)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard(
+            command
+                .args(["--herdr-bin", bin, "--listen"])
+                .arg(format!("127.0.0.1:{port}"))
+                .args(extra)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         let up = loop {
             // Only our own child counts: a connect could reach someone else's hub.
@@ -2087,15 +2126,8 @@ fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
 const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-ssh.sh");
 
 struct Spoke {
-    child: Child,
+    child: ChildGuard,
     socket: std::path::PathBuf,
-}
-
-impl Drop for Spoke {
-    fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
-    }
 }
 
 fn start_spoke(dir: &std::path::Path, env: &[(&str, &str)]) -> Spoke {
@@ -2119,11 +2151,13 @@ fn start_spoke_selection(
     if let Some(session) = session {
         command.args(["--herdr-session", session]);
     }
-    let child = command
-        .args(["--herdr-bin", FAKE_HERDR])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let child = ChildGuard(
+        command
+            .args(["--herdr-bin", FAKE_HERDR])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while std::os::unix::net::UnixStream::connect(&socket).is_err() {
         assert!(Instant::now() < deadline, "spoke did not start");
@@ -2379,9 +2413,36 @@ fn wait_host(h: &Hub, cookie: &str, what: &str, f: impl Fn(&serde_json::Value) -
     wait_until(what, || f(&host_view(h, cookie, "linux")));
 }
 
+#[test]
+fn stale_relay_pids_do_not_signal_an_unrelated_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = ChildGuard(Command::new("sleep").arg("30").spawn().unwrap());
+    let pids = dir.path().join("pids");
+    std::fs::write(&pids, child.id().to_string()).unwrap();
+    cut_relays(&pids);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "stale PID signalled an unrelated process"
+    );
+}
+
 /// Cut every SSH connection the hub has opened so far.
 fn cut_relays(pidfile: &std::path::Path) {
     for pid in std::fs::read_to_string(pidfile).unwrap_or_default().lines() {
+        // A pidfile is historical evidence, not process identity. Refuse a PID
+        // now occupied by anything other than this fixture's scoped relay.
+        let command = Command::new("ps")
+            .args(["-p", pid.trim(), "-o", "command="])
+            .output()
+            .unwrap();
+        let command = String::from_utf8_lossy(&command.stdout);
+        let fixture = pidfile.parent().unwrap().to_str().unwrap();
+        if !command.contains(fixture)
+            || !(command.contains(" relay --socket ") || command.contains("source-relay.py"))
+        {
+            continue;
+        }
         Command::new("kill")
             .args(["-9", pid.trim()])
             .stderr(Stdio::null())
@@ -2709,17 +2770,19 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
     r.spoke.child.wait().unwrap();
     let new_dir = r._dir.path().join("spoke2");
     std::fs::create_dir_all(&new_dir).unwrap();
-    let mut second = Command::new(env!("CARGO_BIN_EXE_drover"))
-        .args(["spoke", "--state-dir"])
-        .arg(&new_dir)
-        .arg("--socket")
-        .arg(&r.spoke.socket)
-        .args(["--herdr-session", "demo", "--herdr-bin", FAKE_HERDR])
-        .env("FAKE_HERDR_PANES", &r.panes)
-        .env("FAKE_HERDR_LOG", &r.spoke_log)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut second = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["spoke", "--state-dir"])
+            .arg(&new_dir)
+            .arg("--socket")
+            .arg(&r.spoke.socket)
+            .args(["--herdr-session", "demo", "--herdr-bin", FAKE_HERDR])
+            .env("FAKE_HERDR_PANES", &r.panes)
+            .env("FAKE_HERDR_LOG", &r.spoke_log)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     cut_relays(&r.pids);
     wait_host(&r.hub, &r.cookie, "the identity mismatch", |h| {
         h["state"] == "identity_mismatch"
@@ -2778,7 +2841,7 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
 fn a_missing_spoke_is_reported_not_hidden() {
     let dir = tempfile::tempdir().unwrap();
     let spoke = Spoke {
-        child: Command::new("sleep").arg("60").spawn().unwrap(),
+        child: ChildGuard(Command::new("sleep").arg("60").spawn().unwrap()),
         socket: dir.path().join("none.sock"),
     };
     let h = start_remote_hub(&dir.path().join("hub"), &spoke, &[]);
