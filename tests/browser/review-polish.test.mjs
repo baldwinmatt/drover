@@ -44,8 +44,12 @@ try {
  const staleB=await a.evaluate(()=>launchPreview);
  await a.evaluate(()=>go('ws:wa'));
  await set('[data-key="launch:wa:workstream"]','wb');await preview('Cross-workstream accepted task');
- let accepted=null,confirmationPosts=0;const heldLaunches=[];let holdPlainLaunch=false;
+ let accepted=null,confirmationPosts=0;const heldLaunches=[];let holdPlainLaunch=false,holdOverview=false,heldOverview=null;
  await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
+  if(holdOverview && new URL(request.url()).pathname==='/api/overview') {
+   holdOverview=false;const cookies=await a.cookies();const response=await fetch(request.url(),{headers:{Cookie:cookies.map(c=>c.name+'='+c.value).join(';')}});
+   heldOverview={request,body:await response.text()};return;
+  }
   if(holdPlainLaunch && /\/workstreams\/[^/]+\/runs$/.test(new URL(request.url()).pathname)) {heldLaunches.push(request);return;}
   if(request.url().endsWith('/workflow-runs')) {
    confirmationPosts++;
@@ -82,6 +86,14 @@ try {
   await refresh(true);return {count:D.runs.length,banner:$('banner').textContent};
  });
  assert.equal(cacheFailure.count,4);assert.doesNotMatch(cacheFailure.banner,/Launch refused/);
+ // An old poll cannot overwrite the snapshot after an owner action.
+ holdOverview=true;await a.evaluate(()=>{window.oldPoll=refresh(true);});
+ for(let i=0;!heldOverview;i++){assert(i<100);await new Promise(r=>setTimeout(r,10));}
+ await a.evaluate(async()=>{await post('/workstreams/wb/priority',{priority:'now'});await refresh(true);});
+ assert.equal(await a.evaluate(()=>wsOf('wb').priority),'now');
+ await heldOverview.request.respond({status:200,contentType:'application/json',body:heldOverview.body});
+ await a.evaluate(()=>window.oldPoll);
+ assert.equal(await a.evaluate(()=>wsOf('wb').priority),'now','older poll restored stale owner state');
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
