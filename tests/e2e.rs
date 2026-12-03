@@ -761,6 +761,60 @@ fn launch_refuses_bad_input_without_creating_a_run() {
 }
 
 #[test]
+fn created_tabs_with_malformed_or_signal_lost_replies_remain_inspectable_without_starting_again() {
+    let mut failures = Vec::new();
+    for outcome in ["bad_output", "signal"] {
+        let dir = tempfile::tempdir().unwrap();
+        let panes = dir.path().join("panes.json");
+        let log = dir.path().join("calls");
+        std::fs::write(&panes, launched_snapshot()).unwrap();
+        let h = start_with(
+            dir.path(),
+            "demo",
+            &[
+                ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+                ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+                ("FAKE_HERDR_TAB_RESULT", outcome),
+            ],
+        );
+        let cookie = login(&h);
+        let ws = workstream(&h, &cookie);
+        let (_, view) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+        if view["run"]["status"] != "unknown" || view["run"]["pane_id"] != "w1:p9" {
+            failures.push(format!("local {outcome}: {}", view["run"]));
+        }
+        assert_eq!(count(&log, "tab create"), 1);
+        assert_eq!(count(&log, "agent start"), 0);
+        let r = remote(&[("FAKE_HERDR_TAB_RESULT", outcome)]);
+        wait_host(&r.hub, &r.cookie, "connected", |h| {
+            h["state"] == "connected"
+        });
+        let ws = workstream(&r.hub, &r.cookie);
+        let (_, view) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+        let id = view["run"]["id"].as_str().unwrap();
+        wait_until("remote tab creation settled", || {
+            run_view(&r.hub, &r.cookie, id)["status"] != "launching"
+        });
+        let settled = run_view(&r.hub, &r.cookie, id);
+        if settled["status"] == "unknown" {
+            wait_until("recorded ambiguous tab outcome reconciled", || {
+                run_view(&r.hub, &r.cookie, id)["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tab creation has no confirmed result")
+            });
+        }
+        let view = run_view(&r.hub, &r.cookie, id);
+        if view["status"] != "unknown" || view["pane_id"] != "w1:p9" {
+            failures.push(format!("remote {outcome}: {view}"));
+        }
+        assert_eq!(count(&r.spoke_log, "tab create"), 1);
+        assert_eq!(count(&r.spoke_log, "agent start"), 0);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn confirmed_failure_and_unknown_outcome_are_distinct() {
     let dir = tempfile::tempdir().unwrap();
     let no_tab = dir.path().join("no-tab");

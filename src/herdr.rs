@@ -197,7 +197,11 @@ impl HerdrClient {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let detail = &error_message(stderr.trim());
             return Err(HerdrError::new(
-                "unavailable",
+                if out.status.code().is_none() {
+                    "signal"
+                } else {
+                    "unavailable"
+                },
                 format!(
                     "`herdr {label}` on session '{}' failed (exit {}){}{}",
                     self.session,

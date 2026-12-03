@@ -438,6 +438,7 @@ struct Hub {
     host_snapshot: Mutex<Option<Result<Vec<Pane>, HerdrError>>>,
     github_observations: tokio::sync::Mutex<()>,
     github_session: Arc<Mutex<crate::github::Session>>,
+    reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
     source_launches: tokio::sync::Mutex<()>,
     source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_waits: Mutex<HashMap<String, usize>>,
@@ -1386,10 +1387,13 @@ impl Hub {
             .await
         {
             Ok(t) => t,
-            // Creating the tab is the only step before the agent starts, so
-            // a failure of it is a confirmed non-launch.
-            // A reply lost on the link is as uncertain as a timeout.
-            Err(e) if e.kind == "timeout" || e.kind == "link_lost" => {
+            // A malformed or interrupted reply can follow successful creation.
+            Err(e)
+                if matches!(
+                    e.kind.as_str(),
+                    "timeout" | "link_lost" | "ambiguous" | "bad_output" | "signal"
+                ) =>
+            {
                 // The tab may exist. Look it up by label so the owner can find it.
                 let found = herdr.find_tab_pane(&label).await.ok().flatten();
                 return self.set(&run.id, |r| {
@@ -2388,14 +2392,40 @@ const HOST_POLL: Duration = Duration::from_secs(2);
 
 /// Keep every link checked, and reconcile uncertain launches once it is back.
 async fn monitor(hub: Arc<Hub>) {
-    loop {
-        for (id, link) in &hub.remotes {
-            if link.ping().await {
-                hub.sync_remote_host(id, link).await;
-                hub.reconcile_host(id, link).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for (id, link) in &hub.remotes {
+        let (id, link, hub) = (id.clone(), link.clone(), hub.clone());
+        tasks.spawn(async move {
+            loop {
+                let was_connected = link.is_connected();
+                if link.ping().await {
+                    if !was_connected {
+                        let ids: HashSet<_> = hub
+                            .store
+                            .lock()
+                            .unwrap()
+                            .data
+                            .runs
+                            .iter()
+                            .filter(|r| r.host == id)
+                            .map(|r| r.id.clone())
+                            .collect();
+                        hub.reconcile_retries
+                            .lock()
+                            .unwrap()
+                            .retain(|run, _| !ids.contains(run));
+                    }
+                    hub.sync_remote_host(&id, &link).await;
+                    hub.reconcile_host(&id, &link).await;
+                }
+                tokio::time::sleep(HOST_POLL).await;
             }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result {
+            std::panic::resume_unwind(error.into_panic());
         }
-        tokio::time::sleep(HOST_POLL).await;
     }
 }
 
@@ -2552,7 +2582,34 @@ impl Hub {
             })
             .cloned()
             .collect();
+        let active: HashSet<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Unknown)
+            .map(|r| r.id.clone())
+            .collect();
+        self.reconcile_retries
+            .lock()
+            .unwrap()
+            .retain(|id, _| active.contains(id));
         for run in runs {
+            {
+                let now = tokio::time::Instant::now();
+                let mut retries = self.reconcile_retries.lock().unwrap();
+                if retries.get(&run.id).is_some_and(|(next, _)| *next > now) {
+                    continue;
+                }
+                let delay = retries
+                    .get(&run.id)
+                    .map(|(_, delay)| (*delay * 2).min(Duration::from_secs(30)))
+                    .unwrap_or(HOST_POLL);
+                retries.insert(run.id.clone(), (now + delay, delay));
+            }
+
             let Ok(tab) = link.outcome(&format!("{}:tab", run.id)).await else {
                 return; // the link dropped again; try next time
             };
@@ -2580,11 +2637,12 @@ impl Hub {
                     "Launch outcome unknown: the spoke has no recorded outcome yet. Drover will not repeat this launch".into(),
                     None,
                 ),
-                Outcome::Done(Err(e)) => update(
-                    if matches!(e.kind.as_str(), "timeout" | "ambiguous" | "link_lost") {RunStatus::Unknown} else {RunStatus::Failed},
-                    if matches!(e.kind.as_str(),"timeout"|"ambiguous"|"link_lost"){format!("Launch outcome unknown: tab creation has no confirmed result: {}",e.message)}else{format!("Confirmed after reconnecting: the tab was not created: {}",e.message)},
-                    None,
-                ),
+                Outcome::Done(Err(e)) => {
+                    if matches!(e.kind.as_str(),"timeout"|"ambiguous"|"link_lost"|"bad_output"|"signal") {
+                        let found=herdr.find_tab_pane(&label).await.ok().flatten();
+                        update(RunStatus::Unknown,format!("Launch outcome unknown: tab creation has no confirmed result: {}",e.message),found);
+                    } else {update(RunStatus::Failed,format!("Confirmed after reconnecting: the tab was not created: {}",e.message),None);}
+                },
                 Outcome::Started => {
                     // Created or not, only the live session can say.
                     match herdr.find_tab_pane(&label).await {
@@ -2719,6 +2777,7 @@ pub async fn run(
         host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
         github_session: Default::default(),
+        reconcile_retries: Default::default(),
         source_launches: tokio::sync::Mutex::new(()),
         source_observations: Mutex::new(HashMap::new()),
         active_waits: Mutex::new(HashMap::new()),
@@ -3649,6 +3708,7 @@ mod tests {
             host_snapshot: Mutex::new(None),
             github_observations: tokio::sync::Mutex::new(()),
             github_session: Default::default(),
+            reconcile_retries: Default::default(),
             source_launches: tokio::sync::Mutex::new(()),
             source_observations: Mutex::new(HashMap::new()),
             active_waits: Mutex::new(HashMap::new()),
@@ -4123,6 +4183,96 @@ fi
             .unwrap()
             .unavailable
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_silent_remote_does_not_delay_another_hosts_agent_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        let log = dir.path().join("calls");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json,sys,time
+from pathlib import Path
+target=sys.argv[-2]
+for line in sys.stdin:
+ request=json.loads(line)
+ if target=='slow': time.sleep(10)
+ with Path({log:?}).open('a') as out: out.write(target+' '+request['op']+'\n')
+ if request['op']=='hello': data={{'protocol':{protocol},'spoke_id':'spoke','herdr_session':'demo'}}
+ else: data={{'events':[],'answer_receipts':[],'next':None}}
+ print(json.dumps({{'ok':True,'data':data}}),flush=True)
+"#,
+                log = log,
+                protocol = crate::spoke::PROTOCOL
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut hub = hub(dir.path());
+        for (id, target) in [("a-slow", "slow"), ("z-healthy", "healthy")] {
+            let cfg = crate::host::RemoteConfig {
+                id: id.into(),
+                target: target.into(),
+                ssh_bin: script.to_str().unwrap().into(),
+                remote_drover: "unused".into(),
+                spoke_socket: None,
+            };
+            Arc::get_mut(&mut hub).unwrap().remotes.insert(
+                id.into(),
+                Link::new(
+                    cfg,
+                    Some("spoke".into()),
+                    None,
+                    Box::new(|_| Ok(())),
+                    Box::new(|_| Ok(())),
+                ),
+            );
+        }
+        let worker = tokio::spawn(monitor(hub.clone()));
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains("healthy sync_agents")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        worker.abort();
+        let _ = worker.await;
+        assert!(result.is_ok(), "a silent host delayed healthy agent sync");
+        {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.host = "z-healthy".into();
+                    r.spoke_id = Some("spoke".into());
+                    r.status = RunStatus::Unknown;
+                })
+                .unwrap();
+        }
+        for _ in 0..5 {
+            hub.reconcile_host("z-healthy", &hub.remotes["z-healthy"])
+                .await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("healthy outcome")
+                .count(),
+            1,
+            "unchanged unknown runs must back off instead of repeating every scan"
+        );
     }
 
     #[tokio::test]
