@@ -17,7 +17,7 @@ const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1'
 const url=`http://127.0.0.1:${port}`;
 const bounded=(promise,ms=15000)=>{let timer;return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('bounded operation timed out')),ms);})]).finally(()=>clearTimeout(timer));};
 let hub,browser,bridge;
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(url+'/api/session')).ok)return;}catch{}assert(hub.exitCode===null,'hub exited');await new Promise(r=>setTimeout(r,100));}throw Error('hub start timeout');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,DROVER_GITHUB_API_BASE:'http://127.0.0.1:9'}});for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(url+'/api/session')).ok)return;}catch{}assert(hub.exitCode===null,'hub exited');await new Promise(r=>setTimeout(r,100));}throw Error('hub start timeout');};
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await bounded(done);}};
 try{
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(String(e)));

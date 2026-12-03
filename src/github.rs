@@ -208,11 +208,14 @@ impl GitHub {
         } else {
             BTreeMap::new()
         };
+        let mut client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none());
+        if url.host_str() != Some("api.github.com") {
+            client = client.no_proxy();
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: client.build()?,
             base: base.trim_end_matches('/').into(),
             tokens,
         })
@@ -1930,7 +1933,7 @@ mod tests {
             .with_state(case.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = GitHub {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base: format!("http://{address}"),
             tokens: BTreeMap::new(),
         };

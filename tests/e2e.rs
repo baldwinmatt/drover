@@ -6114,6 +6114,66 @@ fn spoke_agent_state_syncs_its_parent_before_acknowledging() {
 }
 
 #[test]
+fn loopback_github_fixtures_bypass_ambient_proxies() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = [0; 4096];
+                    let _ = stream.read(&mut request).unwrap();
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").unwrap();
+                    return true;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return false,
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let p = store.create_project("P").unwrap();
+    store
+        .watch_repository(&p.id, "example/repo", "owner", true)
+        .unwrap();
+    drop(store);
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("DROVER_GITHUB_API_BASE", &base),
+            ("HTTP_PROXY", "http://127.0.0.1:9"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("ALL_PROXY", "http://127.0.0.1:9"),
+            ("http_proxy", "http://127.0.0.1:9"),
+            ("https_proxy", "http://127.0.0.1:9"),
+            ("all_proxy", "http://127.0.0.1:9"),
+            ("NO_PROXY", ""),
+            ("no_proxy", ""),
+        ],
+    );
+    let cookie = login(&h);
+    assert_eq!(post(&h, &cookie, "/api/github/refresh", "{}").0, 200);
+    let watch = get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"][0].clone();
+    let observed = fixture.join().unwrap();
+    assert!(
+        watch["error"].is_null(),
+        "loopback request used ambient proxy: {watch}"
+    );
+    assert!(observed, "isolated API fixture did not receive the request");
+}
+
+#[test]
 fn github_configuration_failures_are_visible_on_every_watch() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
