@@ -90,6 +90,10 @@ impl AgentKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
     #[serde(default)]
+    pub archived_ms: Option<u64>,
+    #[serde(default)]
+    pub completed_ms: Option<u64>,
+    #[serde(default)]
     pub agent_kind: AgentKind,
     #[serde(default)]
     pub kind_number: u64,
@@ -710,6 +714,8 @@ impl Store {
             bail!("unknown workstream {workstream_id}");
         }
         let run = Run {
+            archived_ms: None,
+            completed_ms: None,
             agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
             kind_number: 0,
             custom_name: None,
@@ -1009,13 +1015,59 @@ impl Store {
         Ok(r)
     }
 
-    /// Record the status an agent reported for `run_id`.
-    pub fn report_status(&mut self, run_id: &str, message: &str) -> Result<Run> {
+    /// Archive changes only visibility; retain the whole run and all linked records.
+    pub fn set_run_archived(&mut self, id: &str, archived: bool, anyway: bool) -> Result<Run> {
+        let i = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == id)
+            .context("unknown run")?;
+        if self.data.runs[i].archived_ms.is_some() == archived {
+            return Ok(self.data.runs[i].clone());
+        }
+        if archived {
+            anyhow::ensure!(
+                self.data.runs[i].awaiting_owner.is_none()
+                    && self.data.runs[i].unacknowledged_input_ids().is_empty(),
+                "Resolve pending approvals and uncertain input before archiving"
+            );
+            anyhow::ensure!(
+                !self
+                    .data
+                    .questions
+                    .iter()
+                    .any(|q| q.run_id == id && q.status != QuestionStatus::Delivered),
+                "Answer pending questions and deliver saved answers before archiving this run"
+            );
+            anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
+        }
+        let previous = self.data.clone();
+        self.data.runs[i].archived_ms = archived.then(now_ms);
+        if let Err(error) = self.save() {
+            self.data = previous;
+            return Err(error);
+        }
+        Ok(self.data.runs[i].clone())
+    }
+
+    pub fn report_completion(&mut self, id: &str, message: &str, completed: bool) -> Result<Run> {
         let message = clean_text(message, "status", MAX_TEXT)?;
-        self.update_run(run_id, |r| {
+        let previous = self.data.clone();
+        let result = self.update_run(id, |r| {
             r.reported_status = Some(message);
             r.reported_ms = Some(now_ms());
-        })
+            r.completed_ms = completed.then(now_ms);
+        });
+        if result.is_err() {
+            self.data = previous;
+        }
+        result
+    }
+
+    /// Record the status an agent reported for `run_id`.
+    pub fn report_status(&mut self, run_id: &str, message: &str) -> Result<Run> {
+        self.report_completion(run_id, message, false)
     }
 
     /// Save a new question from `run_id`. A run that never started cannot ask.
@@ -1090,6 +1142,10 @@ impl Store {
             .iter()
             .position(|r| r.id == id)
             .context("unknown run")?;
+        anyhow::ensure!(
+            self.data.runs[index].archived_ms.is_none(),
+            "Restore this archived run before executing input"
+        );
         let previous = self.data.runs[index].trust_decision.clone();
         anyhow::ensure!(previous.is_none(), "trust decision already recorded");
         self.data.runs[index].trust_decision = Some(TrustDecision {
@@ -1225,7 +1281,8 @@ impl Store {
             .context("unknown run")?;
         let previous = self.data.runs[index].clone();
         let run = &mut self.data.runs[index];
-        if run.status != RunStatus::Running
+        if run.archived_ms.is_some()
+            || run.status != RunStatus::Running
             || run.launch.is_none()
             || run.launch_prompt_outcome.is_some()
         {
@@ -1659,11 +1716,12 @@ impl Store {
             }
             use crate::remote_mcp::RemotePayload;
             match &event.payload {
-                RemotePayload::Status { message } => {
+                RemotePayload::Status { message, completed } => {
                     let text = clean_text(message, "status", MAX_TEXT)?;
                     let run = &mut self.data.runs[index];
                     run.reported_status = Some(text);
                     run.reported_ms = Some(event.emitted_ms);
+                    run.completed_ms = completed.then_some(event.emitted_ms);
                 }
                 RemotePayload::Question { question: q } => {
                     anyhow::ensure!(
@@ -1797,6 +1855,56 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_preserves_run_and_links_and_rolls_back_failed_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        s.update_run(&r.id, |r| {
+            r.status = RunStatus::Running;
+            r.source_request_id = Some("original-claim".into());
+        })
+        .unwrap();
+        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        s.report_completion(&r.id, "Done", true).unwrap();
+        let q = s.ask_question(&r.id, "Choose", &[]).unwrap();
+        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        s.answer_question(&q.id, "yes").unwrap();
+        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        s.confirm_delivery(&q.id).unwrap();
+        let before = s.data.clone();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        assert_eq!(s.data, before);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        s.set_run_archived(&r.id, true, false).unwrap();
+        assert!(!s.begin_launch_prompt(&r.id, None).unwrap());
+        assert!(s.begin_trust_decision(&r.id, "trust", true).is_err());
+        let archived = s.data.runs[0].clone();
+        s.set_run_archived(&r.id, true, false).unwrap();
+        assert_eq!(s.data.runs[0], archived, "repeated archive is idempotent");
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.data.runs[0], archived);
+        s.set_run_archived(&r.id, false, false).unwrap();
+        assert_eq!(s.data.runs, before.runs);
+        assert_eq!(s.data.questions, before.questions);
+        assert_eq!(s.data.planning, before.planning);
+        assert_eq!(s.data.artifact_data, before.artifact_data);
+        let events = s.ledger_events().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "run_archived").count(),
+            1
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "run_restored").count(),
+            1
+        );
+    }
 
     #[test]
     fn failed_input_intents_roll_back_and_can_be_retried_after_storage_recovers() {

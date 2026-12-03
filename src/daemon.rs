@@ -194,6 +194,14 @@ pub enum Request {
         #[serde(default)]
         host: Option<String>,
     },
+    ArchiveRun {
+        run_id: String,
+        #[serde(default)]
+        anyway: bool,
+    },
+    RestoreRun {
+        run_id: String,
+    },
     NameRun {
         run_id: String,
         agent_kind: crate::state::AgentKind,
@@ -222,6 +230,8 @@ pub enum Request {
     },
     /// Agent, via its run-scoped MCP server: report status.
     ReportStatus {
+        #[serde(default)]
+        completed: bool,
         run_id: String,
         message: String,
     },
@@ -949,6 +959,9 @@ impl Hub {
     async fn decide_trust(&self, run_id: &str, request_id: &str, allow: bool) -> Result<RunView> {
         let _guard = self.interactions.lock().await;
         let run = self.recorded_run(run_id)?;
+        if run.archived_ms.is_some() {
+            anyhow::bail!("Restore this archived run before executing input");
+        }
         if run.host != LOCAL_HOST {
             anyhow::bail!("remote native input is unavailable; open the pane");
         }
@@ -1035,7 +1048,8 @@ impl Hub {
     /// Saved answers wake only a verified idle instance of the recorded session.
     /// Marking before input gives at-most-once submission even after a restart.
     fn wake_eligible(&self, run: &Run) -> bool {
-        run.host == LOCAL_HOST
+        run.archived_ms.is_none()
+            && run.host == LOCAL_HOST
             && run.status == RunStatus::Running
             && run.herdr_session == self.herdr.session
             && run.agent_session.is_some()
@@ -1207,6 +1221,52 @@ impl Hub {
         out
     }
 
+    /// Only a fresh, verified absence permits archiving. Never sends pane input.
+    async fn archive_run(&self, id: &str, anyway: bool) -> Result<Run> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(id)?;
+        if run.archived_ms.is_some() {
+            return Ok(run);
+        }
+        let endpoint = self.endpoint_for_run(&run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("Archive refused: host state unknown: {}", e.message))?;
+        anyhow::ensure!(
+            run.status == RunStatus::Running,
+            "Archive refused: run state is unknown or not reconciled"
+        );
+        // A host rebind during the read cannot establish absence for the old spoke.
+        self.endpoint_for_run(&run)?;
+        let observation = matching_instance(&run, &panes, &endpoint.session());
+        match observation {
+            Ok(_) => anyhow::bail!("Archive refused: live pane. Open the pane to finish or exit it; archive never exits panes"),
+            Err(v) if v.state == crate::verify::VerificationState::Gone => {},
+            Err(v) => anyhow::bail!("Archive refused: reconcile run identity first: {}", v.reason),
+        }
+        // Re-read under the state lock after the asynchronous host check. Questions
+        // arriving during that check must still block the archive.
+        let mut store = self.store.lock().unwrap();
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown run")?;
+        anyhow::ensure!(
+            current.status == run.status
+                && current.pane_id == run.pane_id
+                && current.terminal_id == run.terminal_id
+                && current.agent_session == run.agent_session
+                && current.host == run.host
+                && current.spoke_id == run.spoke_id
+                && current.herdr_session == run.herdr_session,
+            "Run identity changed during archive check; refresh and reconcile first"
+        );
+        store.set_run_archived(id, true, anyway)
+    }
+
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
     /// never receives the action.
     async fn focus(&self, run_id: &str) -> Result<RunView> {
@@ -1264,7 +1324,8 @@ impl Hub {
         let Ok(run) = self.recorded_run(id) else {
             return;
         };
-        if run.status != RunStatus::Running
+        if run.archived_ms.is_some()
+            || run.status != RunStatus::Running
             || run.launch.is_none()
             || run.launch_prompt_outcome.is_some()
         {
@@ -1320,7 +1381,10 @@ impl Hub {
             let Some(settings) = &run.launch else {
                 return;
             };
-            if run.status != RunStatus::Running || run.launch_prompt_outcome.is_some() {
+            if run.archived_ms.is_some()
+                || run.status != RunStatus::Running
+                || run.launch_prompt_outcome.is_some()
+            {
                 return;
             }
             let endpoint = match self.endpoint_for_run(&run) {
@@ -2309,6 +2373,20 @@ impl Hub {
                 },
                 None => err(anyhow::anyhow!("unknown host {host_id}")),
             },
+            Request::ArchiveRun { run_id, anyway } => match self.archive_run(&run_id, anyway).await
+            {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::RestoreRun { run_id } => match self
+                .store
+                .lock()
+                .unwrap()
+                .set_run_archived(&run_id, false, false)
+            {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
             Request::NameRun {
                 run_id,
                 agent_kind,
@@ -2337,9 +2415,18 @@ impl Hub {
                 Ok(v) => Response::RunView { ok: true, run: v },
                 Err(e) => err(e),
             },
-            Request::ReportStatus { run_id, message } => {
+            Request::ReportStatus {
+                run_id,
+                message,
+                completed,
+            } => {
                 self.capture_reporting_session(&run_id).await;
-                match self.store.lock().unwrap().report_status(&run_id, &message) {
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .report_completion(&run_id, &message, completed)
+                {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),
                 }
@@ -2590,6 +2677,7 @@ impl Hub {
                 };
                 let run = store.data.runs.iter().find(|r| {
                     r.id == q.run_id
+                        && r.archived_ms.is_none()
                         && r.host == host
                         && r.spoke_id.as_deref() == Some(spoke.as_str())
                         && r.herdr_session == session

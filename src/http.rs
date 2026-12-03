@@ -76,6 +76,8 @@ pub fn router(socket: PathBuf, token: String) -> Router {
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
         .route("/runs/:id/name", post(name_run))
+        .route("/runs/:id/archive", post(archive_run))
+        .route("/runs/:id/restore", post(restore_run))
         .route("/runs/:id/trust", post(decide_trust))
         .route(
             "/runs/:id/uncertainty/ack",
@@ -317,6 +319,29 @@ async fn name_run(
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct ArchiveBody {
+    #[serde(default)]
+    anyway: bool,
+}
+async fn archive_run(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<ArchiveBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ArchiveRun {
+            run_id: id,
+            anyway: b.anyway,
+        },
+    )
+    .await
+}
+async fn restore_run(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::RestoreRun { run_id: id }).await
 }
 
 async fn focus_run(State(app): State<Shared>, Path(id): Path<String>) -> Response {

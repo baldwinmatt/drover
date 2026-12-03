@@ -237,6 +237,24 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 None,
             ));
         }
+        if old.is_some_and(|o| o.archived_ms != r.archived_ms) {
+            out.push(event(
+                new,
+                if r.archived_ms.is_some() {
+                    "run_archived"
+                } else {
+                    "run_restored"
+                },
+                "owner",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                None,
+            ));
+        }
         if old.is_some_and(|o| o.status != r.status) {
             out.push(event(
                 new,

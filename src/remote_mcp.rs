@@ -32,6 +32,8 @@ pub struct RemoteInstance {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemotePayload {
     Status {
+        #[serde(default)]
+        completed: bool,
         message: String,
     },
     Tool {
@@ -532,11 +534,13 @@ impl RemoteMcp {
         }
         let operation = serde_json::to_value(&request)?;
         match request {
-            Request::ReportStatus { message, .. } => {
+            Request::ReportStatus {
+                message, completed, ..
+            } => {
                 self.capture(&run_id).await;
                 let message = text(&message, 4000)?;
                 self.store.lock().unwrap().edit(|d| {
-                    event(d, &run_id, RemotePayload::Status { message });
+                    event(d, &run_id, RemotePayload::Status { message, completed });
                     Ok(())
                 })?;
                 Ok(json!({"ok":true,"queued":true}))
@@ -814,6 +818,80 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn explicit_completion_survives_remote_queue_restart_and_replay() {
+        let hub_dir = tempfile::tempdir().unwrap();
+        let spoke_dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(hub_dir.path());
+        let mut hub = crate::state::Store::open(hub_dir.path().join("hub.json")).unwrap();
+        let run = hub
+            .update_run(&run.id, |r| {
+                r.host = "linux".into();
+                r.spoke_id = Some("spoke".into());
+                r.status = RunStatus::Running;
+            })
+            .unwrap();
+        let open = || {
+            RemoteMcp::open(
+                spoke_dir.path(),
+                &spoke_dir.path().join("spoke.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap()
+        };
+        let mcp = open();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        mcp.agent(
+            &token,
+            Request::ReportStatus {
+                run_id: run.id.clone(),
+                message: "Finished".into(),
+                completed: true,
+            },
+        )
+        .await
+        .unwrap();
+        drop(mcp);
+        let mcp = open();
+        let events = mcp.sync(&[], &[], 0).unwrap().events;
+        assert_eq!(events.len(), 1);
+        hub.apply_remote_event("linux", "spoke", "demo", &events[0])
+            .unwrap();
+        let completed = hub.data.runs[0].completed_ms;
+        assert!(completed.is_some());
+        mcp.agent(
+            &token,
+            Request::ReportStatus {
+                run_id: run.id.clone(),
+                message: "Follow-up".into(),
+                completed: false,
+            },
+        )
+        .await
+        .unwrap();
+        let events = mcp.sync(&[], &[], 0).unwrap().events;
+        hub.apply_remote_event("linux", "spoke", "demo", &events[1])
+            .unwrap();
+        hub.apply_remote_event("linux", "spoke", "demo", &events[0])
+            .unwrap();
+        assert_eq!(
+            hub.data.runs[0].completed_ms, None,
+            "old replay cannot restore completion"
+        );
+        let legacy: RemotePayload =
+            serde_json::from_value(json!({"kind":"status","message":"old client"})).unwrap();
+        assert!(matches!(
+            legacy,
+            RemotePayload::Status {
+                completed: false,
+                ..
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn exact_file_report_retry_keeps_its_first_durable_observation() {
         use crate::artifacts::ArtifactReference;
@@ -1289,6 +1367,7 @@ mod tests {
                         d,
                         &run.id,
                         RemotePayload::Status {
+                            completed: false,
                             message: "x".repeat(4000),
                         },
                     );
@@ -1419,6 +1498,7 @@ mod tests {
             .agent(
                 &ta,
                 Request::ReportStatus {
+                    completed: false,
                     run_id: b.id.clone(),
                     message: "wrong run".into()
                 }
@@ -1537,6 +1617,7 @@ mod tests {
             .agent(
                 &token,
                 Request::ReportStatus {
+                    completed: false,
                     run_id: run.id.clone(),
                     message: "not saved".into()
                 }
@@ -1548,6 +1629,7 @@ mod tests {
         mcp.agent(
             &token,
             Request::ReportStatus {
+                completed: false,
                 run_id: run.id,
                 message: "saved".into(),
             },

@@ -1,0 +1,79 @@
+// Real hub, MCP and Chrome; controlled Herdr snapshots exercise lifecycle safety.
+import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
+import {spawn} from 'node:child_process';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
+import {join,resolve,dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const dir=mkdtempSync(join(realpathSync(tmpdir()),'d16-')),state=join(dir,'state'),panes=join(dir,'panes'),outage=join(dir,'outage'),log=join(dir,'calls');mkdirSync(state);
+const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const snapshot=(live=true)=>writeFileSync(panes,JSON.stringify({panes:live?[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:'blocked'}]:[]}));snapshot();
+const runs=['finished','unfinished','unknown','pending'].map((id,i)=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:id==='unknown'?'unknown':'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:i+1,source_request_id:'preserved-claim-'+id}));
+writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Run archive demo'}],runs}));
+let hub,browser,page;const bridges=[];
+const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
+const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(state,'hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
+const navigate=async id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
+const click=selector=>page.$eval(selector,e=>e.click());
+try {
+ await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(10000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();
+ await mcp('finished',{message:'Task complete',completed:true});assert((await api('/runs')).runs.find(r=>r.id==='finished').completed_ms);
+ await navigate('run:finished');assert.match(await page.$eval('[data-archive-blocker]',e=>e.innerText),/live pane|pending/i);
+ assert.equal((await api('/runs/finished/archive',{})).ok,false,'completion cannot override live pane/native approval');
+ assert((await rpc({op:'ask_question',run_id:'pending',text:'Owner choice?',choices:[]})).ok);
+ snapshot(false);await navigate('run:finished');await page.waitForSelector('[data-archive-run="finished"]');
+ // The authoritative server refuses even if a client retained an enabled control.
+ writeFileSync(outage,'down');assert.equal((await api('/runs/finished/archive',{})).ok,false);await navigate('run:finished');assert.match(await page.$eval('[data-archive-blocker]',e=>e.innerText),/unknown/i);rmSync(outage);
+ assert.equal((await api('/runs/unknown/archive',{anyway:true})).ok,false,'unknown launch is not gone');
+ assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'pending question survives disappearance');
+ const q=(await api('/questions')).questions[0];await api('/questions/'+q.id+'/answer',{answer:'Yes'});assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'saved undelivered answer blocks');
+ await navigate('run:unfinished');assert.match(await page.$eval('#detail',e=>e.innerText),/gone.*not.*completion|not reported completion/i);assert.equal((await api('/runs/unfinished/archive',{})).ok,false);
+ let dialogs=0;page.on('dialog',async dialog=>{dialogs++;assert.match(dialog.message(),/Gone is not finished/);await dialog.accept();});await click('[data-archive-run="unfinished"]');await page.waitForSelector('[data-restore-run="unfinished"]');assert.equal(dialogs,1);
+ await rpc({op:'report_artifact',run_id:'finished',report_id:'preserved-doc',reference:{kind:'url',url:'https://example.com/result'},group:'doc',title:'Preserved result',handoff:false});
+ const before=(await api('/runs')).runs.find(r=>r.id==='finished');const artifacts=JSON.stringify((await api('/artifacts')).artifact_data);
+ await navigate('run:finished');await click('[data-archive-run="finished"]');await page.waitForSelector('[data-restore-run="finished"]');assert.equal(dialogs,1,'reported completion archives in one click');
+ await navigate('ws:w');assert.equal(await page.$('#detail [data-run="finished"]'),null);assert.equal(await page.$('#detail [data-run="unfinished"]'),null);assert(await page.$('#detail [data-run="pending"]'));assert.match(await page.$eval('#detail',e=>e.innerText),/Archived \(2\)/);
+ await click('#detail [data-run-group="ws:w:Archived"]');await page.waitForSelector('#detail [data-run="finished"]');if(evidence){await page.$eval('#detail [data-run-group="ws:w:Archived"]',e=>e.scrollIntoView({block:'center'}));await page.screenshot({path:join(evidence,'archive-desktop.png')});}
+ await page.reload();await page.waitForSelector('#detail [data-run="finished"]');
+ await page.setViewport({width:390,height:844});await navigate('ws:w');await page.waitForSelector('#detail [data-restore-run="finished"]');if(evidence){await page.$eval('#detail [data-run-group="ws:w:Archived"]',e=>e.scrollIntoView({block:'center'}));await page.screenshot({path:join(evidence,'archive-phone.png')});}await page.setViewport({width:1200,height:850});
+ await page.evaluate(()=>{drafts.filter=runName(runOf('finished'));render();});assert.equal(await page.$('.desktop-tree [data-sel="ws:w"]'),null,'archived names excluded from rail filtering');
+ await click('[data-include-archived]');await page.waitForSelector('.desktop-tree [data-sel="ws:w"]');await click('[data-run-group="rail:w:Archived"]');await page.waitForSelector('.desktop-tree [data-restore-run="finished"]');assert.match(await page.$eval('.desktop-tree [data-sel="run:finished"]',e=>e.innerText),/Archived/);
+ await page.evaluate(()=>{drafts.filter='';drafts.includeArchived=false;render();});
+ await stop();await start();await login();await navigate('ws:w');await page.waitForSelector('#detail [data-run="finished"]');
+ assert.equal(JSON.stringify((await api('/artifacts')).artifact_data),artifacts);const archived=(await api('/runs')).runs.find(r=>r.id==='finished');for(const key of ['id','source_request_id','pane_id','terminal_id','agent_session','reported_status','completed_ms'])assert.deepEqual(archived[key],before[key],key);
+ await click('#detail [data-restore-run="finished"]');await page.waitForFunction(()=>!D.runs.find(r=>r.id==='finished').archived_ms);await page.waitForSelector('#detail [data-run-group="ws:w:Finished"]');assert.equal(await page.$('#detail [data-run="finished"]'),null,'finished defaults collapsed');
+ await click('#detail [data-run-group="ws:w:Finished"]');await page.waitForSelector('#detail [data-run="finished"]');
+ await page.waitForFunction(()=>document.querySelector('[data-workstream-history]')?.innerText.includes('Run restored'));assert.match(await page.$eval('[data-workstream-history]',e=>e.innerText),/Run archived/);
+ await mcp('finished',{message:'Follow-up work'});assert.equal((await api('/runs')).runs.find(r=>r.id==='finished').completed_ms,null,'new progress clears completion');
+ assert(!/agent (start|prompt|send-keys)|tab create/.test(readFileSync(log,'utf8')),'archive/restore executed native input');assert.deepEqual(errors,[]);
+ // Dispatch one synthetic tracker ticket to prove real ticket links/claims survive.
+ const checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
+ const ticketPath=join(checkout,'issues/01-demo.md'),mapPath=join(checkout,'map.md');
+ writeFileSync(mapPath,'# Isolated lifecycle fixture\n\n## Decisions so far\n');writeFileSync(ticketPath,'# Synthetic archive task\nType: build\nStatus: open\n');
+ await api('/projects/p/execution',{default_host:'local',checkouts:{local:checkout}});
+ const registration=await api('/projects/p/maps',{host:'local',path:'map.md',workstream_id:'w'});assert(registration.ok,JSON.stringify(registration));
+ writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p9',terminal_id:'term_new',workspace_id:'w1',agent:'claude',agent_session:'ticket-session',agent_status:'idle'}]}));
+ const preview=await api('/source-launches/preview',{request:{kind:'map',map_id:registration.map.id,ticket:1},options:{}});assert(preview.ok,JSON.stringify(preview));
+ const launched=await api('/source-launches',{request_id:'lifecycle-ticket-demo',expected:preview.source_preview});assert(launched.ok,JSON.stringify(launched));const dispatched=launched.run.id;
+ for(let i=0;;i++){const run=(await api('/runs')).runs.find(r=>r.id===dispatched);if(run.status==='running'&&run.launch_prompt_outcome==='submitted')break;assert(i<100,JSON.stringify(run));await pause(100);}
+ await mcp(dispatched,{message:'Synthetic task finished',completed:true});
+ const claim=readFileSync(ticketPath,'utf8'),mapText=readFileSync(mapPath,'utf8');assert.match(claim,/Status: claimed/);
+ const source=(await api('/runs')).runs.find(r=>r.id===dispatched).source_preview;snapshot(false);
+ assert((await api('/runs/'+dispatched+'/archive',{})).ok);assert((await api('/runs/'+dispatched+'/restore',{})).ok);
+ await navigate('run:'+dispatched);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
+ assert.deepEqual((await api('/runs')).runs.find(r=>r.id===dispatched).source_preview,source);
+ if(evidence)await page.screenshot({path:join(evidence,'restored-ticket.png'),fullPage:true});
+ assert.equal(readFileSync(ticketPath,'utf8'),claim);assert.equal(readFileSync(mapPath,'utf8'),mapText);assert.deepEqual(errors,[]);
+ console.log(JSON.stringify({result:'passed',browser:await browser.version(),checks:['explicit MCP completion','completion with live pane/native approval','gone unfinished confirmation','outage','unknown launch','pending/saved questions','one-click archive','counted groups','desktop and phone','durable browser preferences','hub restart','artifact and ticket identity preservation','actual isolated map dispatch claim/link preservation','restore history','no native execution']}));
+} finally {for(const b of bridges)b.kill();await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}

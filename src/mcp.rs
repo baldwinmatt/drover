@@ -22,7 +22,7 @@ const MAX_WAIT_SECS: u64 = 3600;
 pub const SERVER_NAME: &str = "drover";
 
 /// Guidance appended to the agent's system prompt at launch.
-pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
+pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing; set completed=true when your task is finished. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
 
 struct Bridge {
     socket: PathBuf,
@@ -51,6 +51,7 @@ fn tools() -> Value {
             "description": "Report your current status to the owner in Drover.",
             "inputSchema": {"type": "object", "properties": {
                 "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."},
+                "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion."},
                 "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
             }, "required": ["message"]}
         },
@@ -217,6 +218,11 @@ impl Bridge {
                     .daemon(Request::ReportStatus {
                         run_id: self.run.clone(),
                         message: str_arg("message"),
+                        completed: args
+                            .get("completed")
+                            .map(|v| v.as_bool().context("completed must be a boolean"))
+                            .transpose()?
+                            .unwrap_or(false),
                     })
                     .await?;
                 let mut queued = result["queued"] == true;

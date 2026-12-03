@@ -567,6 +567,8 @@ fn label(event: &LedgerEvent) -> &'static str {
         "workstream_created" => "Workstream created",
         "run_launched" => "Run launched",
         "run_adopted" => "Run adopted",
+        "run_archived" => "Run archived",
+        "run_restored" => "Run restored",
         "run_named" => "Run name or kind changed",
         "run_outcome" => match event.outcome.as_deref() {
             Some("running") => "Run is running",

@@ -34,6 +34,8 @@
 
   .filter { padding: 8px 10px; position: sticky; top: 0; background: var(--rail); z-index: 2; }
   .filter input { width: 100%; }
+  .filter label { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .filter input[type="checkbox"] { width: auto; margin: 0; }
   .sec { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); padding: 12px 12px 4px; display: flex; justify-content: space-between; }
   .row { display: flex; align-items: center; gap: 7px; padding: 4px 12px; cursor: pointer; white-space: nowrap; border-left: 3px solid transparent; }
   .row:hover { background: color-mix(in srgb, var(--sel) 45%, transparent); }
@@ -132,6 +134,23 @@ const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstr
 const mapOf = id => D.planning.maps.find(m=>m.id===id);
 const hostOf = (id) => D.hosts.find(h => h.id === id);
 const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
+// Browser preferences survive refresh/restart, with an in-memory fallback.
+const runGroupPrefs = {};
+function runGroupOpen(key) { try { return (runGroupPrefs[key] ?? localStorage.getItem('drover.run-group:'+key)) === 'true'; } catch { return runGroupPrefs[key] === 'true'; } }
+function runNeedsAttention(r) { return D.questions.some(q=>q.run_id===r.id && q.status!=='delivered') || r.native_blocked || r.awaiting_owner || unacknowledgedInputs(r).length || (D.artifact_data?.attention ?? []).some(a=>a.run_id===r.id && a.active && !a.acknowledged_ms); }
+function finishedRun(r) { return !!r.completed_ms && !runNeedsAttention(r); }
+function runGroups(rs, scope, row, includeArchived=true) {
+ const active=rs.filter(r=>!r.archived_ms&&!finishedRun(r)), finished=rs.filter(r=>!r.archived_ms&&finishedRun(r)), archived=rs.filter(r=>r.archived_ms);
+ const group=(name,items)=>{const key=scope+':'+name, enabled=name!=='Archived'||includeArchived, expanded=enabled&&runGroupOpen(key);return `<button class="b" data-run-group="${esc(key)}" aria-expanded="${expanded}" ${enabled?'':'disabled title="Enable Include archived to show these runs"'}>${name} (${items.length})</button>${expanded?items.map(row).join(''):''}`;};
+ return [...active].reverse().map(row).join('')+group('Finished',finished)+group('Archived',archived);
+}
+function runRow(r) { return `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(runName(r))}</strong>${kindTag(r)} <span class="muted">${esc(r.cli)}</span><span class="t muted">${r.archived_ms?'Archived · ':''}${esc(r.detail)}${r.adopted?' (adopted)':''}${r.reported_status?' · Agent says: '+esc(r.reported_status):''}</span><span class="chip ${r.verification.state==='verified'?'ok':'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state==='verified'?'Verified':r.verification.state==='unchecked'?'Not checked':esc(r.verification.state)}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}">Restore</button>`:''}</div>`; }
+function archiveControls(r) {
+ if(r.archived_ms) return `<p>Archived · History, claims and ticket links are preserved.</p><button class="b" data-restore-run="${esc(r.id)}">Restore</button>`;
+ const reason=(D.questions.some(q=>q.run_id===r.id&&q.status!=='delivered')||r.native_blocked||r.awaiting_owner||unacknowledgedInputs(r).length)?'Resolve pending questions, approvals or uncertain input first.':r.verification.state==='verified'?'A live pane blocks archive. Open the pane to finish or exit it.':r.verification.state!=='gone'?'Host or run state is unknown. Reconcile the run before archiving.':null;
+ if(reason) return `<p class="muted" data-archive-blocker>${esc(reason)}</p><button class="b" disabled>Archive</button>`;
+ return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="${!r.completed_ms}">${r.completed_ms?'Archive':'Archive anyway…'}</button>${r.completed_ms?'':'<p class="muted">The pane is gone, but this run has not reported completion. Archive anyway preserves its unfinished history and claim.</p>'}`;
+}
 const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; };
 const lnk = (s, label) => `<a class="lnk" data-sel="${esc(s)}">${esc(label)}</a>`;
 const STATUS = (r) => r.awaiting_owner && r.status === 'launching' ? 'Waiting for owner' : r.status === 'unknown' ? 'Launch outcome unknown' : r.status[0].toUpperCase() + r.status.slice(1);
@@ -237,8 +256,8 @@ const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers 
 // ---- rail ---------------------------------------------------------------------
 function rail() {
   const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
-  const matchesWorkstream = w => hit(w.name) || hit(w.slug ?? '') || hit(proj(w.project_id)?.name ?? '') || hit(proj(w.project_id)?.slug ?? '') || runsOf(w.id).some(r => hit(runName(r)) || hit(r.id));
-  let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"></div>`;
+  const matchesWorkstream = w => hit(w.name) || hit(w.slug ?? '') || hit(proj(w.project_id)?.name ?? '') || hit(proj(w.project_id)?.slug ?? '') || runsOf(w.id).some(r => (!r.archived_ms || drafts.includeArchived) && (hit(runName(r)) || hit(r.id)));
+  let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"><label><input type="checkbox" data-include-archived ${drafts.includeArchived?'checked':''}> Include archived (${D.runs.filter(r=>r.archived_ms).length})</label></div>`;
   h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) {
@@ -261,7 +280,7 @@ function rail() {
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
       h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
-      if (wo) for (const r of rs) h += `<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel === 'run:' + r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(runName(r))}</span>${kindTag(r)}<span class="meta">${esc(r.cli)} · ${esc(STATUS(r))}</span></div>`;
+      if (wo) h += runGroups(rs,'rail:'+w.id,r=>`<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel==='run:'+r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(runName(r))}${r.archived_ms?' · Archived':''}</span>${kindTag(r)}<span class="meta">${esc(r.cli)} · ${esc(STATUS(r))}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}">Restore</button>`:''}</div>`,!!drafts.includeArchived);
     }
   }
   h += '</div>';
@@ -311,9 +330,9 @@ function sourceCrumb(r) {
 function runPanel(r) {
   const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
-  const focus = vf.controls.includes('focus');
+  const focus = !r.archived_ms && vf.controls.includes('focus');
   return `${runCrumb(r)}${sourceCrumb(r)}<h2>${esc(runName(r))} ${kindTag(r)}</h2>
-   <details><summary>Run diagnostics</summary><p class="mono" data-run-id>${esc(r.id)}</p></details>
+   ${archiveControls(r)}<details><summary>Run diagnostics</summary><p class="mono" data-run-id>${esc(r.id)}</p></details>
    <form class="card" data-run-name="${esc(r.id)}">${kindSelect('run-kind:'+r.id,r.agent_kind)}${field('run-name:'+r.id,'Custom run name (empty restores derived name)',r.custom_name ?? '')}<button class="b">Save run name</button></form>
    <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
    <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
@@ -435,7 +454,7 @@ function wsPanel(w) {
   return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}${nameEditor(w,'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0">${D.hosts.some(x => !x.local) ? `<select data-key="host" aria-label="Host">${D.hosts.map(x => `<option value="${esc(x.id)}" ${x.state === 'connected' ? '' : 'disabled'} ${(drafts.host || 'local') === x.id ? 'selected' : ''}>${esc(x.id)}${x.state === 'connected' ? '' : ' (' + esc(HSTATE[x.state] ?? x.state).toLowerCase() + ')'}</option>`).join('')}</select>` : ''}<input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${kindSelect('launch-kind:'+w.id)}<button class="b primary">Launch agent</button></form></div>
    ${workflowLauncher(w)}
-   <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(runName(r))}</strong>${kindTag(r)} <span class="muted">${esc(r.cli)}</span><span class="t muted">${esc(r.detail)}${r.adopted ? ' (adopted)' : ''}${r.reported_status ? ' · Agent says: ' + esc(r.reported_status) : ''}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
+   <h3>Runs ${rs.length}</h3>${rs.length ? runGroups(rs,'ws:'+w.id,runRow) : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
    ${artifactPanel({kind:'workstream',id:w.id})}
    ${historyPanel(w)}
    ${kindSelect('adopt-kind:'+w.id)}<h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
@@ -569,7 +588,7 @@ function hostPanel(x) {
    ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
      <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true" data-outage="${x.outage}">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}" data-spoke="${esc(x.spoke_id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
    <dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
-   <h3>Runs ${rs.length}</h3>${rs.length ? [...rs].reverse().map(r => `<div class="item click" data-sel="run:${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(runName(r))}</strong>${kindTag(r)} <span class="muted">${esc(r.cli)}</span><span class="t muted">${esc(r.detail)}</span><span class="chip ${r.verification.state === 'verified' ? 'ok' : 'warn'}" title="${esc(r.verification.reason)}">${r.verification.state === 'verified' ? 'Verified' : r.verification.state === 'unchecked' ? 'Not checked' : esc(r.verification.state)}</span></div>`).join('') : '<div class="muted">No runs on this host.</div>'}`;
+   <h3>Runs ${rs.length}</h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow) : '<div class="muted">No runs on this host.</div>'}`;
 }
 function home() {
   return D.projects.length ? `<div class="empty">${needs().length ? 'Pick something from Needs you.' : 'Nothing needs you. Pick a workstream to launch an agent.'}</div>`
@@ -627,7 +646,7 @@ function render() {
   deferredRender = false;
   deferredHistorySections.clear();
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer', 'run-group', 'archive-run', 'restore-run', 'include-archived'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const disclosures=[...document.querySelectorAll('details[data-disclosure][open]')].map(e=>e.dataset.disclosure);
@@ -688,6 +707,10 @@ async function act(fn, refusal, key) {
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
+  if((t=c('[data-run-group]'))) {const key=t.dataset.runGroup;runGroupPrefs[key]=String(!runGroupOpen(key));try{localStorage.setItem('drover.run-group:'+key,runGroupPrefs[key]);}catch{}return render();}
+  if((t=c('[data-include-archived]'))) {drafts.includeArchived=t.checked;return render();}
+  if((t=c('[data-restore-run]'))) return act(()=>post('/runs/'+encodeURIComponent(t.dataset.restoreRun)+'/restore',{}),'Restore refused','lifecycle:'+t.dataset.restoreRun);
+  if((t=c('[data-archive-run]'))) {const anyway=t.dataset.anyway==='true';if(anyway&&!confirm('Gone is not finished. Archive anyway preserves this unfinished run, its claim, artifacts and history. It never exits a pane or resolves a ticket. Continue?'))return;return act(()=>post('/runs/'+encodeURIComponent(t.dataset.archiveRun)+'/archive',{anyway}),'Archive refused','lifecycle:'+t.dataset.archiveRun);}
   if((t=c('[data-read-document]'))) return go('document:'+t.dataset.readDocument);
   if((t=c('[data-discard-decision]'))) {if(confirm('Discard this saved answer? This removes local recovery text only. Inspect the original source before recording another decision.')) {localStorage.removeItem(t.dataset.discardDecision);render();}return;}
   if((t=c('[data-release-retired]'))) {const [id,number]=t.dataset.releaseRetired.split(':');return act(()=>post('/maps/'+encodeURIComponent(id)+'/retired/'+number+'/release',{registration_revision:Number(t.dataset.registration)}),'Ticket release refused');}
