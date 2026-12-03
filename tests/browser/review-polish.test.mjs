@@ -25,6 +25,8 @@ try {
  const set=async(selector,value)=>a.$eval(selector,(e,v)=>{e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));},value);
  const preview=async(text)=>{await set('[aria-label="Task prompt"]',text);await a.$eval('[data-workflow-preview] button',e=>e.click());await a.waitForSelector('[data-preview]');};
  await preview('Storage quota task');
+ await a.focus('[data-confirm-launch]');await a.evaluate(()=>render());
+ assert(await a.evaluate(()=>document.activeElement.hasAttribute('data-confirm-launch')),'confirmation focus survives rendering');
  const storageFailure=await a.evaluate(async()=>{
   const original=Storage.prototype.setItem;
   Storage.prototype.setItem=function(){throw new DOMException('Quota exceeded','QuotaExceededError');};
@@ -55,6 +57,8 @@ try {
  assert(accepted?.id);
  await a.evaluate(()=>go('ws:wb'));
  assert(await a.$('[data-pending-launch]'),'target page must show its uncertain confirmation');
+ await a.focus('[data-reconcile-launch]');await a.evaluate(()=>render());
+ assert(await a.evaluate(()=>document.activeElement.hasAttribute('data-reconcile-launch')),'reconciliation focus survives rendering');
  assert.equal(await a.$('[data-workflow-preview]'),null);
  await a.evaluate(async p=>{await confirmWorkflow(p);},staleB);
  assert.equal(confirmationPosts,1,'stale target preview must not create another run');
