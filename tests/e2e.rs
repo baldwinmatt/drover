@@ -97,6 +97,89 @@ fn permission_fault_modes_are_restored_after_a_panic() {
     );
 }
 
+fn read_line_with_timeout<R: Read + std::os::fd::AsRawFd>(
+    reader: &mut std::io::BufReader<R>,
+    timeout: Duration,
+) -> std::io::Result<String> {
+    use std::io::{BufRead, Error, ErrorKind};
+    let fd = reader.get_ref().as_raw_fd();
+    // SAFETY: fd belongs to the borrowed reader for this whole operation.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    let deadline = Instant::now() + timeout;
+    let mut line = Vec::new();
+    loop {
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "MCP closed before replying",
+                ))
+            }
+            Ok(_) if line.ends_with(b"\n") => {
+                return String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e),
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "MCP response deadline elapsed",
+            ));
+        };
+        let mut event = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: event is one initialized pollfd and fd remains owned by reader.
+        let ready = unsafe {
+            libc::poll(
+                &mut event,
+                1,
+                remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
+            )
+        };
+        if ready == 0 {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "MCP response deadline elapsed",
+            ));
+        }
+        if ready < 0 {
+            let error = Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_partial_mcp_line_has_a_deadline_instead_of_hanging_the_suite() {
+    let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.write_all(b"{\"result\":").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = read_line_with_timeout(
+            &mut std::io::BufReader::new(reader),
+            Duration::from_millis(50),
+        );
+        tx.send(result).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_millis(300));
+    drop(writer);
+    worker.join().unwrap();
+    let error = result
+        .expect("a partial MCP response ignored its deadline")
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -202,6 +285,8 @@ fn req(
     body: Option<&str>,
 ) -> (u16, String, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
     let body = body.unwrap_or("");
     let mut r = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(c) = cookie {
@@ -413,6 +498,7 @@ fn daemon_line_limit_is_per_line_not_per_connection() {
     let dir = tempfile::tempdir().unwrap();
     let _h = start(dir.path(), "demo");
     let mut s = UnixStream::connect(dir.path().join("hub.sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());
     // Send well over 1 MiB in total across many small requests on one connection.
     let mut line = String::new();
@@ -850,9 +936,7 @@ impl McpClient {
     }
 
     fn recv(&mut self) -> serde_json::Value {
-        use std::io::BufRead;
-        let mut line = String::new();
-        self.out.read_line(&mut line).unwrap();
+        let line = read_line_with_timeout(&mut self.out, Duration::from_secs(30)).unwrap();
         json(&line)
     }
 
