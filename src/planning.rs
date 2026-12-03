@@ -295,6 +295,65 @@ fn digest(bytes: &[u8]) -> String {
     bytes.hash(&mut h);
     format!("{:016x}", h.finish())
 }
+fn decision_digest(bytes: &[u8]) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
+    format!(
+        "sha256:{}",
+        hash.as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+/// Frozen compatibility reader for markers written by 64-bit Rust 1.95's
+/// DefaultHasher: SipHash-1-3, zero keys, and Hash<[u8]>'s u64 length prefix.
+/// New markers never depend on std's unspecified hash implementation.
+fn legacy_decision_digest(bytes: &[u8]) -> String {
+    fn round(v: &mut [u64; 4]) {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(13);
+        v[1] ^= v[0];
+        v[0] = v[0].rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(16);
+        v[3] ^= v[2];
+        v[0] = v[0].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(21);
+        v[3] ^= v[0];
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17);
+        v[1] ^= v[2];
+        v[2] = v[2].rotate_left(32);
+    }
+    let mut v: [u64; 4] = [
+        0x736f6d6570736575,
+        0x646f72616e646f6d,
+        0x6c7967656e657261,
+        0x7465646279746573,
+    ];
+    let mut input = (bytes.len() as u64).to_le_bytes().to_vec();
+    input.extend_from_slice(bytes);
+    let mut chunks = input.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let m = u64::from_le_bytes(chunk.try_into().unwrap());
+        v[3] ^= m;
+        round(&mut v);
+        v[0] ^= m;
+    }
+    let mut tail = (input.len() as u64) << 56;
+    for (i, byte) in chunks.remainder().iter().enumerate() {
+        tail |= (*byte as u64) << (8 * i);
+    }
+    v[3] ^= tail;
+    round(&mut v);
+    v[0] ^= tail;
+    v[2] ^= 0xff;
+    for _ in 0..3 {
+        round(&mut v);
+    }
+    format!("{:016x}", v[0] ^ v[1] ^ v[2] ^ v[3])
+}
+
 fn metadata<'a>(text: &'a str, key: &str) -> Result<Option<&'a str>> {
     let mut found = None;
     for line in text.lines().take_while(|l| !l.starts_with("## ")) {
@@ -679,7 +738,15 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             let file = Path::new(checkout).join(&t.path);
             let text = read_text(&file)?;
             let prefix = format!("<!-- drover-decision:{ticket}:{request_id}:");
-            let marker = format!("{prefix}{} -->", digest(trimmed_answer.as_bytes()));
+            let legacy = format!(
+                "{prefix}{} -->",
+                legacy_decision_digest(trimmed_answer.as_bytes())
+            );
+            let marker = if text.contains(&legacy) {
+                legacy
+            } else {
+                format!("{prefix}{} -->", decision_digest(trimmed_answer.as_bytes()))
+            };
             let cancelled = map.with_extension(format!(
                 "md.drover-decision-cancelled.{ticket}.{request_id}"
             ));
@@ -1320,6 +1387,62 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn legacy_marker_hashes_match_the_persisted_rust_195_vectors() {
+        for (answer, expected) in [
+            ("", "bd60acb658c79e45"),
+            ("Use green", "b50599ca9b92e684"),
+            ("abc", "4aa3e4b34416e6c9"),
+            ("αβγ", "8244dfe76692d0bc"),
+            (
+                "a longer answer with enough bytes to cross several blocks",
+                "ecc580cc6f08ce95",
+            ),
+        ] {
+            assert_eq!(legacy_decision_digest(answer.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn decisions_use_stable_sha256_markers_and_finish_legacy_partial_writes() {
+        let old = fixture();
+        let legacy = "<!-- drover-decision:5:legacy:b50599ca9b92e684 -->";
+        std::fs::write(old.path().join("issues/05-ticket.md"),format!("# Legacy\nType: task\nStatus: resolved\nOwner decision: yes\n\n## Answer\n\nUse green\n\n{legacy}\n")).unwrap();
+        let snapshot = read(old.path());
+        execute_sync(SourceOperation::Resolve {
+            checkout: old.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            location: snapshot.location,
+            ticket: 5,
+            revision: "old preview".into(),
+            request_id: "legacy".into(),
+            answer: "Use green".into(),
+        })
+        .unwrap();
+        assert!(std::fs::read_to_string(old.path().join("map.md"))
+            .unwrap()
+            .contains(legacy));
+        let fresh = fixture();
+        let snapshot = read(fresh.path());
+        execute_sync(SourceOperation::Resolve {
+            checkout: fresh.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            location: snapshot.location,
+            ticket: 5,
+            revision: snapshot.revision,
+            request_id: "stable".into(),
+            answer: "Use green".into(),
+        })
+        .unwrap();
+        let marker="<!-- drover-decision:5:stable:sha256:532794f1571c02cdd8b4602200081220d9bd7eb1c0539be4a1a7c93bbc548ee6 -->";
+        assert!(
+            std::fs::read_to_string(fresh.path().join("issues/05-ticket.md"))
+                .unwrap()
+                .contains(marker),
+            "decision marker is not the specified SHA-256 digest"
+        );
+    }
+
     #[test]
     fn maps_sharing_an_issues_directory_serialize_claims() {
         let dir = fixture();
