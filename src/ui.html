@@ -596,7 +596,7 @@ function detail() {
 const renderingPointers = new Set();
 let pointerRenderHeld = false, deferredRender = false;
 const deferredHistorySections = new Set();
-document.addEventListener('pointerdown', e => { renderingPointers.add(e.pointerId); pointerRenderHeld = true; }, true);
+document.addEventListener('pointerdown', e => { if(e.button!==0 || e.ctrlKey) return; renderingPointers.add(e.pointerId); pointerRenderHeld = true; }, true);
 function releasePointerRender(e) {
   if(e) renderingPointers.delete(e.pointerId); else renderingPointers.clear();
   setTimeout(() => {
@@ -611,6 +611,7 @@ function releasePointerRender(e) {
 }
 // Click identity is now fixed; owner handlers retain synchronous rendering.
 document.addEventListener('click', () => { if(!renderingPointers.size) pointerRenderHeld = false; }, true);
+document.addEventListener('contextmenu', () => releasePointerRender(), true);
 window.addEventListener('pointerup', releasePointerRender, true);
 window.addEventListener('pointercancel', releasePointerRender, true);
 window.addEventListener('lostpointercapture', releasePointerRender, true);

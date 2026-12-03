@@ -97,6 +97,20 @@ try {
  await a.evaluate(()=>{document.activeElement.blur();document.dispatchEvent(new KeyboardEvent('keydown',{key:'-',repeat:true,bubbles:true}));});
  await new Promise(r=>setTimeout(r,300));await a.evaluate(()=>refresh(true));
  assert.equal(await a.evaluate(()=>wsOf('wb').priority),'now','auto-repeat must not lower priority');
+ for(const [button,ctrlKey,label] of [[2,false,'right'],[0,true,'control']]) {
+  const text=await a.evaluate(({button,ctrlKey,label})=>{
+   document.dispatchEvent(new PointerEvent('pointerdown',{pointerId:17,button,ctrlKey,bubbles:true}));
+   D.projects[0].name='Updated '+label;render();return $('rail').textContent;
+  },{button,ctrlKey,label});
+  assert.match(text,new RegExp('Updated '+label),'non-primary interaction must not freeze rendering');
+  await a.evaluate(()=>window.dispatchEvent(new PointerEvent('pointerup',{pointerId:17})));
+ }
+ await a.evaluate(()=>{
+  document.dispatchEvent(new PointerEvent('pointerdown',{pointerId:18,button:0,bubbles:true}));
+  D.projects[0].name='Updated context menu';render();
+  document.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}));
+ });
+ await a.waitForFunction(()=>$('rail').textContent.includes('Updated context menu'));
  assert.deepEqual(errors,[]);
  console.log('review polish browser regressions passed');
 } finally {await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
