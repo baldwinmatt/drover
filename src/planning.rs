@@ -387,8 +387,9 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             continue;
         }
         ensure!(
-            !name.chars().any(char::is_control),
-            "ticket filename contains control characters: {name:?}"
+            p.to_str()
+                .is_some_and(|path| !path.chars().any(char::is_control)),
+            "ticket path contains control characters: {p:?}"
         );
         ensure!(tickets.len() < MAX_TICKETS, "map exceeds 128 tickets");
         let number = num
@@ -1372,6 +1373,16 @@ mod tests {
             );
             std::fs::rename(&bad, &ticket).unwrap();
         }
+        let issues = dir.path().join("issues");
+        let shared = dir.path().join("shared\u{8}");
+        std::fs::rename(&issues, &shared).unwrap();
+        std::os::unix::fs::symlink(&shared, &issues).unwrap();
+        assert!(
+            snapshot_at(dir.path().to_str().unwrap(), "map.md").is_err(),
+            "resolved ticket directory controls reached dispatch paths"
+        );
+        std::fs::remove_file(&issues).unwrap();
+        std::fs::rename(&shared, &issues).unwrap();
         std::fs::rename(dir.path().join("map.md"), dir.path().join("map\u{8}.md")).unwrap();
         assert!(
             snapshot_at(dir.path().to_str().unwrap(), "map\u{8}.md").is_err(),
