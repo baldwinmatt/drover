@@ -1,6 +1,7 @@
 // Real Chrome, real hub/MCP, synthetic Herdr: workstream ledger history.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {guardRequest} from './request-interception.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,writeFileSync,appendFileSync,rmSync,unlinkSync,mkdirSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
@@ -65,7 +66,19 @@ try{
  await page.waitForSelector(section+` [data-sel="run:${adopted}"]`,{timeout:15000});await page.focus(section+` [data-sel="run:${adopted}"]`);await page.keyboard.press('Enter');await page.waitForSelector('#detail [data-status="running"]');await click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector(section+` [data-sel="artifact:${document.id}"]`);await click(section+` [data-sel="artifact:${document.id}"]`);await page.waitForSelector(`#detail [data-artifact="${document.id}"]`);
  const content=value=>JSON.parse(JSON.stringify(value,(key,value)=>key.endsWith('_cursor')?undefined:value));const before=content((await api('/workstreams/'+ws+'/history')).history);bridge.kill();bridge=null;await stop();await start();await login('#ws:'+ws);await page.waitForFunction(s=>document.querySelector(s)?.innerText.includes('PR handoff acknowledged'),{timeout:15000},section);assert.deepEqual(content((await api('/workstreams/'+ws+'/history')).history),before);
  // An obsolete delayed response cannot put another workstream's history in the pane.
- await page.setRequestInterception(true);let held,hold=false;const intercepted=request=>{if(hold&&!held&&request.url().endsWith('/workstreams/'+ws+'/history')){held=request;hold=false;}else request.continue();};page.on('request',intercepted);await click(`#rail [data-sel="ws:${other}"]`);await page.waitForSelector(`[data-workstream-history="${other}"] [data-history-entry]`);hold=true;await click(`#rail [data-sel="ws:${ws}"]`);for(let i=0;!held&&i<50;i++)await new Promise(r=>setTimeout(r,20));assert(held);await click(`#rail [data-sel="ws:${other}"]`);await held.continue();await new Promise(r=>setTimeout(r,100));assert(await page.$(`[data-workstream-history="${other}"]`));page.off('request',intercepted);await page.setRequestInterception(false);
+ await page.setRequestInterception(true);let held,hold=false,holdOther=false;const otherHeld=[];
+ const intercepted=guardRequest(errors,async request=>{const path=new URL(request.url()).pathname;if(holdOther&&path.endsWith('/workstreams/'+other+'/history'))otherHeld.push(request);else if(hold&&!held&&path.endsWith('/workstreams/'+ws+'/history')){held=request;hold=false;}else await request.continue();});
+ page.on('request',intercepted);await click(`#rail [data-sel="ws:${other}"]`);await page.waitForSelector(`[data-workstream-history="${other}"] [data-history-entry]`);
+ hold=true;await click(`#rail [data-sel="ws:${ws}"]`);for(let i=0;!held&&i<50;i++)await new Promise(r=>setTimeout(r,20));assert(held);
+ await click(`#rail [data-sel="ws:${other}"]`);
+ await page.waitForFunction(id=>historyView.workstream_id===id&&![...historyRequests.keys()].some(key=>JSON.parse(key)[0]===id),{},other);
+ const otherEntries=await page.$$eval(`[data-workstream-history="${other}"] [data-history-entry]`,entries=>entries.map(e=>e.textContent));
+ holdOther=true;await held.continue();
+ await page.waitForFunction(id=>![...historyRequests.keys()].some(key=>JSON.parse(key)[0]===id),{},ws);
+ assert.equal(await page.evaluate(()=>historyView.workstream_id),other,'stale response clobbered the selected history state');
+ assert.deepEqual(await page.$$eval(`[data-workstream-history="${other}"] [data-history-entry]`,entries=>entries.map(e=>e.textContent)),otherEntries);
+ holdOther=false;await Promise.all(otherHeld.map(request=>request.continue()));page.off('request',intercepted);await page.setRequestInterception(false);
+
  await click(`#rail [data-sel="ws:${ws}"]`);const ledger=readFileSync(join(dir,'ledger.jsonl'),'utf8');unlinkSync(join(dir,'ledger.jsonl'));await page.waitForFunction(s=>document.querySelector(s)?.innerText.includes('ledger is missing'),{timeout:15000},section);assert.equal((await api('/runs')).runs.length,2);writeFileSync(join(dir,'ledger.jsonl'),ledger+'{"unfinished":');await page.waitForFunction(s=>document.querySelector(s)?.innerText.includes('Some ledger entries'),{timeout:15000},section);assert(await page.$(section+' [data-report-count]'));unlinkSync(join(dir,'ledger.jsonl'));mkdirSync(join(dir,'ledger.jsonl'));await page.waitForFunction(s=>document.querySelector(s)?.innerText.includes('History could not be read'),{timeout:15000},section);assert.equal((await api('/overview')).workstreams.length,2);
  // Complete history and all report links remain reachable through bounded pages.
  rmSync(join(dir,'ledger.jsonl'),{recursive:true});
