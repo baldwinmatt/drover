@@ -102,7 +102,7 @@ pub fn source_error(error: anyhow::Error) -> crate::herdr::HerdrError {
             "source_unavailable"
         }
         .into(),
-        message: error.to_string(),
+        message: format!("{error:#}"),
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -373,23 +373,31 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
         let Some((num, _)) = name.split_once('-') else {
             continue;
         };
-        if p.extension().is_none_or(|s| s != "md") || !num.chars().all(|c| c.is_ascii_digit()) {
+        if num.is_empty()
+            || p.extension().is_none_or(|s| s != "md")
+            || !num.chars().all(|c| c.is_ascii_digit())
+        {
             continue;
         }
         ensure!(tickets.len() < MAX_TICKETS, "map exceeds 128 tickets");
-        let number = num.parse::<u32>().context("invalid ticket number")?;
+        let number = num
+            .parse::<u32>()
+            .with_context(|| format!("invalid ticket number in {name}"))?;
         ensure!(
             number > 0 && !tickets.iter().any(|t: &MapTicket| t.number == number),
-            "duplicate or zero ticket number"
+            "duplicate or zero ticket number in {name}"
         );
-        let text = read_text(&p)?;
+        let text = read_text(&p).with_context(|| format!("reading ticket {name}"))?;
         revision.extend_from_slice(name.as_bytes());
         revision.extend_from_slice(text.as_bytes());
-        tickets.push(parse_ticket(
-            number,
-            p.strip_prefix(&root)?.to_string_lossy().into(),
-            &text,
-        )?);
+        tickets.push(
+            parse_ticket(
+                number,
+                p.strip_prefix(&root)?.to_string_lossy().into(),
+                &text,
+            )
+            .with_context(|| format!("parsing ticket {name}"))?,
+        );
     }
     tickets.sort_by_key(|t| t.number);
     let states: BTreeMap<_, _> = tickets
@@ -1277,6 +1285,31 @@ mod tests {
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
     }
+    #[test]
+    fn draft_names_are_ignored_and_invalid_ticket_numbers_name_the_file() {
+        let dir = fixture();
+        std::fs::write(dir.path().join("issues/-draft.md"), "draft").unwrap();
+        assert_eq!(
+            snapshot_at(dir.path().to_str().unwrap(), "map.md")
+                .unwrap()
+                .tickets
+                .len(),
+            5
+        );
+        for name in ["00-template.md", "20241202120000-idea.md"] {
+            let file = dir.path().join("issues").join(name);
+            std::fs::write(&file, "template").unwrap();
+            let error =
+                source_error(snapshot_at(dir.path().to_str().unwrap(), "map.md").unwrap_err());
+            assert!(
+                error.message.contains(name),
+                "ticket error omitted {name}: {}",
+                error.message
+            );
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
     #[test]
     fn a_claim_cannot_bypass_an_unreadable_cancellation_marker() {
         let dir = fixture();
