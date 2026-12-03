@@ -3994,6 +3994,76 @@ fn map_preview(h: &Hub, cookie: &str, map: &str, ticket: u32) -> serde_json::Val
     v["source_preview"].clone()
 }
 #[test]
+fn a_held_remote_claim_does_not_block_local_confirmation_or_get_recovered_as_abandoned() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    let remote = dir.path().join("remote");
+    planning_fixture(&local);
+    planning_fixture(&remote);
+    let hold = dir.path().join("claim-hold");
+    std::fs::write(&hold, "").unwrap();
+    let spoke = start_spoke(&dir.path().join("spoke"), &[]);
+    let h = start_remote_hub(
+        &dir.path().join("hub"),
+        &spoke,
+        &[("FAKE_SSH_CLAIM_HOLD", hold.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    wait_host(&h, &cookie, "connected", |host| {
+        host["state"] == "connected"
+    });
+    let (lp, lw) = planning_project(&h, &cookie, &local, "local");
+    let (rp, rw) = planning_project(&h, &cookie, &remote, "linux");
+    let lm = register_synthetic_map(&h, &cookie, &lp, &lw, "local");
+    let rm = register_synthetic_map(&h, &cookie, &rp, &rw, "linux");
+    let local_preview = map_preview(&h, &cookie, &lm, 1);
+    let remote_preview = map_preview(&h, &cookie, &rm, 1);
+    std::thread::scope(|scope| {
+        let request =
+            serde_json::json!({"request_id":"held-remote-host","expected":remote_preview})
+                .to_string();
+        let hub_ref = &h;
+        let cookie_ref = &cookie;
+        let slow = scope.spawn(move || post(hub_ref, cookie_ref, "/api/source-launches", &request));
+        wait_until("remote claim reached its hold", || {
+            hold.with_extension("observed").exists()
+                || std::path::PathBuf::from(format!("{}.observed", hold.display())).exists()
+        });
+        let start = Instant::now();
+        let fast = post(
+            &h,
+            &cookie,
+            "/api/source-launches",
+            &serde_json::json!({"request_id":"independent-local-host","expected":local_preview})
+                .to_string(),
+        );
+        let elapsed = start.elapsed();
+        std::thread::sleep(Duration::from_millis(5500));
+        let runs = get(&h, &cookie, "/api/runs");
+        let active = runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source_request_id"] == "held-remote-host")
+            .unwrap()
+            .clone();
+        std::fs::remove_file(&hold).unwrap();
+        let slow = slow.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "remote claim blocked local confirmation for {elapsed:?}"
+        );
+        assert_eq!(fast.0, 200, "{}", fast.1);
+        assert_eq!(slow.0, 200, "{}", slow.1);
+        assert_eq!(
+            active["source_stage"], "preparing",
+            "active remote intent was recovered as abandoned: {active}"
+        );
+        assert_ne!(active["status"], "failed");
+    });
+}
+
+#[test]
 fn map_claim_precedes_launch_and_confirmations_replay_without_a_second_run() {
     let root = tempfile::tempdir().unwrap();
     planning_fixture(root.path());

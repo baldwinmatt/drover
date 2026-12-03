@@ -439,7 +439,7 @@ struct Hub {
     github_observations: tokio::sync::Mutex<()>,
     github_session: Arc<Mutex<crate::github::Session>>,
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
-    source_launches: tokio::sync::Mutex<()>,
+    source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_waits: Mutex<HashMap<String, usize>>,
     resuming_prompts: Mutex<HashSet<String>>,
@@ -2778,7 +2778,7 @@ pub async fn run(
         github_observations: tokio::sync::Mutex::new(()),
         github_session: Default::default(),
         reconcile_retries: Default::default(),
-        source_launches: tokio::sync::Mutex::new(()),
+        source_launches: Default::default(),
         source_observations: Mutex::new(HashMap::new()),
         active_waits: Mutex::new(HashMap::new()),
         resuming_prompts: Mutex::new(HashSet::new()),
@@ -2808,35 +2808,7 @@ pub async fn run(
     let planning = hub.clone();
     tokio::spawn(async move {
         loop {
-            if let Ok(_idle) = planning.source_launches.try_lock() {
-                let unstarted: Vec<_> = planning
-                    .store
-                    .lock()
-                    .unwrap()
-                    .data
-                    .runs
-                    .iter()
-                    .filter(|r| {
-                        matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
-                            && matches!(
-                                r.source_stage,
-                                Some(
-                                    crate::planning::SourceStage::Preparing
-                                        | crate::planning::SourceStage::Claimed
-                                )
-                            )
-                    })
-                    .map(|r| r.id.clone())
-                    .collect();
-                for id in unstarted {
-                    planning.set(&id, |r| {
-                        r.status = RunStatus::Failed;
-                        r.detail =
-                            "Source launch stopped before the Herdr attempt; nothing started"
-                                .into();
-                    });
-                }
-            }
+            planning.recover_unstarted_sources();
             let failed: Vec<_> = planning
                 .store
                 .lock()
@@ -3377,14 +3349,74 @@ impl Hub {
         }
         Ok(preview)
     }
+    fn source_launch_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.source_launches
+            .lock()
+            .unwrap()
+            .entry(host.into())
+            .or_default()
+            .clone()
+    }
+    fn recover_unstarted_sources(&self) {
+        let candidates: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .filter(|r| {
+                matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
+                    && matches!(
+                        r.source_stage,
+                        Some(
+                            crate::planning::SourceStage::Preparing
+                                | crate::planning::SourceStage::Claimed
+                        )
+                    )
+            })
+            .map(|r| (r.id.clone(), r.host.clone()))
+            .collect();
+        let hosts: HashSet<_> = candidates.iter().map(|(_, host)| host.clone()).collect();
+        for host in hosts {
+            let lock = self.source_launch_lock(&host);
+            let Ok(_idle) = lock.try_lock() else {
+                continue;
+            };
+            for (id, _) in candidates
+                .iter()
+                .filter(|(_, candidate)| candidate == &host)
+            {
+                self.set(id, |r| {
+                    if matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
+                        && matches!(
+                            r.source_stage,
+                            Some(
+                                crate::planning::SourceStage::Preparing
+                                    | crate::planning::SourceStage::Claimed
+                            )
+                        )
+                    {
+                        r.status = RunStatus::Failed;
+                        r.detail =
+                            "Source launch stopped before the Herdr attempt; nothing started"
+                                .into();
+                    }
+                });
+            }
+        }
+    }
     async fn launch_source(
         self: &Arc<Self>,
         request_id: &str,
         expected: &crate::planning::SourcePreview,
     ) -> Result<Run> {
         crate::planning::valid_id(request_id)?;
-        // Serializes accepted intents, not source reads or long agent startup.
-        let _launch = self.source_launches.lock().await;
+        // Serialize revalidation and claim only against this execution host.
+        // Recovery uses the same host gate; other hosts remain independent.
+        self.herdr_for(&expected.settings.host)?;
+        let launch = self.source_launch_lock(&expected.settings.host);
+        let _launch = launch.lock().await;
         if let Some(run) = self
             .store
             .lock()
@@ -3709,7 +3741,7 @@ mod tests {
             github_observations: tokio::sync::Mutex::new(()),
             github_session: Default::default(),
             reconcile_retries: Default::default(),
-            source_launches: tokio::sync::Mutex::new(()),
+            source_launches: Default::default(),
             source_observations: Mutex::new(HashMap::new()),
             active_waits: Mutex::new(HashMap::new()),
             resuming_prompts: Mutex::new(HashSet::new()),
