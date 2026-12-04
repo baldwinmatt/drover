@@ -6,7 +6,7 @@ use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -711,6 +711,7 @@ impl RemoteMcp {
         }
     }
     pub async fn prompt_run(&self, run_id: &str, pane: &str, prompt: &str) -> Result<()> {
+        let _guard = self.input.lock().await;
         let run = self
             .store
             .lock()
@@ -758,7 +759,11 @@ impl RemoteMcp {
             })
             .cloned()
             .collect();
+        let mut woken = HashSet::new();
         for q in pending {
+            if woken.contains(&q.run_id) {
+                continue;
+            }
             if self.waits.lock().unwrap().contains_key(&q.id) {
                 continue;
             }
@@ -794,7 +799,10 @@ impl RemoteMcp {
                         .iter_mut()
                         .find(|x| x.id == q.id)
                         .context("question missing")?;
-                    ensure!(q.wake_outcome.is_none(), "wake already attempted");
+                    ensure!(
+                        q.status == QuestionStatus::AnswerSaved && q.wake_outcome.is_none(),
+                        "answer delivered or wake already attempted"
+                    );
                     q.wake_outcome = Some(InputOutcome::Sending);
                     Ok(())
                 })
@@ -802,6 +810,7 @@ impl RemoteMcp {
             {
                 continue;
             }
+            woken.insert(q.run_id.clone());
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
             let outcome = if self.herdr.prompt(&live.pane_id, &prompt).await.is_ok() {
                 InputOutcome::Submitted
@@ -857,6 +866,130 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    async fn wake_fixture(dir: &Path, gate: bool) -> (Arc<RemoteMcp>, Run, String, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut run, _) = runs(dir);
+        run.pane_id = Some("pane".into());
+        run.terminal_id = Some("terminal".into());
+        run.agent_session = Some("conversation".into());
+        run.status = RunStatus::Running;
+        let script = dir.join("herdr");
+        let snapshot = json!({"panes":[{"pane_id":"pane","terminal_id":"terminal","agent_status":"idle"}],"agents":[{"pane_id":"pane","name":"claude","agent_session":{"kind":"id","value":"conversation"}}]});
+        std::fs::write(&script,format!("#!/bin/sh\ncase \"$3 $4\" in\n'api snapshot') {}printf '%s\\n' '{}' ;;\n'agent prompt') echo prompt >> '{}'; echo '{{}}' ;;\nesac\n", if gate { format!("if [ -e '{}' ]; then touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; fi; ", dir.join("hold").display(), dir.join("entered").display(),dir.join("release").display()) } else {String::new()}, snapshot, dir.join("prompts").display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mcp = Arc::new(
+            RemoteMcp::open(
+                dir,
+                &dir.join("s.sock"),
+                HerdrClient::new(script.to_str().unwrap(), "demo"),
+            )
+            .unwrap(),
+        );
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let mut ids = vec![];
+        for text in ["First?", "Second?"] {
+            let q = mcp
+                .agent(
+                    &token,
+                    Request::AskQuestion {
+                        run_id: run.id.clone(),
+                        text: text.into(),
+                        choices: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(q["question"]["id"].as_str().unwrap().to_owned());
+        }
+        mcp.sync(
+            &[],
+            &ids.iter()
+                .map(|id| RemoteAnswer {
+                    run_id: run.id.clone(),
+                    question_id: id.clone(),
+                    answer: "yes".into(),
+                })
+                .collect::<Vec<_>>(),
+            0,
+        )
+        .unwrap();
+        mcp.store
+            .lock()
+            .unwrap()
+            .edit(|d| {
+                for q in &mut d.questions {
+                    q.answered_ms = Some(0);
+                }
+                Ok(())
+            })
+            .unwrap();
+        if gate {
+            std::fs::write(dir.join("hold"), "hold").unwrap();
+        }
+        (mcp, run, token, ids)
+    }
+
+    #[tokio::test]
+    async fn multiple_saved_answers_wake_a_run_only_once_per_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, _, _, _) = wake_fixture(dir.path(), false).await;
+        mcp.wake().await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("prompts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_fetched_during_wake_probe_does_not_receive_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, run, token, ids) = wake_fixture(dir.path(), true).await;
+        let worker = mcp.clone();
+        let wake = tokio::spawn(async move {
+            worker.wake().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for id in ids {
+            mcp.agent(
+                &token,
+                Request::WaitAnswer {
+                    run_id: run.id.clone(),
+                    question_id: id.clone(),
+                    wait_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+            mcp.agent(
+                &token,
+                Request::AckDelivery {
+                    run_id: run.id.clone(),
+                    question_id: id,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("release"), "go").unwrap();
+        wake.await.unwrap();
+        assert!(
+            !dir.path().join("prompts").exists(),
+            "delivered answers still received wake input"
+        );
+    }
+
     #[test]
     fn idle_execution_host_sync_does_not_write_state() {
         let dir = tempfile::tempdir().unwrap();
