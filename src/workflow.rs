@@ -88,6 +88,16 @@ pub fn supported_cli(cli: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_prompt_text(text: &str, field: &str) -> Result<()> {
+    if text
+        .chars()
+        .any(|c| c.is_ascii_control() && !matches!(c, '\n' | '\t'))
+    {
+        bail!("{field} contains a control character; use only text, tabs, and newlines");
+    }
+    Ok(())
+}
+
 pub fn validate_fields(fields: &WorkflowFields) -> Result<()> {
     if fields.name.trim().is_empty() || fields.name.chars().count() > 200 {
         bail!("workflow name must contain 1 to 200 characters");
@@ -95,6 +105,7 @@ pub fn validate_fields(fields: &WorkflowFields) -> Result<()> {
     if fields.instructions.chars().count() > 16000 {
         bail!("workflow instructions must be at most 16000 characters");
     }
+    validate_prompt_text(&fields.instructions, "workflow instructions")?;
     if let Some(cli) = &fields.cli {
         supported_cli(cli)?;
     }
@@ -212,9 +223,10 @@ pub(crate) fn resolve_settings(
     let instructions = options
         .instructions
         .as_ref()
-        .unwrap_or(&workflow.fields.instructions)
-        .trim()
-        .to_string();
+        .unwrap_or(&workflow.fields.instructions);
+    validate_prompt_text(instructions, "workflow instructions")?;
+    validate_prompt_text(&options.prompt, "task prompt")?;
+    let instructions = instructions.trim().to_owned();
     let prompt = options.prompt.trim().to_string();
     if prompt.is_empty() || prompt.chars().count() > 16000 || instructions.chars().count() > 16000 {
         bail!("instructions and task prompt must each be at most 16000 characters, with a nonempty task prompt");
@@ -247,6 +259,53 @@ pub(crate) fn resolve_settings(
 mod tests {
     use super::*;
     use crate::state::Store;
+    #[test]
+    fn workflow_text_refuses_terminal_controls_but_keeps_tabs_and_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        store
+            .configure_project(
+                &project.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        let fields = WorkflowFields {
+            name: "Review".into(),
+            instructions: "Read\n\tcarefully".into(),
+            ..Default::default()
+        };
+        let workflow = store
+            .save_workflow(&project.id, None, fields.clone())
+            .unwrap();
+        let options = LaunchOptions {
+            workflow_id: workflow.id,
+            prompt: "Task\n\tline".into(),
+            ..Default::default()
+        };
+        assert!(resolve_settings(&store.data, &workstream.id, &options).is_ok());
+        for control in ['\x1b', '\x7f', '\r'] {
+            let unsafe_text = format!("Text{control}more");
+            let invalid_fields = WorkflowFields {
+                instructions: unsafe_text.clone(),
+                ..fields.clone()
+            };
+            assert!(validate_fields(&invalid_fields).is_err());
+            let invalid_prompt = LaunchOptions {
+                prompt: unsafe_text.clone(),
+                ..options.clone()
+            };
+            assert!(resolve_settings(&store.data, &workstream.id, &invalid_prompt).is_err());
+            let invalid_override = LaunchOptions {
+                instructions: Some(unsafe_text),
+                ..options.clone()
+            };
+            assert!(resolve_settings(&store.data, &workstream.id, &invalid_override).is_err());
+        }
+    }
+
     #[test]
     fn workflow_models_with_control_bytes_are_refused_before_launch() {
         for (cli, model) in [
