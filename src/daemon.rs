@@ -996,13 +996,18 @@ impl Hub {
             || (!active && panes.is_ok() && run.attention_since_ms.is_some())
         {
             let since = active.then(crate::state::now_ms);
-            if let Ok(updated) = self
+            let saved = self
                 .store
                 .lock()
                 .unwrap()
-                .update_run(&run.id, |r| r.attention_since_ms = since)
-            {
-                run = updated;
+                .update_run(&run.id, |r| r.attention_since_ms = since);
+            match saved {
+                Ok(updated) => run = updated,
+                Err(error) => {
+                    // Report the state just observed; the next observation retries.
+                    eprintln!("could not save attention state for {}: {error:#}", run.id);
+                    run.attention_since_ms = since;
+                }
             }
         }
         let trust_request_id = if run.host == LOCAL_HOST
@@ -6342,6 +6347,31 @@ for line in sys.stdin:
             .unwrap()
             .archived_ms
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_attention_save_is_still_reflected_in_the_view() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let run = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            let r = store.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+            store
+                .update_run(&r.id, |r| {
+                    r.launch_prompt_outcome = Some(InputOutcome::DeliveryUnknown)
+                })
+                .unwrap()
+        };
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let view = hub.view(run, &Ok(Vec::new())).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            view.run.attention_since_ms.is_some(),
+            "attention state must not depend on a successful save"
+        );
     }
 
     #[tokio::test]
