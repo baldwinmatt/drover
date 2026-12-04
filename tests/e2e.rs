@@ -7545,6 +7545,16 @@ fn run_summary_attention_keeps_old_local_outage_runs_and_excludes_other_sessions
             r.status = drover::state::RunStatus::Running;
         })
         .unwrap();
+    for archived in [false, true] {
+        let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = drover::state::RunStatus::Running;
+                r.archived_ms = archived.then_some(3);
+                r.completed_ms = (!archived).then_some(3);
+            })
+            .unwrap();
+    }
     let foreign = store
         .create_run(&w.id, "claude", "/tmp", "other-session")
         .unwrap();
@@ -7574,6 +7584,8 @@ fn run_summary_attention_keeps_old_local_outage_runs_and_excludes_other_sessions
     let cookie = login(&h);
     let panes = get(&h, &cookie, "/api/panes");
     assert_eq!(panes["affected_run_ids"], serde_json::json!([old.id]));
+    let hosts = get(&h, &cookie, "/api/hosts");
+    assert_eq!(hosts["hosts"][0]["affected_runs"], 1, "{hosts}");
     let recent = get(&h, &cookie, "/api/run-summaries/v1?limit=2");
     assert!(recent["runs"]
         .as_array()

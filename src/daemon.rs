@@ -1216,26 +1216,25 @@ impl Hub {
     }
 
     fn host_views(&self) -> Vec<HostView> {
-        let (runs, local_outage) = {
-            let store = self.store.lock().unwrap();
-            (
-                store.data.runs.clone(),
-                store.data.host_outages.get(&self.herdr.session).cloned(),
-            )
-        };
+        let local_outage = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .host_outages
+            .get(&self.herdr.session)
+            .cloned();
         let affected = |host: &str, session: &str, pin: &Option<String>| {
-            runs.iter()
-                .filter(|r| {
-                    r.host == host
-                        && r.herdr_session == session
-                        && &r.spoke_id == pin
-                        && matches!(
-                            r.status,
-                            RunStatus::Running | RunStatus::Launching | RunStatus::Unknown
-                        )
-                })
+            self.store
+                .lock()
+                .unwrap()
+                .data
+                .runs
+                .iter()
+                .filter(|r| affected_by_outage(r, host, session, pin.as_deref()))
                 .count()
         };
+        let local_target = self.store.lock().unwrap().data.local_herdr_target.clone();
         let mut out = vec![HostView {
             id: LOCAL_HOST.into(),
             local: true,
@@ -1252,7 +1251,7 @@ impl Hub {
             },
             spoke_id: None,
             herdr_session: self.herdr.session.clone(),
-            herdr_target: self.store.lock().unwrap().data.local_herdr_target.clone(),
+            herdr_target: local_target,
             last_seen_ms: None,
             down_since_ms: local_outage.as_ref().map(|o| o.started_ms),
             outage: 0,
@@ -1265,6 +1264,15 @@ impl Hub {
                 st.state,
                 HostState::Unreachable | HostState::IdentityMismatch
             );
+            let herdr_target = self
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .hosts
+                .iter()
+                .find(|h| h.id == *id)
+                .and_then(|h| h.herdr_target.clone());
             out.push(HostView {
                 id: id.clone(),
                 local: false,
@@ -1273,15 +1281,7 @@ impl Hub {
                 detail: st.detail,
                 spoke_id: st.spoke_id,
                 herdr_session: st.herdr_session.clone().unwrap_or_default(),
-                herdr_target: self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .data
-                    .hosts
-                    .iter()
-                    .find(|h| h.id == *id)
-                    .and_then(|h| h.herdr_target.clone()),
+                herdr_target,
                 last_seen_ms: st.last_seen_ms,
                 down_since_ms: st.down_since_ms,
                 outage: st.outage,
@@ -2560,8 +2560,9 @@ impl Hub {
                 limit,
                 filter,
             } => {
-                let selected = {
+                let (selected, local_outage) = {
                     let store = self.store.lock().unwrap();
+                    let local_outage = store.data.host_outages.contains_key(&self.herdr.session);
                     let pending: HashSet<_> = store
                         .data
                         .questions
@@ -2579,13 +2580,12 @@ impl Hub {
                                     || r.attention_since_ms.is_some()
                                     || r.awaiting_owner.is_some()
                                     || !r.unacknowledged_input_ids().is_empty()
-                                    || (r.host == LOCAL_HOST
-                                        && r.herdr_session == self.herdr.session
-                                        && r.status != RunStatus::Failed
-                                        && store
-                                            .data
-                                            .host_outages
-                                            .contains_key(&self.herdr.session))
+                                    || (affected_by_outage(
+                                        r,
+                                        LOCAL_HOST,
+                                        &self.herdr.session,
+                                        None,
+                                    ) && local_outage)
                                     || store.data.hosts.iter().any(|h| {
                                         h.id == r.host
                                             && h.link_status
@@ -2630,7 +2630,7 @@ impl Hub {
                             .map(|r| r.id.clone())
                             .collect::<HashSet<_>>()
                     });
-                    crate::run_list::select(
+                    let page = crate::run_list::select(
                         &store.data.runs,
                         cursor.as_deref(),
                         limit,
@@ -2647,13 +2647,19 @@ impl Hub {
                             page.total,
                             page.next_cursor,
                         )
-                    })
+                    });
+                    (page, local_outage)
                 };
                 match selected {
                     Err(e) => err(e),
                     Ok((runs, total, next_cursor)) => {
                         let mut summaries = Vec::new();
                         let mut snapshots = BTreeMap::new();
+                        if local_outage {
+                            if let Some(snapshot) = self.host_snapshot.lock().unwrap().clone() {
+                                snapshots.insert(LOCAL_HOST.to_owned(), snapshot);
+                            }
+                        }
                         for run in runs {
                             let host = run.host.clone();
                             if !snapshots.contains_key(&host) {
@@ -2832,11 +2838,7 @@ impl Hub {
                         .data
                         .runs
                         .iter()
-                        .filter(|r| {
-                            r.host == LOCAL_HOST
-                                && r.herdr_session == self.herdr.session
-                                && r.status != RunStatus::Failed
-                        })
+                        .filter(|r| affected_by_outage(r, LOCAL_HOST, &self.herdr.session, None))
                         .map(|r| r.id.clone())
                         .collect()
                 } else {
@@ -2866,6 +2868,15 @@ impl Hub {
             }
         }
     }
+}
+
+fn affected_by_outage(run: &Run, host: &str, session: &str, pin: Option<&str>) -> bool {
+    run.host == host
+        && run.herdr_session == session
+        && run.spoke_id.as_deref() == pin
+        && run.status != RunStatus::Failed
+        && run.archived_ms.is_none()
+        && run.completed_ms.is_none()
 }
 
 fn tracks_local_pane(r: &Run, pane: &Pane, session: &str) -> bool {
@@ -5460,6 +5471,51 @@ for line in sys.stdin:
             task.await.unwrap();
             assert!(updated.is_ok(), "a stalled host delayed a healthy map poll");
         }
+    }
+
+    #[tokio::test]
+    async fn outage_summary_pages_reuse_the_monitored_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hub = hub(dir.path());
+        {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Outage").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            for _ in 0..2 {
+                store
+                    .create_run(&workstream.id, "claude", "/tmp", "none")
+                    .unwrap();
+            }
+        }
+        let Response::Panes {
+            error: Some(error), ..
+        } = hub.handle(Request::Panes).await
+        else {
+            panic!("missing monitored outage");
+        };
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new("/usr/bin/false", "none");
+        let mut cursor = None;
+        for _ in 0..2 {
+            let Response::RunSummariesV1 {
+                runs, next_cursor, ..
+            } = hub
+                .handle(Request::RunSummariesV1 {
+                    cursor,
+                    limit: Some(1),
+                    filter: Default::default(),
+                })
+                .await
+            else {
+                panic!("missing summary page");
+            };
+            assert!(
+                runs[0].verification.reason.contains(&error.message),
+                "{:?}",
+                runs[0].verification
+            );
+            cursor = next_cursor;
+        }
+        assert!(cursor.is_none());
     }
 
     #[tokio::test]
