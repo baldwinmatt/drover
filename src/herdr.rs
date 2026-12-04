@@ -28,7 +28,11 @@ pub struct Pane {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HerdrError {
-    /// `not_installed`, `unavailable`, `timeout` or `bad_output`.
+    /// Local command failures use `not_installed`, `unavailable`, `timeout`,
+    /// `bad_output`, or `signal` (the Herdr child was killed by a signal).
+    /// After tab creation, a timeout, signal, or unreadable reply leaves the
+    /// outcome uncertain. `cwd_mismatch` and `agent_pane_busy` establish that
+    /// no agent started. Remote errors can carry additional transport kinds.
     pub kind: String,
     pub message: String,
 }
