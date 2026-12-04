@@ -827,6 +827,43 @@ fn launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_json::Value
 }
 
 #[test]
+fn fake_herdr_rejects_arguments_outside_the_agent_start_contract() {
+    let expected = [
+        (4, "bad.name", "invalid_agent_name"),
+        (6, "unsupported", "invalid_agent_kind"),
+        (8, "w1:p99", "pane_not_found"),
+        (10, "2000", "invalid_agent_timeout"),
+        (10, "300001", "invalid_agent_timeout"),
+        (12, "argument\x7f", "invalid_agent_args"),
+    ];
+    for (index, changed, diagnostic) in expected {
+        let mut args = [
+            "--session",
+            "demo",
+            "agent",
+            "start",
+            "run_fixture",
+            "--kind",
+            "claude",
+            "--pane",
+            "w1:p9",
+            "--timeout",
+            "60000",
+            "--",
+            "valid argument",
+        ];
+        args[index] = changed;
+        let mut command = Command::new(FAKE_HERDR);
+        command
+            .args(args)
+            .env_remove("HERDR_SESSION")
+            .env_remove("HERDR_SOCKET_PATH");
+        let stderr = failed_start_stderr(&mut command, diagnostic);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+}
+
+#[test]
 fn launch_records_a_durable_run_and_starts_claude() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("herdr.log");
@@ -857,7 +894,9 @@ fn launch_records_a_durable_run_and_starts_claude() {
         "{calls}"
     );
     assert!(
-        calls.contains(&format!("agent start {id} --kind claude --pane w1:p9")),
+        calls.contains(&format!(
+            "agent start {id} --kind claude --pane w1:p9 --timeout 60000 --"
+        )),
         "{calls}"
     );
 

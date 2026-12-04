@@ -13,6 +13,10 @@ if [ "$1 $2" = "integration status" ]; then
   exit 0
 fi
 [ "$1" = "--session" ] || { echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2; }
+if [ "${HERDR_SESSION+x}" = x ] || [ "${HERDR_SOCKET_PATH+x}" = x ]; then
+  echo '{"error":{"code":"inherited_target","message":"the fixture inherited a Herdr target"}}' >&2
+  exit 2
+fi
 session=$2; shift 2
 if [ -n "$FAKE_HERDR_LOG" ]; then
   # Kernel-owned advisory locks survive cancellation without leaving a stale
@@ -81,6 +85,30 @@ PYDIR
   else printf '✳ Claude Code\n❯ \n'; fi
 ;;
 "agent start")
+  python3 - "$@" <<'PYSTART' || exit $?
+import json, re, sys
+
+def reject(code):
+    print(json.dumps({"error": {"code": code, "message": code.replace("_", " ")}}), file=sys.stderr)
+    sys.exit(1)
+
+args = sys.argv[1:]
+if len(args) < 9 or args[3:9:2] != ["--kind", "--pane", "--timeout"]:
+    reject("invalid_agent_args")
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args[2]):
+    reject("invalid_agent_name")
+if args[4] not in {"claude", "codex", "opencode"}:
+    reject("invalid_agent_kind")
+# This fixture always creates its launch shell as w1:p9.
+if args[6] != "w1:p9":
+    reject("pane_not_found")
+if not re.fullmatch(r"[0-9]{1,6}", args[8]) or not 3000 <= int(args[8]) <= 300000:
+    reject("invalid_agent_timeout")
+if args[9:10] not in ([], ["--"]) or any(
+    ord(c) < 32 or ord(c) == 127 for arg in args[10:] for c in arg
+):
+    reject("invalid_agent_args")
+PYSTART
   if [ "$FAKE_HERDR_PANE_BUSY" = 1 ]; then
     echo '{"error":{"code":"agent_pane_busy","message":"agent target pane is not an available shell"}}' >&2
     exit 1
