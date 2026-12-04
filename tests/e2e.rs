@@ -8034,6 +8034,54 @@ fn run_summary_search_finds_readable_names_beyond_the_recent_page() {
 }
 
 #[test]
+fn search_cursor_rejects_a_rename_that_changes_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("Project").unwrap();
+    let ws = store.create_workstream(&project.id, "Runs").unwrap();
+    let mut ids = Vec::new();
+    for created_ms in [1, 2] {
+        let run = store.create_run(&ws.id, "claude", "/tmp", "demo").unwrap();
+        store
+            .update_run(&run.id, |run| run.created_ms = created_ms)
+            .unwrap();
+        store
+            .name_run(
+                &run.id,
+                drover::state::AgentKind::None,
+                Some("Matching name"),
+            )
+            .unwrap();
+        ids.push(run.id);
+    }
+    drop(store);
+    let hub = start(dir.path(), "demo");
+    let cookie = login(&hub);
+    let route = "/api/run-summaries/v1?search=Matching&limit=1";
+    let first = get(&hub, &cookie, route);
+    assert_eq!(first["runs"][0]["id"], ids[1]);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (status, body) = post(
+        &hub,
+        &cookie,
+        &format!("/api/runs/{}/name", ids[0]),
+        r#"{"agent_kind":"none","custom_name":"Renamed"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let encoded = url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>();
+    let (status, _, body) = req(
+        hub.port,
+        "GET",
+        &format!("{route}&cursor={encoded}"),
+        "localhost",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("cursor"), "{body}");
+}
+
+#[test]
 fn run_summary_attention_keeps_old_local_outage_runs_and_excludes_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
