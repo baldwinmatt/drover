@@ -1126,6 +1126,66 @@ fn adopt_refuses_a_non_claude_agent() {
 }
 
 #[test]
+fn late_mcp_cancel_preserves_answer_acknowledgment() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("hub.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let accept = || {
+        let mut peer = None;
+        wait_until("MCP daemon connection", || match listener.accept() {
+            Ok((stream, _)) => {
+                peer = Some(stream);
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("accept failed: {error}"),
+        });
+        std::io::BufReader::new(peer.unwrap())
+    };
+    let mut bridge = McpClient::from_command(
+        env!("CARGO_BIN_EXE_drover"),
+        &[
+            "mcp".into(),
+            "--socket".into(),
+            socket.to_str().unwrap().into(),
+            "--run".into(),
+            "test".into(),
+        ],
+    );
+    let id = bridge.tool_send("drover_get_answer", serde_json::json!({"question_id":"q"}));
+    let mut wait = accept();
+    let request = json(&read_line_with_timeout(&mut wait, Duration::from_secs(2)).unwrap());
+    assert_eq!(request["op"], "wait_answer");
+    writeln!(wait.get_mut(), "{}", serde_json::json!({
+        "ok":true,
+        "question":{"id":"q","run_id":"test","text":"Ready?","status":"answer_saved","answer":"Yes","asked_ms":1},
+    })).unwrap();
+    assert_eq!(bridge.recv()["id"], id);
+
+    let mut ack = accept();
+    let request = json(&read_line_with_timeout(&mut ack, Duration::from_secs(2)).unwrap());
+    assert_eq!(request["op"], "ack_delivery");
+    writeln!(
+        bridge.child.stdin.as_mut().unwrap(),
+        "{}",
+        serde_json::json!({
+            "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}
+        })
+    )
+    .unwrap();
+    let ping = bridge.send("ping", serde_json::json!({}));
+    assert_eq!(bridge.recv()["id"], ping);
+    let held = read_line_with_timeout(&mut ack, Duration::from_millis(250));
+    assert!(
+        matches!(&held, Err(error) if error.kind() == std::io::ErrorKind::TimedOut),
+        "late cancellation dropped the acknowledgment connection: {held:?}"
+    );
+    writeln!(ack.get_mut(), "{{\"ok\":true}}").unwrap();
+}
+
+#[test]
 fn mcp_stdio_drains_requests_after_eof() {
     let mut bridge = McpClient::from_command(
         env!("CARGO_BIN_EXE_drover"),

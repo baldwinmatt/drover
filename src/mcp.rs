@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::task::AbortHandle;
@@ -333,11 +334,15 @@ impl Bridge {
 }
 
 type Out = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
+type InFlight = Arc<Mutex<HashMap<String, (AbortHandle, Arc<AtomicBool>)>>>;
 
-async fn send(out: &Out, msg: &Value) -> Result<()> {
+async fn send(out: &Out, msg: &Value, sending: Option<&AtomicBool>) -> Result<()> {
     let mut line = serde_json::to_vec(msg)?;
     line.push(b'\n');
     let mut o = out.lock().await;
+    if let Some(sending) = sending {
+        anyhow::ensure!(!sending.swap(true, Ordering::AcqRel), "request cancelled");
+    }
     o.write_all(&line).await?;
     o.flush().await?;
     Ok(())
@@ -347,7 +352,7 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value) {
+async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool) {
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -370,7 +375,7 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value) {
             let reply = json!({"jsonrpc": "2.0", "id": id, "result": {
                 "content": [{"type": "text", "text": text}], "isError": is_error}});
             // Confirm delivery only once the result is on its way to the agent.
-            if send(&out, &reply).await.is_ok() {
+            if send(&out, &reply, Some(sending)).await.is_ok() {
                 if let Some(q) = delivered {
                     let _ = bridge
                         .daemon(Request::AckDelivery {
@@ -384,12 +389,22 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value) {
         }
         _ => {
             if !id.is_null() {
-                let _ = send(&out, &rpc_error(&id, -32601, "method not found")).await;
+                let _ = send(
+                    &out,
+                    &rpc_error(&id, -32601, "method not found"),
+                    Some(sending),
+                )
+                .await;
             }
             return;
         }
     };
-    let _ = send(&out, &json!({"jsonrpc": "2.0", "id": id, "result": result})).await;
+    let _ = send(
+        &out,
+        &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Some(sending),
+    )
+    .await;
 }
 
 /// Serve one run's MCP session on stdin and stdout until stdin closes.
@@ -404,7 +419,7 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
         token,
     });
     let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let inflight: Arc<Mutex<HashMap<String, AbortHandle>>> = Arc::default();
+    let inflight: InFlight = Arc::default();
     let mut input = BufReader::new(tokio::io::stdin());
     let mut tasks = tokio::task::JoinSet::new();
     let mut line = Vec::new();
@@ -413,14 +428,17 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
         line.clear();
         while tasks.try_join_next().is_some() {}
         let Ok(msg) = message else {
-            let _ = send(&out, &rpc_error(&Value::Null, -32700, "parse error")).await;
+            let _ = send(&out, &rpc_error(&Value::Null, -32700, "parse error"), None).await;
             continue;
         };
         if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
             // A cancelled call must not consume an answer the agent will not see.
             if let Some(rid) = msg.pointer("/params/requestId") {
-                if let Some(h) = inflight.lock().unwrap().remove(&rid.to_string()) {
-                    h.abort();
+                if let Some((task, sending)) = inflight.lock().unwrap().remove(&rid.to_string()) {
+                    // Once a reply has begun, finish writing it and acknowledging delivery.
+                    if !sending.swap(true, Ordering::AcqRel) {
+                        task.abort();
+                    }
                 }
             }
             continue;
@@ -428,17 +446,25 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
         let key = msg.get("id").map(|i| i.to_string());
         let (b, o, map) = (bridge.clone(), out.clone(), inflight.clone());
         let k2 = key.clone();
+        let sending = Arc::new(AtomicBool::new(false));
+        let reply = sending.clone();
         // Hold the lock across the spawn so a fast task cannot remove its
         // entry before it is inserted.
         let mut running = inflight.lock().unwrap();
         let task = tasks.spawn(async move {
-            handle(b, o, msg).await;
+            handle(b, o, msg, &reply).await;
             if let Some(k) = k2 {
-                map.lock().unwrap().remove(&k);
+                let mut running = map.lock().unwrap();
+                if running
+                    .get(&k)
+                    .is_some_and(|(_, flag)| Arc::ptr_eq(flag, &reply))
+                {
+                    running.remove(&k);
+                }
             }
         });
         if let Some(k) = key {
-            running.insert(k, task);
+            running.insert(k, (task, sending));
         }
     }
     while tasks.join_next().await.is_some() {}
