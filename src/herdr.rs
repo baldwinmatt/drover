@@ -130,7 +130,34 @@ impl HerdrClient {
             args.extend(["--env", value.as_str()]);
         }
         let out = self.exec(&args, self.timeout).await?;
-        parse_new_tab(&out)
+        let (tab, actual) = parse_new_tab(&out)?;
+        if let Some(actual) = actual.filter(|actual| actual != cwd) {
+            let same_directory = crate::filesystem_probe({
+                let requested = cwd.to_owned();
+                let reported = actual.clone();
+                move || Ok(std::fs::canonicalize(requested)? == std::fs::canonicalize(reported)?)
+            })
+            .await
+            .unwrap_or(false);
+            if !same_directory {
+                let detail = format!(
+                    "Herdr opened the tab in {actual:?} instead of {cwd:?}; no agent was started"
+                );
+                let mut error = HerdrError::new("cwd_mismatch", detail);
+                if let Some(tab_id) = tab.tab_id.as_deref() {
+                    if let Err(close_error) =
+                        self.exec(&["tab", "close", tab_id], self.timeout).await
+                    {
+                        error.message.push_str(&format!(
+                            "; could not close the shell tab: {}",
+                            close_error.message
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(tab)
     }
 
     /// Find the pane of a tab by its label, for a `tab create` whose outcome
@@ -399,7 +426,7 @@ fn find_tab_pane(bytes: &[u8], label: &str) -> Option<NewTab> {
     })
 }
 
-fn parse_new_tab(bytes: &[u8]) -> Result<NewTab, HerdrError> {
+fn parse_new_tab(bytes: &[u8]) -> Result<(NewTab, Option<String>), HerdrError> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| {
         HerdrError::new("bad_output", format!("tab create output is not JSON: {e}"))
     })?;
@@ -407,12 +434,15 @@ fn parse_new_tab(bytes: &[u8]) -> Result<NewTab, HerdrError> {
     let pane = root
         .get("root_pane")
         .ok_or_else(|| HerdrError::new("bad_output", "tab create returned no root_pane"))?;
-    Ok(NewTab {
-        pane_id: s(pane, "pane_id")
-            .ok_or_else(|| HerdrError::new("bad_output", "root_pane has no pane_id"))?,
-        terminal_id: s(pane, "terminal_id"),
-        tab_id: s(pane, "tab_id"),
-    })
+    Ok((
+        NewTab {
+            pane_id: s(pane, "pane_id")
+                .ok_or_else(|| HerdrError::new("bad_output", "root_pane has no pane_id"))?,
+            terminal_id: s(pane, "terminal_id"),
+            tab_id: s(pane, "tab_id"),
+        },
+        s(pane, "cwd"),
+    ))
 }
 
 /// Herdr reports CLI errors as JSON on stderr; prefer its `error.message`.
@@ -528,7 +558,8 @@ mod tests {
     #[test]
     fn parses_new_tab() {
         let raw = br#"{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p2","tab_id":"w1:t2","terminal_id":"term_x"},"type":"tab_created"}}"#;
-        let t = parse_new_tab(raw).unwrap();
+        let (t, cwd) = parse_new_tab(raw).unwrap();
+        assert_eq!(cwd, None);
         assert_eq!(t.pane_id, "w1:p2");
         assert_eq!(t.terminal_id.as_deref(), Some("term_x"));
         assert_eq!(parse_new_tab(b"{}").unwrap_err().kind, "bad_output");

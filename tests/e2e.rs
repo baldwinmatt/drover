@@ -1413,6 +1413,44 @@ fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
 }
 
 #[test]
+fn fallback_tab_directory_is_rejected_before_agent_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let intended = dir.path().join("checkout");
+    let wrong = dir.path().join("fallback");
+    std::fs::create_dir(&intended).unwrap();
+    std::fs::create_dir(&wrong).unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_TAB_CWD", wrong.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, response) = launch(&h, &cookie, &ws, intended.to_str().unwrap());
+    let id = response["run"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let run = run_view(&h, &cookie, id);
+        if run["status"] != "launching" {
+            assert_eq!(run["status"], "failed", "{run}");
+            assert!(
+                run["detail"].as_str().unwrap().contains("fallback"),
+                "{run}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{run}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(count(&log, "agent start"), 0);
+    assert_eq!(count(&log, "tab close w1:t9"), 1);
+}
+
+#[test]
 fn busy_shell_refusal_marks_the_run_failed() {
     let dir = tempfile::tempdir().unwrap();
     let h = start_with(dir.path(), "demo", &[("FAKE_HERDR_PANE_BUSY", "1")]);

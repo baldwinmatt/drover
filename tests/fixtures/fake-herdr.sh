@@ -63,8 +63,16 @@ PYTAB
     if [ "$FAKE_HERDR_TAB_RESULT" = signal ]; then kill -TERM "$$"; fi
     echo '{}'; exit 0
   fi
+  if [ -n "$FAKE_HERDR_TAB_CWD" ]; then
+    python3 - "$FAKE_HERDR_TAB_CWD" <<'PYDIR'
+import json, sys
+print(json.dumps({"result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1","cwd":sys.argv[1]}}}))
+PYDIR
+    exit $?
+  fi
   echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
 ;;
+"tab close") echo '{"result":{"type":"tab_closed"}}' ;;
 "agent read")
   # The trust dialog shows while the file named by $FAKE_HERDR_TRUST exists.
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then
