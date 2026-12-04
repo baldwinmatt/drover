@@ -149,6 +149,7 @@ impl Journal {
 
 pub struct Spoke {
     pub spoke_id: String,
+    _state_lock: std::fs::File,
     herdr: HerdrClient,
     journal: Mutex<Journal>,
     pub remote_mcp: Arc<crate::remote_mcp::RemoteMcp>,
@@ -187,7 +188,25 @@ impl Spoke {
     }
     pub fn open_with_socket(dir: &Path, herdr: HerdrClient, socket: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let state_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("spoke.lock"))?;
+        // SAFETY: the descriptor stays owned by the spoke for its full lifetime.
+        if unsafe { libc::flock(state_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            anyhow::bail!(
+                "a spoke is already using {}: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            );
+        }
         Ok(Self {
+            _state_lock: state_lock,
             spoke_id: load_or_create_id(dir)?,
             herdr: herdr.clone(),
             journal: Mutex::new(Journal::open(dir.join("journal.json"))?),
@@ -511,6 +530,32 @@ pub async fn relay(socket: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_spokes_cannot_share_state_even_with_different_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = HerdrClient::new("unused", "demo");
+        let first =
+            Spoke::open_with_socket(dir.path(), herdr.clone(), &dir.path().join("first.sock"))
+                .unwrap();
+        let before = std::fs::read(dir.path().join("agent-state.json")).unwrap();
+        let second =
+            Spoke::open_with_socket(dir.path(), herdr.clone(), &dir.path().join("second.sock"));
+        assert!(
+            second.is_err(),
+            "two spokes acquired the same state directory"
+        );
+        assert!(second.err().unwrap().to_string().contains("already using"));
+        assert_eq!(
+            std::fs::read(dir.path().join("agent-state.json")).unwrap(),
+            before
+        );
+        drop(first);
+        assert!(
+            Spoke::open(dir.path(), herdr).is_ok(),
+            "released state lock remained held"
+        );
+    }
 
     #[tokio::test]
     async fn a_request_id_runs_once_and_its_outcome_is_recorded() {
