@@ -268,7 +268,8 @@ pub struct HostRecord {
 }
 
 /// `waiting` → `answer_saved` → `delivered`. A saved answer stays available
-/// by question ID until Drover confirms the agent received it.
+/// by question ID until Drover confirms the agent received it. The owner can
+/// dismiss a waiting or undelivered question.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionStatus {
@@ -1186,15 +1187,15 @@ impl Store {
         Ok(q)
     }
 
-    /// Initial intent is transactional: a failed save means no input may be
-    /// sent, and later saves must not invent an attempt that never occurred.
+    /// Persist acknowledgment of the currently displayed uncertain inputs.
     pub fn acknowledge_uncertain_inputs(&mut self, id: &str, expected: &[String]) -> Result<Run> {
-        let run = self
+        let index = self
             .data
             .runs
             .iter()
-            .find(|run| run.id == id)
+            .position(|run| run.id == id)
             .context("unknown run")?;
+        let run = &mut self.data.runs[index];
         let ids: std::collections::BTreeSet<_> = expected.iter().cloned().collect();
         anyhow::ensure!(
             !ids.is_empty()
@@ -1206,8 +1207,16 @@ impl Store {
         if run.delivery_acknowledgements == ids {
             return Ok(run.clone());
         }
-        self.update_run(id, |run| run.delivery_acknowledgements = ids)
+        let previous = std::mem::replace(&mut run.delivery_acknowledgements, ids);
+        if let Err(error) = self.save() {
+            self.data.runs[index].delivery_acknowledgements = previous;
+            return Err(error);
+        }
+        Ok(self.data.runs[index].clone())
     }
+
+    /// Initial intent is transactional: a failed save means no input may be
+    /// sent, and later saves must not invent an attempt that never occurred.
     pub fn begin_trust_decision(&mut self, id: &str, request_id: &str, allow: bool) -> Result<Run> {
         let index = self
             .data
@@ -1261,11 +1270,15 @@ impl Store {
     }
 
     /// Save the owner's answer. Repeating a submission returns the question
-    /// as it stands, with the first answer kept.
+    /// as it stands, with the first answer kept. Reject a late answer to a
+    /// question dismissed while still waiting.
     pub fn answer_question(&mut self, id: &str, answer: &str) -> Result<Question> {
         let q = self
             .question(id)
             .with_context(|| format!("unknown question {id}"))?;
+        if q.status == QuestionStatus::Dismissed && q.answer.is_none() {
+            bail!("question was dismissed; answer not saved");
+        }
         if q.status != QuestionStatus::Waiting {
             return Ok(q.clone());
         }
@@ -1966,6 +1979,53 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_answer_to_dismissed_waiting_question_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run(&workstream.id, "claude", "/tmp", "demo")
+            .unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        store.dismiss_question(&question.id).unwrap();
+        let error = store.answer_question(&question.id, "A").unwrap_err();
+        assert!(error.to_string().contains("question was dismissed"));
+    }
+
+    #[test]
+    fn failed_uncertain_input_acknowledgement_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run(&workstream.id, "claude", "/tmp", "demo")
+            .unwrap();
+        store
+            .update_run(&run.id, |run| {
+                run.launch_prompt_outcome = Some(InputOutcome::DeliveryUnknown);
+            })
+            .unwrap();
+        let expected = ["initial_task".to_string()];
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store
+            .acknowledge_uncertain_inputs(&run.id, &expected)
+            .is_err());
+        assert!(store.data.runs[0]
+            .unacknowledged_input_ids()
+            .contains("initial_task"));
+        std::fs::remove_dir(tmp).unwrap();
+        store
+            .acknowledge_uncertain_inputs(&run.id, &expected)
+            .unwrap();
+        let reopened = Store::open(path).unwrap();
+        assert!(reopened.data.runs[0].unacknowledged_input_ids().is_empty());
+    }
 
     #[test]
     fn archive_preserves_run_and_links_and_rolls_back_failed_saves() {
