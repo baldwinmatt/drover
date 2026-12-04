@@ -169,3 +169,34 @@ interpose_realpath __attribute__((section("__DATA,__interpose"))) = { (const voi
 #else
 char *realpath(const char *path, char *resolved) { return raced_artifact_realpath(path, resolved); }
 #endif
+
+#include <sys/socket.h>
+#include <sys/un.h>
+static int observed_bind(int fd, const struct sockaddr *address, socklen_t length) {
+#ifdef __APPLE__
+    int result = bind(fd, address, length);
+#else
+    int (*real_bind)(int,const struct sockaddr *,socklen_t) = dlsym(RTLD_NEXT,"bind");
+    int result = real_bind(fd,address,length);
+#endif
+    const char *log = getenv("TEST_SOCKET_BIND_MODE_LOG");
+    if (result == 0 && log && address->sa_family == AF_UNIX) {
+        const struct sockaddr_un *unix_address = (const struct sockaddr_un *)address;
+        char parent[sizeof(unix_address->sun_path)];
+        snprintf(parent,sizeof(parent),"%s",unix_address->sun_path);
+        char *slash = strrchr(parent,'/');
+        if (slash) *slash = 0;
+        struct stat socket_stat, parent_stat;
+        if (stat(unix_address->sun_path,&socket_stat)==0 && stat(parent,&parent_stat)==0) {
+            FILE *out = fopen(log,"a");
+            if (out) {fprintf(out,"%o %o\n",socket_stat.st_mode & 0777,parent_stat.st_mode & 0777);fclose(out);}
+        }
+    }
+    return result;
+}
+#ifdef __APPLE__
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_bind __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_bind, (const void *)bind };
+#else
+int bind(int fd,const struct sockaddr *address,socklen_t length) {return observed_bind(fd,address,length);}
+#endif

@@ -7715,3 +7715,56 @@ fn remote_reconciliation_preserves_the_specific_start_failure() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn spoke_socket_is_private_at_bind_and_state_directory_is_private() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let log = dir.path().join("bind-modes");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    command
+        .args(["spoke", "--state-dir"])
+        .arg(&state)
+        .args(["--herdr-bin", FAKE_HERDR, "--herdr-session", "demo"])
+        .env(
+            if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
+            } else {
+                "LD_PRELOAD"
+            },
+            shim,
+        )
+        .env("TEST_SOCKET_BIND_MODE_LOG", &log)
+        .stdout(Stdio::null());
+    // SAFETY: only the child changes its umask before exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let _child = ChildGuard(command.spawn().unwrap());
+    wait_until("spoke ready", || {
+        std::os::unix::net::UnixStream::connect(state.join("spoke.sock")).is_ok()
+    });
+    let modes = std::fs::read_to_string(&log).unwrap();
+    for line in modes.lines() {
+        let modes: Vec<_> = line
+            .split_whitespace()
+            .map(|v| u32::from_str_radix(v, 8).unwrap())
+            .collect();
+        assert!(
+            modes[0] & 0o077 == 0 || modes[1] & 0o077 == 0,
+            "socket exposed during bind: {line}"
+        );
+    }
+    assert!(!modes.is_empty());
+    assert_eq!(
+        std::fs::metadata(state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}

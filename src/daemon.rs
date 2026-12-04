@@ -3375,7 +3375,7 @@ pub async fn run(
 }
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
     let validate_length = |socket: &Path| -> Result<()> {
         // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
         if socket.as_os_str().len() >= 100 {
@@ -3414,9 +3414,31 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
         }
         std::fs::remove_file(socket)?;
     }
+    // Publish only a chmod'ed socket. Binding in a private staging directory
+    // avoids a process-global umask change while other async tasks create files.
+    struct Staging(std::path::PathBuf);
+    impl Drop for Staging {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("s"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let staging = loop {
+        let path = socket
+            .parent()
+            .unwrap()
+            .join(format!(".d{}", crate::random_hex(2)));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => break Staging(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let temporary = staging.0.join("s");
     let listener =
-        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        UnixListener::bind(&temporary).with_context(|| format!("binding {}", socket.display()))?;
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&temporary, socket)?;
     Ok(listener)
 }
 
