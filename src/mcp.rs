@@ -32,6 +32,19 @@ struct Bridge {
 }
 
 fn tools() -> Value {
+    let reference = json!({
+        "type":"object","properties":{
+            "kind":{"enum":["url","file"]},
+            "url":{"type":"string","description":"URL for kind=url."},
+            "host":{"type":"string","default":"local","description":"Execution host for kind=file. Omit for the agent's own host."},
+            "path":{"type":"string","description":"Absolute path for kind=file."}
+        },
+        "required":["kind"],
+        "allOf":[
+            {"if":{"properties":{"kind":{"const":"file"}}},"then":{"required":["path"]}},
+            {"if":{"properties":{"kind":{"const":"url"}}},"then":{"required":["url"]}}
+        ]
+    });
     json!([
         {
             "name":"drover_report_push",
@@ -43,7 +56,7 @@ fn tools() -> Value {
             "description": "Report a document, PR or link. A new report reattaches a detached artifact. Reuse report_id only to retry the exact same report. Set handoff only when explicitly asking the owner to take over a PR.",
             "inputSchema": {"type":"object","properties":{
                 "report_id":{"type":"string"},
-                "reference":{"type":"object","properties":{"kind":{"enum":["url","file"]},"url":{"type":"string"},"host":{"type":"string"},"path":{"type":"string"}},"required":["kind"]},
+                "reference":reference,
                 "type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}
             },"required":["report_id","reference"]}
         },
@@ -53,7 +66,7 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."},
                 "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion."},
-                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
+                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":reference,"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
             }, "required": ["message"]}
         },
         {
@@ -115,8 +128,11 @@ impl Bridge {
     }
 
     fn artifact_request(&self, args: &Value) -> Result<Request> {
-        let reference =
-            serde_json::from_value(args.get("reference").cloned().unwrap_or(Value::Null))?;
+        let mut raw = args.get("reference").cloned().unwrap_or(Value::Null);
+        if raw["kind"] == "file" && raw["host"].is_null() {
+            raw["host"] = json!("local");
+        }
+        let reference = serde_json::from_value(raw)?;
         let group = args
             .get("group")
             .filter(|value| !value.is_null())
@@ -229,7 +245,13 @@ impl Bridge {
                             .as_array()
                             .context("artifacts must be an array")?
                             .iter()
-                            .map(|artifact| self.artifact_request(artifact))
+                            .enumerate()
+                            .map(|(index, artifact)| {
+                                let report_id = artifact["report_id"].as_str().unwrap_or("");
+                                self.artifact_request(artifact).with_context(|| format!(
+                                    "invalid artifacts[{index}] (report_id {report_id:?}); nothing was recorded, resend the whole call"
+                                ))
+                            })
                             .collect::<Result<Vec<_>>>()
                     })
                     .transpose()?
@@ -566,6 +588,45 @@ pub fn launch_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn invalid_status_artifact_identifies_the_item_and_unapplied_status() {
+        let bridge = Bridge {
+            socket: "/nonexistent-mcp-test.sock".into(),
+            run: "r".into(),
+            token: None,
+        };
+        let error = bridge.tool("drover_report_status", &json!({
+            "message":"Done", "completed":true, "artifacts":[
+                {"report_id":"good","reference":{"kind":"url","url":"https://example.test"}},
+                {"report_id":"missing-path","reference":{"kind":"file","host":"local"}}
+            ]
+        })).await.unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("artifacts[1]")
+                && detail.contains("missing-path")
+                && detail.contains("nothing was recorded"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn file_artifact_host_defaults_to_local() {
+        let bridge = Bridge {
+            socket: "/nonexistent-mcp-test.sock".into(),
+            run: "r".into(),
+            token: None,
+        };
+        let request = bridge
+            .artifact_request(&json!({
+                "report_id":"notes", "reference":{"kind":"file","path":"/tmp/notes.md"}
+            }))
+            .unwrap();
+        assert!(matches!(request, Request::ReportArtifact {
+            reference: crate::artifacts::ArtifactReference::File { host, .. }, ..
+        } if host == "local"));
+    }
+
     #[tokio::test]
     async fn malformed_question_options_fail_before_sending_the_request() {
         let bridge = Bridge {
