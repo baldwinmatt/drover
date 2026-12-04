@@ -7741,6 +7741,28 @@ fn completed_purges_do_not_touch_ledger_on_unrelated_saves() {
 }
 
 #[test]
+fn malformed_ledger_count_is_exposed_to_api_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("hub");
+    let hub = start(&state, "demo");
+    let cookie = login(&hub);
+    let ledger = state.join("ledger.jsonl");
+    std::fs::write(&ledger, b"broken record\n").unwrap();
+    assert_eq!(get(&hub, &cookie, "/api/ledger")["skipped_records"], 1);
+    let recovered = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["recover", "--ledger"])
+        .arg(&ledger)
+        .output()
+        .unwrap();
+    assert!(recovered.status.success());
+    assert_eq!(
+        json(std::str::from_utf8(&recovered.stdout).unwrap())["skipped_records"],
+        1
+    );
+    assert_eq!(std::fs::read(&ledger).unwrap(), b"broken record\n");
+}
+
+#[test]
 fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());

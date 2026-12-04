@@ -391,6 +391,8 @@ pub enum Response {
     Ledger {
         ok: bool,
         events: Vec<crate::ledger::LedgerEvent>,
+        #[serde(default)]
+        skipped_records: usize,
     },
     WorkstreamHistory {
         ok: bool,
@@ -2318,14 +2320,18 @@ impl Hub {
                     None => err(anyhow::anyhow!("unknown workstream {workstream_id}")),
                 }
             }
-            Request::Ledger { workstream_id } => match self.store.lock().unwrap().ledger_events() {
-                Ok(mut events) => {
-                    events.retain(|e| {
+            Request::Ledger { workstream_id } => match self.store.lock().unwrap().ledger_read() {
+                Ok(mut ledger) => {
+                    ledger.events.retain(|e| {
                         workstream_id
                             .as_ref()
                             .is_none_or(|id| e.workstream_id.as_ref() == Some(id))
                     });
-                    Response::Ledger { ok: true, events }
+                    Response::Ledger {
+                        ok: true,
+                        events: ledger.events,
+                        skipped_records: ledger.skipped_records,
+                    }
                 }
                 Err(e) => err(e),
             },

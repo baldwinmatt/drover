@@ -697,10 +697,32 @@ fn regular(mut options: std::fs::OpenOptions, path: &Path) -> Result<std::fs::Fi
     Ok(file)
 }
 
-fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
+#[derive(Default)]
+pub(crate) struct LedgerRead {
+    pub events: Vec<LedgerEvent>,
+    pub skipped_records: usize,
+}
+
+fn log_skipped_record(line: &[u8], number: usize, error: &serde_json::Error) {
+    use std::collections::HashSet;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{LazyLock, Mutex};
+
+    // Bound diagnostics in a long-lived hub even when a damaged ledger changes.
+    static LOGGED: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+    let mut hasher = DefaultHasher::new();
+    (number, line).hash(&mut hasher);
+    let mut logged = LOGGED.lock().unwrap();
+    if logged.len() < 1024 && logged.insert(hasher.finish()) {
+        drop(logged);
+        eprintln!("invalid ledger entry at line {number}: {error}; skipping and preserving");
+    }
+}
+
+fn read_open(file: &mut std::fs::File) -> Result<LedgerRead> {
     file.rewind()?;
     let mut reader = BufReader::new(file);
-    let mut result = vec![];
+    let mut result = LedgerRead::default();
     let mut line_number = 0;
     loop {
         let mut line = vec![];
@@ -712,13 +734,14 @@ fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
             continue;
         }
         match serde_json::from_slice(&line) {
-            Ok(event) => result.push(event),
+            Ok(event) => result.events.push(event),
             // A crash may tear a UTF-8 code point in the final record. Decode
             // each complete record independently so prior outcomes survive.
             Err(_) if !line.ends_with(b"\n") => break,
-            Err(e) => eprintln!(
-                "invalid ledger entry at line {line_number}: {e}; skipping and preserving"
-            ),
+            Err(error) => {
+                result.skipped_records += 1;
+                log_skipped_record(&line, line_number, &error);
+            }
         }
     }
     Ok(result)
@@ -740,9 +763,13 @@ fn open_existing(path: &Path) -> Result<Option<std::fs::File>> {
 }
 
 pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
+    Ok(read_with_count(path)?.events)
+}
+
+pub(crate) fn read_with_count(path: &Path) -> Result<LedgerRead> {
     match open_existing(path)? {
         Some(mut file) => read_open(&mut file),
-        None => Ok(vec![]),
+        None => Ok(LedgerRead::default()),
     }
 }
 
@@ -800,7 +827,7 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
     still_authoritative(&file, path)?;
     repair_tail(&mut file)?;
     let existing = read_open(&mut file)?;
-    let mut ids: BTreeSet<_> = existing.iter().map(|e| e.id.clone()).collect();
+    let mut ids: BTreeSet<_> = existing.events.into_iter().map(|e| e.id).collect();
     for event in pending {
         if deleted.contains(&event.id) || !ids.insert(event.id.clone()) {
             continue;

@@ -641,10 +641,14 @@ impl Store {
         self.path.with_file_name("ledger.jsonl")
     }
     pub fn ledger_events(&self) -> Result<Vec<crate::ledger::LedgerEvent>> {
-        crate::ledger::read(&self.ledger_path()).map(|mut events| {
-            events.retain(|e| !self.data.ledger_deleted.contains(&e.id));
-            events
-        })
+        Ok(self.ledger_read()?.events)
+    }
+    pub(crate) fn ledger_read(&self) -> Result<crate::ledger::LedgerRead> {
+        let mut ledger = crate::ledger::read_with_count(&self.ledger_path())?;
+        ledger
+            .events
+            .retain(|e| !self.data.ledger_deleted.contains(&e.id));
+        Ok(ledger)
     }
     pub(crate) fn history_deletions(&self) -> std::sync::Arc<std::collections::BTreeSet<String>> {
         self.history_deleted.clone()

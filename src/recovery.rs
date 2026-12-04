@@ -9,6 +9,7 @@ use std::path::Path;
 pub struct Outline {
     pub projects: BTreeMap<String, Project>,
     pub events: usize,
+    pub skipped_records: usize,
     pub limitation: &'static str,
 }
 #[derive(Default, Serialize)]
@@ -25,7 +26,10 @@ pub struct Workstream {
 }
 pub fn recover(path: &Path) -> Result<Outline> {
     ensure!(path.is_file(), "surviving ledger must be a regular file");
-    Ok(outline(crate::ledger::read(path)?))
+    let ledger = crate::ledger::read_with_count(path)?;
+    let mut result = outline(ledger.events);
+    result.skipped_records = ledger.skipped_records;
+    Ok(result)
 }
 fn outline(events: Vec<LedgerEvent>) -> Outline {
     let mut result = Outline {
