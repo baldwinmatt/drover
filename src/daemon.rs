@@ -1380,7 +1380,19 @@ impl Hub {
     }
 
     async fn archive_run(&self, id: &str, anyway: bool) -> Result<Run> {
-        let run = self.recorded_run(id)?;
+        let run = {
+            let mut store = self.store.lock().unwrap();
+            let run = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .context("unknown run")?;
+            if run.proven_never_started() {
+                return store.set_run_archived(id, true, anyway);
+            }
+            run.clone()
+        };
         if run.archived_ms.is_some() {
             return Ok(run);
         }
@@ -1627,32 +1639,36 @@ impl Hub {
     }
 
     async fn start_launch(&self, run: Run) {
-        let fail = |detail: String| {
+        let fail = |detail: String, no_herdr_launch_attempt| {
             self.set(&run.id, |r| {
                 r.status = RunStatus::Failed;
                 r.detail = detail;
+                r.no_herdr_launch_attempt = no_herdr_launch_attempt;
             })
         };
         let herdr = match self.endpoint_for_run(&run) {
             Ok(h) => h,
-            Err(e) => return fail(format!("{e:#}")),
+            Err(e) => return fail(format!("{e:#}"), true),
         };
         let remote = matches!(herdr, Herdr::Remote(_));
         let workspace = match herdr.panes().await {
             Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
-            Err(e) => return fail(format!("Herdr unavailable: {}", e.message)),
+            Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
         };
         let Some(workspace) = workspace else {
-            return fail("the Herdr session has no workspace to launch into".into());
+            return fail(
+                "the Herdr session has no workspace to launch into".into(),
+                true,
+            );
         };
         let (mut agent_args, mut env) = if remote {
             match herdr.prepare_run(&run).await {
                 Ok(args) => (args, Vec::new()),
                 Err(e) => {
-                    return fail(format!(
-                        "could not prepare execution-host MCP: {}",
-                        e.message
-                    ))
+                    return fail(
+                        format!("could not prepare execution-host MCP: {}", e.message),
+                        true,
+                    )
                 }
             }
         } else {
@@ -1664,7 +1680,7 @@ impl Hub {
                 &run.cli,
             ) {
                 Ok(setup) => setup,
-                Err(e) => return fail(format!("could not prepare MCP configuration: {e:#}")),
+                Err(e) => return fail(format!("could not prepare MCP configuration: {e:#}"), true),
             }
         };
         if let Some(settings) = &run.launch {
@@ -1719,7 +1735,7 @@ impl Hub {
                     }
                 });
             }
-            Err(e) => return fail(e.message),
+            Err(e) => return fail(e.message, false),
         };
         self.set(&run.id, |r| {
             r.pane_id = Some(tab.pane_id.clone());
@@ -4607,6 +4623,7 @@ impl Hub {
         self.set(run_id, |run| {
             run.status = RunStatus::Failed;
             run.source_stage = Some(crate::planning::SourceStage::Preparing);
+            run.no_herdr_launch_attempt = true;
             run.detail = format!("No Herdr attempt; nothing started: {error}");
         });
         self.release_failed_source(run_id).await;
@@ -4654,6 +4671,7 @@ impl Hub {
                         reply.snapshot.context("release returned no map"),
                     );
                     let _ = self.store.lock().unwrap().update_run(run_id, |r| {
+                        r.no_herdr_launch_attempt = r.proven_never_started();
                         r.source_stage = Some(crate::planning::SourceStage::Released)
                     });
                 }
@@ -6014,6 +6032,52 @@ for line in sys.stdin:
             assert!(matches!(task.await, Err(error) if error.is_cancelled()));
             drop(held);
         }
+    }
+
+    #[tokio::test]
+    async fn archive_accepts_failed_launches_only_with_recorded_non_launch_evidence() {
+        use crate::planning::SourceStage;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (failed, refused) = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Archive").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let mut create = |status, stage| {
+                let run = store
+                    .create_run(&workstream.id, "claude", "/tmp", "none")
+                    .unwrap();
+                store
+                    .update_run(&run.id, |r| {
+                        r.status = status;
+                        r.source_stage = stage;
+                    })
+                    .unwrap()
+                    .id
+            };
+            (
+                create(RunStatus::Launching, Some(SourceStage::Claimed)),
+                [
+                    create(RunStatus::Unknown, Some(SourceStage::Starting)),
+                    create(RunStatus::Launching, Some(SourceStage::Starting)),
+                    create(RunStatus::Failed, Some(SourceStage::Starting)),
+                    create(RunStatus::Failed, Some(SourceStage::Released)),
+                    create(RunStatus::Failed, None),
+                ],
+            )
+        };
+        hub.fail_before_source_launch(&failed, anyhow::anyhow!("Starting save failed"))
+            .await
+            .unwrap();
+        for id in refused {
+            assert!(hub.archive_run(&id, true).await.is_err());
+        }
+        assert!(hub
+            .archive_run(&failed, false)
+            .await
+            .unwrap()
+            .archived_ms
+            .is_some());
     }
 
     #[tokio::test]

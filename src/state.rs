@@ -93,6 +93,9 @@ pub struct Run {
     pub archived_ms: Option<u64>,
     #[serde(default)]
     pub completed_ms: Option<u64>,
+    /// Recorded by code paths that stopped before requesting a Herdr launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_herdr_launch_attempt: bool,
     #[serde(default)]
     pub agent_kind: AgentKind,
     #[serde(default)]
@@ -158,6 +161,13 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn proven_never_started(&self) -> bool {
+        use crate::planning::SourceStage::{Claimed, Preparing};
+        self.status == RunStatus::Failed
+            && (self.no_herdr_launch_attempt
+                || matches!(self.source_stage, Some(Preparing | Claimed)))
+    }
+
     pub fn uncertain_input_ids(&self) -> std::collections::BTreeSet<String> {
         let mut ids = std::collections::BTreeSet::new();
         if self.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown) {
@@ -762,6 +772,7 @@ impl Store {
         let run = Run {
             archived_ms: None,
             completed_ms: None,
+            no_herdr_launch_attempt: false,
             agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
             kind_number: 0,
             custom_name: None,
@@ -1095,7 +1106,7 @@ impl Store {
                     .any(|q| q.run_id == id && q.status != QuestionStatus::Delivered),
                 "Answer pending questions and deliver saved answers before archiving this run"
             );
-            anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
+            anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || self.data.runs[i].proven_never_started() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
         }
         let previous = self.data.clone();
         self.data.runs[i].archived_ms = archived.then(now_ms);

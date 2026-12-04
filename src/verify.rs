@@ -129,6 +129,7 @@ mod tests {
         Run {
             archived_ms: None,
             completed_ms: None,
+            no_herdr_launch_attempt: false,
             agent_kind: Default::default(),
             kind_number: 1,
             custom_name: None,

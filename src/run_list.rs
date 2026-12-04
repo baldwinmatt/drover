@@ -6,6 +6,7 @@ pub struct RunSummary {
     pub herdr_target: Option<crate::herdr::HerdrTarget>,
     pub archived_ms: Option<u64>,
     pub completed_ms: Option<u64>,
+    pub proven_never_started: bool,
     pub agent_kind: AgentKind,
     pub kind_number: u64,
     pub custom_name: Option<String>,
@@ -70,6 +71,7 @@ impl From<crate::daemon::RunView> for RunSummary {
     fn from(view: crate::daemon::RunView) -> Self {
         let r = view.run;
         Self {
+            proven_never_started: r.proven_never_started(),
             herdr_target: r.herdr_target,
             archived_ms: r.archived_ms,
             completed_ms: r.completed_ms,
