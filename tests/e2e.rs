@@ -2980,6 +2980,38 @@ fn start_spoke_selection(
 }
 
 #[test]
+fn a_second_spoke_names_the_socket_conflict_as_a_spoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = start_spoke(&dir.path().join("first"), &[]);
+    let mut second = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["spoke", "--state-dir"])
+            .arg(dir.path().join("second"))
+            .arg("--socket")
+            .arg(&first.socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("second spoke to refuse", || {
+        second.try_wait().unwrap().is_some()
+    });
+    assert!(!second.try_wait().unwrap().unwrap().success());
+    let mut stderr = String::new();
+    second
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("a spoke is already listening on"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn spoke_readiness_waits_for_identity_commit_and_hello() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());

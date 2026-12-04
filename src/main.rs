@@ -219,7 +219,7 @@ async fn main() -> Result<()> {
             };
             let state_lock = drover::spoke::Spoke::lock_state(&dir)?;
             let socket = socket.unwrap_or_else(|| dir.join("spoke.sock"));
-            let listener = daemon::bind(&socket)?;
+            let listener = daemon::bind_spoke(&socket)?;
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
             let spoke =
                 drover::spoke::Spoke::open_with_state_lock(&dir, herdr, &socket, state_lock)?;

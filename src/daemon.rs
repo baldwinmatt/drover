@@ -3428,10 +3428,14 @@ pub async fn run(
 }
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
-    bind_with(socket, || {})
+    bind_with(socket, "hub daemon", || {})
 }
 
-fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListener> {
+pub fn bind_spoke(socket: &Path) -> Result<UnixListener> {
+    bind_with(socket, "spoke", || {})
+}
+
+fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result<UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
     let validate_length = |socket: &Path| -> Result<()> {
         // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
@@ -3451,7 +3455,8 @@ fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListene
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let canonical = std::fs::canonicalize(parent)?
+    let canonical = std::fs::canonicalize(parent)
+        .with_context(|| format!("resolving socket directory {}", parent.display()))?
         .join(socket.file_name().context("socket path needs a filename")?);
     let socket = canonical.as_path();
     validate_length(socket)?;
@@ -3467,7 +3472,7 @@ fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListene
     if socket.exists() {
         // Refuse to steal a live socket; remove only a stale one.
         if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            anyhow::bail!("a hub daemon is already listening on {}", socket.display());
+            anyhow::bail!("a {role} is already listening on {}", socket.display());
         }
         std::fs::remove_file(socket)?;
     }
@@ -3485,10 +3490,23 @@ fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListene
             .parent()
             .unwrap()
             .join(format!(".d{}", crate::random_hex(2)));
+        let temporary = path.join("s");
+        // SAFETY: sockaddr_un contains only integers and a byte array.
+        let address = unsafe { std::mem::zeroed::<libc::sockaddr_un>() };
+        anyhow::ensure!(
+            temporary.as_os_str().len() < address.sun_path.len(),
+            "staging socket path is too long for {} ({} bytes); use a shorter socket directory",
+            socket.display(),
+            temporary.as_os_str().len()
+        );
         match std::fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => break Staging(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("creating socket staging directory {}", path.display())
+                })
+            }
         }
     };
     let temporary = staging.0.join("s");
@@ -3499,7 +3517,7 @@ fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListene
     match std::fs::hard_link(&temporary, socket) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            anyhow::bail!("a hub daemon is already listening on {}", socket.display());
+            anyhow::bail!("a {role} is already listening on {}", socket.display());
         }
         Err(error) => {
             return Err(error).with_context(|| format!("publishing {}", socket.display()))
@@ -4477,7 +4495,7 @@ mod tests {
         let results = std::thread::scope(|threads| {
             let bind = || {
                 let _runtime = runtime.enter();
-                super::bind_with(&socket, || {
+                super::bind_with(&socket, "hub daemon", || {
                     ready.wait();
                 })
             };
@@ -4561,6 +4579,24 @@ mod tests {
             .artifact_data
             .artifacts
             .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn overlong_staging_socket_error_names_the_requested_socket() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = root.join("x".repeat(96 - root.as_os_str().len()));
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("s");
+        assert_eq!(path.as_os_str().len(), 99);
+        let error = bind(&path).unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("staging socket path is too long"),
+            "{detail}"
+        );
+        assert!(detail.contains(path.to_str().unwrap()), "{detail}");
     }
 
     #[tokio::test]
