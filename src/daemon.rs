@@ -3228,13 +3228,26 @@ async fn reply(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &Response) -> Res
     Ok(())
 }
 
-/// Resolves when the peer closes its end. Pipelined bytes are not a hang-up.
-async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
-    loop {
-        match r.fill_buf().await {
-            Ok([]) | Err(_) => return,
-            Ok(_) => std::future::pending::<()>().await,
+/// Pipelined requests stay buffered until the current request completes.
+async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>, wait_answer: bool) {
+    match r.fill_buf().await {
+        Ok([]) if !wait_answer => {
+            // A trust decision still needs cancellation on full disconnect.
+            // A zero-byte write distinguishes that from closing only the
+            // request side, without adding bytes to the reply.
+            let stream = r.get_ref().as_ref();
+            loop {
+                if stream.writable().await.is_err() {
+                    return;
+                }
+                match stream.try_write(&[]) {
+                    Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => return,
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
         }
+        Ok([]) | Err(_) => {}
+        Ok(_) => std::future::pending::<()>().await,
     }
 }
 
@@ -3261,12 +3274,14 @@ async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             return Ok(());
         }
         let resp = match serde_json::from_slice::<Request>(&buf) {
-            // A client that hangs up mid-request (a cancelled agent call) must
-            // not leave its handler waiting, or consume an answer unseen.
-            Ok(req) => tokio::select! {
-                resp = hub.handle(req) => resp,
-                () = hung_up(&mut r) => return Ok(()),
-            },
+            Ok(req @ (Request::WaitAnswer { .. } | Request::DecideTrust { .. })) => {
+                let wait_answer = matches!(req, Request::WaitAnswer { .. });
+                tokio::select! {
+                    resp = hub.handle(req) => resp,
+                    () = hung_up(&mut r, wait_answer) => return Ok(()),
+                }
+            }
+            Ok(req) => hub.handle(req).await,
             Err(e) => Response::Err {
                 ok: false,
                 error: format!("bad request: {e}"),

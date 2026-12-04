@@ -6,6 +6,10 @@ Run retention is unchanged. Every durable run remains available; pagination chan
 
 The authenticated loopback HTTP API and local hub socket expose explicit version 1 operations:
 
+A socket client can close its write half after sending its request and still read
+the reply. Keep the write half open for `wait_answer`, where closing it cancels
+the pending wait.
+
 | HTTP | Hub request `op` | Result |
 | --- | --- | --- |
 | `GET /api/run-summaries/v1` | `run_summaries_v1` | `{ok, version:1, runs, total, next_cursor}` |

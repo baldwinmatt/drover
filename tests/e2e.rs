@@ -622,6 +622,22 @@ fn daemon_line_limit_is_per_line_not_per_connection() {
     assert!(line.contains("exceeds"), "{line}");
 }
 
+#[test]
+fn daemon_replies_after_client_half_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let _hub = start(dir.path(), "demo");
+    let mut stream = std::os::unix::net::UnixStream::connect(dir.path().join("hub.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(b"{\"op\":\"panes\"}\n").unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(!reply.is_empty(), "hub closed without replying");
+    assert_eq!(json(&reply)["ok"], true, "{reply}");
+}
+
 /// Create a project and workstream; return the workstream ID.
 fn workstream(h: &Hub, cookie: &str) -> String {
     let host = format!("127.0.0.1:{}", h.port);
