@@ -1300,20 +1300,20 @@ impl Hub {
 
     /// Only a fresh, verified absence permits archiving. Never sends pane input.
     async fn archive_run(&self, id: &str, anyway: bool) -> Result<Run> {
-        let _guard = self.interactions.lock().await;
         let run = self.recorded_run(id)?;
         if run.archived_ms.is_some() {
             return Ok(run);
         }
+        anyhow::ensure!(
+            run.status == RunStatus::Running,
+            "Archive refused: run state is unknown or not reconciled"
+        );
         let endpoint = self.endpoint_for_run(&run)?;
         let panes = self
             .host_panes(&run.host)
             .await
             .map_err(|e| anyhow::anyhow!("Archive refused: host state unknown: {}", e.message))?;
-        anyhow::ensure!(
-            run.status == RunStatus::Running,
-            "Archive refused: run state is unknown or not reconciled"
-        );
+        let _guard = self.interactions.lock().await;
         // A host rebind during the read cannot establish absence for the old spoke.
         self.endpoint_for_run(&run)?;
         let observation = matching_instance(&run, &panes, &endpoint.session());
@@ -5529,6 +5529,54 @@ for line in sys.stdin:
             task.await.unwrap();
             assert!(updated.is_ok(), "a stalled host delayed a healthy map poll");
         }
+    }
+
+    #[tokio::test]
+    async fn slow_archive_snapshot_does_not_block_pane_interactions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let entered = dir.path().join("snapshot-started");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\ntouch '{}'\nexec sleep 10\n", entered.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        let id = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("Archive").unwrap();
+            let w = store.create_workstream(&p.id, "Runs").unwrap();
+            let r = store.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+            store
+                .update_run(&r.id, |r| r.status = RunStatus::Running)
+                .unwrap()
+                .id
+        };
+        let archive = tokio::spawn({
+            let hub = hub.clone();
+            async move { hub.archive_run(&id, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let other = tokio::time::timeout(
+            Duration::from_millis(500),
+            hub.decide_trust("unrelated-run", "request", true),
+        )
+        .await;
+        archive.abort();
+        assert!(matches!(archive.await, Err(error) if error.is_cancelled()));
+        assert!(
+            matches!(other, Ok(Err(error)) if error.to_string().contains("unknown run")),
+            "archive snapshot blocked the unrelated trust request"
+        );
     }
 
     #[tokio::test]
