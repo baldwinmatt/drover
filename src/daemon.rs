@@ -5647,9 +5647,13 @@ fi
         .unwrap();
         let task_hub = hub.clone();
         let id = first.id.clone();
-        let queued = tokio::spawn(async move { task_hub.refresh_map(&id).await });
-        tokio::task::yield_now().await;
-        assert!(!queued.is_finished());
+        let mut queued = tokio::spawn(async move { task_hub.refresh_map(&id).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut queued)
+                .await
+                .is_err(),
+            "refresh bypassed the held observation"
+        );
         tokio::time::timeout(Duration::from_secs(1), hub.refresh_map(&second.id))
             .await
             .unwrap()
