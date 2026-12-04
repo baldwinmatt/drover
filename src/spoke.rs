@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 
 pub const PROTOCOL: u32 = 4;
 
@@ -475,7 +475,7 @@ async fn serve_conn(spoke: Arc<Spoke>, stream: UnixStream) -> Result<()> {
     }
 }
 
-pub async fn serve(listener: UnixListener, spoke: Spoke) -> Result<()> {
+pub async fn serve(listener: crate::daemon::BoundSocket, spoke: Spoke) -> Result<()> {
     let spoke = Arc::new(spoke);
     spoke.remote_mcp.start();
     loop {

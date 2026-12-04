@@ -3348,7 +3348,7 @@ async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
 
 /// Serve on an already-bound listener until the task is dropped.
 pub async fn run(
-    listener: UnixListener,
+    listener: BoundSocket,
     store: Store,
     herdr: HerdrClient,
     mcp: McpSetup,
@@ -3494,16 +3494,63 @@ pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::f
     Ok(file)
 }
 
-pub fn bind(socket: &Path) -> Result<UnixListener> {
-    bind_with(socket, "hub daemon", || {})
+/// A published listener and the lease that protects its pathname.
+#[derive(Debug)]
+pub struct BoundSocket {
+    listener: UnixListener,
+    _lease: std::fs::File,
 }
 
-pub fn bind_spoke(socket: &Path) -> Result<UnixListener> {
-    bind_with(socket, "spoke", || {})
+impl std::ops::Deref for BoundSocket {
+    type Target = UnixListener;
+
+    fn deref(&self) -> &Self::Target {
+        &self.listener
+    }
 }
 
-fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result<UnixListener> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+pub fn bind(socket: &Path) -> Result<BoundSocket> {
+    bind_role(socket, "hub daemon")
+}
+
+pub fn bind_spoke(socket: &Path) -> Result<BoundSocket> {
+    bind_role(socket, "spoke")
+}
+
+fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let socket = canonical_socket_path(socket)?;
+    let mut name = std::ffi::OsString::from(".drover-");
+    name.push(socket.file_name().context("socket path needs a filename")?);
+    name.push(".lock");
+    let lease_path = socket.with_file_name(name);
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lease_path)
+        .with_context(|| format!("opening socket lock {}", lease_path.display()))?;
+    // SAFETY: the lease descriptor stays owned by the bound listener.
+    if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            anyhow::bail!("a {role} is already listening on {}", socket.display());
+        }
+        return Err(error).with_context(|| format!("locking socket {}", socket.display()));
+    }
+    let listener = bind_with(&socket, role, || {})?;
+    Ok(BoundSocket {
+        listener,
+        _lease: lease,
+    })
+}
+
+fn canonical_socket_path(socket: &Path) -> Result<std::path::PathBuf> {
     let validate_length = |socket: &Path| -> Result<()> {
         // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
         if socket.as_os_str().len() >= 100 {
@@ -3525,23 +3572,38 @@ fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result
     let canonical = std::fs::canonicalize(parent)
         .with_context(|| format!("resolving socket directory {}", parent.display()))?
         .join(socket.file_name().context("socket path needs a filename")?);
-    let socket = canonical.as_path();
-    validate_length(socket)?;
+    validate_length(&canonical)?;
+    Ok(canonical)
+}
+
+fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result<UnixListener> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+
     match std::fs::symlink_metadata(socket) {
-        Ok(metadata) => anyhow::ensure!(
-            metadata.file_type().is_socket(),
-            "refusing to replace a non-socket path: {}",
-            socket.display()
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    if socket.exists() {
-        // Refuse to steal a live socket; remove only a stale one.
-        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            anyhow::bail!("a {role} is already listening on {}", socket.display());
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.file_type().is_socket(),
+                "refusing to replace a non-socket path: {}",
+                socket.display()
+            );
+            // Retain live sockets from older Drover instances as well.
+            match std::os::unix::net::UnixStream::connect(socket) {
+                Ok(_) => anyhow::bail!("a {role} is already listening on {}", socket.display()),
+                Err(error) if matches!(error.kind(), ConnectionRefused | NotFound) => {
+                    match std::fs::remove_file(socket) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("probing {}", socket.display()))
+                }
+            }
         }
-        std::fs::remove_file(socket)?;
+        Err(error) if error.kind() == NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     // Publish only a chmod'ed socket. Binding in a private staging directory
     // avoids a process-global umask change while other async tasks create files.
@@ -4712,6 +4774,34 @@ mod tests {
             .artifact_data
             .artifacts
             .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn binding_preserves_a_live_socket_with_a_full_backlog() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("hub.sock");
+        let live = bind(&path).unwrap();
+        // SAFETY: listen adjusts the backlog of the valid listener.
+        assert_eq!(unsafe { libc::listen(live.as_raw_fd(), 1) }, 0);
+        let original = std::fs::metadata(&path).unwrap().ino();
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            match std::os::unix::net::UnixStream::connect(&path) {
+                Ok(client) => queued.push(client),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(error) => panic!("unexpected backlog error: {error}"),
+            }
+        }
+        assert!(queued.len() < 8, "the socket backlog did not fill");
+        let conflict = bind(&path);
+        assert!(
+            conflict.is_err(),
+            "a full backlog must not make a live socket replaceable"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), original);
     }
 
     #[cfg(target_os = "macos")]
