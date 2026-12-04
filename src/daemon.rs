@@ -1455,7 +1455,14 @@ impl Hub {
 
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
         loop {
-            let _guard = self.interactions.lock().await;
+            let local = self
+                .recorded_run(id)
+                .is_ok_and(|run| run.host == LOCAL_HOST);
+            let _guard = if local {
+                Some(self.interactions.lock().await)
+            } else {
+                None
+            };
             let Ok(run) = self.recorded_run(id) else {
                 return;
             };
@@ -4613,6 +4620,26 @@ mod tests {
             })
             .unwrap();
         run.id
+    }
+
+    #[tokio::test]
+    async fn remote_workflow_prompt_does_not_wait_for_local_interaction_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let id = unsent_workflow(&h);
+        h.set(&id, |r| r.host = "unconfigured-remote".into());
+        let _local_input = h.interactions.lock().await;
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            h.submit_workflow_prompt_before(&id, tokio::time::Instant::now()),
+        )
+        .await
+        .expect("remote workflow queued behind local input");
+        assert!(h
+            .recorded_run(&id)
+            .unwrap()
+            .detail
+            .contains("endpoint unavailable"));
     }
 
     #[tokio::test]
