@@ -476,8 +476,12 @@ impl RemoteMcp {
         if ["report_artifact", "report_push"].contains(&name) {
             let report_id = operation["report_id"]
                 .as_str()
-                .context("missing report ID")?
-                .trim();
+                .context("missing report ID")?;
+            let report_id = if name == "report_artifact" {
+                report_id.trim()
+            } else {
+                report_id
+            };
             let key = serde_json::to_string(&(run_id.as_str(), name, report_id))?;
             if let Some(previous) = self.store.lock().unwrap().data.tool_reports.get(&key) {
                 ensure!(
@@ -866,6 +870,36 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn padded_push_report_ids_are_independent_in_either_order_and_retry_exactly() {
+        for ids in [["ship", " ship "], [" ship ", "ship"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, _) = runs(dir.path());
+            let mcp = RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("s.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap();
+            mcp.prepare(run.clone()).unwrap();
+            let token = mcp.store.lock().unwrap().data.channels[&run.id]
+                .token
+                .clone();
+            for (i, id) in ids.iter().enumerate() {
+                let request = || Request::ReportPush {
+                    run_id: run.id.clone(),
+                    report_id: (*id).into(),
+                    repository: "example/repo".into(),
+                    reference: format!("refs/heads/branch-{i}"),
+                    sha: None,
+                };
+                assert_eq!(mcp.agent(&token, request()).await.unwrap()["queued"], true);
+                assert_eq!(mcp.agent(&token, request()).await.unwrap()["queued"], true);
+            }
+            assert_eq!(mcp.sync(&[], &[], 0).unwrap().events.len(), 2);
+        }
+    }
+
     async fn wake_fixture(dir: &Path, gate: bool) -> (Arc<RemoteMcp>, Run, String, Vec<String>) {
         use std::os::unix::fs::PermissionsExt;
         let (mut run, _) = runs(dir);
