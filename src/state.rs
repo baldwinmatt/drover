@@ -1201,6 +1201,13 @@ impl Store {
             self.data.runs[index].archived_ms.is_none(),
             "Restore this archived run before executing input"
         );
+        let run = &self.data.runs[index];
+        anyhow::ensure!(
+            run.status == RunStatus::Launching
+                && run.awaiting_owner.as_deref() == Some("trust_folder")
+                && run.cli == "claude",
+            "the trust request expired or is unavailable; open the pane"
+        );
         let previous = self.data.runs[index].trust_decision.clone();
         anyhow::ensure!(previous.is_none(), "trust decision already recorded");
         self.data.runs[index].trust_decision = Some(TrustDecision {
@@ -1971,6 +1978,30 @@ mod tests {
     }
 
     #[test]
+    fn trust_decision_requires_a_current_claude_launch_waiting_for_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("Trust").unwrap();
+        let ws = store.create_workstream(&project.id, "Runs").unwrap();
+        for (cli, status, awaiting) in [
+            ("claude", RunStatus::Running, Some("trust_folder")),
+            ("claude", RunStatus::Unknown, Some("trust_folder")),
+            ("claude", RunStatus::Launching, None),
+            ("codex", RunStatus::Launching, Some("trust_folder")),
+        ] {
+            let run = store.create_run(&ws.id, cli, "/tmp", "test").unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = status;
+                    r.awaiting_owner = awaiting.map(str::to_owned);
+                })
+                .unwrap();
+            assert!(store.begin_trust_decision(&run.id, "stale", true).is_err());
+            assert!(store.data.runs.last().unwrap().trust_decision.is_none());
+        }
+    }
+
+    #[test]
     fn failed_input_intents_roll_back_and_can_be_retried_after_storage_recovers() {
         let dir = tempfile::tempdir().unwrap();
         let path = state_path(dir.path());
@@ -1978,6 +2009,9 @@ mod tests {
         let project = store.create_project("P").unwrap();
         let ws = store.create_workstream(&project.id, "W").unwrap();
         let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        store
+            .update_run(&run.id, |r| r.awaiting_owner = Some("trust_folder".into()))
+            .unwrap();
         let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
         let tmp = path.with_extension("json.tmp");
         std::fs::create_dir(&tmp).unwrap();
