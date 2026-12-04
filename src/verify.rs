@@ -78,6 +78,17 @@ pub fn matching_instance<'a>(
         return Err(v(Unverified, "no terminal was recorded for this run"));
     };
     let Some(live) = panes.iter().find(|p| &p.pane_id == pane_id) else {
+        if let Some(terminal) = run.terminal_id.as_deref() {
+            if panes
+                .iter()
+                .any(|pane| pane.terminal_id.as_deref() == Some(terminal))
+            {
+                return Err(v(
+                    Unverified,
+                    "Herdr now reports this terminal under a different pane ID",
+                ));
+            }
+        }
         return Err(v(Gone, "the pane no longer exists"));
     };
     match &live.terminal_id {
@@ -179,6 +190,15 @@ mod tests {
         let r = verify(&run(), &[pane()], "s");
         assert_eq!(r.state, VerificationState::Verified);
         assert_eq!(r.controls, vec!["focus"]);
+    }
+
+    #[test]
+    fn a_terminal_moved_to_another_workspace_is_not_verified_absent() {
+        let mut moved = pane();
+        moved.pane_id = "w2:p7".into();
+        let result = matching_instance(&run(), &[moved], "s").unwrap_err();
+        assert_eq!(result.state, VerificationState::Unverified, "{result:?}");
+        assert!(result.controls.is_empty());
     }
 
     #[test]
