@@ -38,10 +38,10 @@ case "$1 $2" in
 # $FAKE_HERDR_PANES, when set to a file, replaces the default snapshot.
 if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then cat "$FAKE_HERDR_PANES"; exit 0; fi
 cat <<'JSON'
-{"id":"req_1","result":{"type":"session_snapshot",
+{"id":"req_1","result":{"type":"session_snapshot","snapshot":{
  "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
           {"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1","focused":false,"agent_status":"idle"}],
- "agents":[{"pane_id":"w1:p1","name":"claude","agent_session":{"kind":"id","value":"sess-1"}}]}}
+ "agents":[{"pane_id":"w1:p1","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"sess-1"}}]}}}
 JSON
 ;;
 "tab create")

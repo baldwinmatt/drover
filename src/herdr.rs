@@ -465,11 +465,11 @@ fn s(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-/// Name of an agent from a string or an object with `name`/`kind`/`agent`.
+/// CLI kind as reported by Herdr, independent of the agent instance name.
 fn agent_name(v: &Value) -> Option<String> {
     match v {
         Value::String(x) => Some(x.clone()),
-        Value::Object(_) => ["name", "kind", "agent"].iter().find_map(|k| s(v, k)),
+        Value::Object(_) => ["agent", "kind"].iter().find_map(|k| s(v, k)),
         _ => None,
     }
 }
@@ -505,7 +505,7 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Pane>, HerdrError> {
             agents?
                 .iter()
                 .find(|a| s(a, "pane_id").as_deref() == Some(&pane_id))
-                .and_then(|a| ["name", "kind", "agent"].iter().find_map(|k| s(a, k)))
+                .and_then(|a| ["agent", "kind"].iter().find_map(|k| s(a, k)))
         });
         let session_of = |v: &Value| {
             v.get("agent_session")
@@ -538,11 +538,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_snapshot_uses_agent_kind_when_pane_agent_is_null() {
+        let snapshot = br#"{"id":"fixture","result":{"type":"session_snapshot","snapshot":{
+            "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","agent":null}],
+            "agents":[{"pane_id":"w1:p1","agent":"claude","name":"run_xyz","agent_session":{"kind":"id","value":"sess"}}]
+        }}}"#;
+        let panes = parse_snapshot(snapshot).unwrap();
+        assert_eq!(panes[0].agent.as_deref(), Some("claude"));
+        assert_eq!(panes[0].agent_session.as_deref(), Some("sess"));
+    }
+
+    #[test]
     fn parses_enveloped_snapshot() {
         let raw = br#"{"id":"req_1","result":{"type":"session_snapshot",
           "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
                    {"pane_id":"w1:p2","focused":false}],
-          "agents":[{"pane_id":"w1:p1","name":"claude","agent_session":{"kind":"id","value":"sess-1"}}]}}"#;
+          "agents":[{"pane_id":"w1:p1","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"sess-1"}}]}}"#;
         let panes = parse_snapshot(raw).unwrap();
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].agent.as_deref(), Some("claude"));

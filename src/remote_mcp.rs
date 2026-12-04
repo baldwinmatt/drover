@@ -908,7 +908,7 @@ mod tests {
         run.agent_session = Some("conversation".into());
         run.status = RunStatus::Running;
         let script = dir.join("herdr");
-        let snapshot = json!({"panes":[{"pane_id":"pane","terminal_id":"terminal","agent_status":"idle"}],"agents":[{"pane_id":"pane","name":"claude","agent_session":{"kind":"id","value":"conversation"}}]});
+        let snapshot = json!({"panes":[{"pane_id":"pane","terminal_id":"terminal","agent_status":"idle"}],"agents":[{"pane_id":"pane","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"conversation"}}]});
         std::fs::write(&script,format!("#!/bin/sh\ncase \"$3 $4\" in\n'api snapshot') {}printf '%s\\n' '{}' ;;\n'agent prompt') echo prompt >> '{}'; echo '{{}}' ;;\nesac\n", if gate { format!("if [ -e '{}' ]; then touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; fi; ", dir.join("hold").display(), dir.join("entered").display(),dir.join("release").display()) } else {String::new()}, snapshot, dir.join("prompts").display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mcp = Arc::new(
