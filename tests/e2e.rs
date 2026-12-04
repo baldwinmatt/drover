@@ -2727,7 +2727,11 @@ fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
         })
         .unwrap();
     drop(store);
-    let envs = [("FAKE_HERDR_OUTAGE", outage_path.to_str().unwrap())];
+    let hold = dir.path().join("hold-old-observation");
+    let envs = [
+        ("FAKE_HERDR_OUTAGE", outage_path.to_str().unwrap()),
+        ("FAKE_HERDR_OUTAGE_HOLD", hold.to_str().unwrap()),
+    ];
     let mut h = start_with(dir.path(), "demo", &envs);
     let cookie = login(&h);
     let panes = |h: &Hub, cookie: &str| {
@@ -2765,9 +2769,26 @@ fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
     assert_eq!(after["outage"]["started_ms"], first["outage"]["started_ms"]);
     assert_eq!(after["outage"]["dismissed"], true);
     assert_eq!(after["affected_run_ids"], first["affected_run_ids"]);
-    std::fs::remove_file(&outage_path).unwrap();
-    assert!(panes(&h, &cookie)["outage"].is_null());
+    std::thread::scope(|scope| {
+        std::fs::write(&hold, "hold").unwrap();
+        let stale = scope.spawn(|| panes(&h, &cookie));
+        wait_until("old outage observation held", || {
+            hold.with_extension("observed").exists()
+        });
+        std::fs::remove_file(&outage_path).unwrap();
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_file(&hold).unwrap();
+        });
+        wait_until("healthy observation after outage clears", || {
+            panes(&h, &cookie)["outage"].is_null()
+        });
+        stale.join().unwrap();
+    });
     std::fs::write(&outage_path, "offline again").unwrap();
+    wait_until("new undismissed outage", || {
+        panes(&h, &cookie)["outage"]["dismissed"] == false
+    });
     let next = panes(&h, &cookie);
     assert_ne!(next["outage"]["id"], outage_id);
     assert_eq!(next["outage"]["dismissed"], false);

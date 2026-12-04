@@ -23,6 +23,14 @@ if [ "$session" != "demo" ] && [ "$session" != "$FAKE_HERDR_ALLOW_SESSION" ]; th
   echo "no running herdr server for session '$session'" >&2; exit 1
 fi
 if [ -n "$FAKE_HERDR_OUTAGE" ] && [ -f "$FAKE_HERDR_OUTAGE" ]; then
+  if [ -n "$FAKE_HERDR_OUTAGE_HOLD" ] && [ -f "$FAKE_HERDR_OUTAGE_HOLD" ]; then
+    touch "${FAKE_HERDR_OUTAGE_HOLD}.observed"
+    python3 - "$FAKE_HERDR_OUTAGE_HOLD" <<'PYHOLD'
+import pathlib,sys,time
+hold=pathlib.Path(sys.argv[1]); deadline=time.monotonic()+12
+while hold.exists() and time.monotonic()<deadline: time.sleep(.01)
+PYHOLD
+  fi
   echo '{"error":{"code":"unreachable","message":"synthetic local host outage"}}' >&2; exit 1
 fi
 case "$1 $2" in
