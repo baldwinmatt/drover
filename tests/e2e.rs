@@ -3135,6 +3135,9 @@ fn start_spoke_selection(
     if let Some(session) = session {
         command.args(["--herdr-session", session]);
     }
+    command
+        .args(["--herdr-bin", FAKE_HERDR])
+        .stdout(Stdio::null());
     let mut child = ChildGuard(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
