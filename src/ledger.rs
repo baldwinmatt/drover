@@ -724,20 +724,45 @@ fn read_open(file: &mut std::fs::File) -> Result<Vec<LedgerEvent>> {
     Ok(result)
 }
 
-pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
+fn open_existing(path: &Path) -> Result<Option<std::fs::File>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    let mut file = match regular(options, path) {
-        Ok(file) => file,
+    match regular(options, path) {
+        Ok(file) => Ok(Some(file)),
         Err(e)
             if e.downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
         {
-            return Ok(vec![])
+            Ok(None)
         }
-        Err(e) => return Err(e),
-    };
-    read_open(&mut file)
+        Err(e) => Err(e),
+    }
+}
+
+pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
+    match open_existing(path)? {
+        Some(mut file) => read_open(&mut file),
+        None => Ok(vec![]),
+    }
+}
+
+fn find_record(file: &mut std::fs::File, matches: impl Fn(&str) -> bool) -> Result<bool> {
+    let mut reader = BufReader::new(file);
+    let mut line = vec![];
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| matches(&e.id)) {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
+}
+
+pub(crate) fn contains(path: &Path, id: &str) -> Result<bool> {
+    match open_existing(path)? {
+        Some(mut file) => find_record(&mut file, |candidate| candidate == id),
+        None => Ok(false),
+    }
 }
 
 fn repair_tail(file: &mut std::fs::File) -> Result<()> {
@@ -769,9 +794,6 @@ fn still_authoritative(file: &std::fs::File, path: &Path) -> Result<()> {
 /// The same verified descriptor is used for repair, dedupe and append. A broken
 /// ledger path leaves the state outbox intact instead of blocking owner actions.
 pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -> Result<()> {
-    for id in deleted {
-        delete(path, id)?;
-    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     let mut file = regular(options, path)?;
@@ -791,47 +813,37 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
     still_authoritative(&file, path)?;
     // Repeat this on retries too: a previous attempt may have created the
     // file and failed before its directory entry became durable.
-    crate::sync_parent(path)?;
+    crate::sync_committed_parent(path);
     Ok(())
 }
 
-pub fn delete(path: &Path, id: &str) -> Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    let mut source = match regular(options, path) {
-        Ok(file) => file,
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(())
-        }
-        Err(e) => return Err(e),
+/// Remove all pending IDs in one replacement, preserving unparseable bytes.
+pub(crate) fn purge(path: &Path, ids: &BTreeSet<String>) -> Result<()> {
+    let Some(mut source) = open_existing(path)? else {
+        return Ok(());
     };
-    if !read_open(&mut source)?.iter().any(|e| e.id == id) {
+    if !find_record(&mut source, |id| ids.contains(id))? {
         return Ok(());
     }
     source.rewind()?;
-    let mut reader = BufReader::new(source);
+    let mut reader = BufReader::new(&source);
     let tmp = path.with_extension(format!("jsonl.{}.tmp", crate::random_hex(12)));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     let mut file = regular(options, &tmp)?;
     let result = (|| -> Result<()> {
-        loop {
-            let mut line = vec![];
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+        let mut line = vec![];
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if !serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| ids.contains(&e.id)) {
+                // Preserve every other byte, including undecodable complete lines.
+                file.write_all(&line)?;
             }
-            if serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| e.id == id) {
-                continue;
-            }
-            // Preserve every other byte, including undecodable complete lines.
-            file.write_all(&line)?;
+            line.clear();
         }
         file.sync_all()?;
+        still_authoritative(&source, path)?;
         std::fs::rename(&tmp, path)?;
-        crate::sync_parent(path)?;
+        crate::sync_committed_parent(path);
         Ok(())
     })();
     if result.is_err() {

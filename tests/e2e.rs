@@ -7723,6 +7723,24 @@ fn state_and_ledger_sync_parent_directories() {
 }
 
 #[test]
+fn completed_purges_do_not_touch_ledger_on_unrelated_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let mut store = drover::state::Store::open(&path).unwrap();
+    let project = store.create_project("P").unwrap();
+    let event = store.ledger_events().unwrap().remove(0);
+    store.delete_ledger_event(&event.id).unwrap();
+    drop(store);
+    std::fs::remove_file(dir.path().join("ledger.jsonl")).unwrap();
+    let mut store = drover::state::Store::open(&path).unwrap();
+    assert!(!dir.path().join("ledger.jsonl").exists());
+    store
+        .configure_project(&project.id, None, Default::default())
+        .unwrap();
+    assert!(!dir.path().join("ledger.jsonl").exists());
+}
+
+#[test]
 fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
@@ -7749,23 +7767,43 @@ fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
         .as_str()
         .unwrap()
         .to_owned();
-    std::fs::write(&armed, "keep failing physical purge").unwrap();
+    std::fs::write(&armed, "").unwrap();
     let (status, reply) = post(&h, &c, &format!("/api/ledger/{id}/delete"), "{}");
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["purge_pending"], true);
+    assert_eq!(count(&armed, "purge attempt"), 1);
     assert!(get(&h, &c, "/api/ledger")["events"]
         .as_array()
         .unwrap()
         .is_empty());
+    assert_eq!(
+        post(
+            &h,
+            &c,
+            "/api/projects",
+            r#"{"name":"Recorded during purge failure"}"#
+        )
+        .0,
+        200
+    );
+    let events = get(&h, &c, "/api/ledger");
+    assert_eq!(
+        events["events"][0]["project_name"],
+        "Recorded during purge failure"
+    );
+    assert!(get(&h, &c, "/api/overview")["ledger_error"].is_null());
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     std::fs::remove_file(&armed).unwrap();
     h = start_with(&state, "demo", &env);
     let c = login(&h);
-    assert!(get(&h, &c, "/api/ledger")["events"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        get(&h, &c, "/api/ledger")["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let recovered = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args(["recover", "--ledger"])
         .arg(state.join("ledger.jsonl"))
@@ -7859,7 +7897,7 @@ fn adopting_a_pane_mid_launch_is_refused() {
 }
 
 #[test]
-fn directory_sync_failure_rolls_back_priority_and_retry_persists() {
+fn directory_sync_failure_after_rename_keeps_priority_committed() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("directory-fault");
@@ -7885,22 +7923,12 @@ fn directory_sync_failure_rolls_back_priority_and_retry_persists() {
         &format!("/api/workstreams/{w}/priority"),
         r#"{"priority":"now"}"#,
     );
-    assert_eq!(status, 400);
+    assert_eq!(status, 200);
     assert_eq!(
         get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
-        "next"
+        "now"
     );
     std::fs::remove_file(&armed).unwrap();
-    assert_eq!(
-        post(
-            &h,
-            &c,
-            &format!("/api/workstreams/{w}/priority"),
-            r#"{"priority":"now"}"#
-        )
-        .0,
-        200
-    );
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     h = start_with(&state, "demo", &env);

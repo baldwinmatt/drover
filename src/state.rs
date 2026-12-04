@@ -348,6 +348,9 @@ pub struct StateData {
     pub ledger_outbox: Vec<crate::ledger::LedgerEvent>,
     #[serde(default)]
     pub ledger_deleted: std::collections::BTreeSet<String>,
+    /// Missing in older state files, where every tombstone needed checking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ledger_pending_purges: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
     pub host_outages: std::collections::BTreeMap<String, HostOutage>,
     #[serde(default)]
@@ -367,6 +370,7 @@ pub struct StateData {
 pub struct Store {
     path: PathBuf,
     committed: StateData,
+    ledger_purge_error: Option<String>,
     history_deleted: std::sync::Arc<std::collections::BTreeSet<String>>,
     pub data: StateData,
 }
@@ -442,14 +446,18 @@ impl Store {
     /// Load `state.json` from `path`, or start empty if it does not exist.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let data = match std::fs::read(&path) {
+        let mut data: StateData = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("{} is not valid state JSON", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateData::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        if data.ledger_pending_purges.is_none() && !data.ledger_deleted.is_empty() {
+            data.ledger_pending_purges = Some(data.ledger_deleted.clone());
+        }
         let mut store = Self {
             path,
+            ledger_purge_error: None,
             committed: data.clone(),
             history_deleted: std::sync::Arc::new(data.ledger_deleted.clone()),
             data,
@@ -559,37 +567,74 @@ impl Store {
         f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
-        crate::sync_parent(&self.path)?;
+        crate::sync_committed_parent(&self.path);
         Ok(())
     }
     fn flush_ledger(&mut self) {
         if self.data.ledger_outbox.is_empty()
             && self.data.ledger_error.is_none()
-            && self.data.ledger_deleted.is_empty()
+            && self
+                .data
+                .ledger_pending_purges
+                .as_ref()
+                .is_none_or(|ids| ids.is_empty())
         {
             return;
         }
-        let previous_error = self.data.ledger_error.clone();
-        match crate::ledger::flush(
-            &self.ledger_path(),
-            &self.data.ledger_outbox,
-            &self.data.ledger_deleted,
-        ) {
-            Ok(()) => {
-                self.data.ledger_outbox.clear();
-                self.committed.ledger_outbox.clear();
-                self.data.ledger_error = None;
-            }
-            Err(e) => {
-                eprintln!("Ledger not recording: {e:#}");
-                self.data.ledger_error = Some(format!("Ledger not recording: {e:#}"));
+        let previous_error = self.data.ledger_error.take();
+        if !self.data.ledger_outbox.is_empty() {
+            match crate::ledger::flush(
+                &self.ledger_path(),
+                &self.data.ledger_outbox,
+                &self.data.ledger_deleted,
+            ) {
+                Ok(()) => {
+                    self.data.ledger_outbox.clear();
+                    self.committed.ledger_outbox.clear();
+                }
+                Err(error) => {
+                    self.data.ledger_error = Some(format!("Ledger not recording: {error:#}"));
+                }
             }
         }
-        if previous_error != self.data.ledger_error {
-            if let Err(e) = self.write_state() {
-                eprintln!("could not persist ledger recording status: {e:#}");
+        if let Some(error) = &self.data.ledger_error {
+            if Some(error) != previous_error.as_ref() {
+                eprintln!("{error}");
+            }
+        }
+        let mut purged = false;
+        let path = self.ledger_path();
+        if let Some(pending) = self
+            .data
+            .ledger_pending_purges
+            .as_mut()
+            .filter(|ids| !ids.is_empty())
+        {
+            match crate::ledger::purge(&path, pending) {
+                Ok(()) => {
+                    pending.clear();
+                    self.ledger_purge_error = None;
+                    purged = true;
+                }
+                Err(error) => {
+                    let message = format!(
+                        "Entry hidden; physical purge pending and will be retried: {error:#}"
+                    );
+                    if self.ledger_purge_error.as_ref() != Some(&message) {
+                        eprintln!("{message}");
+                    }
+                    self.ledger_purge_error = Some(message);
+                }
+            }
+        }
+        if purged || previous_error != self.data.ledger_error {
+            if let Err(error) = self.write_state() {
+                // The first commit retains the tombstones and any pending
+                // operations. Both append and purge can be replayed on restart.
+                eprintln!("could not persist ledger checkpoint: {error:#}");
             }
             self.committed.ledger_error = self.data.ledger_error.clone();
+            self.committed.ledger_pending_purges = self.data.ledger_pending_purges.clone();
         }
     }
     pub fn ledger_path(&self) -> PathBuf {
@@ -608,31 +653,34 @@ impl Store {
         if !self.data.ledger_deleted.contains(id) {
             anyhow::ensure!(
                 self.data.ledger_outbox.iter().any(|e| e.id == id)
-                    || crate::ledger::read(&self.ledger_path())?
-                        .iter()
-                        .any(|e| e.id == id),
+                    || crate::ledger::contains(&self.ledger_path(), id)?,
                 "unknown ledger event {id}"
             );
         }
         let inserted = self.data.ledger_deleted.insert(id.into());
-        if let Err(e) = self.save() {
+        let previous_pending = self.data.ledger_pending_purges.clone();
+        if inserted {
+            self.data
+                .ledger_pending_purges
+                .get_or_insert_default()
+                .insert(id.into());
+        }
+        if let Err(error) = self.save() {
             if inserted {
                 self.data.ledger_deleted.remove(id);
+                self.data.ledger_pending_purges = previous_pending;
             }
-            return Err(e);
+            return Err(error);
         }
         if inserted {
             self.history_deleted = std::sync::Arc::new(self.data.ledger_deleted.clone());
         }
-        match crate::ledger::delete(&self.ledger_path(), id) {
-            Ok(()) => Ok(None),
-            Err(e) => {
-                let message =
-                    format!("Entry hidden; physical purge pending and will be retried: {e:#}");
-                eprintln!("{message}");
-                Ok(Some(message))
-            }
-        }
+        Ok(self.ledger_purge_error.clone().filter(|_| {
+            self.data
+                .ledger_pending_purges
+                .as_ref()
+                .is_some_and(|ids| ids.contains(id))
+        }))
     }
 
     /// Register `id` at SSH `target`, keeping any identity already pinned.
