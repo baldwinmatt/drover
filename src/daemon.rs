@@ -488,6 +488,12 @@ pub struct McpSetup {
     pub dir: std::path::PathBuf,
 }
 
+#[derive(Clone, Copy)]
+enum SourceSweep {
+    RefreshMaps,
+    ReleaseClaims,
+}
+
 type PaneSnapshot = Result<Vec<Pane>, HerdrError>;
 
 struct Hub {
@@ -3390,37 +3396,9 @@ pub async fn run(
     for id in recorded {
         hub.resume_first_prompt(&id);
     }
-    let planning = hub.clone();
-    tokio::spawn(async move {
-        loop {
-            planning.refresh_maps().await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
-    let planning = hub.clone();
-    tokio::spawn(async move {
-        loop {
-            planning.recover_unstarted_sources();
-            let failed: Vec<_> = planning
-                .store
-                .lock()
-                .unwrap()
-                .data
-                .runs
-                .iter()
-                .filter(|r| {
-                    r.status == RunStatus::Failed
-                        && r.source_request_id.is_some()
-                        && r.source_stage != Some(crate::planning::SourceStage::Released)
-                })
-                .map(|r| r.id.clone())
-                .collect();
-            for id in failed {
-                planning.release_failed_source(&id).await;
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
+    for sweep in [SourceSweep::RefreshMaps, SourceSweep::ReleaseClaims] {
+        tokio::spawn(hub.clone().run_source_sweep(sweep, Duration::from_secs(5)));
+    }
     let observing = hub.clone();
     tokio::spawn(async move {
         loop {
@@ -4059,28 +4037,67 @@ impl Hub {
             .unwrap()
             .observe_map(&id, &source, observed)
     }
-    async fn refresh_maps(self: &Arc<Self>) {
-        let mut hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for map in &self.store.lock().unwrap().data.planning.maps {
-            hosts
-                .entry(map.source.host.clone())
-                .or_default()
-                .push(map.id.clone());
-        }
+    async fn run_source_sweep(self: Arc<Self>, sweep: SourceSweep, period: Duration) {
+        let mut ticks = tokio::time::interval(period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut active = HashSet::new();
         let mut tasks = tokio::task::JoinSet::new();
-        for ids in hosts.into_values() {
-            let hub = self.clone();
-            tasks.spawn(async move {
-                for id in ids {
-                    let _ = hub.refresh_map(&id).await;
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {
+                    for (host, ids) in self.source_sweep_work(sweep) {
+                        if !active.insert(host.clone()) {
+                            continue;
+                        }
+                        let hub = self.clone();
+                        tasks.spawn(async move {
+                            for id in ids {
+                                match sweep {
+                                    SourceSweep::RefreshMaps => { let _ = hub.refresh_map(&id).await; }
+                                    SourceSweep::ReleaseClaims => hub.release_failed_source(&id).await,
+                                }
+                            }
+                            host
+                        });
+                    }
                 }
-            });
-        }
-        while let Some(result) = tasks.join_next().await {
-            if let Err(e) = result {
-                std::panic::resume_unwind(e.into_panic());
+                Some(result) = tasks.join_next() => {
+                    let host = result.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+                    active.remove(&host);
+                }
             }
         }
+    }
+
+    fn source_sweep_work(&self, sweep: SourceSweep) -> BTreeMap<String, Vec<String>> {
+        if matches!(sweep, SourceSweep::ReleaseClaims) {
+            self.recover_unstarted_sources();
+        }
+        let store = self.store.lock().unwrap();
+        let mut hosts = BTreeMap::<String, Vec<String>>::new();
+        match sweep {
+            SourceSweep::RefreshMaps => {
+                for map in &store.data.planning.maps {
+                    hosts
+                        .entry(map.source.host.clone())
+                        .or_default()
+                        .push(map.id.clone());
+                }
+            }
+            SourceSweep::ReleaseClaims => {
+                for run in store.data.runs.iter().filter(|run| {
+                    run.status == RunStatus::Failed
+                        && run.source_request_id.is_some()
+                        && run.source_stage != Some(crate::planning::SourceStage::Released)
+                }) {
+                    hosts
+                        .entry(run.host.clone())
+                        .or_default()
+                        .push(run.id.clone());
+                }
+            }
+        }
+        hosts
     }
     fn require_map(&self, id: &str) -> Result<()> {
         crate::planning::valid_id(id)?;
@@ -5715,38 +5732,44 @@ for line in sys.stdin:
             hub.store.lock().unwrap().data.planning.maps[0].source.host = slow_host.into();
             let gate = hub.observation_lock(&first.id);
             let held = gate.lock().await;
-            std::fs::write(dir.path().join("healthy/map.md"), "# Updated\n").unwrap();
-            let polling = hub.clone();
-            let task = tokio::spawn(async move {
-                polling.refresh_maps().await;
-            });
-            let updated = tokio::time::timeout(Duration::from_millis(300), async {
-                loop {
-                    if hub
-                        .store
-                        .lock()
-                        .unwrap()
-                        .data
-                        .planning
-                        .maps
-                        .iter()
-                        .find(|m| m.id == second.id)
-                        .unwrap()
-                        .snapshot
-                        .as_ref()
-                        .unwrap()
-                        .title
-                        == "Updated"
-                    {
-                        break;
+            let task = tokio::spawn(
+                hub.clone()
+                    .run_source_sweep(SourceSweep::RefreshMaps, Duration::from_millis(40)),
+            );
+            for title in ["Updated", "Updated again"] {
+                std::fs::write(dir.path().join("healthy/map.md"), format!("# {title}\n")).unwrap();
+                let updated = tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        if hub
+                            .store
+                            .lock()
+                            .unwrap()
+                            .data
+                            .planning
+                            .maps
+                            .iter()
+                            .find(|m| m.id == second.id)
+                            .unwrap()
+                            .snapshot
+                            .as_ref()
+                            .unwrap()
+                            .title
+                            == title
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await;
+                })
+                .await;
+                assert!(
+                    updated.is_ok(),
+                    "a stalled host delayed healthy map refresh {title:?}"
+                );
+            }
+            task.abort();
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
             drop(held);
-            task.await.unwrap();
-            assert!(updated.is_ok(), "a stalled host delayed a healthy map poll");
         }
     }
 
