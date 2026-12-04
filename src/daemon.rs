@@ -583,6 +583,10 @@ impl Drop for AnswerWait<'_> {
     }
 }
 
+fn launch_tab_label(run: &Run) -> String {
+    format!("{} {}", run.cli, run.id)
+}
+
 fn cli_label(cli: &str) -> &str {
     match cli {
         "claude" => "Claude Code",
@@ -1658,7 +1662,7 @@ impl Hub {
                 }
             }
         }
-        let label = format!("{} {}", run.cli, run.id);
+        let label = launch_tab_label(&run);
         let tab = match herdr
             .create_tab(
                 crate::host::RequestIdentity {
@@ -3198,7 +3202,8 @@ impl Hub {
                 return; // the link dropped again; try next time
             };
             let herdr = Herdr::Remote(link.clone());
-            let label = format!("claude {}", run.id);
+            let label = launch_tab_label(&run);
+            let cli = cli_label(&run.cli);
             let update = |status: RunStatus, detail: String, tab: Option<NewTab>| {
                 let same_pane = tab
                     .as_ref()
@@ -3232,7 +3237,7 @@ impl Hub {
                     match herdr.find_tab_pane(&label).await {
                         Ok(Some(t)) => update(
                             RunStatus::Unknown,
-                            "Launch outcome unknown: the spoke stopped mid-launch. A tab exists; open it to see whether Claude Code started.".into(),
+                            format!("Launch outcome unknown: the spoke stopped mid-launch. A tab exists; open it to see whether {cli} started."),
                             Some(t),
                         ),
                         Ok(None) => update(
@@ -3252,7 +3257,7 @@ impl Hub {
                     let continuity=reconciled_session(&run,&tab,&start,&panes);
                     if let Some(session)=continuity {
                         let session=Some(session);
-                        self.set(&run.id,|r|{if r.pin_session(session){r.status=RunStatus::Running;r.detail="Claude Code is running in its recorded conversation (confirmed after reconnecting)".into();r.pane_id=Some(tab.pane_id);r.terminal_id=tab.terminal_id;}});
+                        self.set(&run.id,|r|{if r.pin_session(session){r.status=RunStatus::Running;r.detail=format!("{cli} is running in its recorded conversation (confirmed after reconnecting)");r.pane_id=Some(tab.pane_id);r.terminal_id=tab.terminal_id;}});
                         self.resume_first_prompt(&run.id);
                     } else {
                         let detail = match &start {
