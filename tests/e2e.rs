@@ -962,7 +962,7 @@ fn created_tabs_with_malformed_or_signal_lost_replies_remain_inspectable_without
         let dir = tempfile::tempdir().unwrap();
         let panes = dir.path().join("panes.json");
         let log = dir.path().join("calls");
-        std::fs::write(&panes, launched_snapshot()).unwrap();
+        write_pane_snapshot(&panes, launched_snapshot()).unwrap();
         let h = start_with(
             dir.path(),
             "demo",
@@ -1038,7 +1038,7 @@ fn remote_tab_reconciliation_uses_the_recorded_run_cli_label() {
     drop(store);
     let mut panes = json(&std::fs::read_to_string(&r.panes).unwrap());
     panes["tabs"][0]["label"] = serde_json::json!(format!("codex {id}"));
-    std::fs::write(&r.panes, panes.to_string()).unwrap();
+    write_pane_snapshot(&r.panes, panes.to_string()).unwrap();
 
     r.hub = start_remote_hub(&hub_dir, &r.spoke, &[]);
     r.cookie = login(&r.hub);
@@ -1118,7 +1118,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("herdr.log");
     let panes = dir.path().join("panes.json");
-    std::fs::write(&panes, snapshot("term_a", "sess-1", "claude")).unwrap();
+    write_pane_snapshot(&panes, snapshot("term_a", "sess-1", "claude")).unwrap();
     let mut h = start_with(
         dir.path(),
         "demo",
@@ -1200,7 +1200,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     // without reaching Herdr.
     let mut other = json(&snapshot("term_other", "sess-1", "claude"));
     other["result"]["panes"][0]["agent_status"] = serde_json::json!("blocked");
-    std::fs::write(&panes, other.to_string()).unwrap();
+    write_pane_snapshot(&panes, other.to_string()).unwrap();
     let before = std::fs::read_to_string(&log)
         .unwrap()
         .matches("agent focus")
@@ -1217,7 +1217,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     assert!(v["error"].as_str().unwrap().contains("refused"), "{v}");
 
     // Same terminal but a different agent conversation: also reused.
-    std::fs::write(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
+    write_pane_snapshot(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
     assert_eq!(
         run_view(&h2, &cookie2, &id)["verification"]["state"],
         "reused"
@@ -1228,12 +1228,12 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     );
 
     // The agent left the pane: unverified. The pane vanished: gone.
-    std::fs::write(&panes, snapshot("term_a", "sess-1", "codex")).unwrap();
+    write_pane_snapshot(&panes, snapshot("term_a", "sess-1", "codex")).unwrap();
     assert_eq!(
         run_view(&h2, &cookie2, &id)["verification"]["state"],
         "unverified"
     );
-    std::fs::write(&panes, r#"{"result":{"panes":[]}}"#).unwrap();
+    write_pane_snapshot(&panes, r#"{"result":{"panes":[]}}"#).unwrap();
     assert_eq!(
         run_view(&h2, &cookie2, &id)["verification"]["state"],
         "gone"
@@ -1249,7 +1249,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     assert_eq!(before, after, "a refused focus must not reach Herdr");
 
     // Once the old pane is reused, the new occupant can be adopted as its own run.
-    std::fs::write(&panes, snapshot("term_other", "sess-9", "claude")).unwrap();
+    write_pane_snapshot(&panes, snapshot("term_other", "sess-9", "claude")).unwrap();
     let ws2 = format!("/api/workstreams/{ws}/adopt");
     let (st, v) = post(&h2, &cookie2, &ws2, r#"{"pane_id":"w1:p1"}"#);
     assert_eq!(st, 200, "{v}");
@@ -1260,7 +1260,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
 fn adopt_refuses_a_non_claude_agent() {
     let dir = tempfile::tempdir().unwrap();
     let panes = dir.path().join("panes.json");
-    std::fs::write(&panes, snapshot("term_a", "s", "codex")).unwrap();
+    write_pane_snapshot(&panes, snapshot("term_a", "s", "codex")).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
@@ -1782,7 +1782,7 @@ fn trust_actions_accept_the_wrapped_physical_checkout_path() {
     )
     .unwrap();
     let panes = dir.path().join("panes.json");
-    std::fs::write(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude"}]}"#).unwrap();
+    write_pane_snapshot(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude"}]}"#).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
@@ -1816,7 +1816,7 @@ fn trust_dialog_holds_the_launch_for_the_owner_instead_of_failing_it() {
     let trust = dir.path().join("trust-dialog");
     let panes = dir.path().join("panes.json");
     std::fs::write(&trust, "").unwrap();
-    std::fs::write(
+    write_pane_snapshot(
         &panes,
         r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent":"claude"}]}}"#,
     )
@@ -1890,7 +1890,7 @@ fn a_launch_waits_for_claude_to_start_after_the_trust_dialog_closes() {
     let with_agent = r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent":"claude"}]}}"#;
     let without_agent = r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9"}]}}"#;
     std::fs::write(&trust, "").unwrap();
-    std::fs::write(&panes, with_agent).unwrap();
+    write_pane_snapshot(&panes, with_agent).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
@@ -1915,14 +1915,14 @@ fn a_launch_waits_for_claude_to_start_after_the_trust_dialog_closes() {
     }
 
     // The dialog closes but Herdr does not report Claude Code yet: keep waiting.
-    std::fs::write(&panes, without_agent).unwrap();
+    write_pane_snapshot(&panes, without_agent).unwrap();
     std::fs::remove_file(&trust).unwrap();
     std::thread::sleep(Duration::from_millis(3500));
     let run = run_view(&h, &cookie, &id);
     assert_eq!(run["status"], "launching", "{run}");
 
     // Once Herdr reports Claude Code, the run is running.
-    std::fs::write(&panes, with_agent).unwrap();
+    write_pane_snapshot(&panes, with_agent).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let run = loop {
         let r = run_view(&h, &cookie, &id);
@@ -2308,7 +2308,7 @@ fn native_trust_checks_identity_exact_request_and_deduplicates_input() {
         let log = dir.path().join("log");
         std::fs::write(&trust, format!("Directory: {}\n", dir.path().display())).unwrap();
         let snapshot = serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_status":"blocked"}]});
-        std::fs::write(&panes, snapshot.to_string()).unwrap();
+        write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
         let h = start_with(
             dir.path(),
             "demo",
@@ -2350,9 +2350,9 @@ fn native_trust_checks_identity_exact_request_and_deduplicates_input() {
         );
         let mut reused = snapshot.clone();
         reused["panes"][0]["terminal_id"] = serde_json::json!("other");
-        std::fs::write(&panes, reused.to_string()).unwrap();
+        write_pane_snapshot(&panes, reused.to_string()).unwrap();
         assert_eq!(post(&h, &cookie, &path, &body).0, 400);
-        std::fs::write(&panes, snapshot.to_string()).unwrap();
+        write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
         assert_eq!(post(&h, &cookie, &path, &body).0, 200);
         assert_eq!(post(&h, &cookie, &path, &body).0, 200);
         // The fixture remains Claude-ready even for Exit: model the race in
@@ -2397,7 +2397,7 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
     let panes = dir.path().join("panes");
     let log = dir.path().join("log");
     let snapshot = serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":null,"agent_status":"working"}]});
-    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
     let envs = [
         ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
         ("FAKE_HERDR_LOG", log.to_str().unwrap()),
@@ -2429,7 +2429,7 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
     let mut mcp = McpClient::from_config(cfgdir.join(format!("{id}.json")).to_str().unwrap());
     let mut reported = snapshot.clone();
     reported["panes"][0]["agent_session"] = serde_json::json!("session-21");
-    std::fs::write(&panes, reported.to_string()).unwrap();
+    write_pane_snapshot(&panes, reported.to_string()).unwrap();
     assert!(
         !mcp.tool(
             "drover_report_status",
@@ -2460,13 +2460,13 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
     let mut reused = snapshot.clone();
     reused["panes"][0]["agent_status"] = serde_json::json!("idle");
     reused["panes"][0]["agent_session"] = serde_json::json!("replacement");
-    std::fs::write(&panes, reused.to_string()).unwrap();
+    write_pane_snapshot(&panes, reused.to_string()).unwrap();
     assert_call_counts_stay(&log, &[("agent prompt", 0)]);
     assert!(!std::fs::read_to_string(&log)
         .unwrap()
         .contains("agent prompt"));
     reused["panes"][0]["agent_session"] = serde_json::json!("session-21");
-    std::fs::write(&panes, reused.to_string()).unwrap();
+    write_pane_snapshot(&panes, reused.to_string()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while questions(&h, &cookie)[0]["wake_outcome"] != "delivery_unknown" {
         assert!(Instant::now() < deadline);
@@ -2496,7 +2496,7 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
 fn unsupported_startup_native_request_offers_only_the_verified_pane() {
     let dir = tempfile::tempdir().unwrap();
     let panes = dir.path().join("panes");
-    std::fs::write(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_status":"blocked"}]}).to_string()).unwrap();
+    write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_status":"blocked"}]}).to_string()).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
@@ -2534,7 +2534,7 @@ fn startup_mcp_pins_session_before_readiness_and_missing_observation_does_not_cl
     let panes = dir.path().join("panes");
     let log = dir.path().join("calls");
     let mut snapshot = serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":"first-session","agent_status":"working"}]});
-    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
@@ -2590,7 +2590,7 @@ fn startup_mcp_pins_session_before_readiness_and_missing_observation_does_not_cl
     let q = wait_for_question(&h, &cookie);
     let qid = q["id"].as_str().unwrap();
     snapshot["panes"][0]["agent_session"] = serde_json::Value::Null;
-    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
     assert_eq!(
         post(
             &h,
@@ -2613,7 +2613,7 @@ fn startup_mcp_pins_session_before_readiness_and_missing_observation_does_not_cl
     }
     snapshot["panes"][0]["agent_session"] = serde_json::json!("first-session");
     snapshot["panes"][0]["agent_status"] = serde_json::json!("idle");
-    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while questions(&h, &cookie)[0]["wake_outcome"] != "submitted" {
         assert!(Instant::now() < deadline);
@@ -2635,7 +2635,7 @@ fn restarting_on_another_named_herdr_server_refuses_wake_and_controls_for_old_ru
     let panes = dir.path().join("panes");
     let log = dir.path().join("calls");
     let mut snapshot = serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":"same-session-id","agent_status":"working"}]});
-    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
     let envs = [
         ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
         ("FAKE_HERDR_LOG", log.to_str().unwrap()),
@@ -2684,7 +2684,7 @@ fn restarting_on_another_named_herdr_server_refuses_wake_and_controls_for_old_ru
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     snapshot["panes"][0]["agent_status"] = serde_json::json!("idle");
-    std::fs::write(&panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
     let h = start_with(dir.path(), "other-server", &envs);
     let cookie = login(&h);
     assert_eq!(
@@ -2707,7 +2707,7 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
     let panes = dir.path().join("panes.json");
-    std::fs::write(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"session-workflow","agent_status":"idle"}]}).to_string()).unwrap();
+    write_pane_snapshot(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"session-workflow","agent_status":"idle"}]}).to_string()).unwrap();
     let mut h = start_with(
         dir.path(),
         "demo",
@@ -2787,7 +2787,7 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
         "stale preview launched"
     );
     // The next launched CLI occupies the synthetic new tab.
-    std::fs::write(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":"session-workflow2","agent_status":"idle"}]}).to_string()).unwrap();
+    write_pane_snapshot(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_session":"session-workflow2","agent_status":"idle"}]}).to_string()).unwrap();
     let (_, p2) = post(&h, &cookie, &preview_path, &options.to_string());
     assert_eq!(p2["preview"]["workflow_revision"], 2);
     assert_eq!(p2["preview"]["cli"], "codex");
@@ -2961,7 +2961,7 @@ fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
     let panes = dir.path().join("panes");
-    std::fs::write(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"first-conversation","agent_status":"idle"}]}).to_string()).unwrap();
+    write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"first-conversation","agent_status":"idle"}]}).to_string()).unwrap();
     let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
     let p = store.create_project("P").unwrap();
     let ws = store.create_workstream(&p.id, "W").unwrap();
@@ -3050,7 +3050,7 @@ fn background_local_observation_ages_native_requests_before_any_owner_poll() {
     let dir = tempfile::tempdir().unwrap();
     let panes_path = dir.path().join("panes.json");
     let mut panes = serde_json::json!({"panes":[{"pane_id":"p1","terminal_id":"t1","agent":"claude","agent_session":"s1","agent_status":"working"},{"pane_id":"p2","terminal_id":"t2","agent":"claude","agent_session":"s2","agent_status":"working"}]});
-    std::fs::write(&panes_path, panes.to_string()).unwrap();
+    write_pane_snapshot(&panes_path, panes.to_string()).unwrap();
     let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
     let p = store.create_project("P").unwrap();
     let w = store.create_workstream(&p.id, "W").unwrap();
@@ -3080,14 +3080,14 @@ fn background_local_observation_ages_native_requests_before_any_owner_poll() {
             .and_then(|r| r["attention_since_ms"].as_u64())
     };
     panes["panes"][0]["agent_status"] = serde_json::json!("blocked");
-    std::fs::write(&panes_path, panes.to_string()).unwrap();
+    write_pane_snapshot(&panes_path, panes.to_string()).unwrap();
     wait_until("background age of first native prompt", || {
         attention(&ids[1]).is_some()
     });
     let first = attention(&ids[1]).unwrap();
     assert!(attention(&ids[0]).is_none());
     panes["panes"][1]["agent_status"] = serde_json::json!("blocked");
-    std::fs::write(&panes_path, panes.to_string()).unwrap();
+    write_pane_snapshot(&panes_path, panes.to_string()).unwrap();
     wait_until("background age of second native prompt", || {
         attention(&ids[0]).is_some()
     });
@@ -3772,6 +3772,46 @@ fn assert_call_counts_stay(log: &std::path::Path, expected: &[(&str, usize)]) {
     }
 }
 
+fn write_pane_snapshot(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    staged.write_all(bytes.as_ref())?;
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[test]
+fn concurrent_snapshot_readers_only_see_complete_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panes.json");
+    let old = format!(r#"{{"panes":[],"label":"{}"}}"#, "a".repeat(256 * 1024));
+    let new = format!(r#"{{"panes":[],"label":"{}"}}"#, "b".repeat(256 * 1024));
+    write_pane_snapshot(&path, &old).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..40 {
+                write_pane_snapshot(&path, &new).unwrap();
+                write_pane_snapshot(&path, &old).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        start.wait();
+        loop {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                bytes == old.as_bytes() || bytes == new.as_bytes(),
+                "reader observed a partial snapshot of {} bytes",
+                bytes.len()
+            );
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+        }
+    });
+}
+
 /// Snapshot in which the launched pane `w1:p9` runs Claude Code.
 fn launched_snapshot() -> &'static str {
     r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent_status":"idle","agent":"claude","cwd":"/work"}]}}"#
@@ -3797,7 +3837,7 @@ fn remote(spoke_env: &[(&str, &str)]) -> Remote {
     let panes = p.join("panes.json");
     let down = p.join("ssh-down");
     let pids = p.join("ssh-pids");
-    std::fs::write(&panes, launched_snapshot()).unwrap();
+    write_pane_snapshot(&panes, launched_snapshot()).unwrap();
     let mut env = vec![
         ("FAKE_HERDR_LOG", spoke_log.to_str().unwrap()),
         ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
@@ -4001,7 +4041,7 @@ fn a_launch_whose_reply_is_lost_is_reconciled_without_a_second_launch() {
     let run = run_view(&r.hub, &r.cookie, &id);
     assert!(run["detail"].as_str().unwrap().contains("unknown"), "{run}");
     // Claude Code is not running in the new tab yet, as far as Herdr says.
-    std::fs::write(
+    write_pane_snapshot(
         &r.panes,
         r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9"}]}}"#,
     )
@@ -4023,7 +4063,7 @@ fn a_launch_whose_reply_is_lost_is_reconciled_without_a_second_launch() {
     );
 
     // A manually started Claude in that terminal is not our unrecorded start.
-    std::fs::write(&r.panes, launched_snapshot()).unwrap();
+    write_pane_snapshot(&r.panes, launched_snapshot()).unwrap();
     assert_call_counts_stay(&r.spoke_log, &[("tab create", 1), ("agent start", 0)]);
     assert_eq!(run_view(&r.hub, &r.cookie, &id)["status"], "unknown");
     // Throughout, exactly one tab was created and Claude was never started by a retry.
@@ -4279,7 +4319,7 @@ fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answer
     let mut r = remote(&[]);
     let mut snapshot = json(launched_snapshot());
     snapshot["result"]["panes"][0]["agent_session"] = serde_json::json!("remote-conversation");
-    std::fs::write(&r.panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
     let ws = workstream(&r.hub, &r.cookie);
     let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
@@ -4386,7 +4426,7 @@ fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
     let mut r = remote(&[]);
     let mut snapshot = json(launched_snapshot());
     snapshot["result"]["panes"][0]["agent_session"] = serde_json::json!("remote-conversation");
-    std::fs::write(&r.panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
     let ws = workstream(&r.hub, &r.cookie);
     let (_, launched) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
@@ -4680,7 +4720,7 @@ fn spoke_without_session_flag_uses_normal_endpoint_and_preserves_session_identit
     let spoke_dir = dir.path().join("spoke");
     let hub_dir = dir.path().join("hub");
     let panes = dir.path().join("panes.json");
-    std::fs::write(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"normal-remote","agent_status":"idle"}]}).to_string()).unwrap();
+    write_pane_snapshot(&panes, serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"normal-remote","agent_status":"idle"}]}).to_string()).unwrap();
     let env = [
         ("FAKE_HERDR_ALLOW_SESSION", "default"),
         ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
@@ -4910,7 +4950,7 @@ fn map_claim_precedes_launch_and_confirmations_replay_without_a_second_run() {
     let claim = root.path().join("issues/01-ticket.md");
     let log = state.path().join("calls");
     let panes = state.path().join("panes.json");
-    std::fs::write(&panes,r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"source-session","agent_status":"idle"}]}"#).unwrap();
+    write_pane_snapshot(&panes,r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"source-session","agent_status":"idle"}]}"#).unwrap();
     let h = start_with(
         state.path(),
         "demo",
@@ -6473,7 +6513,7 @@ fn doctor_hub_connectivity_does_not_depend_on_herdr_snapshot_latency() {
 fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let panes = dir.path().join("panes.json");
-    std::fs::write(&panes, launched_snapshot()).unwrap();
+    write_pane_snapshot(&panes, launched_snapshot()).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
@@ -6750,7 +6790,7 @@ fn lost_start_first_prompt(hold_prompt_reply: bool) {
     let mut snapshot = json(launched_snapshot());
     snapshot["result"]["panes"][0]["agent_session"] =
         serde_json::json!("confirmed-seed-conversation");
-    std::fs::write(&r.panes, snapshot.to_string()).unwrap();
+    write_pane_snapshot(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "remote connected", |v| {
         v["state"] == "connected"
     });
@@ -6892,7 +6932,7 @@ fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_ident
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls");
         let panes = dir.path().join("panes");
-        std::fs::write(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":observed,"agent_status":"idle"}]}).to_string()).unwrap();
+        write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":observed,"agent_status":"idle"}]}).to_string()).unwrap();
         let mut store = Store::open(dir.path().join("state.json")).unwrap();
         let p = store.create_project("P").unwrap();
         let ws = store.create_workstream(&p.id, "W").unwrap();
@@ -7728,7 +7768,7 @@ fn adopting_an_unknown_local_launch_recovers_its_live_pane() {
         .unwrap();
     drop(store);
     let panes = dir.path().join("panes");
-    std::fs::write(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","agent":"claude","agent_session":"live","agent_status":"working"}]}"#).unwrap();
+    write_pane_snapshot(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","agent":"claude","agent_session":"live","agent_status":"working"}]}"#).unwrap();
     let h = start_with(
         &state,
         "demo",
@@ -7775,7 +7815,7 @@ fn adopting_a_pane_mid_launch_is_refused() {
     let id = run["run"]["id"].as_str().unwrap();
     wait_until("agent start in flight", || count(&log, "agent start") == 1);
     assert_eq!(run_view(&h, &c, id)["status"], "launching");
-    std::fs::write(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"launch-conversation","agent_status":"working","focused":false}]}"#).unwrap();
+    write_pane_snapshot(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"launch-conversation","agent_status":"working","focused":false}]}"#).unwrap();
     let (status, reply) = post(
         &h,
         &c,

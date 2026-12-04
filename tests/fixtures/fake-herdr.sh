@@ -58,11 +58,14 @@ JSON
   case "$*" in *"/no-tab"*) echo '{"error":{"code":"workspace_not_found","message":"no such workspace"}}' >&2; exit 1;; esac
   if [ -n "$FAKE_HERDR_TAB_RESULT" ]; then
     python3 - "$FAKE_HERDR_PANES" "$@" <<'PYTAB'
-import json, sys
+import json, os, sys, tempfile
 from pathlib import Path
 args=sys.argv[2:]
 label=args[args.index('--label')+1]
-Path(sys.argv[1]).write_text(json.dumps({'panes':[{'pane_id':'w1:p9','terminal_id':'term_new','workspace_id':'w1','tab_id':'w1:t9'}],'tabs':[{'tab_id':'w1:t9','label':label}]}))
+path=Path(sys.argv[1])
+with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as staged:
+    json.dump({'panes':[{'pane_id':'w1:p9','terminal_id':'term_new','workspace_id':'w1','tab_id':'w1:t9'}],'tabs':[{'tab_id':'w1:t9','label':label}]}, staged)
+os.replace(staged.name, path)
 PYTAB
     if [ "$FAKE_HERDR_TAB_RESULT" = signal ]; then kill -TERM "$$"; fi
     echo '{}'; exit 0
