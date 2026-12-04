@@ -3667,12 +3667,21 @@ fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
     }
     let mut previous = String::new();
     let _ = (&mut lease).take(256).read_to_string(&mut previous);
-    let listener = bind_with(&socket, role, &previous, || {})?;
-    let identity = socket_identity(&std::fs::symlink_metadata(&socket)?);
-    lease.rewind()?;
-    lease.set_len(0)?;
-    lease.write_all(identity.as_bytes())?;
-    lease.sync_data()?;
+    // The identity is durable before the socket is published, so a kill at any
+    // point leaves a lease that recognises the socket or no socket at all.
+    let listener = bind_with(
+        &socket,
+        role,
+        &previous,
+        |identity| {
+            lease.rewind()?;
+            lease.set_len(0)?;
+            lease.write_all(identity.as_bytes())?;
+            lease.sync_data()?;
+            Ok(())
+        },
+        || {},
+    )?;
     Ok(BoundSocket {
         listener,
         _lease: lease,
@@ -3705,14 +3714,16 @@ fn canonical_socket_path(socket: &Path) -> Result<std::path::PathBuf> {
     Ok(canonical)
 }
 
+/// Device, inode and modification time. Not ctime: chmod, chown and linking
+/// change it, and the staged socket is hard-linked into place after recording.
 fn socket_identity(metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!(
         "{}:{}:{}:{}",
         metadata.dev(),
         metadata.ino(),
-        metadata.ctime(),
-        metadata.ctime_nsec()
+        metadata.mtime(),
+        metadata.mtime_nsec()
     )
 }
 
@@ -3720,6 +3731,7 @@ fn bind_with(
     socket: &Path,
     role: &str,
     previous_identity: &str,
+    record_identity: impl FnOnce(&str) -> Result<()>,
     before_publish: impl FnOnce(),
 ) -> Result<UnixListener> {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
@@ -3801,6 +3813,7 @@ fn bind_with(
     let listener =
         UnixListener::bind(&temporary).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    record_identity(&socket_identity(&std::fs::symlink_metadata(&temporary)?))?;
     before_publish();
     match std::fs::hard_link(&temporary, socket) {
         Ok(()) => {}
@@ -4854,9 +4867,15 @@ mod tests {
         let results = std::thread::scope(|threads| {
             let bind = || {
                 let _runtime = runtime.enter();
-                super::bind_with(&socket, "hub daemon", "", || {
-                    ready.wait();
-                })
+                super::bind_with(
+                    &socket,
+                    "hub daemon",
+                    "",
+                    |_| Ok(()),
+                    || {
+                        ready.wait();
+                    },
+                )
             };
             let first = threads.spawn(bind);
             let second = threads.spawn(bind);
@@ -5043,6 +5062,38 @@ mod tests {
         assert!(error.contains("Unleased socket"), "{error}");
         let _client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         later_legacy.accept().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_leased_socket_stays_ours_after_chmod_or_a_crash_before_the_lease_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        drop(bind(&socket).unwrap());
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660)).unwrap();
+        std::fs::hard_link(&socket, dir.path().join("extra")).unwrap();
+        std::fs::remove_file(dir.path().join("extra")).unwrap();
+        drop(bind(&socket).expect("our own stale socket must be replaced after a metadata change"));
+        // A kill after publication but before the lease write leaves the lease
+        // naming the identity recorded before publication.
+        std::fs::remove_file(&socket).unwrap();
+        let mut recorded = String::new();
+        let listener = super::bind_with(
+            &socket,
+            "hub daemon",
+            "",
+            |identity| {
+                recorded = identity.to_owned();
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        drop(listener);
+        drop(
+            super::bind_with(&socket, "hub daemon", &recorded, |_| Ok(()), || {})
+                .expect("socket published before the lease write must still be recognised"),
+        );
     }
 
     #[tokio::test]
