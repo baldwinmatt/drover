@@ -468,6 +468,7 @@ pub enum Response {
         error: Option<HerdrError>,
         outage: Option<crate::state::HostOutage>,
         affected_run_ids: Vec<String>,
+        tracked_panes: BTreeMap<String, String>,
     },
 }
 
@@ -841,18 +842,12 @@ impl Hub {
         }
         // One lock across the duplicate check and the insert.
         let mut store = self.store.lock().unwrap();
-        let tracked = store.data.runs.iter().find(|r| {
-            r.host == LOCAL_HOST
-                && r.herdr_session == self.herdr.session
-                && matches!(r.status, RunStatus::Running | RunStatus::Launching)
-                && r.pane_id.as_deref() == Some(pane_id)
-                && r.terminal_id == pane.terminal_id
-                && (r.status != RunStatus::Running
-                    || r.agent_session.is_none()
-                    || pane.agent_session.is_none()
-                    || r.agent_session == pane.agent_session)
-        });
-        if let Some(r) = tracked {
+        if let Some(r) = store
+            .data
+            .runs
+            .iter()
+            .find(|r| tracks_local_pane(r, pane, &self.herdr.session))
+        {
             anyhow::bail!("pane {pane_id} is already tracked as {}", r.id);
         }
         store.adopt_named_run(
@@ -2847,6 +2842,18 @@ impl Hub {
                 } else {
                     vec![]
                 };
+                let tracked_panes = panes
+                    .iter()
+                    .flatten()
+                    .filter_map(|pane| {
+                        store
+                            .data
+                            .runs
+                            .iter()
+                            .find(|run| tracks_local_pane(run, pane, &self.herdr.session))
+                            .map(|run| (pane.pane_id.clone(), run.id.clone()))
+                    })
+                    .collect();
                 Response::Panes {
                     ok: true,
                     herdr_session: self.herdr.session.clone(),
@@ -2854,10 +2861,23 @@ impl Hub {
                     error,
                     outage,
                     affected_run_ids,
+                    tracked_panes,
                 }
             }
         }
     }
+}
+
+fn tracks_local_pane(r: &Run, pane: &Pane, session: &str) -> bool {
+    r.host == LOCAL_HOST
+        && r.herdr_session == session
+        && matches!(r.status, RunStatus::Running | RunStatus::Launching)
+        && r.pane_id.as_deref() == Some(pane.pane_id.as_str())
+        && r.terminal_id == pane.terminal_id
+        && (r.status != RunStatus::Running
+            || r.agent_session.is_none()
+            || pane.agent_session.is_none()
+            || r.agent_session == pane.agent_session)
 }
 
 /// How often each remote host is checked.

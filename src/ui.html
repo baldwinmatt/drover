@@ -341,7 +341,7 @@ function rail() {
     for(const map of maps) h+=`<div class="row map" role="treeitem" tabindex="0" data-sel="map:${esc(map.id)}" aria-selected="${sel==='map:'+map.id}"><span class="t">${esc(map.snapshot?.title ?? map.source.path)}</span><span class="meta">map${map.unavailable ? ' · unavailable' : ''}</span></div>`;
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
-      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
+      h += `<div class="row ws" role="treeitem" tabindex="0" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run loaded' : ' runs loaded') : ''}</span></div>`;
       if (wo) h += runGroups(rs,'rail:'+w.id,r=>`<div class="row run" role="treeitem" tabindex="0" data-sel="run:${esc(r.id)}" aria-selected="${sel==='run:'+r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(runName(r))}${r.archived_ms?' · Archived':''}</span>${kindTag(r)}<span class="meta">${esc(r.cli)} · ${esc(STATUS(r))}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}">Restore</button>`:''}</div>`,!!drafts.includeArchived);
     }
   }
@@ -528,18 +528,14 @@ function nameEditor(item, kind) {
 }
 function wsPanel(w) {
   const rs = runsOf(w.id), P = D.panes;
-  const untracked = (P?.panes ?? []).filter(p => !D.runs.some(r =>
-    r.host === 'local' && r.herdr_session === P.herdr_session &&
-    ['running','launching'].includes(r.status) &&
-    r.pane_id === p.pane_id && r.terminal_id === p.terminal_id &&
-    (r.status !== 'running' || !r.agent_session || !p.agent_session || r.agent_session === p.agent_session)));
+  const untracked = (P?.panes ?? []).filter(p => !Object.hasOwn(P.tracked_panes ?? {}, p.pane_id));
   const panes = !P ? '' : P.error ? `<div class="perr" id="panes-err">Herdr session "${esc(P.herdr_session)}" unavailable (${esc(P.error.kind)}): ${esc(P.error.message)}</div>`
     : untracked.length ? untracked.map(p => `<div class="item"><span class="mono">${esc(p.pane_id)}</span><span class="t muted">${esc(p.agent ?? '—')} · ${esc(p.agent_status ?? '—')}${p.focused ? ' · focused' : ''}</span>${p.agent === 'claude' ? `<button class="b" data-pane="${esc(p.pane_id)}">Adopt</button>` : ''}</div>`).join('')
     : '<div class="muted">No untracked panes in this session.</div>';
   return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}${nameEditor(w,'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0">${D.hosts.some(x => !x.local) ? `<select data-key="host" aria-label="Host">${D.hosts.map(x => `<option value="${esc(x.id)}" ${x.state === 'connected' ? '' : 'disabled'} ${(drafts.host || 'local') === x.id ? 'selected' : ''}>${esc(x.id)}${x.state === 'connected' ? '' : ' (' + esc(HSTATE[x.state] ?? x.state).toLowerCase() + ')'}</option>`).join('')}</select>` : ''}<input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${kindSelect('launch-kind:'+w.id)}<button class="b primary">Launch agent</button></form></div>
    ${workflowLauncher(w)}
-   <h3>Runs ${rs.length}</h3>${rs.length ? runGroups(rs,'ws:'+w.id,runRow) : '<div class="empty">No runs yet. Launch one above, or adopt a live pane below.</div>'}
+   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'ws:'+w.id,runRow) : '<div class="empty">No runs loaded.</div>'}
    ${artifactPanel({kind:'workstream',id:w.id})}
    ${historyPanel(w)}
    ${kindSelect('adopt-kind:'+w.id)}<h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
@@ -551,7 +547,7 @@ function projPanel(p) {
    ${projectWorkflows(p)}
    ${artifactPanel({kind:'project',id:p.id})}
    ${githubPanel(p)}
-   <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
+   <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs loaded</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
    <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><input data-key="ws-slug:${esc(p.id)}" placeholder="Slug (optional)" aria-label="New workstream slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Add workstream</button></form>`;
 }
 
@@ -673,7 +669,7 @@ function hostPanel(x) {
    ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
      <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true" data-outage="${x.outage}">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}" data-spoke="${esc(x.spoke_id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
    <p class="mono" data-herdr-target>${esc(targetLabel(x.herdr_target))}</p><dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
-   <h3>Runs ${rs.length}</h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow) : '<div class="muted">No runs on this host.</div>'}`;
+   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow) : '<div class="muted">No runs on this host.</div>'}`;
 }
 function home() {
   return D.projects.length ? `<div class="empty">${needs().length ? 'Pick something from Needs you.' : 'Nothing needs you. Pick a workstream to launch an agent.'}</div>`
