@@ -209,7 +209,15 @@ function runGroups(rs, scope, row, includeArchived=true) {
 function runRow(r) { return `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(runName(r))}</strong>${kindTag(r)} <span class="muted">${esc(r.cli)}</span><span class="t muted">${r.archived_ms?'Archived · ':''}${esc(r.detail)}${r.adopted?' (adopted)':''}${r.reported_status?' · Agent says: '+esc(r.reported_status):''}</span><span class="chip ${r.verification.state==='verified'?'ok':'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state==='verified'?'Verified':r.verification.state==='unchecked'?'Not checked':esc(r.verification.state)}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}">Restore</button>`:''}</div>`; }
 function archiveControls(r) {
  if(r.archived_ms) return `<p>Archived · History, claims and ticket links are preserved.</p><button class="b" data-restore-run="${esc(r.id)}">Restore</button>`;
- const reason=(D.questions.some(q=>q.run_id===r.id&&q.status!=='delivered')||r.native_blocked||r.awaiting_owner||unacknowledgedInputs(r).length)?'Resolve pending questions, approvals or uncertain input first.':r.verification.state==='verified'?'A live pane blocks archive. Open the pane to finish or exit it.':r.verification.state!=='gone'?'Host or run state is unknown. Reconcile the run before archiving.':null;
+ const pending=D.questions.filter(q=>q.run_id===r.id&&q.status!=='delivered');
+ let reason;
+ if(pending.some(q=>q.status==='waiting')) reason='Answer the pending questions and let the original agent retrieve the answers before archiving.';
+ else if(pending.length) reason='The original agent needs to retrieve the saved answer before you can archive. If the run stopped, resume it if possible.';
+ else if(r.native_blocked||r.awaiting_owner||unacknowledgedInputs(r).length) reason='Resolve pending approvals or uncertain input first.';
+ else if(r.status==='failed') reason='Archive is unavailable for failed launches.';
+ else if(r.status==='unknown') reason=r.host==='local'?'Drover could not verify the local launch outcome. Archive is unavailable for this run.':'Reconnect the original spoke so Drover can check the launch outcome.';
+ else if(r.verification.state==='verified') reason='A live pane blocks archive. Open the pane to finish or exit it.';
+ else if(r.verification.state!=='gone') reason='Host or run state is unknown. '+r.verification.reason;
  if(reason) return `<p class="muted" data-archive-blocker>${esc(reason)}</p><button class="b" disabled>Archive</button>`;
  return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="${!r.completed_ms}">${r.completed_ms?'Archive':'Archive anyway…'}</button>${r.completed_ms?'':'<p class="muted">The pane is gone, but this run has not reported completion. Archive anyway preserves its unfinished history and claim.</p>'}`;
 }

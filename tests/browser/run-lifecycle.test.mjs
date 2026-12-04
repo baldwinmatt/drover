@@ -16,7 +16,7 @@ const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1'
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const snapshot=(live=true)=>writeFileSync(panes,JSON.stringify({panes:live?[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:'blocked'}]:[]}));snapshot();
-const runs=['finished','unfinished','unknown','pending'].map((id,i)=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:id==='unknown'?'unknown':'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:i+1,source_request_id:'preserved-claim-'+id}));
+const runs=['finished','unfinished','unknown','pending','failed'].map((id,i)=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:id==='unknown'?'unknown':id==='failed'?'failed':'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:i+1,source_request_id:'preserved-claim-'+id}));
 writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Run archive demo'}],runs}));
 let hub,browser,page;const bridges=[];
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
@@ -39,6 +39,9 @@ try {
  assert.equal((await api('/runs/unknown/archive',{anyway:true})).ok,false,'unknown launch is not gone');
  assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'pending question survives disappearance');
  const q=(await api('/questions')).questions[0];await api('/questions/'+q.id+'/answer',{answer:'Yes'});assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'saved undelivered answer blocks');
+ await navigate('run:pending');await page.waitForFunction(()=>document.querySelector('[data-archive-blocker]')?.innerText.includes('retrieve the saved answer'),{timeout:2000});
+ await navigate('run:unknown');await page.waitForFunction(()=>document.querySelector('[data-archive-blocker]')?.innerText.includes('local launch outcome'),{timeout:2000});
+ await navigate('run:failed');await page.waitForFunction(()=>document.querySelector('[data-archive-blocker]')?.innerText.includes('failed launches'),{timeout:2000});
  await navigate('run:unfinished');assert.match(await page.$eval('#detail',e=>e.innerText),/gone.*not.*completion|not reported completion/i);assert.equal((await api('/runs/unfinished/archive',{})).ok,false);
  let dialogs=0;page.on('dialog',async dialog=>{dialogs++;assert.match(dialog.message(),/Gone is not finished/);await dialog.accept();});await click('[data-archive-run="unfinished"]');await page.waitForSelector('[data-restore-run="unfinished"]');assert.equal(dialogs,1);
  await rpc({op:'report_artifact',run_id:'finished',report_id:'preserved-doc',reference:{kind:'url',url:'https://example.com/result'},group:'doc',title:'Preserved result',handoff:false});
