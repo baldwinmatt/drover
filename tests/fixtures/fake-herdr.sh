@@ -73,6 +73,10 @@ PYTAB
   else printf '✳ Claude Code\n❯ \n'; fi
 ;;
 "agent start")
+  if [ "$FAKE_HERDR_PANE_BUSY" = 1 ]; then
+    echo '{"error":{"code":"agent_pane_busy","message":"agent target pane is not an available shell"}}' >&2
+    exit 1
+  fi
   [ -n "$FAKE_HERDR_START_DELAY" ] && sleep "$FAKE_HERDR_START_DELAY"
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked during startup"}}' >&2; exit 1; fi
   if [ "$FAKE_HERDR_NOT_READY" = 1 ]; then echo '{"error":{"code":"agent_not_ready","message":"agent is blocked"}}' >&2; exit 1; fi

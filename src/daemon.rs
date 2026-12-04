@@ -1688,6 +1688,12 @@ impl Hub {
                 });
             }
             Err(e) => {
+                if e.kind == "agent_pane_busy" {
+                    return self.set(&run.id, |r| {
+                        r.status = RunStatus::Failed;
+                        r.detail = format!("Agent was not started: {}", e.message);
+                    });
+                }
                 // A CLI dialog the owner must answer in the pane is not a failure.
                 let screen = herdr.read_agent(&tab.pane_id).await;
                 if run.cli == "claude" && screen.is_ok_and(|s| is_trust_dialog(&s)) {

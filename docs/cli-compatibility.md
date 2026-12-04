@@ -31,3 +31,7 @@ The actual local fixture additionally restarts each live CLI run from a director
 See [reproducible checks and opt-in real fixtures](recovery-and-release.md) and the [quickstart](quickstart.md). The source build uses pinned Rust 1.95.0 and Cargo.lock; the local packager records exact commit/target/toolchain, SHA256 hashes and upstream legal texts. The final candidate's acceptance report records its immutable archive checksums and owner-review status. Successful automated tests do not supply owner provenance sign-off.
 
 Public interface references: [Herdr integrations](https://herdr.dev/docs/integrations/), [Claude MCP](https://code.claude.com/docs/en/mcp), [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [OpenCode MCP](https://opencode.ai/docs/mcp-servers/).
+
+Herdr requires an available shell for agent startup. A foreground command in
+a shell startup file can make Herdr refuse the launch before it starts the
+agent. Drover records that refusal as a failed launch.

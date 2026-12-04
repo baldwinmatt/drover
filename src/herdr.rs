@@ -239,9 +239,16 @@ impl HerdrClient {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let detail = &error_message(stderr.trim());
+            let pane_busy = serde_json::from_str::<Value>(stderr.trim())
+                .ok()
+                .is_some_and(|error| {
+                    error.pointer("/error/code").and_then(Value::as_str) == Some("agent_pane_busy")
+                });
             return Err(HerdrError::new(
                 if out.status.code().is_none() {
                     "signal"
+                } else if pane_busy && args.starts_with(&["agent", "start"]) {
+                    "agent_pane_busy"
                 } else {
                     "unavailable"
                 },

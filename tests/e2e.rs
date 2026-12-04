@@ -1354,6 +1354,31 @@ fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
 }
 
 #[test]
+fn busy_shell_refusal_marks_the_run_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with(dir.path(), "demo", &[("FAKE_HERDR_PANE_BUSY", "1")]);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let run = run_view(&h, &cookie, id);
+        if run["status"] != "launching" {
+            assert_eq!(run["status"], "failed", "{run}");
+            assert!(run["detail"]
+                .as_str()
+                .unwrap()
+                .contains("not an available shell"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{run}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn trust_dialog_holds_the_launch_for_the_owner_instead_of_failing_it() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("herdr.log");
