@@ -15,21 +15,22 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const COOKIE: &str = "drover_session";
 const INDEX: &str = include_str!("ui.html");
 
 pub struct App {
     pub socket: PathBuf,
     pub token: String,
+    cookie_name: String,
     sessions: Mutex<HashSet<String>>,
 }
 
 type Shared = Arc<App>;
 
-pub fn router(socket: PathBuf, token: String) -> Router {
+pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
     let app: Shared = Arc::new(App {
         socket,
         token,
+        cookie_name: format!("drover_session_{port}"),
         sessions: Mutex::new(HashSet::new()),
     });
     let api = Router::new()
@@ -137,18 +138,19 @@ async fn require_loopback_host(
     }
 }
 
-fn cookie_value(headers: &HeaderMap) -> Option<&str> {
+fn cookie_value<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
         .filter_map(|pair| std::str::from_utf8(pair).ok()?.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
+        .find(|(name, _)| *name == cookie_name)
         .map(|(_, value)| value)
 }
 
 fn is_authed(app: &App, headers: &HeaderMap) -> bool {
-    cookie_value(headers).is_some_and(|c| app.sessions.lock().unwrap().contains(c))
+    cookie_value(headers, &app.cookie_name)
+        .is_some_and(|c| app.sessions.lock().unwrap().contains(c))
 }
 
 async fn require_auth(
@@ -190,10 +192,17 @@ async fn login(State(app): State<Shared>, Json(body): Json<Login>) -> Response {
     }
     let sid = crate::random_hex(24);
     app.sessions.lock().unwrap().insert(sid.clone());
-    let cookie = format!("{COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/");
+    let cookie = format!(
+        "{}={sid}; HttpOnly; SameSite=Strict; Path=/",
+        app.cookie_name
+    );
     let mut resp = Json(json!({"ok": true})).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("drover_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"),
+    );
     resp
 }
 

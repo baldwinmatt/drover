@@ -490,6 +490,31 @@ fn json(s: &str) -> serde_json::Value {
 }
 
 #[test]
+fn two_hubs_on_one_host_keep_independent_browser_sessions() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let first = start(first_dir.path(), "demo");
+    let second = start(second_dir.path(), "demo");
+    let mut cookies = std::collections::BTreeMap::new();
+    for hub in [&first, &second] {
+        let cookie = login(hub);
+        let (name, value) = cookie.split_once('=').unwrap();
+        cookies.insert(name.to_owned(), value.to_owned());
+    }
+    let cookie = cookies
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for hub in [&first, &second] {
+        let host = format!("127.0.0.1:{}", hub.port);
+        let (status, _, body) = req(hub.port, "GET", "/api/session", &host, Some(&cookie), None);
+        assert_eq!(status, 200);
+        assert_eq!(json(&body)["authenticated"], true, "hub on {}", hub.port);
+    }
+}
+
+#[test]
 fn hub_start_uses_the_childs_ephemeral_listen_port() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());

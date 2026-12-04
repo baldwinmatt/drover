@@ -12,6 +12,8 @@ herdr                         # open your normal Herdr instance
 ./target/debug/drover hub       # prints URL and login token
 ```
 
+Browser sessions use a cookie named `drover_session_<port>`, using the hub’s bound HTTP port. After upgrading from an older hub, sign in once with the login token.
+
 Open the printed URL, sign in with the token, create a project and workstream. Hub and spoke use the host's normal Herdr instance by default; no dedicated named session is needed. Herdr must already be running.
 Use `--herdr-session <name>` to target an existing named session. An unavailable override never falls back to another session. State lives in `<state-dir>/state.json` (default `./drover-data`).
 Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir path is long.

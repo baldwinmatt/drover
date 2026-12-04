@@ -283,8 +283,9 @@ async fn main() -> Result<()> {
                 dir: std::fs::canonicalize(&state_dir)?.join("mcp"),
             };
             let d = tokio::spawn(daemon::run(unix, store, herdr, mcp, remotes));
+            let address = tcp.local_addr()?;
             println!("Drover hub");
-            println!("  web UI:        http://{}", tcp.local_addr()?);
+            println!("  web UI:        http://{address}");
             println!("  daemon socket: {}", socket.display());
             println!(
                 "  state:         {}",
@@ -295,7 +296,7 @@ async fn main() -> Result<()> {
                 println!("  remote host:   {h}");
             }
             println!("  login token:   {token}");
-            let app = http::router(socket, token);
+            let app = http::router(socket, token, address.port());
             tokio::select! {
                 r = axum::serve(tcp, app) => r?,
                 r = d => r??,
