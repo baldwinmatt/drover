@@ -67,3 +67,15 @@ pub(crate) async fn accept_unix(
         }
     }
 }
+
+/// Bound filesystem probes without occupying an async worker on a hung mount.
+pub(crate) async fn filesystem_probe<T: Send + 'static>(
+    probe: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(probe),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("filesystem probe timed out"))??
+}

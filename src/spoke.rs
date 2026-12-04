@@ -259,8 +259,12 @@ impl Spoke {
                     .sync(&acks, &answers, after)
                     .map_err(Into::into),
             ),
-            SpokeRequest::CheckDirectory { path } => SpokeReply::ok(
-                json!({"exists":Path::new(&path).is_absolute()&&Path::new(&path).is_dir()}),
+            SpokeRequest::CheckDirectory { path } => SpokeReply::from(
+                crate::filesystem_probe(move || {
+                    Ok(json!({"exists":Path::new(&path).is_absolute()&&Path::new(&path).is_dir()}))
+                })
+                .await
+                .map_err(Into::into),
             ),
             SpokeRequest::PromptRun {
                 request_id,

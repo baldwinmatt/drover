@@ -711,7 +711,7 @@ impl Hub {
     }
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
-    fn launch_configured(
+    async fn launch_configured(
         self: &Arc<Self>,
         workstream_id: &str,
         selection: LaunchSelection<'_>,
@@ -740,7 +740,12 @@ impl Hub {
         }
         match &herdr {
             Herdr::Local(_) => {
-                if !Path::new(cwd).is_dir() {
+                if !crate::filesystem_probe({
+                    let cwd = cwd.to_owned();
+                    move || Ok(Path::new(&cwd).is_dir())
+                })
+                .await?
+                {
                     anyhow::bail!("working directory does not exist on this host: {cwd}");
                 }
             }
@@ -2291,17 +2296,20 @@ impl Hub {
                         let cli = settings.cli.clone();
                         let host = settings.host.clone();
                         let agent_kind = settings.agent_kind;
-                        match self.launch_configured(
-                            &workstream_id,
-                            LaunchSelection {
-                                cwd: &cwd,
-                                cli: &cli,
-                                host: &host,
-                                agent_kind,
-                            },
-                            Some(settings),
-                            Some((&request_id, &options)),
-                        ) {
+                        match self
+                            .launch_configured(
+                                &workstream_id,
+                                LaunchSelection {
+                                    cwd: &cwd,
+                                    cli: &cli,
+                                    host: &host,
+                                    agent_kind,
+                                },
+                                Some(settings),
+                                Some((&request_id, &options)),
+                            )
+                            .await
+                        {
                             Ok(run) => Response::Run { ok: true, run },
                             Err(e) => err(e),
                         }
@@ -2469,17 +2477,20 @@ impl Hub {
                         Err(e) => return err(anyhow::anyhow!(e.message)),
                     }
                 }
-                match self.launch_configured(
-                    &workstream_id,
-                    LaunchSelection {
-                        cwd: &cwd,
-                        cli: &cli,
-                        host,
-                        agent_kind,
-                    },
-                    None,
-                    None,
-                ) {
+                match self
+                    .launch_configured(
+                        &workstream_id,
+                        LaunchSelection {
+                            cwd: &cwd,
+                            cli: &cli,
+                            host,
+                            agent_kind,
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),
                 }

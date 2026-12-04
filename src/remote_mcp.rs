@@ -502,14 +502,22 @@ impl RemoteMcp {
                         "artifact file belongs to another execution host"
                     );
                     let original = path.clone();
-                    *type_detection = Some(crate::artifacts::detect_file(&run_host, &original));
-                    let (identity, _, access) = crate::artifacts::identify(
-                        ArtifactReference::File {
-                            host: "local".into(),
-                            path: original.clone(),
-                        },
-                        *group,
-                    )?;
+                    let probe_host = run_host.clone();
+                    let probe_path = original.clone();
+                    let probe_group = *group;
+                    let (detection, identity, access) = crate::filesystem_probe(move || {
+                        let detection = crate::artifacts::detect_file(&probe_host, &probe_path);
+                        let (identity, _, access) = crate::artifacts::identify(
+                            ArtifactReference::File {
+                                host: "local".into(),
+                                path: probe_path,
+                            },
+                            probe_group,
+                        )?;
+                        Ok((detection, identity, access))
+                    })
+                    .await?;
+                    *type_detection = Some(detection);
                     let resolved_path = match identity {
                         ArtifactIdentity::File { path, .. } => Some(path),
                         ArtifactIdentity::UnresolvedFile { .. } => None,

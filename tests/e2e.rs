@@ -7560,3 +7560,46 @@ fn relay_exits_when_spoke_closes_with_stdin_still_open() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn a_stalled_spoke_directory_probe_does_not_block_hello() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mount");
+    std::fs::create_dir(&path).unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let spoke = start_spoke(
+        &dir.path().join("spoke"),
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_FS_STALL_PATH", path.to_str().unwrap()),
+            ("TOKIO_WORKER_THREADS", "1"),
+        ],
+    );
+    let mut probe = std::os::unix::net::UnixStream::connect(&spoke.socket).unwrap();
+    writeln!(
+        probe,
+        "{}",
+        serde_json::json!({"op":"check_directory","path":path})
+    )
+    .unwrap();
+    wait_until("directory probe entered", || {
+        path.with_extension("entered").exists()
+    });
+    let mut hello = std::os::unix::net::UnixStream::connect(&spoke.socket).unwrap();
+    writeln!(hello, "{{\"op\":\"hello\"}}").unwrap();
+    let result = read_line_with_timeout(
+        &mut std::io::BufReader::new(hello),
+        Duration::from_millis(500),
+    );
+    std::fs::write(path.with_extension("release"), "go").unwrap();
+    assert!(json(&result.expect("filesystem probe blocked Hello"))["ok"]
+        .as_bool()
+        .unwrap());
+}
