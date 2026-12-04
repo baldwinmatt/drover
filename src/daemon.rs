@@ -3389,10 +3389,10 @@ async fn reply(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &Response) -> Res
 }
 
 /// Pipelined requests stay buffered until the current request completes.
-async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>, wait_answer: bool) {
+async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
     match r.fill_buf().await {
-        Ok([]) if !wait_answer => {
-            // A trust decision still needs cancellation on full disconnect.
+        Ok([]) => {
+            // A held-open request still needs cancellation on full disconnect.
             // A zero-byte write distinguishes that from closing only the
             // request side, without adding bytes to the reply.
             let stream = r.get_ref().as_ref();
@@ -3406,7 +3406,7 @@ async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>, wait_answer
                 }
             }
         }
-        Ok([]) | Err(_) => {}
+        Err(_) => {}
         Ok(_) => std::future::pending::<()>().await,
     }
 }
@@ -3431,10 +3431,9 @@ async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
         }
         let resp = match serde_json::from_slice::<Request>(&buf) {
             Ok(req @ (Request::WaitAnswer { .. } | Request::DecideTrust { .. })) => {
-                let wait_answer = matches!(req, Request::WaitAnswer { .. });
                 tokio::select! {
                     resp = hub.handle(req) => resp,
-                    () = hung_up(&mut r, wait_answer) => return Ok(()),
+                    () = hung_up(&mut r) => return Ok(()),
                 }
             }
             Ok(req) => hub.handle(req).await,
@@ -6650,6 +6649,41 @@ esac
         );
         hub.decide_trust(&run.id, &request_id, true).await.unwrap();
         assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_half_closes_still_receives_its_answer_wait_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (run_id, qid) = {
+            let mut s = hub.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            let r = s.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+            let q = s.ask_question(&r.id, "Ready?", &[]).unwrap();
+            (r.id, q.id)
+        };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let conn = tokio::spawn(serve_conn(hub.clone(), server));
+        let req = Request::WaitAnswer {
+            run_id,
+            question_id: qid,
+            wait_ms: 300,
+        };
+        let mut line = serde_json::to_vec(&req).unwrap();
+        line.push(b'\n');
+        client.write_all(&line).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut reply))
+            .await
+            .expect("hub never closed")
+            .unwrap();
+        assert!(
+            reply.contains("\"ok\":true"),
+            "no reply after half-close: {reply:?}"
+        );
+        conn.abort();
     }
 
     #[tokio::test]

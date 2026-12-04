@@ -7,8 +7,8 @@ Run retention is unchanged. Every durable run remains available; pagination chan
 The authenticated loopback HTTP API and local hub socket expose explicit version 1 operations:
 
 A socket client can close its write half after sending its request and still read
-the reply. Keep the write half open for `wait_answer`, where closing it cancels
-the pending wait.
+the reply, including for `wait_answer` and `decide_trust`. Closing both halves
+cancels the pending request.
 
 | HTTP | Hub request `op` | Result |
 | --- | --- | --- |
