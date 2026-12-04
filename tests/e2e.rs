@@ -6461,6 +6461,15 @@ fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_ident
 
 #[test]
 fn failed_starting_save_releases_claim_without_any_herdr_attempt() {
+    source_save_failure_releases_claim("TEST_FAIL_STARTING_SAVE");
+}
+
+#[test]
+fn failed_claimed_save_releases_claim_without_any_herdr_attempt() {
+    source_save_failure_releases_claim("TEST_FAIL_CLAIMED_SAVE");
+}
+
+fn source_save_failure_releases_claim(fail_stage: &str) {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("armed");
@@ -6478,7 +6487,7 @@ fn failed_starting_save_releases_claim_without_any_herdr_attempt() {
                 },
                 shim.to_str().unwrap(),
             ),
-            ("TEST_FAIL_STARTING_SAVE", armed.to_str().unwrap()),
+            (fail_stage, armed.to_str().unwrap()),
             ("FAKE_HERDR_LOG", log.to_str().unwrap()),
         ],
     );
@@ -6498,6 +6507,9 @@ fn failed_starting_save_releases_claim_without_any_herdr_attempt() {
     assert!(!armed.exists(), "the Starting write must actually fail");
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["run"]["status"], "failed");
+    if fail_stage == "TEST_FAIL_CLAIMED_SAVE" {
+        assert_eq!(reply["run"]["source_stage"], "released", "{reply}");
+    }
     wait_until("failed Starting claim released", || {
         std::fs::read_to_string(root.join("issues/01-ticket.md"))
             .unwrap()

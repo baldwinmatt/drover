@@ -21,16 +21,22 @@ static int faulty_rename(const char *from, const char *to) {
     const char *purge = getenv("TEST_FAIL_LEDGER_PURGE");
     if (purge && access(purge, F_OK) == 0 && strstr(to, "ledger.jsonl") && strstr(from, ".tmp")) { errno = EIO; return -1; }
     const char *armed = getenv("TEST_FAIL_STARTING_SAVE");
+    const char *stage = "\"source_stage\": \"starting\"";
+    const char *claimed = getenv("TEST_FAIL_CLAIMED_SAVE");
+    if (claimed) {
+        armed = claimed;
+        stage = "\"source_stage\": \"claimed\"";
+    }
     if (armed && access(armed, F_OK) == 0 && strstr(from, "state.json.tmp")) {
         FILE *f = fopen(from, "r");
         if (f) {
             char line[4096];
-            int starting = 0;
+            int matched = 0;
             while (fgets(line, sizeof(line), f)) {
-                if (strstr(line, "\"source_stage\": \"starting\"")) starting = 1;
+                if (strstr(line, stage)) matched = 1;
             }
             fclose(f);
-            if (starting) { unlink(armed); errno = EIO; return -1; }
+            if (matched) { unlink(armed); errno = EIO; return -1; }
         }
     }
 #ifdef __APPLE__

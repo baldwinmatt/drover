@@ -4290,7 +4290,7 @@ impl Hub {
         } = &expected.source
         {
             let observation = self.observation_lock(map_id);
-            let _observation = observation.lock().await;
+            let observation_guard = observation.lock().await;
             let result = self
                 .source_call(
                     source,
@@ -4318,9 +4318,13 @@ impl Hub {
                         });
                         return self.recorded_run(&run.id);
                     }
-                    self.store.lock().unwrap().update_run(&run.id, |r| {
+                    let claimed = self.store.lock().unwrap().update_run(&run.id, |r| {
                         r.source_stage = Some(crate::planning::SourceStage::Claimed)
-                    })?;
+                    });
+                    if let Err(error) = claimed {
+                        drop(observation_guard);
+                        return self.fail_before_source_launch(&run.id, error).await;
+                    }
                 }
                 Err(e) => {
                     let uncertain =
@@ -4351,21 +4355,21 @@ impl Hub {
         });
         let run = match starting {
             Ok(run) => run,
-            Err(e) => {
-                self.set(&run.id, |r| {
-                    r.status = RunStatus::Failed;
-                    // Restore the durable pre-attempt boundary even if this
-                    // compensation save also fails. No Herdr operation ran.
-                    r.source_stage = Some(crate::planning::SourceStage::Preparing);
-                    r.detail = format!("No Herdr attempt; nothing started: {e}");
-                });
-                self.release_failed_source(&run.id).await;
-                return self.recorded_run(&run.id);
-            }
+            Err(error) => return self.fail_before_source_launch(&run.id, error).await,
         };
         self.spawn_recorded(run.clone());
         Ok(run)
     }
+    async fn fail_before_source_launch(&self, run_id: &str, error: anyhow::Error) -> Result<Run> {
+        self.set(run_id, |run| {
+            run.status = RunStatus::Failed;
+            run.source_stage = Some(crate::planning::SourceStage::Preparing);
+            run.detail = format!("No Herdr attempt; nothing started: {error}");
+        });
+        self.release_failed_source(run_id).await;
+        self.recorded_run(run_id)
+    }
+
     async fn release_failed_source(&self, run_id: &str) {
         let Ok(run) = self.recorded_run(run_id) else {
             return;
