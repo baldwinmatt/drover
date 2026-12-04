@@ -5320,9 +5320,15 @@ mod tests {
         // creating a queue of readiness tasks or authorizing more input.
         hub.resume_first_prompt(&id);
         hub.resume_first_prompt(&id);
+        assert_eq!(Arc::strong_count(&hub), 2, "duplicate readiness task");
         assert_eq!(hub.resuming_prompts.lock().unwrap().len(), 1);
         hub.set(&id, |r| r.status = RunStatus::Failed);
         tokio::task::yield_now().await;
+        assert_eq!(
+            Arc::strong_count(&hub),
+            1,
+            "readiness task retained the hub after exit"
+        );
         assert!(hub.resuming_prompts.lock().unwrap().is_empty());
         hub.resume_first_prompt(&id);
         assert!(hub.resuming_prompts.lock().unwrap().is_empty());
