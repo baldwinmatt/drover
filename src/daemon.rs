@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -488,6 +488,8 @@ pub struct McpSetup {
     pub dir: std::path::PathBuf,
 }
 
+type PaneSnapshot = Result<Vec<Pane>, HerdrError>;
+
 struct Hub {
     store: Arc<Mutex<Store>>,
     herdr: HerdrClient,
@@ -496,8 +498,8 @@ struct Hub {
     /// Woken whenever an owner saves an answer.
     answered: tokio::sync::Notify,
     interactions: tokio::sync::Mutex<()>,
-    host_observations: tokio::sync::Mutex<()>,
-    host_snapshot: Mutex<Option<Result<Vec<Pane>, HerdrError>>>,
+    host_observations: Mutex<Weak<tokio::sync::OnceCell<PaneSnapshot>>>,
+    host_snapshot: Mutex<Option<PaneSnapshot>>,
     github_observations: tokio::sync::Mutex<()>,
     github_session: Arc<Mutex<crate::github::Session>>,
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
@@ -2801,28 +2803,24 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Panes => {
-                let snapshot = match self.host_observations.try_lock() {
-                    Ok(_observation) => {
+                let observation = {
+                    let mut active = self.host_observations.lock().unwrap();
+                    active.upgrade().unwrap_or_else(|| {
+                        let observation = Arc::new(tokio::sync::OnceCell::new());
+                        *active = Arc::downgrade(&observation);
+                        observation
+                    })
+                };
+                // If the initializer is cancelled, one waiter performs the
+                // observation. Only overlapping requests share the result.
+                let snapshot = observation
+                    .get_or_init(|| async {
                         let snapshot = self.herdr.panes().await;
                         *self.host_snapshot.lock().unwrap() = Some(snapshot.clone());
                         snapshot
-                    }
-                    Err(_) => {
-                        // Wait for this observation and share its result. Waiting
-                        // readers never start another expensive Herdr process.
-                        let _observation = self.host_observations.lock().await;
-                        self.host_snapshot
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| {
-                                Err(HerdrError {
-                                    kind: "cancelled".into(),
-                                    message: "the pane observation was interrupted".into(),
-                                })
-                            })
-                    }
-                };
+                    })
+                    .await
+                    .clone();
                 self.record_attention_observation(LOCAL_HOST, &snapshot);
                 let (panes, error) = match snapshot {
                     Ok(p) => (Some(p), None),
@@ -3343,7 +3341,7 @@ pub async fn run(
         mcp,
         answered: tokio::sync::Notify::new(),
         interactions: tokio::sync::Mutex::new(()),
-        host_observations: tokio::sync::Mutex::new(()),
+        host_observations: Mutex::new(Weak::new()),
         host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
         github_session: Default::default(),
@@ -4659,7 +4657,7 @@ mod tests {
             },
             answered: tokio::sync::Notify::new(),
             interactions: tokio::sync::Mutex::new(()),
-            host_observations: tokio::sync::Mutex::new(()),
+            host_observations: Mutex::new(Weak::new()),
             host_snapshot: Mutex::new(None),
             github_observations: tokio::sync::Mutex::new(()),
             github_session: Default::default(),
@@ -5531,6 +5529,54 @@ for line in sys.stdin:
             task.await.unwrap();
             assert!(updated.is_ok(), "a stalled host delayed a healthy map poll");
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let started = dir.path().join("started");
+        std::fs::write(&bin, format!(
+            "#!/bin/sh\nif [ ! -f '{0}' ]; then touch '{0}'; exec sleep 10; fi\nprintf '%s\n' '{{\"panes\":[]}}'\n",
+            started.display()
+        )).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+
+        let leader = tokio::spawn({
+            let hub = hub.clone();
+            async move { hub.handle(Request::Panes).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut waiting = std::pin::pin!(hub.handle(Request::Panes));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        leader.abort();
+        assert!(matches!(leader.await, Err(error) if error.is_cancelled()));
+        let response = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            Response::Panes {
+                panes: Some(_),
+                error: None,
+                outage: None,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
