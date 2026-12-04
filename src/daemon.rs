@@ -3399,8 +3399,13 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
     // Owner HTTP calls have a deadline. MCP answer waits keep their requested
     // long-poll duration, plus transport grace, instead of being cut short.
     let grace = Duration::from_secs(30);
-    let deadline = if value["op"] == "wait_answer" {
-        Duration::from_millis(value["wait_ms"].as_u64().unwrap_or(0)).saturating_add(grace)
+    let wait = if value["op"] == "agent" {
+        &value["request"]
+    } else {
+        &value
+    };
+    let deadline = if wait["op"] == "wait_answer" {
+        Duration::from_millis(wait["wait_ms"].as_u64().unwrap_or(0)).saturating_add(grace)
     } else {
         grace
     };
@@ -4303,6 +4308,28 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn nested_remote_answer_wait_outlives_transport_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("wait.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            reader
+                .get_mut()
+                .write_all(b"{\"ok\":true}\n")
+                .await
+                .unwrap();
+        });
+        let result = call(&socket, &serde_json::json!({"op":"agent", "token":"capability", "request":{"op":"wait_answer", "wait_ms":45000}})).await;
+        server.abort();
+        assert_eq!(result.unwrap()["ok"], true);
+    }
+
     #[tokio::test]
     async fn local_agent_reports_cannot_supply_execution_host_file_observations() {
         let dir = tempfile::tempdir().unwrap();
