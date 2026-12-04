@@ -132,6 +132,7 @@ impl Bridge {
         Ok(Request::ReportArtifact {
             declared_type: args
                 .get("type")
+                .filter(|value| !value.is_null())
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
@@ -210,6 +211,7 @@ impl Bridge {
             "drover_report_status" => {
                 let artifacts = args
                     .get("artifacts")
+                    .filter(|value| !value.is_null())
                     .map(|artifacts| {
                         artifacts
                             .as_array()
@@ -226,6 +228,7 @@ impl Bridge {
                         message: str_arg("message"),
                         completed: args
                             .get("completed")
+                            .filter(|value| !value.is_null())
                             .map(|v| v.as_bool().context("completed must be a boolean"))
                             .transpose()?
                             .unwrap_or(false),
@@ -528,7 +531,7 @@ pub fn launch_setup(
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn artifact_handoff_is_strict_and_null_group_is_optional() {
+    async fn artifact_handoff_is_strict_and_null_options_are_optional() {
         let bridge = Bridge {
             socket: "/nonexistent-mcp-test.sock".into(),
             run: "run".into(),
@@ -541,11 +544,27 @@ mod tests {
                 "{error:#}"
             );
         }
-        let error=bridge.artifact(&json!({"report_id":"r","reference":{"kind":"url","url":"https://example.test/doc"},"group":null,"handoff":null})).await.unwrap_err();
+        let error=bridge.artifact(&json!({"report_id":"r","reference":{"kind":"url","url":"https://example.test/doc"},"group":null,"handoff":null,"type":null})).await.unwrap_err();
         assert!(
             error.to_string().contains("hub daemon unreachable"),
             "null option failed parsing before transport: {error:#}"
         );
+        for args in [
+            json!({"message":"Done","completed":null}),
+            json!({"message":"Done","completed":true,"artifacts":null}),
+            json!({"message":"Done","completed":true,"artifacts":[{
+                "report_id":"r","reference":{"kind":"url","url":"https://example.test/doc"},"type":null
+            }]}),
+        ] {
+            let error = bridge
+                .tool("drover_report_status", &args)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("hub daemon unreachable"),
+                "null option failed parsing before transport: {error:#}"
+            );
+        }
     }
 
     #[test]
