@@ -1,5 +1,5 @@
 //! Workstream-only presentation of the authoritative ledger. The disposable
-//! index retains only validated IDs and fixed labels, never private record text.
+//! index retains only validated IDs and bounded display labels, never private record text.
 use crate::ledger::LedgerEvent;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -362,15 +362,24 @@ fn build(
                 event.kind.as_str(),
                 "status_reported" | "artifact_reported" | "push_reported"
             );
+            let name: String = event
+                .run_name
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect();
+            let label = if name.trim().is_empty() {
+                label(&event).into()
+            } else {
+                format!("{} · {}", name.trim(), label(&event))
+            };
             insert.execute(params![
                 event.id,
                 at,
                 position,
-                event
-                    .run_name
-                    .as_ref()
-                    .map(|name| format!("{} · {}", name, label(&event)))
-                    .unwrap_or_else(|| label(&event).into()),
+                label,
                 report,
                 event.at_ms / DAY_MS,
                 event.run_id,
@@ -648,6 +657,16 @@ mod tests {
             reference: Some("PRIVATE_REFERENCE".into()),
             outcome: Some("PRIVATE_QUESTION_OR_ANSWER".into()),
         }
+    }
+
+    #[test]
+    fn oversized_run_name_cannot_block_history_pagination() {
+        let mut row = event("launch", "run_launched", 1);
+        row.run_name = Some(format!("\u{001b}{}", "x".repeat(PAGE_BYTES)));
+        let entries = project(vec![row], &BTreeSet::new(), "p", "w");
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].label.chars().any(char::is_control));
+        assert!(entries[0].label.ends_with("Run launched"));
     }
 
     #[test]
