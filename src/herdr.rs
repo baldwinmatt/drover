@@ -90,6 +90,8 @@ pub struct HerdrClient {
     pub bin: String,
     pub session: String,
     pub timeout: Duration,
+    #[cfg(test)]
+    run_fixture_via_shell: bool,
 }
 
 impl HerdrClient {
@@ -98,7 +100,16 @@ impl HerdrClient {
             bin: bin.into(),
             session: session.into(),
             timeout: Duration::from_secs(5),
+            #[cfg(test)]
+            run_fixture_via_shell: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_script(path: &std::path::Path, session: &str) -> Self {
+        let mut client = Self::new(path.to_str().unwrap(), session);
+        client.run_fixture_via_shell = true;
+        client
     }
 
     pub fn target(&self) -> HerdrTarget {
@@ -234,6 +245,11 @@ impl HerdrClient {
     async fn exec(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, HerdrError> {
         let label = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let mut cmd = Command::new(&self.bin);
+        #[cfg(test)]
+        if self.run_fixture_via_shell {
+            cmd = Command::new("/bin/sh");
+            cmd.arg(&self.bin);
+        }
         cmd.args(["--session", &self.session])
             .args(args)
             .env_remove("HERDR_SESSION")
@@ -545,6 +561,20 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Pane>, HerdrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_fixture_runs_with_a_writable_descriptor_still_open() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "#!/bin/sh\necho '{{\"panes\":[]}}'").unwrap();
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let client = HerdrClient::fixture_script(file.path(), "demo");
+        assert!(client.panes().await.unwrap().is_empty());
+        drop(file);
+    }
 
     #[test]
     fn nested_snapshot_uses_agent_kind_when_pane_agent_is_null() {

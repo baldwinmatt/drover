@@ -5359,8 +5359,7 @@ fi
 "#, observed.display(), release.display(), calls.display(), prompt_observed.display(), prompt_release.display())).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut h = hub(dir.path());
-            Arc::get_mut(&mut h).unwrap().herdr =
-                HerdrClient::new(script.to_str().unwrap(), "none");
+            Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::fixture_script(&script, "none");
             let id = {
                 let mut store = h.store.lock().unwrap();
                 let p = store.create_project("P").unwrap();
@@ -5438,7 +5437,7 @@ fi
             // guarded durable task; never manually enter the displayed task.
             let mut restarted = hub(dir.path());
             Arc::get_mut(&mut restarted).unwrap().herdr =
-                HerdrClient::new(script.to_str().unwrap(), "none");
+                HerdrClient::fixture_script(&script, "none");
             restarted.resume_first_prompt(&id);
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !prompt_observed.exists() {
@@ -5480,8 +5479,7 @@ fi
             .await
             .unwrap();
             let mut again = hub(dir.path());
-            Arc::get_mut(&mut again).unwrap().herdr =
-                HerdrClient::new(script.to_str().unwrap(), "none");
+            Arc::get_mut(&mut again).unwrap().herdr = HerdrClient::fixture_script(&script, "none");
             assert!(
                 !again.recorded_run(&id).unwrap().detail.contains("restart"),
                 "Submitted must not retain timeout instructions"
@@ -5732,7 +5730,7 @@ fi
         }
         std::fs::write(&bin,format!("#!/bin/sh\necho snapshot >> '{}'\ntouch '{}'\nfor i in $(seq 1 200); do [ -e '{}' ] && break; sleep 0.01; done\nprintf '%s\\n' '{}'\n",calls.display(),entered.display(),release.display(),serde_json::json!({"panes":panes}))).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
         let worker = hub.clone();
         let task = tokio::spawn(async move {
             worker.wake_saved_answers().await;
@@ -5985,7 +5983,7 @@ for line in sys.stdin:
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut hub = hub(dir.path());
-        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
         let id = {
             let mut store = hub.store.lock().unwrap();
             let p = store.create_project("Archive").unwrap();
@@ -6032,7 +6030,7 @@ for line in sys.stdin:
         )).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut hub = hub(dir.path());
-        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
 
         let leader = tokio::spawn({
             let hub = hub.clone();
@@ -6129,7 +6127,7 @@ for line in sys.stdin:
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut hub = hub(dir.path());
-        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..6 {
             let hub = hub.clone();
@@ -6170,7 +6168,7 @@ esac
 "#, calls.display())).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut hub = hub(dir.path());
-        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::new(bin.to_str().unwrap(), "none");
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
         let run = {
             let mut store = hub.store.lock().unwrap();
             let p = store.create_project("P").unwrap();
