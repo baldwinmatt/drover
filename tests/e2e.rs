@@ -8300,11 +8300,33 @@ fn spoke_refuses_to_advertise_identity_without_file_sync() {
                 shim,
             )
             .env("TEST_FAIL_FILE_SYNC_PATH", state.join("spoke-id.tmp"))
+            .env("TEST_HOLD_FILE_SYNC_FAILURE", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    wait_until("spoke identity file sync reached", || {
+        state.join("spoke-id.tmp.entered").exists()
+    });
+    let socket = std::os::unix::net::UnixStream::connect(state.join("spoke.sock"));
+    std::fs::write(state.join("spoke-id.tmp.release"), "").unwrap();
+    let mut socket = socket.unwrap();
+    let hello = writeln!(socket, "{{\"op\":\"hello\"}}").and_then(|_| {
+        read_line_with_timeout(&mut std::io::BufReader::new(socket), Duration::from_secs(2))
+    });
+    match hello {
+        Ok(line) => assert!(!json(&line)["data"]["spoke_id"].is_string(), "{line}"),
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            "{error}"
+        ),
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -8320,6 +8342,17 @@ fn spoke_refuses_to_advertise_identity_without_file_sync() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!state.join("spoke-id").exists());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("syncing spoke identity") && stderr.contains("spoke-id.tmp"),
+        "{stderr}"
+    );
 }
 
 #[test]

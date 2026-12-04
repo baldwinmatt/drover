@@ -79,6 +79,7 @@ static int directory_sync(int fd) {
     struct stat target, current;
     if (file_path && stat(file_path, &target) == 0 && fstat(fd, &current) == 0
         && target.st_dev == current.st_dev && target.st_ino == current.st_ino) {
+        if (getenv("TEST_HOLD_FILE_SYNC_FAILURE")) wait_path_gate(file_path, ".entered", ".release");
         errno = EIO; return -1;
     }
     struct stat status;

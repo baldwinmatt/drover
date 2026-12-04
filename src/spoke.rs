@@ -175,7 +175,8 @@ pub fn load_or_create_id(dir: &Path) -> Result<String> {
         .mode(0o600)
         .open(&tmp)?;
     writeln!(file, "{id}")?;
-    file.sync_all()?;
+    file.sync_all()
+        .with_context(|| format!("syncing spoke identity {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)?;
     drop(file);
     crate::sync_committed_parent(&path);
