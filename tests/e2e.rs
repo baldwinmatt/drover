@@ -7646,3 +7646,46 @@ fn spoke_directory_sync_failure_after_rename_keeps_memory_and_disk_consistent() 
     let disk = json(&std::fs::read_to_string(dir.path().join("spoke/journal.json")).unwrap());
     assert_eq!(disk["committed"]["reply"], reply);
 }
+
+#[test]
+fn spoke_refuses_to_advertise_identity_without_file_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("spoke");
+    let shim = filesystem_fault_shim(dir.path());
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["spoke", "--state-dir"])
+            .arg(&state)
+            .args(["--herdr-bin", FAKE_HERDR, "--herdr-session", "demo"])
+            .env(
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim,
+            )
+            .env("TEST_FAIL_FILE_SYNC_PATH", state.join("spoke-id.tmp"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(
+            !state.join("spoke.sock").exists(),
+            "spoke advertised an identity without syncing it"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "spoke did not fail the identity save"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!state.join("spoke-id").exists());
+}

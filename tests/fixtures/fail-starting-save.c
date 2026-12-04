@@ -46,6 +46,12 @@ int rename(const char *from, const char *to) { return faulty_rename(from, to); }
 #include <fcntl.h>
 #include <sys/stat.h>
 static int directory_sync(int fd) {
+    const char *file_path = getenv("TEST_FAIL_FILE_SYNC_PATH");
+    struct stat target, current;
+    if (file_path && stat(file_path, &target) == 0 && fstat(fd, &current) == 0
+        && target.st_dev == current.st_dev && target.st_ino == current.st_ino) {
+        errno = EIO; return -1;
+    }
     struct stat status;
     if (fstat(fd, &status) != 0 || !S_ISDIR(status.st_mode)) return 0;
     const char *log = getenv("TEST_DIR_SYNC_LOG");

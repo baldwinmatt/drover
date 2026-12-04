@@ -164,7 +164,20 @@ pub fn load_or_create_id(dir: &Path) -> Result<String> {
         }
     }
     let id = format!("spoke_{}", crate::random_hex(8));
-    std::fs::write(&path, format!("{id}\n"))?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    writeln!(file, "{id}")?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    drop(file);
+    crate::sync_committed_parent(&path);
     Ok(id)
 }
 
