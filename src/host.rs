@@ -980,7 +980,8 @@ impl Herdr {
                         prompt: prompt.into(),
                     },
                     &identity,
-                    CALL_TIMEOUT,
+                    // A 5s snapshot plus 5s prompt, with transport grace.
+                    Duration::from_secs(15),
                 )
                 .await
                 .map(|_| ())
@@ -1095,7 +1096,8 @@ impl Herdr {
                         ready_timeout_ms: ready_timeout.as_millis() as u64,
                     },
                     &identity,
-                    ready_timeout + Duration::from_secs(10),
+                    // Two 5s snapshots, start transport overhead (5s), and grace (5s).
+                    ready_timeout.saturating_add(Duration::from_secs(20)),
                 )
                 .await
                 .map(|_| ()),
@@ -1170,6 +1172,7 @@ while IFS= read -r line; do
  case "$line" in
  *'"op":"hello"'*) printf '%s\n' "$hello" ;;
  *'"request_id":"held"'*) touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 0 ;;
+ *'"request_id":"slow-start"'*) sleep 11; printf '%s\n' '{{"ok":true,"data":null}}' ;;
  *'"request_id":"error"'*) printf '%s\n' '{{"ok":false,"error":{{"kind":"synthetic_operation_error","message":"synthetic failure"}}}}' ;;
  *'"request_id":"buffered"'*) printf '%s\n' '{{"ok":true,"data":null}}'; exit 0 ;;
  *) printf '%s\n' '{{"ok":true,"data":null}}' ;;
@@ -1241,6 +1244,29 @@ done
         link.update_status(|_| Ok(())).unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn remote_start_allows_snapshot_and_transport_overhead() {
+        let peer = Peer::new();
+        let link = peer.link();
+        let herdr = Herdr::Remote(link);
+        herdr
+            .start_agent(
+                RequestIdentity {
+                    id: "slow-start",
+                    spoke: Some("original"),
+                    session: "session",
+                    target: None,
+                },
+                "agent",
+                "claude",
+                "pane",
+                &[],
+                Duration::ZERO,
+            )
+            .await
+            .expect("hub cut off spoke overhead before completion");
+    }
+
     #[tokio::test]
     async fn a_dead_idle_connection_reconnects_without_opening_an_outage() {
         let peer = Peer::new();
