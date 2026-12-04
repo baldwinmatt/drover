@@ -194,7 +194,15 @@ async fn main() -> Result<()> {
                 (None, Some(d)) => d.join("spoke.sock"),
                 (None, None) => drover::spoke::default_dir()?.join("spoke.sock"),
             };
-            drover::spoke::relay(&socket).await
+            // Tokio's stdin uses a blocking read that cannot be cancelled. Do
+            // not wait for that read during runtime shutdown after spoke EOF.
+            match drover::spoke::relay(&socket).await {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    std::process::exit(1);
+                }
+            }
         }
         Cmd::Spoke {
             state_dir,

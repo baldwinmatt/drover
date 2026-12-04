@@ -7527,3 +7527,36 @@ fn run_summary_attention_keeps_old_local_outage_runs_and_excludes_other_sessions
     assert_eq!(attention["runs"].as_array().unwrap().len(), 1);
     assert_eq!(attention["runs"][0]["id"], old.id);
 }
+
+#[test]
+fn relay_exits_when_spoke_closes_with_stdin_still_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("relay.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut relay = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["relay", "--socket"])
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (peer, _) = listener.accept().unwrap();
+    // Let tokio start its blocking stdin read, then close only the spoke end.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(peer);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = relay.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "relay stayed alive after spoke EOF"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
