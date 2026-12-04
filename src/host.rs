@@ -166,7 +166,7 @@ pub struct Link {
     idle: Mutex<Option<Conn>>,
     save_pin: PinSaver,
     save_status: StatusSaver,
-    controls: tokio::sync::Mutex<()>,
+    controls: tokio::sync::RwLock<()>,
     status_writes: Mutex<()>,
     diagnostic_ssh: bool,
     #[cfg(test)]
@@ -229,7 +229,7 @@ impl Link {
             idle: Mutex::new(None),
             save_pin,
             save_status,
-            controls: tokio::sync::Mutex::new(()),
+            controls: tokio::sync::RwLock::new(()),
             status_writes: Mutex::new(()),
             diagnostic_ssh: false,
             #[cfg(test)]
@@ -302,7 +302,7 @@ impl Link {
     /// Bind only the identity displayed in the owner's action, after checking
     /// a fresh connection. A different next responder is never trusted.
     pub async fn rebind(&self, expected_spoke: &str) -> anyhow::Result<()> {
-        let _guard = self.controls.lock().await;
+        let _guard = self.controls.write().await;
         let displayed = self.status();
         anyhow::ensure!(
             displayed.state == HostState::IdentityMismatch
@@ -776,14 +776,14 @@ impl Link {
         }
     }
 
-    /// Serialize a control with rebinding and require the run's original spoke.
+    /// Exclude rebinding during concurrent controls and require the run's original spoke.
     async fn bound_call(
         &self,
         req: SpokeRequest,
         expected: &RequestIdentity<'_>,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
-        let _guard = self.controls.lock().await;
+        let _guard = self.controls.read().await;
         if expected.spoke.is_none() || self.pinned().as_deref() != expected.spoke {
             return Err(HerdrError {
                 kind: "identity_mismatch".into(),
@@ -1231,6 +1231,68 @@ done
         link.update_status(|_| Ok(())).unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn a_long_control_does_not_queue_other_controls_but_rebind_waits() {
+        let peer = Peer::new();
+        let link = peer.link();
+        assert!(link.ping().await);
+        let worker = link.clone();
+        let held = tokio::spawn(async move {
+            worker
+                .bound_call(
+                    SpokeRequest::Outcome {
+                        request_id: "held".into(),
+                    },
+                    &RequestIdentity {
+                        id: "held",
+                        spoke: Some("original"),
+                        session: "session",
+                        target: None,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !peer.held.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            link.bound_call(
+                SpokeRequest::Outcome {
+                    request_id: "error".into(),
+                },
+                &RequestIdentity {
+                    id: "other",
+                    spoke: Some("original"),
+                    session: "session",
+                    target: None,
+                },
+                Duration::from_secs(2),
+            ),
+        )
+        .await;
+        // Rebinding still excludes in-flight controls, preserving the pin boundary.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), link.rebind("original"))
+                .await
+                .is_err()
+        );
+        std::fs::write(&peer.release, "go").unwrap();
+        held.await.unwrap().unwrap_err();
+        assert_eq!(
+            result
+                .expect("another control queued behind the long call")
+                .unwrap_err()
+                .kind,
+            "synthetic_operation_error"
+        );
+    }
+
     #[tokio::test]
     async fn a_cached_healthy_connection_recovers_after_a_parallel_connection_is_lost() {
         for remote_error in [false, true] {
