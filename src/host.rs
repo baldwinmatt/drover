@@ -576,7 +576,10 @@ impl Link {
             }
             Ok(Ok(r)) => r,
         };
-        serde_json::from_slice(&reply).map_err(|e| format!("spoke sent invalid JSON: {e}"))
+        let reply =
+            serde_json::from_slice(&reply).map_err(|e| format!("spoke sent invalid JSON: {e}"))?;
+        conn.stderr.lock().unwrap().clear();
+        Ok(reply)
     }
 
     /// Open a connection and check the spoke's identity.
@@ -1244,6 +1247,45 @@ done
         link.update_status(|_| Ok(())).unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn successful_replies_retire_old_ssh_stderr_before_a_later_drop() {
+        let peer = Peer::new();
+        let script = std::path::Path::new(&peer.config.ssh_bin);
+        let original = std::fs::read_to_string(script).unwrap();
+        std::fs::write(
+            script,
+            original.replacen(
+                "#!/bin/sh\n",
+                "#!/bin/sh\necho OLD_LOGIN_BANNER >&2; sleep 0.1\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let link = peer.link();
+        assert!(link.ping().await);
+        std::fs::write(&peer.release, "go").unwrap();
+        let error = link
+            .bound_call(
+                SpokeRequest::Outcome {
+                    request_id: "held".into(),
+                },
+                &RequestIdentity {
+                    id: "held",
+                    spoke: Some("original"),
+                    session: "session",
+                    target: None,
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !error.message.contains("OLD_LOGIN_BANNER"),
+            "stale ssh banner masked the failure: {error:?}"
+        );
+        assert!(error.message.contains("connection lost"), "{error:?}");
+    }
+
     #[tokio::test]
     async fn remote_start_allows_snapshot_and_transport_overhead() {
         let peer = Peer::new();
