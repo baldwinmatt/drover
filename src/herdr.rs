@@ -317,12 +317,21 @@ pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'st
         .enumerate()
         .filter_map(|(index, line)| {
             if let Some(path) = line.strip_prefix("Directory: ") {
-                Some(path)
+                Some(path.to_owned())
             } else if *line == "Accessing workspace:" {
-                lines[index + 1..]
+                let path: String = lines[index + 1..]
                     .iter()
-                    .find(|line| !line.is_empty())
+                    .skip_while(|line| line.is_empty())
+                    .take_while(|line| {
+                        !line.is_empty()
+                            && !line.starts_with("Quick safety check")
+                            && !line.starts_with(['❯', '>'])
+                            && !line.ends_with("No, exit")
+                            && !line.ends_with("Yes, I trust this folder")
+                    })
                     .copied()
+                    .collect();
+                Some(path)
             } else {
                 None
             }

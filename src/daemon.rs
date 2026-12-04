@@ -604,6 +604,17 @@ impl Drop for TrustDelivery<'_> {
     }
 }
 
+async fn local_trust_keys(screen: &str, cwd: &str, allow: bool) -> Option<Vec<&'static str>> {
+    if let Some(keys) = trust_keys(screen, cwd, allow) {
+        return Some(keys);
+    }
+    let cwd = cwd.to_owned();
+    let resolved = crate::filesystem_probe(move || Ok(std::fs::canonicalize(cwd)?))
+        .await
+        .ok()?;
+    trust_keys(screen, resolved.to_str()?, allow)
+}
+
 fn trust_id(run: &Run, screen: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -970,14 +981,12 @@ impl Hub {
             && run.trust_decision.is_none()
             && verification.controls.iter().any(|c| c == "focus")
         {
-            self.herdr
-                .read_agent(run.pane_id.as_deref().unwrap())
-                .await
-                .ok()
-                .and_then(|screen| {
-                    trust_keys(&screen, &run.cwd, true)?;
-                    Some(trust_id(&run, &screen))
-                })
+            match self.herdr.read_agent(run.pane_id.as_deref().unwrap()).await {
+                Ok(screen) => local_trust_keys(&screen, &run.cwd, true)
+                    .await
+                    .map(|_| trust_id(&run, &screen)),
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -1088,7 +1097,8 @@ impl Hub {
         if trust_id(&run, &screen) != request_id {
             anyhow::bail!("the native request changed; refresh before deciding");
         }
-        let keys = trust_keys(&screen, &run.cwd, allow)
+        let keys = local_trust_keys(&screen, &run.cwd, allow)
+            .await
             .context("the native dialog is no longer addressable; open the pane")?;
         // Save intent before any key is sent, so cancellation/restart cannot repeat input.
         self.store

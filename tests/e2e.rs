@@ -1610,6 +1610,50 @@ fn busy_shell_refusal_marks_the_run_failed() {
 }
 
 #[test]
+fn trust_actions_accept_the_wrapped_physical_checkout_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("physical-checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let link = dir.path().join("alias");
+    std::os::unix::fs::symlink(&checkout, &link).unwrap();
+    let canonical = checkout.canonicalize().unwrap();
+    let path = canonical.to_str().unwrap();
+    let (part, rest) = path.split_at(path.len() - 8);
+    let trust = dir.path().join("trust");
+    std::fs::write(
+        &trust,
+        format!("Accessing workspace:\n\n {part}\n {rest}\n\n"),
+    )
+    .unwrap();
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude"}]}"#).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_TRUST", trust.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({"cwd":link}).to_string(),
+    );
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let mut run = serde_json::Value::Null;
+    wait_until("trust dialog on the aliased checkout", || {
+        run = run_view(&h, &cookie, id);
+        run["awaiting_owner"] == "trust_folder"
+    });
+    assert!(run["trust_request_id"].is_string(), "{run}");
+}
+
+#[test]
 fn trust_dialog_holds_the_launch_for_the_owner_instead_of_failing_it() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("herdr.log");
