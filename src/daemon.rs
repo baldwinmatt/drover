@@ -767,7 +767,6 @@ impl Hub {
         if host != LOCAL_HOST && cli != "claude" {
             anyhow::bail!("remote launches currently support Claude Code only");
         }
-        let cwd = cwd.trim();
         if !Path::new(cwd).is_absolute() {
             anyhow::bail!("working directory must be an absolute path");
         }

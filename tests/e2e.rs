@@ -1524,6 +1524,29 @@ fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
 }
 
 #[test]
+fn launch_preserves_trailing_spaces_in_an_absolute_checkout_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("checkout")).unwrap();
+    let checkout = dir.path().join("checkout ");
+    std::fs::create_dir(&checkout).unwrap();
+    let log = dir.path().join("calls");
+    let hub = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&hub);
+    let ws = workstream(&hub, &cookie);
+    let cwd = checkout.to_str().unwrap();
+    let (status, response) = launch(&hub, &cookie, &ws, cwd);
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["run"]["cwd"], cwd);
+    wait_until("Herdr launch using the exact path", || {
+        count(&log, &format!("--cwd {cwd} --label")) == 1
+    });
+}
+
+#[test]
 fn fallback_tab_directory_is_rejected_before_agent_start() {
     let dir = tempfile::tempdir().unwrap();
     let intended = dir.path().join("checkout");
