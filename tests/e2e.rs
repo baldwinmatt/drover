@@ -31,6 +31,29 @@ impl Drop for ChildGuard {
     }
 }
 
+fn failed_start_stderr(command: &mut Command, description: &str) -> String {
+    let path = tempfile::NamedTempFile::new().unwrap();
+    let mut child = ChildGuard(
+        command
+            .stdout(Stdio::null())
+            .stderr(path.reopen().unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success(), "{description} unexpectedly succeeded");
+            return std::fs::read_to_string(path.path()).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{description} did not exit before the deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_panicking_readiness_check_reaps_its_child() {
     let child = Command::new("sleep")
@@ -615,14 +638,15 @@ fn missing_herdr_binary_is_reported() {
 #[test]
 fn refuses_non_loopback_listen() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_drover"))
-        .args(["hub", "--state-dir"])
-        .arg(dir.path())
-        .args(["--herdr-session", "demo", "--listen", "0.0.0.0:0"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    command.args(["hub", "--state-dir"]).arg(dir.path()).args([
+        "--herdr-session",
+        "demo",
+        "--listen",
+        "0.0.0.0:0",
+    ]);
+    let stderr = failed_start_stderr(&mut command, "non-loopback hub");
+    assert!(stderr.contains("loopback"), "{stderr}");
 }
 
 #[test]
@@ -3623,7 +3647,6 @@ fn launched_snapshot() -> &'static str {
 
 /// A remote setup: spoke with its own fake Herdr log and snapshot.
 struct Remote {
-    _dir: tempfile::TempDir,
     spoke: Spoke,
     hub: Hub,
     cookie: String,
@@ -3631,6 +3654,8 @@ struct Remote {
     panes: std::path::PathBuf,
     down: std::path::PathBuf,
     pids: std::path::PathBuf,
+    // Stop child processes before removing their state and log files.
+    _dir: tempfile::TempDir,
 }
 
 fn remote(spoke_env: &[(&str, &str)]) -> Remote {
@@ -6909,25 +6934,22 @@ fn second_hub_refusal_does_not_mutate_a_live_launch() {
     wait_until("launching tab", || count(&log, "tab create") == 1);
     let state = std::fs::read(dir.path().join("state.json")).unwrap();
     let ledger = std::fs::read(dir.path().join("ledger.jsonl")).unwrap();
-    let second = Command::new(env!("CARGO_BIN_EXE_drover"))
+    let mut second = Command::new(env!("CARGO_BIN_EXE_drover"));
+    second
         .args(["hub", "--state-dir"])
         .arg(dir.path())
+        .arg("--socket")
+        .arg(dir.path().join("second.sock"))
         .args([
             "--listen",
-            &format!("127.0.0.1:{}", free_port()),
+            "127.0.0.1:0",
             "--herdr-session",
             "demo",
             "--herdr-bin",
             FAKE_HERDR,
-        ])
-        .output()
-        .unwrap();
-    assert!(!second.status.success());
-    assert!(
-        String::from_utf8_lossy(&second.stderr).contains("already"),
-        "{}",
-        String::from_utf8_lossy(&second.stderr)
-    );
+        ]);
+    let stderr = failed_start_stderr(&mut second, "second hub with a different socket");
+    assert!(stderr.contains("a hub daemon is already using"), "{stderr}");
     assert_eq!(std::fs::read(dir.path().join("state.json")).unwrap(), state);
     assert_eq!(
         std::fs::read(dir.path().join("ledger.jsonl")).unwrap(),
@@ -8083,6 +8105,7 @@ fn relay_exits_when_spoke_closes_with_stdin_still_open() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("relay.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let mut relay = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_drover"))
             .args(["relay", "--socket"])
@@ -8093,7 +8116,20 @@ fn relay_exits_when_spoke_closes_with_stdin_still_open() {
             .spawn()
             .unwrap(),
     );
-    let (peer, _) = listener.accept().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("relay accept failed: {error}"),
+        }
+        assert!(
+            relay.try_wait().unwrap().is_none(),
+            "relay exited before connecting"
+        );
+        assert!(Instant::now() < deadline, "relay did not connect");
+        std::thread::sleep(Duration::from_millis(10));
+    };
     // Let tokio start its blocking stdin read, then close only the spoke end.
     std::thread::sleep(Duration::from_millis(200));
     drop(peer);
