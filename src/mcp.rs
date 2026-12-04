@@ -499,6 +499,14 @@ pub fn launch_args(dir: &Path, exe: &Path, socket: &Path, run_id: &str) -> Resul
     launch_args_scoped(dir, exe, socket, run_id, None)
 }
 
+fn mcp_paths<'a>(exe: &'a Path, socket: &'a Path) -> Result<(&'a str, &'a str)> {
+    Ok((
+        exe.to_str()
+            .context("Drover executable path is not UTF-8")?,
+        socket.to_str().context("MCP socket path is not UTF-8")?,
+    ))
+}
+
 pub(crate) fn launch_args_scoped(
     dir: &Path,
     exe: &Path,
@@ -506,8 +514,10 @@ pub(crate) fn launch_args_scoped(
     run_id: &str,
     token: Option<&str>,
 ) -> Result<Vec<String>> {
-    std::fs::create_dir_all(dir)?;
+    let (exe, socket) = mcp_paths(exe, socket)?;
     let path = dir.join(format!("{run_id}.json"));
+    let config_path = path.to_str().context("MCP config path is not UTF-8")?;
+    std::fs::create_dir_all(dir)?;
     let mut args = vec![
         json!("mcp"),
         json!("--socket"),
@@ -534,7 +544,7 @@ pub(crate) fn launch_args_scoped(
     file.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
     Ok(vec![
         "--mcp-config".into(),
-        path.to_string_lossy().into_owned(),
+        config_path.to_owned(),
         "--append-system-prompt".into(),
         AGENT_GUIDANCE.into(),
         "--allowedTools".into(),
@@ -550,14 +560,18 @@ pub fn launch_setup(
     run_id: &str,
     cli: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    if cli == "claude" {
+        return Ok((launch_args(dir, exe, socket, run_id)?, vec![]));
+    }
+    let (exe, socket) = mcp_paths(exe, socket)?;
     let command_args = json!(["mcp", "--socket", socket, "--run", run_id]);
     match cli {
-        "claude" => Ok((launch_args(dir, exe, socket, run_id)?, vec![])),
         "codex" => {
-            // JSON strings/arrays are valid TOML string/array literals here.
+            // TOML needs DEL escaped in addition to JSON's usual escapes.
+            let quote_for_toml = |value: Value| value.to_string().replace('\x7f', "\\u007f");
             let settings = [
-                format!("mcp_servers.drover.command={}", json!(exe)),
-                format!("mcp_servers.drover.args={command_args}"),
+                format!("mcp_servers.drover.command={}", quote_for_toml(json!(exe))),
+                format!("mcp_servers.drover.args={}", quote_for_toml(command_args)),
                 "mcp_servers.drover.tool_timeout_sec=3700".into(),
                 "mcp_servers.drover.default_tools_approval_mode=\"auto\"".into(),
             ];
@@ -625,6 +639,39 @@ mod tests {
         assert!(matches!(request, Request::ReportArtifact {
             reference: crate::artifacts::ArtifactReference::File { host, .. }, ..
         } if host == "local"));
+    }
+
+    #[test]
+    fn launch_setup_returns_an_error_for_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let broken = Path::new(std::ffi::OsStr::from_bytes(b"/test/\xff"));
+        let valid = Path::new("/test/drover");
+        for cli in ["claude", "codex", "opencode"] {
+            for (exe, socket) in [(broken, valid), (valid, broken)] {
+                let error = launch_setup(dir.path(), exe, socket, "r", cli)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("UTF-8"), "{cli}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_launch_settings_escape_del_in_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = "/test/drover\x7fodd";
+        let socket = "/test/socket\x7fodd";
+        let (settings, _) =
+            launch_setup(dir.path(), Path::new(exe), Path::new(socket), "r", "codex").unwrap();
+        let command = settings[1].split_once('=').unwrap().1;
+        let args = settings[3].split_once('=').unwrap().1;
+        assert!(!command.contains('\x7f') && !args.contains('\x7f'));
+        assert_eq!(serde_json::from_str::<Value>(command).unwrap(), json!(exe));
+        assert_eq!(
+            serde_json::from_str::<Value>(args).unwrap(),
+            json!(["mcp", "--socket", socket, "--run", "r"])
+        );
     }
 
     #[tokio::test]
