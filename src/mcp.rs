@@ -75,6 +75,18 @@ fn tools() -> Value {
     ])
 }
 
+fn optional_argument<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    name: &str,
+) -> Result<Option<T>> {
+    args.get(name)
+        .filter(|value| !value.is_null())
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .with_context(|| format!("invalid {name}"))
+}
+
 impl Bridge {
     async fn daemon(&self, req: Request) -> Result<Value> {
         let v = if let Some(token) = &self.token {
@@ -165,11 +177,10 @@ impl Bridge {
                 .unwrap_or("")
                 .to_string()
         };
-        let wait = |default: u64| {
-            args.get("wait_seconds")
-                .and_then(Value::as_u64)
+        let wait = |default| -> Result<u64> {
+            Ok(optional_argument::<u64>(args, "wait_seconds")?
                 .unwrap_or(default)
-                .min(MAX_WAIT_SECS)
+                .min(MAX_WAIT_SECS))
         };
         match name {
             "drover_report_push" => {
@@ -281,15 +292,8 @@ impl Bridge {
                 ))
             }
             "drover_ask_question" => {
-                let choices = args
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let choices: Vec<String> = optional_argument(args, "choices")?.unwrap_or_default();
+                let seconds = wait(DEFAULT_WAIT_SECS)?;
                 let q = self
                     .question(Request::AskQuestion {
                         run_id: self.run.clone(),
@@ -297,9 +301,9 @@ impl Bridge {
                         choices,
                     })
                     .await?;
-                self.wait_for(&q.id, wait(DEFAULT_WAIT_SECS)).await
+                self.wait_for(&q.id, seconds).await
             }
-            "drover_get_answer" => self.wait_for(&str_arg("question_id"), wait(0)).await,
+            "drover_get_answer" => self.wait_for(&str_arg("question_id"), wait(0)?).await,
             other => anyhow::bail!("unknown tool {other}"),
         }
     }
@@ -536,6 +540,26 @@ pub fn launch_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn malformed_question_options_fail_before_sending_the_request() {
+        let bridge = Bridge {
+            socket: "/nonexistent-mcp-test.sock".into(),
+            run: "run".into(),
+            token: None,
+        };
+        for (tool, field, value) in [
+            ("drover_ask_question", "wait_seconds", json!("30")),
+            ("drover_get_answer", "wait_seconds", json!(1.5)),
+            ("drover_ask_question", "choices", json!(["yes", 2])),
+            ("drover_ask_question", "choices", json!("yes")),
+        ] {
+            let mut args = json!({"question":"Choose", "question_id":"question"});
+            args[field] = value;
+            let error = bridge.tool(tool, &args).await.unwrap_err().to_string();
+            assert!(error.contains(field), "{tool}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn artifact_handoff_is_strict_and_null_options_are_optional() {
         let bridge = Bridge {
