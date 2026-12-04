@@ -3557,8 +3557,10 @@ pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::f
     let uid = unsafe { libc::geteuid() };
     anyhow::ensure!(
         metadata.uid() == uid && metadata.mode() & 0o022 == 0,
-        "{role} state directory must be owned by the current user and writable only by its owner: {}",
-        dir.display()
+        "{role} state directory must be owned by the current user and writable only by its owner: {} (mode {:04o}, owner UID {}, current UID {uid}). If you own it, run chmod go-w -- <state-directory>",
+        dir.display(),
+        metadata.mode() & 0o7777,
+        metadata.uid()
     );
     let path = dir.join(name);
     let file = std::fs::OpenOptions::new()
@@ -6408,6 +6410,16 @@ echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn writable_state_directory_error_explains_how_to_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let error = lock_state_directory(dir.path(), "test.lock", "hub").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("0775") && message.contains("chmod go-w"));
     }
 
     #[tokio::test]
