@@ -401,9 +401,14 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
     });
     let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let inflight: Arc<Mutex<HashMap<String, AbortHandle>>> = Arc::default();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line).await? != 0 {
+        let message = serde_json::from_slice::<Value>(&line);
+        line.clear();
+        while tasks.try_join_next().is_some() {}
+        let Ok(msg) = message else {
             let _ = send(&out, &rpc_error(&Value::Null, -32700, "parse error")).await;
             continue;
         };
@@ -422,16 +427,17 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
         // Hold the lock across the spawn so a fast task cannot remove its
         // entry before it is inserted.
         let mut running = inflight.lock().unwrap();
-        let task = tokio::spawn(async move {
+        let task = tasks.spawn(async move {
             handle(b, o, msg).await;
             if let Some(k) = k2 {
                 map.lock().unwrap().remove(&k);
             }
         });
         if let Some(k) = key {
-            running.insert(k, task.abort_handle());
+            running.insert(k, task);
         }
     }
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 

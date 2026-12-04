@@ -1125,6 +1125,57 @@ fn adopt_refuses_a_non_claude_agent() {
     );
 }
 
+#[test]
+fn mcp_stdio_drains_requests_after_eof() {
+    let mut bridge = McpClient::from_command(
+        env!("CARGO_BIN_EXE_drover"),
+        &[
+            "mcp".into(),
+            "--socket".into(),
+            "/nonexistent-drover-test.sock".into(),
+            "--run".into(),
+            "test".into(),
+        ],
+    );
+    let ids: std::collections::HashSet<_> = (0..16)
+        .map(|_| bridge.send("ping", serde_json::json!({})))
+        .collect();
+    drop(bridge.child.stdin.take());
+    let replies: std::collections::HashSet<_> = (0..ids.len())
+        .map(|_| bridge.recv()["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(replies, ids);
+    wait_until("MCP exit after draining", || {
+        bridge.child.try_wait().unwrap().is_some()
+    });
+    assert!(bridge.child.try_wait().unwrap().unwrap().success());
+}
+
+#[test]
+fn mcp_stdio_answers_after_a_non_utf8_line() {
+    let mut bridge = McpClient::from_command(
+        env!("CARGO_BIN_EXE_drover"),
+        &[
+            "mcp".into(),
+            "--socket".into(),
+            "/nonexistent-drover-test.sock".into(),
+            "--run".into(),
+            "test".into(),
+        ],
+    );
+    bridge
+        .child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&[0xff, b'\n'])
+        .unwrap();
+    let reply = bridge.recv();
+    assert_eq!(reply["error"]["code"], -32700, "{reply}");
+    let id = bridge.send("ping", serde_json::json!({}));
+    assert_eq!(bridge.recv()["id"], id);
+}
+
 /// A stdio MCP client speaking to `drover mcp` as the config's command line.
 struct McpClient {
     child: Child,
