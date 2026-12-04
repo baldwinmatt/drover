@@ -2980,6 +2980,69 @@ fn start_spoke_selection(
 }
 
 #[test]
+fn explicitly_selected_state_directories_keep_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let hub_state = dir.path().join("hub");
+    let spoke_state = dir.path().join("spoke");
+    for state in [&hub_state, &spoke_state] {
+        std::fs::create_dir(state).unwrap();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o2755)).unwrap();
+    }
+    let _hub = start(&hub_state, "demo");
+    let _spoke = start_spoke(&spoke_state, &[]);
+    for state in [&hub_state, &spoke_state] {
+        assert_eq!(
+            std::fs::metadata(state).unwrap().permissions().mode() & 0o7777,
+            0o2755,
+            "{}",
+            state.display()
+        );
+    }
+}
+
+#[test]
+fn unsupported_state_lock_is_not_reported_as_an_existing_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let injection = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    for mode in ["hub", "spoke"] {
+        let state = dir.path().join(mode);
+        let mut child = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_drover"))
+                .args([mode, "--state-dir"])
+                .arg(&state)
+                .env(injection, &shim)
+                .env("TEST_FAIL_FLOCK", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        wait_until("daemon state lock failure", || {
+            child.try_wait().unwrap().is_some()
+        });
+        assert!(!child.try_wait().unwrap().unwrap().success());
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("locking") && stderr.contains(state.to_str().unwrap()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("already using"), "{stderr}");
+    }
+}
+
+#[test]
 fn a_second_spoke_names_the_socket_conflict_as_a_spoke() {
     let dir = tempfile::tempdir().unwrap();
     let first = start_spoke(&dir.path().join("first"), &[]);
@@ -7973,51 +8036,68 @@ fn remote_reconciliation_preserves_the_specific_start_failure() {
 fn spoke_socket_is_private_at_bind_and_state_directory_is_private() {
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
     let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    std::fs::create_dir(&state).unwrap();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
     let shim = filesystem_fault_shim(dir.path());
-    let log = dir.path().join("bind-modes");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
-    command
-        .args(["spoke", "--state-dir"])
-        .arg(&state)
-        .args(["--herdr-bin", FAKE_HERDR, "--herdr-session", "demo"])
-        .env(
-            if cfg!(target_os = "macos") {
-                "DYLD_INSERT_LIBRARIES"
-            } else {
-                "LD_PRELOAD"
-            },
-            shim,
-        )
-        .env("TEST_SOCKET_BIND_MODE_LOG", &log)
-        .stdout(Stdio::null());
-    // SAFETY: only the child changes its umask before exec.
-    unsafe {
-        command.pre_exec(|| {
-            libc::umask(0);
-            Ok(())
+    for role in ["spoke", "hub"] {
+        let state = dir.path().join(role);
+        let socket = shared.join(format!("{role}.sock"));
+        let log = dir.path().join(format!("{role}.bind-modes"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+        command
+            .args([role, "--state-dir"])
+            .arg(&state)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--herdr-bin", FAKE_HERDR, "--herdr-session", "demo"])
+            .env(
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                &shim,
+            )
+            .env("TEST_SOCKET_BIND_MODE_LOG", &log)
+            .stdout(Stdio::null());
+        if role == "hub" {
+            command.args(["--listen", "127.0.0.1:0"]);
+        }
+        // SAFETY: only the child changes its umask before exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0);
+                Ok(())
+            });
+        }
+        let mut child = ChildGuard(command.spawn().unwrap());
+        wait_until("private socket publication", || {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{role} exited during startup"
+            );
+            socket.exists()
         });
-    }
-    let _child = ChildGuard(command.spawn().unwrap());
-    wait_until("spoke ready", || {
-        std::os::unix::net::UnixStream::connect(state.join("spoke.sock")).is_ok()
-    });
-    let modes = std::fs::read_to_string(&log).unwrap();
-    for line in modes.lines() {
-        let modes: Vec<_> = line
-            .split_whitespace()
-            .map(|v| u32::from_str_radix(v, 8).unwrap())
-            .collect();
-        assert!(
-            modes[0] & 0o077 == 0 || modes[1] & 0o077 == 0,
-            "socket exposed during bind: {line}"
+        let modes = std::fs::read_to_string(log).unwrap();
+        assert!(!modes.is_empty());
+        for line in modes.lines() {
+            let modes: Vec<_> = line
+                .split_whitespace()
+                .map(|v| u32::from_str_radix(v, 8).unwrap())
+                .collect();
+            assert!(
+                modes[0] & 0o077 == 0 || modes[1] & 0o077 == 0,
+                "{role} socket exposed during bind: {line}"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(state).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
-    assert!(!modes.is_empty());
-    assert_eq!(
-        std::fs::metadata(state).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
 }

@@ -191,30 +191,7 @@ impl Spoke {
     }
 
     pub fn lock_state(dir: &Path) -> Result<std::fs::File> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        let state_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join("spoke.lock"))?;
-        // SAFETY: the descriptor stays owned by the spoke for its full lifetime.
-        if unsafe { libc::flock(state_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            anyhow::bail!(
-                "a spoke is already using {}: {}",
-                dir.display(),
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(state_lock)
+        crate::daemon::lock_state_directory(dir, "spoke.lock", "spoke")
     }
 
     pub fn open_with_state_lock(

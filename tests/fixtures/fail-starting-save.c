@@ -55,6 +55,25 @@ int rename(const char *from, const char *to) { return faulty_rename(from, to); }
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+static int observed_flock(int fd, int operation) {
+    if (getenv("TEST_FAIL_FLOCK")) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+#ifdef __APPLE__
+    return flock(fd, operation);
+#else
+    int (*real_flock)(int, int) = dlsym(RTLD_NEXT, "flock");
+    return real_flock(fd, operation);
+#endif
+}
+#ifdef __APPLE__
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_flock __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_flock, (const void *)flock };
+#else
+int flock(int fd, int operation) { return observed_flock(fd, operation); }
+#endif
 static int directory_sync(int fd) {
     const char *file_path = getenv("TEST_FAIL_FILE_SYNC_PATH");
     struct stat target, current;

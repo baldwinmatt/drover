@@ -3427,6 +3427,46 @@ pub async fn run(
     }
 }
 
+/// Prepare and lock a daemon state directory for its full lifetime.
+pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {role} state directory {}", dir.display()))?;
+    let metadata = std::fs::metadata(dir)
+        .with_context(|| format!("checking {role} state directory {}", dir.display()))?;
+    // SAFETY: geteuid reads the current process's effective user ID.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+        "{role} state directory must be owned by the current user and writable only by its owner: {}",
+        dir.display()
+    );
+    let path = dir.join(name);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {role} state lock {}", path.display()))?;
+    // SAFETY: the descriptor remains owned by the returned file.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            anyhow::bail!("a {role} is already using {}", dir.display());
+        }
+        return Err(error)
+            .with_context(|| format!("locking {role} state directory {}", dir.display()));
+    }
+    Ok(file)
+}
+
 pub fn bind(socket: &Path) -> Result<UnixListener> {
     bind_with(socket, "hub daemon", || {})
 }

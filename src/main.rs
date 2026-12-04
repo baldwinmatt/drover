@@ -266,13 +266,7 @@ async fn main() -> Result<()> {
             if herdr_session.trim().is_empty() {
                 bail!("--herdr-session must not be empty");
             }
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&state_dir)?;
-            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
-            let _state_lock = lock_hub_state(&state_dir)?;
+            let _state_lock = daemon::lock_state_directory(&state_dir, "hub.lock", "hub daemon")?;
             let socket = socket.unwrap_or_else(|| state_dir.join("hub.sock"));
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
 
@@ -329,26 +323,4 @@ fn load_or_create_token(path: &std::path::Path) -> Result<String> {
         .open(path)?;
     writeln!(f, "{token}")?;
     Ok(token)
-}
-
-/// Keep this descriptor alive for the entire hub lifetime, including startup.
-fn lock_hub_state(dir: &std::path::Path) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join("hub.lock"))?;
-    // SAFETY: flock operates only on the valid descriptor owned above.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        bail!(
-            "a hub daemon is already using {}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(file)
 }
