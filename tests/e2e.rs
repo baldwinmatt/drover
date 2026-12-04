@@ -5334,6 +5334,57 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
     }
 }
 #[test]
+fn map_read_timeout_does_not_start_another_blocking_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("checkout");
+    planning_fixture(&root);
+    let map_path = root.join("map.md").canonicalize().unwrap();
+    let armed = map_path.with_extension("md.armed");
+    let entered = map_path.with_extension("md.entered");
+    let shim = filesystem_fault_shim(dir.path());
+    let h = start_with(
+        &dir.path().join("hub"),
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_HOLD_MAP_READ", map_path.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (project, ws) = planning_project(&h, &cookie, &root, "local");
+    let map = register_synthetic_map(&h, &cookie, &project, &ws, "local");
+    let route = format!("/api/maps/{map}/refresh");
+    std::fs::write(&armed, "").unwrap();
+    let (status, first) = post(&h, &cookie, &route, "{}");
+    assert_eq!(status, 200, "{first}");
+    assert!(
+        first["map"]["unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("timed out"),
+        "{first}"
+    );
+    let (status, second) = post(&h, &cookie, &route, "{}");
+    std::fs::remove_file(armed).unwrap();
+    assert_eq!(status, 400, "{second}");
+    assert!(
+        second["error"]
+            .as_str()
+            .unwrap()
+            .contains("map read is still in progress"),
+        "{second}"
+    );
+    assert_eq!(std::fs::read_to_string(entered).unwrap(), "read\n");
+}
+
+#[test]
 fn one_authoritative_map_cannot_be_registered_in_two_projects_or_via_alias() {
     let root = tempfile::tempdir().unwrap();
     planning_fixture(root.path());

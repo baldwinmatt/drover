@@ -181,6 +181,17 @@ int statx(int dirfd, const char *path, int flags, unsigned int mask, struct stat
 // Gate the second, content-classification realpath of an artifact alias. The
 // identity walk has already expanded the alias and canonicalized its old target.
 static char *raced_artifact_realpath(const char *path, char *resolved) {
+    const char *map = getenv("TEST_HOLD_MAP_READ");
+    if (map && strcmp(map, path) == 0) {
+        char armed[4096], entered[4096];
+        snprintf(armed, sizeof(armed), "%s.armed", map);
+        snprintf(entered, sizeof(entered), "%s.entered", map);
+        if (access(armed, F_OK) == 0) {
+            int log = open(entered, O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (log >= 0) { write(log, "read\n", 5); close(log); }
+            for (int i = 0; i < 2500 && access(armed, F_OK) == 0; i++) usleep(10000);
+        }
+    }
     const char *alias = getenv("TEST_ARTIFACT_CLASSIFY_ALIAS");
     if (alias && strcmp(alias, path) == 0) {
         wait_path_gate(alias, ".classify-entered", ".classify-release");

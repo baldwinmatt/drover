@@ -21,6 +21,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
 
 pub fn now_ms() -> u64 {
@@ -997,24 +998,23 @@ impl Herdr {
         operation: crate::planning::SourceOperation,
     ) -> Result<crate::planning::SourceReply, HerdrError> {
         match self {
-            Self::Local(_) => match tokio::time::timeout(
-                Duration::from_secs(15),
-                crate::planning::execute(operation),
-            )
-            .await
-            {
-                Ok(result) => result.map_err(crate::planning::source_error),
-                Err(_) => Err(HerdrError {
-                    kind: "timeout".into(),
-                    message: "source operation timed out; its outcome is uncertain".into(),
-                }),
-            },
+            Self::Local(_) => {
+                match tokio::time::timeout(SOURCE_TIMEOUT, crate::planning::execute(operation))
+                    .await
+                {
+                    Ok(result) => result.map_err(crate::planning::source_error),
+                    Err(_) => Err(HerdrError {
+                        kind: "timeout".into(),
+                        message: "source operation timed out; its outcome is uncertain".into(),
+                    }),
+                }
+            }
             Self::Remote(link) => {
                 let value = link
                     .bound_call(
                         SpokeRequest::Source { operation },
                         &identity,
-                        Duration::from_secs(15),
+                        SOURCE_TIMEOUT,
                     )
                     .await?;
                 serde_json::from_value(value).map_err(|e| bad("source result", e))

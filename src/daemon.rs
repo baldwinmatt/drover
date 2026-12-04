@@ -511,9 +511,24 @@ struct Hub {
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     source_observations: MapObservationLocks,
+    local_map_reads: Arc<Mutex<HashSet<String>>>,
     active_waits: Mutex<HashMap<String, usize>>,
     resuming_prompts: Mutex<HashSet<String>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
+}
+
+struct LocalMapRead {
+    active: Arc<Mutex<HashSet<String>>>,
+    map_id: String,
+}
+
+impl Drop for LocalMapRead {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.map_id);
+    }
 }
 
 type MapObservationLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
@@ -3387,6 +3402,7 @@ pub async fn run(
         reconcile_retries: Default::default(),
         source_launches: Default::default(),
         source_observations: Mutex::new(HashMap::new()),
+        local_map_reads: Arc::default(),
         active_waits: Mutex::new(HashMap::new()),
         resuming_prompts: Mutex::new(HashSet::new()),
         history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
@@ -4129,6 +4145,24 @@ impl Hub {
         let _observation = observation.lock().await;
         self.refresh_map_locked(id).await
     }
+    fn admit_local_map_read(&self, map_id: &str) -> Result<LocalMapRead> {
+        const MAX_LOCAL_MAP_READS: usize = 16;
+        let mut active = self.local_map_reads.lock().unwrap();
+        anyhow::ensure!(
+            !active.contains(map_id),
+            "previous map read is still in progress"
+        );
+        anyhow::ensure!(
+            active.len() < MAX_LOCAL_MAP_READS,
+            "local map read capacity is exhausted"
+        );
+        active.insert(map_id.to_owned());
+        Ok(LocalMapRead {
+            active: self.local_map_reads.clone(),
+            map_id: map_id.to_owned(),
+        })
+    }
+
     async fn refresh_map_locked(&self, id: &str) -> Result<crate::planning::TrackedMap> {
         let (map, current_checkout) = {
             let s = self.store.lock().unwrap();
@@ -4163,16 +4197,30 @@ impl Hub {
                 "project checkout changed; update the map registration explicitly"
             ))
         } else {
-            self.source_call(
-                &map.source,
-                crate::planning::SourceOperation::ReadMap {
-                    checkout: map.source.checkout.clone(),
-                    path: map.source.path.clone(),
-                },
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))
-            .and_then(|r| r.snapshot.context("source returned no map"))
+            let operation = crate::planning::SourceOperation::ReadMap {
+                checkout: map.source.checkout.clone(),
+                path: map.source.path.clone(),
+            };
+            let observed = if map.source.host == LOCAL_HOST {
+                self.herdr_for(LOCAL_HOST)?;
+                let admission = self.admit_local_map_read(id)?;
+                let worker = tokio::task::spawn_blocking(move || {
+                    // The read can outlive its caller's deadline on a stalled mount.
+                    let _admission = admission;
+                    crate::planning::execute_sync(operation)
+                });
+                match tokio::time::timeout(crate::host::SOURCE_TIMEOUT, worker).await {
+                    Ok(reply) => reply.context("map read worker failed")?,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "source operation timed out; its outcome is uncertain"
+                    )),
+                }
+            } else {
+                self.source_call(&map.source, operation)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message))
+            };
+            observed.and_then(|reply| reply.snapshot.context("source returned no map"))
         };
         self.store
             .lock()
@@ -4789,6 +4837,7 @@ mod tests {
             reconcile_retries: Default::default(),
             source_launches: Default::default(),
             source_observations: Mutex::new(HashMap::new()),
+            local_map_reads: Arc::default(),
             active_waits: Mutex::new(HashMap::new()),
             resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
