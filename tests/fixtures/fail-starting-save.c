@@ -213,7 +213,13 @@ char *realpath(const char *path, char *resolved) { return raced_artifact_realpat
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <netinet/in.h>
 static int observed_bind(int fd, const struct sockaddr *address, socklen_t length) {
+    if (getenv("TEST_REQUIRE_EPHEMERAL_LISTEN") && address->sa_family == AF_INET
+        && ((const struct sockaddr_in *)address)->sin_port != 0) {
+        errno = EADDRINUSE;
+        return -1;
+    }
 #ifdef __APPLE__
     int result = bind(fd, address, length);
 #else

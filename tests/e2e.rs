@@ -223,14 +223,6 @@ fn fake_herdr_logging_survives_an_orphaned_lock_directory() {
         .contains("demo api snapshot"));
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn configure_test_nofile_limit(command: &mut Command, env: &[(&str, &str)]) {
     if let Some((_, limit)) = env.iter().find(|(key, _)| *key == "TEST_NOFILE_LIMIT") {
         use std::os::unix::process::CommandExt;
@@ -326,9 +318,6 @@ fn start_with(dir: &std::path::Path, session: &str, env: &[(&str, &str)]) -> Hub
     start_bin(dir, session, FAKE_HERDR, env)
 }
 
-/// Spawn a hub on a free port. `free_port` releases the port before the hub
-/// binds it, so another test's hub can take it first: when our child exits
-/// early, pick a new port and try again.
 fn start_bin(dir: &std::path::Path, session: &str, bin: &str, env: &[(&str, &str)]) -> Hub {
     start_args(dir, session, bin, env, &[])
 }
@@ -350,58 +339,59 @@ fn start_selection(
     env: &[(&str, &str)],
     extra: &[String],
 ) -> Hub {
-    for _ in 0..5 {
-        let port = free_port();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
-        configure_test_nofile_limit(&mut command, env);
-        command
-            .envs(env.iter().copied())
-            .args(["hub", "--state-dir"])
-            .arg(dir);
-        if let Some(session) = session {
-            command.args(["--herdr-session", session]);
-        }
-        if env.iter().any(|(key, _)| *key == "TEST_UMASK_022") {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: umask is async-signal-safe and runs only in the child.
-            unsafe {
-                command.pre_exec(|| {
-                    libc::umask(0o022);
-                    Ok(())
-                });
-            }
-        }
-        let mut child = ChildGuard(
-            command
-                .args(["--herdr-bin", bin, "--listen"])
-                .arg(format!("127.0.0.1:{port}"))
-                .args(extra)
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let up = loop {
-            // Only our own child counts: a connect could reach someone else's hub.
-            if child.try_wait().unwrap().is_some() {
-                break false;
-            }
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() && dir.join("auth-token").exists() {
-                std::thread::sleep(Duration::from_millis(50));
-                break child.try_wait().unwrap().is_none();
-            }
-            assert!(Instant::now() < deadline, "hub did not start");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        if up {
-            let token = std::fs::read_to_string(dir.join("auth-token"))
-                .unwrap()
-                .trim()
-                .to_string();
-            return Hub { child, port, token };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    configure_test_nofile_limit(&mut command, env);
+    command
+        .envs(env.iter().copied())
+        .args(["hub", "--state-dir"])
+        .arg(dir);
+    if let Some(session) = session {
+        command.args(["--herdr-session", session]);
+    }
+    if env.iter().any(|(key, _)| *key == "TEST_UMASK_022") {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: umask is async-signal-safe and runs only in the child.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
         }
     }
-    panic!("hub could not bind a port after 5 attempts");
+    let mut child = ChildGuard(
+        command
+            .args(["--herdr-bin", bin, "--listen", "127.0.0.1:0"])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut banner = std::io::BufReader::new(child.stdout.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut port = None;
+    loop {
+        let line = read_line_with_timeout(
+            &mut banner,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .expect("hub exited or timed out before startup banner");
+        let line = line.trim();
+        if let Some(address) = line.strip_prefix("web UI:").map(str::trim) {
+            let addr = address
+                .strip_prefix("http://")
+                .unwrap()
+                .parse::<std::net::SocketAddr>()
+                .unwrap();
+            port = Some(addr.port());
+        }
+        if let Some(token) = line.strip_prefix("login token:").map(str::trim) {
+            return Hub {
+                child,
+                port: port.expect("startup banner did not report its listen port"),
+                token: token.to_owned(),
+            };
+        }
+    }
 }
 
 /// Returns (status, headers-lowercased, body).
@@ -458,6 +448,29 @@ fn login(h: &Hub) -> String {
 
 fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).unwrap()
+}
+
+#[test]
+fn hub_start_uses_the_childs_ephemeral_listen_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let state = dir.path().join("hub");
+    let injection = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    let env = [
+        (injection, shim.to_str().unwrap()),
+        ("TEST_REQUIRE_EPHEMERAL_LISTEN", "1"),
+    ];
+    let first = start_with(&state, "demo", &env);
+    assert_ne!(first.port, 0);
+    login(&first);
+    drop(first);
+    let second = start_with(&state, "demo", &env);
+    assert_ne!(second.port, 0);
+    login(&second);
 }
 
 #[test]
