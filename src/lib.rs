@@ -79,3 +79,27 @@ pub(crate) async fn filesystem_probe<T: Send + 'static>(
     .await
     .map_err(|_| anyhow::anyhow!("filesystem probe timed out"))??
 }
+
+/// Rename has committed: a parent-sync failure cannot roll back that file.
+/// Retry transient errors, and tolerate filesystems without directory fsync.
+pub(crate) fn sync_committed_parent(path: &std::path::Path) {
+    for attempt in 0..2 {
+        match sync_parent(path) {
+            Ok(()) => return,
+            Err(error) => {
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|e| e.raw_os_error())
+                    .is_some_and(|code| [libc::EINVAL, libc::ENOTSUP, libc::EBADF].contains(&code))
+                {
+                    return;
+                }
+                eprintln!(
+                    "committed {} but parent directory sync failed (attempt {}): {error:#}",
+                    path.display(),
+                    attempt + 1
+                );
+            }
+        }
+    }
+}

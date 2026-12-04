@@ -7603,3 +7603,46 @@ fn a_stalled_spoke_directory_probe_does_not_block_hello() {
         .as_bool()
         .unwrap());
 }
+
+fn spoke_rpc(spoke: &Spoke, request: serde_json::Value) -> serde_json::Value {
+    let mut socket = std::os::unix::net::UnixStream::connect(&spoke.socket).unwrap();
+    writeln!(socket, "{request}").unwrap();
+    let line = read_line_with_timeout(
+        &mut std::io::BufReader::new(socket),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    json(&line)
+}
+
+#[test]
+fn spoke_directory_sync_failure_after_rename_keeps_memory_and_disk_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let armed = dir.path().join("armed");
+    let spoke = start_spoke(
+        &dir.path().join("spoke"),
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_FAIL_DIR_SYNC", armed.to_str().unwrap()),
+        ],
+    );
+    std::fs::write(&armed, "fail").unwrap();
+    let request = serde_json::json!({"op":"create_tab","request_id":"committed","workspace":"demo","cwd":"/tmp","label":"committed"});
+    let reply = spoke_rpc(&spoke, request.clone());
+    std::fs::remove_file(&armed).unwrap();
+    assert_eq!(
+        reply["ok"], true,
+        "rename committed but operation reported failure: {reply}"
+    );
+    assert_eq!(spoke_rpc(&spoke, request), reply);
+    let disk = json(&std::fs::read_to_string(dir.path().join("spoke/journal.json")).unwrap());
+    assert_eq!(disk["committed"]["reply"], reply);
+}

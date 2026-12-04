@@ -194,7 +194,8 @@ fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     f.write_all(&serde_json::to_vec_pretty(value)?)?;
     f.sync_all()?;
     std::fs::rename(tmp, path)?;
-    crate::sync_parent(path)?;
+    drop(f);
+    crate::sync_committed_parent(path);
     Ok(())
 }
 fn event(d: &mut Data, run: &str, payload: RemotePayload) {
