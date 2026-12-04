@@ -672,6 +672,7 @@ impl Link {
             ));
         }
         let taken = self.idle.lock().unwrap().take();
+        let mut retry_idle_read = !mutating && taken.is_some();
         let mut conn = match taken {
             // A mutating call must not be the one to find a dead connection:
             // check it first, so a stale pipe is never mistaken for a lost reply.
@@ -708,36 +709,45 @@ impl Link {
             Some(c) => c,
             None => self.connect().await?,
         };
-        // Status is a UI observation shared by concurrent sockets. Only this
-        // socket's handshake can authorize the bytes about to be transmitted.
-        let identity = conn
-            .identity
-            .clone()
-            .ok_or_else(|| CallErr::Obsolete("connection has no verified identity".into()))?;
-        if !self.current_identity(&identity)
-            || expected_session.is_some_and(|expected| identity.session != expected)
-            || expected_target.is_some_and(|expected| identity.target.as_ref() != Some(expected))
-        {
-            return Err(CallErr::Obsolete(
-                "the execution session changed before control; no control was sent".into(),
-            ));
-        }
-        match Self::roundtrip(&mut conn, req, timeout).await {
-            Ok(r) if r.ok => {
-                self.cache_reply(conn);
-                Ok(r.data)
+        loop {
+            // Status is a UI observation shared by concurrent sockets. Only this
+            // socket's handshake can authorize the bytes about to be transmitted.
+            let identity = conn
+                .identity
+                .clone()
+                .ok_or_else(|| CallErr::Obsolete("connection has no verified identity".into()))?;
+            if !self.current_identity(&identity)
+                || expected_session.is_some_and(|expected| identity.session != expected)
+                || expected_target
+                    .is_some_and(|expected| identity.target.as_ref() != Some(expected))
+            {
+                return Err(CallErr::Obsolete(
+                    "the execution session changed before control; no control was sent".into(),
+                ));
             }
-            Ok(r) => {
-                self.cache_reply(conn);
-                Err(CallErr::Remote(r.error.unwrap_or(HerdrError {
-                    kind: "unavailable".into(),
-                    message: "the spoke reported a failure".into(),
-                })))
-            }
-            Err(e) => {
-                self.connection_failed(&identity, HostState::Unreachable, &e);
-                Err(CallErr::Lost(e))
-            }
+            return match Self::roundtrip(&mut conn, req, timeout).await {
+                Ok(r) if r.ok => {
+                    self.cache_reply(conn);
+                    Ok(r.data)
+                }
+                Ok(r) => {
+                    self.cache_reply(conn);
+                    Err(CallErr::Remote(r.error.unwrap_or(HerdrError {
+                        kind: "unavailable".into(),
+                        message: "the spoke reported a failure".into(),
+                    })))
+                }
+                Err(_) if retry_idle_read => {
+                    retry_idle_read = false;
+                    drop(conn);
+                    conn = self.connect().await?;
+                    continue;
+                }
+                Err(e) => {
+                    self.connection_failed(&identity, HostState::Unreachable, &e);
+                    Err(CallErr::Lost(e))
+                }
+            };
         }
     }
 
@@ -1231,6 +1241,23 @@ done
         link.update_status(|_| Ok(())).unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn a_dead_idle_connection_reconnects_without_opening_an_outage() {
+        let peer = Peer::new();
+        let link = peer.link();
+        assert!(link.ping().await);
+        let before = link.status().outage;
+        let mut conn = link.idle.lock().unwrap().take().unwrap();
+        conn._child.kill().await.unwrap();
+        *link.idle.lock().unwrap() = Some(conn);
+        assert!(
+            link.ping().await,
+            "read-only ping did not retry the stale connection"
+        );
+        assert_eq!(link.status().outage, before);
+        assert_eq!(link.status().state, HostState::Connected);
+    }
+
     #[tokio::test]
     async fn a_long_control_does_not_queue_other_controls_but_rebind_waits() {
         let peer = Peer::new();
