@@ -504,10 +504,34 @@ struct Hub {
     github_session: Arc<Mutex<crate::github::Session>>,
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    source_observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    source_observations: MapObservationLocks,
     active_waits: Mutex<HashMap<String, usize>>,
     resuming_prompts: Mutex<HashSet<String>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
+}
+
+type MapObservationLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+struct MapObservation<'a> {
+    locks: &'a MapObservationLocks,
+    id: &'a str,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl MapObservation<'_> {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+}
+
+impl Drop for MapObservation<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
+        // The remaining references are the registry's and this operation's.
+        if Arc::strong_count(&self.gate) == 2 {
+            locks.remove(self.id);
+        }
+    }
 }
 
 // Admission lasts only for this bounded readiness task, including cancellation
@@ -3626,7 +3650,8 @@ impl Hub {
                 continue;
             };
             if let Some(map) = maps.iter().find(|m| {
-                m.unavailable.is_none()
+                m.project_id == context.project_id
+                    && m.unavailable.is_none()
                     && crate::planning::same_source_host(&m.source, &current)
                     && m.source.checkout == current.checkout
                     && m.source.herdr_session == current.herdr_session
@@ -3706,13 +3731,19 @@ impl Hub {
             )
             .await
     }
-    fn observation_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.source_observations
+    fn observation_lock<'a>(&'a self, id: &'a str) -> MapObservation<'a> {
+        let gate = self
+            .source_observations
             .lock()
             .unwrap()
             .entry(id.into())
             .or_default()
-            .clone()
+            .clone();
+        MapObservation {
+            locks: &self.source_observations,
+            id,
+            gate,
+        }
     }
     async fn artifact_map_location(
         &self,
@@ -3868,22 +3899,9 @@ impl Hub {
         let id = map_id.unwrap_or_else(|| format!("map_{}", crate::random_hex(6)));
         crate::planning::valid_id(&id)?;
         let observation = self.observation_lock(&id);
-        let result = {
-            let _observation = observation.lock().await;
-            self.register_map_locked(id.clone(), project, host, path, ws, expected)
-                .await
-        };
-        drop(observation);
-        if result.is_err() {
-            let mut locks = self.source_observations.lock().unwrap();
-            if locks
-                .get(&id)
-                .is_some_and(|lock| Arc::strong_count(lock) == 1)
-            {
-                locks.remove(&id);
-            }
-        }
-        result
+        let _observation = observation.lock().await;
+        self.register_map_locked(id.clone(), project, host, path, ws, expected)
+            .await
     }
     async fn register_map_locked(
         &self,
@@ -3941,7 +3959,8 @@ impl Hub {
                 .maps
                 .iter()
                 .find(|m| {
-                    crate::planning::same_source_host(&m.source, &source)
+                    m.project_id == project
+                        && crate::planning::same_source_host(&m.source, &source)
                         && m.source.checkout == source.checkout
                         && m.location_binding.as_deref() == Some(path)
                 })
@@ -4748,6 +4767,126 @@ mod tests {
             resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    #[tokio::test]
+    async fn map_observation_entries_expire_after_reused_and_cancelled_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        std::fs::create_dir(dir.path().join("issues")).unwrap();
+        let path = dir.path().join("map.md");
+        std::fs::write(&path, "# Map\n").unwrap();
+        let path = path.canonicalize().unwrap();
+        let checkout = path.parent().unwrap().to_str().unwrap();
+        let project = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            store
+                .configure_project(
+                    &p.id,
+                    Some(LOCAL_HOST.into()),
+                    [(LOCAL_HOST.into(), checkout.into())].into(),
+                )
+                .unwrap();
+            p.id
+        };
+        let map = hub
+            .register_map(None, &project, LOCAL_HOST, "map.md", None)
+            .await
+            .unwrap();
+        let initial = hub.source_observations.lock().unwrap().len();
+        for _ in 0..3 {
+            let existing = hub
+                .register_map_checked(
+                    None,
+                    &project,
+                    LOCAL_HOST,
+                    "map.md",
+                    None,
+                    Some((checkout, path.to_str().unwrap())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(existing.id, map.id);
+        }
+        let gate = hub.observation_lock("cancelled-map");
+        let held = gate.lock().await;
+        {
+            let mut waiting = Box::pin(hub.register_map(
+                Some("cancelled-map".into()),
+                &project,
+                LOCAL_HOST,
+                "map.md",
+                None,
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        drop(held);
+        drop(gate);
+        assert_eq!(hub.source_observations.lock().unwrap().len(), initial);
+    }
+
+    #[tokio::test]
+    async fn shared_checkout_artifact_does_not_associate_across_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let folder = dir.path().join(".scratch/effort");
+        std::fs::create_dir_all(folder.join("issues")).unwrap();
+        let relative = ".scratch/effort/map.md";
+        let path = dir.path().join(relative);
+        std::fs::write(&path, "# Map\n").unwrap();
+        let path = path.canonicalize().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let checkout = canonical.to_str().unwrap();
+        let (owner, other, artifact) = {
+            let mut store = hub.store.lock().unwrap();
+            let owner = store.create_project("Owner").unwrap();
+            let other = store.create_project("Other").unwrap();
+            for project in [&owner, &other] {
+                store
+                    .configure_project(
+                        &project.id,
+                        Some(LOCAL_HOST.into()),
+                        [(LOCAL_HOST.into(), checkout.into())].into(),
+                    )
+                    .unwrap();
+            }
+            let artifact = store
+                .attach_artifact(
+                    crate::artifacts::AttachmentScope::Project(other.id.clone()),
+                    Some(crate::artifacts::ArtifactReference::File {
+                        host: LOCAL_HOST.into(),
+                        path: path.to_string_lossy().into(),
+                    }),
+                    None,
+                    None,
+                    "Map",
+                )
+                .unwrap();
+            (owner.id, other.id, artifact.id)
+        };
+        hub.register_map(None, &owner, LOCAL_HOST, relative, None)
+            .await
+            .unwrap();
+        let Response::Artifacts {
+            map_associations, ..
+        } = hub.artifact_response()
+        else {
+            panic!("missing artifact response");
+        };
+        let associated = map_associations.get(&artifact).and_then(|m| m.get(&other));
+        let registration = hub
+            .register_artifact_map(&artifact, &other, checkout, relative)
+            .await;
+        assert!(
+            associated.is_none()
+                && matches!(&registration, Err(error) if error.to_string().contains("already registered")),
+            "cross-project association {associated:?}, registration {registration:?}"
+        );
     }
 
     #[tokio::test]
