@@ -1362,6 +1362,23 @@ impl Hub {
     }
 
     /// Only a fresh, verified absence permits archiving. Never sends pane input.
+    async fn check_terminal_absent(&self, run: &Run) -> Result<()> {
+        anyhow::ensure!(
+            run.terminal_id.is_some(),
+            "no terminal was recorded for this run"
+        );
+        let endpoint = self.endpoint_for_run(run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("host state unknown: {}", e.message))?;
+        match matching_instance(run, &panes, &endpoint.session()) {
+            Ok(_) => anyhow::bail!("live pane. Open the pane to finish or exit it"),
+            Err(v) if v.state == crate::verify::VerificationState::Gone => Ok(()),
+            Err(v) => anyhow::bail!("reconcile run identity first: {}", v.reason),
+        }
+    }
+
     async fn archive_run(&self, id: &str, anyway: bool) -> Result<Run> {
         let run = self.recorded_run(id)?;
         if run.archived_ms.is_some() {
@@ -1371,20 +1388,12 @@ impl Hub {
             run.status == RunStatus::Running,
             "Archive refused: run state is unknown or not reconciled"
         );
-        let endpoint = self.endpoint_for_run(&run)?;
-        let panes = self
-            .host_panes(&run.host)
+        self.check_terminal_absent(&run)
             .await
-            .map_err(|e| anyhow::anyhow!("Archive refused: host state unknown: {}", e.message))?;
+            .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
         let _guard = self.interactions.lock().await;
         // A host rebind during the read cannot establish absence for the old spoke.
         self.endpoint_for_run(&run)?;
-        let observation = matching_instance(&run, &panes, &endpoint.session());
-        match observation {
-            Ok(_) => anyhow::bail!("Archive refused: live pane. Open the pane to finish or exit it; archive never exits panes"),
-            Err(v) if v.state == crate::verify::VerificationState::Gone => {},
-            Err(v) => anyhow::bail!("Archive refused: reconcile run identity first: {}", v.reason),
-        }
         // Re-read under the state lock after the asynchronous host check. Questions
         // arriving during that check must still block the archive.
         let mut store = self.store.lock().unwrap();
@@ -6008,6 +6017,58 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn archive_requires_proof_that_the_recorded_terminal_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
+"#,
+        )
+        .unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
+        let (moved, legacy, absent) = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Archive").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let mut create = |pane: Option<&str>, terminal: Option<&str>| {
+                let run = store
+                    .create_run(&workstream.id, "claude", "/tmp", "none")
+                    .unwrap();
+                store
+                    .update_run(&run.id, |run| {
+                        run.status = RunStatus::Running;
+                        run.pane_id = pane.map(str::to_owned);
+                        run.terminal_id = terminal.map(str::to_owned);
+                    })
+                    .unwrap()
+                    .id
+            };
+            (
+                create(Some("w1:p1"), Some("moved")),
+                create(Some("w1:p1"), None),
+                create(None, Some("absent")),
+            )
+        };
+        for (id, reason) in [
+            (moved, "different pane ID"),
+            (legacy, "no terminal was recorded"),
+        ] {
+            let error = hub.archive_run(&id, true).await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{error:#}");
+            assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+        }
+        assert!(hub
+            .archive_run(&absent, true)
+            .await
+            .unwrap()
+            .archived_ms
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn slow_archive_snapshot_does_not_block_pane_interactions() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -6027,7 +6088,10 @@ for line in sys.stdin:
             let w = store.create_workstream(&p.id, "Runs").unwrap();
             let r = store.create_run(&w.id, "claude", "/tmp", "none").unwrap();
             store
-                .update_run(&r.id, |r| r.status = RunStatus::Running)
+                .update_run(&r.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.terminal_id = Some("recorded".into());
+                })
                 .unwrap()
                 .id
         };

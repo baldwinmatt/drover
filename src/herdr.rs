@@ -145,7 +145,7 @@ impl HerdrClient {
             args.extend(["--env", value.as_str()]);
         }
         let out = self.exec(&args, self.timeout).await?;
-        let (tab, actual) = parse_new_tab(&out)?;
+        let (mut tab, actual) = parse_new_tab(&out)?;
         if let Some(actual) = actual.filter(|actual| actual != cwd) {
             let same_directory = crate::filesystem_probe({
                 let requested = cwd.to_owned();
@@ -170,6 +170,17 @@ impl HerdrClient {
                     }
                 }
                 return Err(error);
+            }
+        }
+        if let (None, Some(tab_id)) = (&tab.terminal_id, &tab.tab_id) {
+            if let Ok(panes) = self.panes().await {
+                tab.terminal_id = panes.into_iter().find_map(|pane| {
+                    if pane.pane_id == tab.pane_id && pane.tab_id.as_ref() == Some(tab_id) {
+                        pane.terminal_id
+                    } else {
+                        None
+                    }
+                });
             }
         }
         Ok(tab)
@@ -561,6 +572,22 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Pane>, HerdrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn new_tab_records_terminal_from_the_matching_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        std::fs::write(&bin, r#"#!/bin/sh
+shift 2
+case "$1 $2" in
+  'tab create') echo '{"result":{"root_pane":{"pane_id":"p","tab_id":"new"}}}' ;;
+  'api snapshot') echo '{"panes":[{"pane_id":"p","tab_id":"other","terminal_id":"wrong"},{"pane_id":"p","tab_id":"new","terminal_id":"recorded"}]}' ;;
+esac
+"#).unwrap();
+        let client = HerdrClient::fixture_script(&bin, "demo");
+        let tab = client.create_tab("w", "/tmp", "new", &[]).await.unwrap();
+        assert_eq!(tab.terminal_id.as_deref(), Some("recorded"));
+    }
 
     #[tokio::test]
     async fn shell_fixture_runs_with_a_writable_descriptor_still_open() {

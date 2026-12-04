@@ -74,22 +74,26 @@ pub fn matching_instance<'a>(
             "the run belongs to a different Herdr server session",
         ));
     }
-    let (Some(pane_id), Some(terminal)) = (&run.pane_id, &run.terminal_id) else {
+    let Some(terminal) = run.terminal_id.as_deref() else {
         return Err(v(Unverified, "no terminal was recorded for this run"));
     };
-    let Some(live) = panes.iter().find(|p| &p.pane_id == pane_id) else {
-        if let Some(terminal) = run.terminal_id.as_deref() {
-            if panes
-                .iter()
-                .any(|pane| pane.terminal_id.as_deref() == Some(terminal))
-            {
-                return Err(v(
-                    Unverified,
-                    "Herdr now reports this terminal under a different pane ID",
-                ));
-            }
+    let Some(live) = panes
+        .iter()
+        .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+    else {
+        if panes
+            .iter()
+            .any(|pane| pane.terminal_id.as_deref() == Some(terminal))
+        {
+            return Err(v(
+                Unverified,
+                "Herdr now reports this terminal under a different pane ID",
+            ));
         }
-        return Err(v(Gone, "the pane no longer exists"));
+        return Err(v(
+            Gone,
+            "the recorded terminal is absent from the Herdr snapshot",
+        ));
     };
     match &live.terminal_id {
         None => return Err(v(Unverified, "Herdr did not report the pane's terminal")),
