@@ -1535,6 +1535,14 @@ impl Hub {
             {
                 return;
             }
+            if let Err(error) =
+                crate::workflow::validate_prompt_text(&settings.final_prompt, "stored task prompt")
+            {
+                self.set(id, |run| {
+                    run.detail = format!("Workflow prompt was not sent: {error}")
+                });
+                return;
+            }
             let endpoint = match self.endpoint_for_run(&run) {
                 Ok(endpoint) => endpoint,
                 Err(e) => {
@@ -5225,6 +5233,25 @@ mod tests {
             })
             .unwrap();
         run.id
+    }
+
+    #[tokio::test]
+    async fn persisted_workflow_with_terminal_controls_is_not_submitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let id = unsent_workflow(&hub);
+        hub.set(&id, |run| {
+            run.launch.as_mut().unwrap().final_prompt.push('\x1b')
+        });
+        hub.submit_workflow_prompt_before(&id, tokio::time::Instant::now())
+            .await;
+        let run = hub.recorded_run(&id).unwrap();
+        assert!(
+            run.detail.contains("contains a control character"),
+            "{}",
+            run.detail
+        );
+        assert!(run.launch_prompt_outcome.is_none());
     }
 
     #[tokio::test]
