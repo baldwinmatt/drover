@@ -391,23 +391,26 @@ impl RemoteMcp {
         );
         let events = self.store.lock().unwrap().edit(|d| {
             for answer in answers {
+                let Some(q) = d.questions.iter_mut().find(|q| q.id == answer.question_id && q.run_id == answer.run_id) else {
+                    eprintln!("unknown remote question {}; receipting rejected answer", answer.question_id);
+                    continue;
+                };
                 ensure!(d.channels.get(&answer.run_id).is_some_and(|channel| channel.run.herdr_target.as_ref() == Some(&self.herdr.target())), "answer run target is unverified or changed");
-                let q = d
-                    .questions
-                    .iter_mut()
-                    .find(|q| q.id == answer.question_id && q.run_id == answer.run_id)
-                    .context("answer refers to an unknown remote question")?;
                 if let Some(existing) = &q.answer {
                     if existing != &answer.answer {
                         eprintln!("conflicting answer for already-answered remote question {}; keeping saved answer and receipting replay", q.id);
                     }
                     continue;
                 }
-                ensure!(
-                    q.choices.is_empty() || q.choices.contains(&answer.answer),
-                    "answer not in choices"
-                );
-                q.answer = Some(text(&answer.answer, 4000)?);
+                if !q.choices.is_empty() && !q.choices.contains(&answer.answer) {
+                    eprintln!("answer not in choices for {}; receipting rejected answer", q.id);
+                    continue;
+                }
+                let Ok(answer) = text(&answer.answer, 4000) else {
+                    eprintln!("invalid answer text for {}; receipting rejected answer", q.id);
+                    continue;
+                };
+                q.answer = Some(answer);
                 q.status = QuestionStatus::AnswerSaved;
                 q.answered_ms = Some(crate::state::now_ms());
             }
@@ -852,6 +855,79 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[tokio::test]
+    async fn rejected_remote_answers_receipt_and_leave_valid_traffic_flowing() {
+        for bad in ["unknown", "choice", "empty", "overlong"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, _) = runs(dir.path());
+            let mcp = RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("s.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap();
+            mcp.prepare(run.clone()).unwrap();
+            let token = mcp.store.lock().unwrap().data.channels[&run.id]
+                .token
+                .clone();
+            let mut ids = vec![];
+            for i in 0..2 {
+                let reply = mcp
+                    .agent(
+                        &token,
+                        Request::AskQuestion {
+                            run_id: run.id.clone(),
+                            text: format!("Question {i}?"),
+                            choices: if i == 0 && bad == "choice" {
+                                vec!["yes".into()]
+                            } else {
+                                vec![]
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                ids.push(reply["question"]["id"].as_str().unwrap().to_owned());
+            }
+            let invalid = RemoteAnswer {
+                run_id: run.id.clone(),
+                question_id: if bad == "unknown" {
+                    "missing".into()
+                } else {
+                    ids[0].clone()
+                },
+                answer: match bad {
+                    "empty" => " ".into(),
+                    "overlong" => "x".repeat(4001),
+                    _ => "no".into(),
+                },
+            };
+            let valid = RemoteAnswer {
+                run_id: run.id.clone(),
+                question_id: ids[1].clone(),
+                answer: "accepted".into(),
+            };
+            let result = mcp.sync(&[], &[invalid.clone(), valid], 0).expect(bad);
+            assert_eq!(
+                result.answer_receipts,
+                vec![invalid.question_id, ids[1].clone()]
+            );
+            assert_eq!(result.events.len(), 2);
+            let reply = mcp
+                .agent(
+                    &token,
+                    Request::WaitAnswer {
+                        run_id: run.id.clone(),
+                        question_id: ids[1].clone(),
+                        wait_ms: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply["question"]["answer"], "accepted");
+        }
+    }
+
     #[tokio::test]
     async fn explicit_completion_survives_remote_queue_restart_and_replay() {
         let hub_dir = tempfile::tempdir().unwrap();
