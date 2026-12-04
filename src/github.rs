@@ -1826,6 +1826,21 @@ mod tests {
         assert!(s.data.artifact_data.watches[0].last_sync_ms.is_none());
     }
     #[test]
+    fn reviewer_only_changes_do_not_repeat_ledger_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        apply(&mut store, &project.id, Ok(snapshot(false, &[], &[])));
+        let before = store.ledger_events().unwrap().len();
+        let mut changed = snapshot(false, &[], &[]);
+        changed.requested_reviewers.insert("reviewer".into());
+        apply(&mut store, &project.id, Ok(changed));
+        assert!(store.ledger_events().unwrap()[before..]
+            .iter()
+            .all(|event| event.kind != "github_observed"));
+    }
+
+    #[test]
     fn approvals_update_same_head_artifact_and_ledger_without_creating_attention() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path().join("state.json")).unwrap();

@@ -631,7 +631,6 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 .is_none_or(|previous| {
                     previous.state != current.state
                         || previous.approved_reviews.len() != current.approved_reviews.len()
-                        || previous.requested_reviewers != current.requested_reviewers
                 })
             {
                 let scopes: Vec<_> = new
