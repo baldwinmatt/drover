@@ -3165,7 +3165,16 @@ impl Hub {
                         let session=Some(session);
                         self.set(&run.id,|r|{if r.pin_session(session){r.status=RunStatus::Running;r.detail="Claude Code is running in its recorded conversation (confirmed after reconnecting)".into();r.pane_id=Some(tab.pane_id);r.terminal_id=tab.terminal_id;}});
                         self.resume_first_prompt(&run.id);
-                    } else {update(RunStatus::Unknown,"Launch outcome unknown: recorded start and current conversation continuity are not both verified. Drover will not start it again.".into(),Some(tab));}
+                    } else {
+                        let detail = match &start {
+                            Outcome::Done(Err(error)) if error.kind != "link_lost" => {
+                                if run.detail.is_empty() { format!("Launch outcome unknown: {}", error.message) } else { run.detail.clone() }
+                            }
+                            _ if run.detail.contains("declined or closed") || run.detail.contains("during startup") => run.detail.clone(),
+                            _ => "Launch outcome unknown: recorded start and current conversation continuity are not both verified. Drover will not start it again.".into(),
+                        };
+                        update(RunStatus::Unknown, detail, Some(tab));
+                    }
                 }
             }
         }

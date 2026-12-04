@@ -7689,3 +7689,29 @@ fn spoke_refuses_to_advertise_identity_without_file_sync() {
     }
     assert!(!state.join("spoke-id").exists());
 }
+
+#[test]
+fn remote_reconciliation_preserves_the_specific_start_failure() {
+    let r = remote(&[("FAKE_HERDR_NOT_READY", "1")]);
+    wait_host(&r.hub, &r.cookie, "remote connected", |h| {
+        h["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, reply) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let id = reply["run"]["id"].as_str().unwrap();
+    wait_until("unknown start", || {
+        run_view(&r.hub, &r.cookie, id)["status"] == "unknown"
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let run = run_view(&r.hub, &r.cookie, id);
+        assert!(
+            run["detail"].as_str().unwrap().contains("agent is blocked"),
+            "start diagnosis lost: {run}"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
