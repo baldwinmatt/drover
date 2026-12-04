@@ -187,6 +187,10 @@ impl Spoke {
         Self::open_with_socket(dir, herdr, &dir.join("spoke.sock"))
     }
     pub fn open_with_socket(dir: &Path, herdr: HerdrClient, socket: &Path) -> Result<Self> {
+        Self::open_with_state_lock(dir, herdr, socket, Self::lock_state(dir)?)
+    }
+
+    pub fn lock_state(dir: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -210,6 +214,15 @@ impl Spoke {
                 std::io::Error::last_os_error()
             );
         }
+        Ok(state_lock)
+    }
+
+    pub fn open_with_state_lock(
+        dir: &Path,
+        herdr: HerdrClient,
+        socket: &Path,
+        state_lock: std::fs::File,
+    ) -> Result<Self> {
         Ok(Self {
             _state_lock: state_lock,
             spoke_id: load_or_create_id(dir)?,

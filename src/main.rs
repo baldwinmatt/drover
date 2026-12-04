@@ -217,16 +217,12 @@ async fn main() -> Result<()> {
                 Some(d) => d,
                 None => drover::spoke::default_dir()?,
             };
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            let state_lock = drover::spoke::Spoke::lock_state(&dir)?;
             let socket = socket.unwrap_or_else(|| dir.join("spoke.sock"));
             let listener = daemon::bind(&socket)?;
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
-            let spoke = drover::spoke::Spoke::open_with_socket(&dir, herdr, &socket)?;
+            let spoke =
+                drover::spoke::Spoke::open_with_state_lock(&dir, herdr, &socket, state_lock)?;
             println!("Drover spoke {}", spoke.spoke_id);
             println!("  socket:        {}", socket.display());
             println!("  herdr session: {herdr_session}");

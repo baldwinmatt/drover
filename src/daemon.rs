@@ -3375,6 +3375,10 @@ pub async fn run(
 }
 
 pub fn bind(socket: &Path) -> Result<UnixListener> {
+    bind_with(socket, || {})
+}
+
+fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
     let validate_length = |socket: &Path| -> Result<()> {
         // sockaddr_un limits: 104 bytes on macOS, 108 on Linux (including NUL).
@@ -3438,7 +3442,16 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
     let listener =
         UnixListener::bind(&temporary).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&temporary, socket)?;
+    before_publish();
+    match std::fs::hard_link(&temporary, socket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("a hub daemon is already listening on {}", socket.display());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("publishing {}", socket.display()))
+        }
+    }
     Ok(listener)
 }
 
@@ -4356,6 +4369,37 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn concurrent_binds_cannot_replace_the_winner() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        let ready = std::sync::Barrier::new(2);
+        let runtime = tokio::runtime::Handle::current();
+        let results = std::thread::scope(|threads| {
+            let bind = || {
+                let _runtime = runtime.enter();
+                super::bind_with(&socket, || {
+                    ready.wait();
+                })
+            };
+            let first = threads.spawn(bind);
+            let second = threads.spawn(bind);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        let winner = results.into_iter().find_map(|result| result.ok()).unwrap();
+        let client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), winner.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+    }
+
     use super::*;
     #[tokio::test]
     async fn nested_remote_answer_wait_outlives_transport_grace() {
