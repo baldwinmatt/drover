@@ -204,26 +204,49 @@ fn a_partial_mcp_line_has_a_deadline_instead_of_hanging_the_suite() {
 }
 
 #[test]
-fn fake_herdr_logging_survives_an_orphaned_lock_directory() {
+fn fake_herdr_logging_resumes_after_the_lock_holder_dies() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
-    std::fs::create_dir(dir.path().join("calls.lock")).unwrap();
-    let output = Command::new(FAKE_HERDR)
-        .args(["--session", "demo", "api", "snapshot"])
-        .env("FAKE_HERDR_LOG", &log)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "orphaned fixture log lock blocked snapshots: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let mut holder = ChildGuard(Command::new("python3").args(["-u", "-c",
+        "import fcntl, signal, sys; log=open(sys.argv[1], 'a'); fcntl.flock(log, fcntl.LOCK_EX); print('locked'); signal.pause()"
+    ]).arg(&log).stdout(Stdio::piped()).spawn().unwrap());
+    let mut output = std::io::BufReader::new(holder.stdout.take().unwrap());
+    assert_eq!(
+        read_line_with_timeout(&mut output, Duration::from_secs(3)).unwrap(),
+        "locked\n"
     );
-    assert!(std::fs::read_to_string(log)
-        .unwrap()
-        .contains("demo api snapshot"));
+    let mut fixture = ChildGuard(
+        Command::new(FAKE_HERDR)
+            .args(["--session", "demo", "api", "snapshot"])
+            .env_remove("HERDR_SESSION")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env("FAKE_HERDR_LOG", &log)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        assert!(
+            fixture.try_wait().unwrap().is_none(),
+            "fixture bypassed the held log lock"
+        );
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    wait_until("fixture to append after the lock holder was killed", || {
+        fixture.try_wait().unwrap().is_some()
+    });
+    assert!(fixture.try_wait().unwrap().unwrap().success());
+    assert_eq!(std::fs::read_to_string(log).unwrap(), "demo api snapshot\n");
 }
 
-fn configure_test_nofile_limit(command: &mut Command, env: &[(&str, &str)]) {
+fn configure_test_child(command: &mut Command, env: &[(&str, &str)]) {
+    if let Some((_, log)) = env.iter().find(|(key, _)| *key == "TEST_STDERR_LOG") {
+        command.stderr(std::fs::File::create(log).unwrap());
+    }
     if let Some((_, limit)) = env.iter().find(|(key, _)| *key == "TEST_NOFILE_LIMIT") {
         use std::os::unix::process::CommandExt;
         let limit: libc::rlim_t = limit.parse().unwrap();
@@ -250,18 +273,19 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
     let mut failures = Vec::new();
     for spoke_mode in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("accept-errors");
+        let env = [
+            ("TEST_NOFILE_LIMIT", "48"),
+            ("TEST_STDERR_LOG", log.to_str().unwrap()),
+        ];
         let mut hub = None;
         let mut spoke = None;
         let (socket, child) = if spoke_mode {
-            spoke = Some(start_spoke(dir.path(), &[("TEST_NOFILE_LIMIT", "48")]));
+            spoke = Some(start_spoke(dir.path(), &env));
             let spoke = spoke.as_mut().unwrap();
             (spoke.socket.clone(), &mut spoke.child)
         } else {
-            hub = Some(start_with(
-                dir.path(),
-                "demo",
-                &[("TEST_NOFILE_LIMIT", "48")],
-            ));
+            hub = Some(start_with(dir.path(), "demo", &env));
             (
                 dir.path().join("hub.sock"),
                 &mut hub.as_mut().unwrap().child,
@@ -302,6 +326,21 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
         let mut line = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(socket), &mut line).unwrap();
         assert_eq!(json(&line)["ok"], true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::BufRead;
+            let stderr = std::io::BufReader::new(std::fs::File::open(log).unwrap());
+            let errors = stderr
+                .lines()
+                .map_while(Result::ok)
+                .filter(|line| line.contains("Unix socket accept failed"))
+                .take(8)
+                .count();
+            assert!(
+                (1..8).contains(&errors),
+                "expected bounded accept failures during exhaustion, got {errors}"
+            );
+        }
         drop(hub);
         drop(spoke);
     }
@@ -340,7 +379,7 @@ fn start_selection(
     extra: &[String],
 ) -> Hub {
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
-    configure_test_nofile_limit(&mut command, env);
+    configure_test_child(&mut command, env);
     command
         .envs(env.iter().copied())
         .args(["hub", "--state-dir"])
@@ -3205,7 +3244,7 @@ fn start_spoke_selection(
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("spoke.sock");
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
-    configure_test_nofile_limit(&mut command, env);
+    configure_test_child(&mut command, env);
     command
         .envs(env.iter().copied())
         .args(["spoke", "--state-dir"])
