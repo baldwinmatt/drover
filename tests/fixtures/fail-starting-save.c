@@ -13,7 +13,11 @@
 #else
 #include <dlfcn.h>
 #endif
+static void wait_path_gate(const char *path, const char *entered_suffix, const char *release_suffix);
+
 static int faulty_rename(const char *from, const char *to) {
+    const char *hold = getenv("TEST_HOLD_RENAME");
+    if (hold && strcmp(hold, to) == 0) wait_path_gate(hold, ".entered", ".release");
     const char *purge = getenv("TEST_FAIL_LEDGER_PURGE");
     if (purge && access(purge, F_OK) == 0 && strstr(to, "ledger.jsonl") && strstr(from, ".tmp")) { errno = EIO; return -1; }
     const char *armed = getenv("TEST_FAIL_STARTING_SAVE");

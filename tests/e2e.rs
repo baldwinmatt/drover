@@ -2876,19 +2876,66 @@ fn start_spoke_selection(
     if let Some(session) = session {
         command.args(["--herdr-session", session]);
     }
-    let child = ChildGuard(
-        command
-            .args(["--herdr-bin", FAKE_HERDR])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut child = ChildGuard(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "spoke did not start");
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("spoke exited before Hello: {status}");
+        }
+        assert!(Instant::now() < deadline, "spoke did not answer Hello");
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket) {
+            if writeln!(stream, r#"{{"op":"hello"}}"#).is_ok() {
+                let mut reader = std::io::BufReader::new(stream);
+                if let Ok(line) = read_line_with_timeout(&mut reader, Duration::from_millis(250)) {
+                    let response = json(&line);
+                    assert_eq!(response["ok"], true, "{response}");
+                    assert!(response["data"]["spoke_id"].is_string(), "{response}");
+                    return Spoke { child, socket };
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Spoke { child, socket }
+}
+
+#[test]
+fn spoke_readiness_waits_for_identity_commit_and_hello() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let state = dir.path().join("spoke");
+    let identity = state.join("spoke-id");
+    let injection = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    std::thread::scope(|scope| {
+        let (ready, result) = std::sync::mpsc::channel();
+        let identity = &identity;
+        scope.spawn(move || {
+            let spoke = start_spoke(
+                &state,
+                &[
+                    (injection, shim.to_str().unwrap()),
+                    ("TEST_HOLD_RENAME", identity.to_str().unwrap()),
+                ],
+            );
+            ready.send(spoke).ok();
+        });
+        wait_until("spoke identity rename paused", || {
+            identity.with_extension("entered").exists()
+        });
+        let early = result.recv_timeout(Duration::from_millis(250));
+        std::fs::write(identity.with_extension("release"), "").unwrap();
+        assert!(
+            matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "spoke was reported ready before its identity was committed"
+        );
+        let spoke = result.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            spoke_rpc(&spoke, serde_json::json!({"op":"hello"}))["data"]["spoke_id"].is_string()
+        );
+    });
 }
 
 /// A hub with one remote host `linux`, reached through the fake ssh.
@@ -3671,10 +3718,8 @@ fn reconnect_checks_actual_server_session_before_transmitting_a_control() {
     let log = dir.path().join("calls");
     let env = [("FAKE_HERDR_LOG", log.to_str().unwrap())];
     let mut spoke = start_spoke(dir.path(), &env);
-    let pin = std::fs::read_to_string(dir.path().join("spoke-id"))
-        .unwrap()
-        .trim()
-        .to_string();
+    let hello = spoke_rpc(&spoke, serde_json::json!({"op":"hello"}));
+    let pin = hello["data"]["spoke_id"].as_str().unwrap().to_owned();
     let link = test_link(
         &spoke,
         &pin,
