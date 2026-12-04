@@ -5105,6 +5105,14 @@ mod tests {
             .register_map(None, &project, LOCAL_HOST, ".scratch/effort/map.md", None)
             .await
             .unwrap();
+        let second = dir.path().join(".scratch/other");
+        std::fs::create_dir_all(second.join("issues")).unwrap();
+        std::fs::write(second.join("map.md"), "# Second map\n").unwrap();
+        let other = h
+            .register_map(None, &project, LOCAL_HOST, ".scratch/other/map.md", None)
+            .await
+            .unwrap();
+        let other_path = other.location_binding.unwrap();
         let association = || {
             let Response::Artifacts {
                 map_associations, ..
@@ -5118,6 +5126,25 @@ mod tests {
                 .cloned()
         };
         assert_eq!(association(), Some(map.id.clone()));
+        let mutate = |edit: &dyn Fn(&mut crate::planning::TrackedMap)| {
+            let mut store = h.store.lock().unwrap();
+            let record = store
+                .data
+                .planning
+                .maps
+                .iter_mut()
+                .find(|r| r.id == map.id)
+                .unwrap();
+            *record = map.clone();
+            edit(record);
+        };
+        mutate(&|record| record.location_binding = Some(other_path.clone()));
+        assert_eq!(association(), None, "different canonical source binding");
+        mutate(&|record| record.snapshot.as_mut().unwrap().location = other_path.clone());
+        assert_eq!(association(), None, "snapshot from a different file");
+        mutate(&|record| record.snapshot = None);
+        assert_eq!(association(), None, "missing snapshot");
+        mutate(&|_| {});
         {
             let mut s = h.store.lock().unwrap();
             s.data
