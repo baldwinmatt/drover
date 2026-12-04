@@ -3221,6 +3221,13 @@ impl Hub {
 /// Longest accepted request line, in bytes, including the newline.
 const MAX_LINE: u64 = 1 << 20;
 
+fn oversized_line() -> Response {
+    Response::Err {
+        ok: false,
+        error: format!("request line exceeds {MAX_LINE} bytes"),
+    }
+}
+
 async fn reply(w: &mut tokio::net::unix::OwnedWriteHalf, resp: &Response) -> Result<()> {
     let mut out = serde_json::to_vec(resp)?;
     out.push(b'\n');
@@ -3266,11 +3273,7 @@ async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             return Ok(());
         }
         if buf.len() as u64 > MAX_LINE {
-            let resp = Response::Err {
-                ok: false,
-                error: format!("request line exceeds {MAX_LINE} bytes"),
-            };
-            reply(&mut w, &resp).await?;
+            reply(&mut w, &oversized_line()).await?;
             return Ok(());
         }
         let resp = match serde_json::from_slice::<Request>(&buf) {
@@ -3510,6 +3513,11 @@ fn bind_with(socket: &Path, before_publish: impl FnOnce()) -> Result<UnixListene
 /// One-shot client used by the HTTP service.
 pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Value> {
     let value = serde_json::to_value(req)?;
+    let mut line = serde_json::to_vec(&value)?;
+    line.push(b'\n');
+    if line.len() as u64 > MAX_LINE {
+        return Ok(serde_json::to_value(oversized_line())?);
+    }
     // Owner HTTP calls have a deadline. MCP answer waits keep their requested
     // long-poll duration, plus transport grace, instead of being cut short.
     let grace = Duration::from_secs(30);
@@ -3527,11 +3535,13 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
         let mut stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("hub daemon unreachable at {}", socket.display()))?;
-        let mut line = serde_json::to_vec(&value)?;
-        line.push(b'\n');
         stream.write_all(&line).await?;
         let mut reply = String::new();
         BufReader::new(stream).read_line(&mut reply).await?;
+        anyhow::ensure!(
+            reply.ends_with('\n'),
+            "hub closed the connection before replying in full; the action may not have been applied"
+        );
         serde_json::from_str(&reply).context("daemon sent invalid JSON")
     })
     .await
@@ -4421,6 +4431,41 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn oversized_request_is_rejected_before_contacting_the_daemon() {
+        let result = call(
+            Path::new("/nonexistent-drover-line-limit.sock"),
+            &serde_json::json!({"op":"create_project","name":"x".repeat(1 << 20)}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"], "request line exceeds 1048576 bytes");
+    }
+
+    #[tokio::test]
+    async fn daemon_disconnect_during_reply_reports_uncertain_outcome() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        for reply in [b"".as_slice(), b"{\"ok\":tr"] {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                stream.read_line(&mut request).await.unwrap();
+                stream.get_mut().write_all(reply).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(call(&socket, &Request::Overview), server);
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("closed the connection before replying"),
+                "{error}"
+            );
+            assert!(error.contains("may not have been applied"), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_binds_cannot_replace_the_winner() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
