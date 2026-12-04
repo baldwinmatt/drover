@@ -59,6 +59,17 @@ try {
  await click('#detail [data-restore-run="finished"]');await page.waitForFunction(()=>!D.runs.find(r=>r.id==='finished').archived_ms);await page.waitForSelector('#detail [data-run-group="ws:w:Finished"]');assert.equal(await page.$('#detail [data-run="finished"]'),null,'finished defaults collapsed');
  await click('#detail [data-run-group="ws:w:Finished"]');await page.waitForSelector('#detail [data-run="finished"]');
  await page.waitForFunction(()=>document.querySelector('[data-workstream-history]')?.innerText.includes('Run restored'));assert.match(await page.$eval('[data-workstream-history]',e=>e.innerText),/Run archived/);
+ await navigate('run:pending');
+ const dismissSelector = '[data-dismiss-question="'+q.id+'"]';
+ await click(dismissSelector);
+ await page.waitForSelector('[data-question-dismissal]');
+ await click('[data-cancel-question-dismissal]');
+ assert.equal(await page.$('[data-question-dismissal]'),null);
+ await click(dismissSelector);
+ await click('[data-confirm-question-dismissal="'+q.id+'"]');
+ await page.waitForSelector('[data-question="'+q.id+'"][data-status="dismissed"]');
+ assert.match(await page.$eval('[data-question="'+q.id+'"]',e=>e.innerText),/Answer: Yes/);
+ assert((await api('/runs/pending/archive',{anyway:true})).ok,'dismissed question does not block archive');
  await mcp('finished',{message:'Follow-up work'});assert.equal((await api('/run-summaries/v1')).runs.find(r=>r.id==='finished').completed_ms,null,'new progress clears completion');
  assert(!/agent (start|prompt|send-keys)|tab create/.test(readFileSync(log,'utf8')),'archive/restore executed native input');assert.deepEqual(errors,[]);
  // Dispatch one synthetic tracker ticket to prove real ticket links/claims survive.

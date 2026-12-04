@@ -275,6 +275,13 @@ pub enum QuestionStatus {
     Waiting,
     AnswerSaved,
     Delivered,
+    Dismissed,
+}
+
+impl QuestionStatus {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Waiting | Self::AnswerSaved)
+    }
 }
 
 /// A structured request for owner input from one agent run.
@@ -1103,7 +1110,7 @@ impl Store {
                     .data
                     .questions
                     .iter()
-                    .any(|q| q.run_id == id && q.status != QuestionStatus::Delivered),
+                    .any(|q| q.run_id == id && q.status.is_open()),
                 "Answer pending questions and deliver saved answers before archiving this run"
             );
             anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || self.data.runs[i].proven_never_started() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
@@ -1277,6 +1284,26 @@ impl Store {
             return Err(e);
         }
         Ok(q)
+    }
+
+    pub fn dismiss_question(&mut self, id: &str) -> Result<Question> {
+        let index = self
+            .data
+            .questions
+            .iter()
+            .position(|q| q.id == id)
+            .context("unknown question")?;
+        let previous = self.data.questions[index].clone();
+        if previous.status == QuestionStatus::Dismissed {
+            return Ok(previous);
+        }
+        anyhow::ensure!(previous.status.is_open(), "question was already delivered");
+        self.data.questions[index].status = QuestionStatus::Dismissed;
+        if let Err(error) = self.save() {
+            self.data.questions[index] = previous;
+            return Err(error);
+        }
+        Ok(self.data.questions[index].clone())
     }
 
     /// Mark a saved answer delivered once the agent's tool call has returned it.
@@ -1834,7 +1861,9 @@ impl Store {
                         .find(|q| q.id == *question_id && q.run_id == event.run_id)
                         .context("delivery refers to another question")?;
                     anyhow::ensure!(q.answer.is_some(), "delivery has no saved answer");
-                    q.status = QuestionStatus::Delivered;
+                    if q.status != QuestionStatus::Dismissed {
+                        q.status = QuestionStatus::Delivered;
+                    }
                 }
                 RemotePayload::Wake {
                     question_id,

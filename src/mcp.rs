@@ -340,6 +340,10 @@ impl Bridge {
             })
             .await?;
         Ok(match (&q.status, &q.answer) {
+            (QuestionStatus::Dismissed, _) => (
+                format!("The owner dismissed question {}.", q.id),
+                None,
+            ),
             (QuestionStatus::Waiting, _) | (_, None) => (
                 format!(
                     "No answer yet. The question is still waiting for the owner. Call drover_get_answer with question_id \"{}\" later.",

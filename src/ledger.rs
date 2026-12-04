@@ -438,13 +438,17 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 Some(q.id.clone()),
             ));
         }
-        if o.is_some_and(|o| o.status != q.status)
-            && q.status == crate::state::QuestionStatus::Delivered
-        {
+        if o.is_some_and(|o| o.status != q.status) {
+            use crate::state::QuestionStatus::{AnswerSaved, Delivered, Dismissed, Waiting};
+            let (kind, actor) = match q.status {
+                Delivered => ("answer_delivered", "drover"),
+                Dismissed => ("question_dismissed", "owner"),
+                Waiting | AnswerSaved => continue,
+            };
             out.push(event(
                 new,
-                "answer_delivered",
-                "drover",
+                kind,
+                actor,
                 EventContext {
                     ws: Some(&r.workstream_id),
                     project: None,

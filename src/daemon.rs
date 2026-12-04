@@ -290,6 +290,10 @@ pub enum Request {
         question_id: String,
         answer: String,
     },
+    /// Owner: close a question on a run with verified terminal absence.
+    DismissQuestion {
+        question_id: String,
+    },
     /// Owner: every host and its state.
     Hosts,
     /// Owner: dismiss a host's warning for its current outage.
@@ -1409,11 +1413,16 @@ impl Hub {
         // Re-read under the state lock after the asynchronous host check. Questions
         // arriving during that check must still block the archive.
         let mut store = self.store.lock().unwrap();
+        Self::recheck_run_identity(&store, &run)?;
+        store.set_run_archived(id, true, anyway)
+    }
+
+    fn recheck_run_identity(store: &Store, run: &Run) -> Result<()> {
         let current = store
             .data
             .runs
             .iter()
-            .find(|r| r.id == id)
+            .find(|r| r.id == run.id)
             .context("unknown run")?;
         anyhow::ensure!(
             current.status == run.status
@@ -1422,10 +1431,36 @@ impl Hub {
                 && current.agent_session == run.agent_session
                 && current.host == run.host
                 && current.spoke_id == run.spoke_id
-                && current.herdr_session == run.herdr_session,
-            "Run identity changed during archive check; refresh and reconcile first"
+                && current.herdr_session == run.herdr_session
+                && current.herdr_target == run.herdr_target,
+            "Run identity changed during terminal absence check; refresh and reconcile first"
         );
-        store.set_run_archived(id, true, anyway)
+        Ok(())
+    }
+
+    async fn dismiss_question(&self, id: &str) -> Result<Question> {
+        let run_id = {
+            let store = self.store.lock().unwrap();
+            let question = store.question(id).context("unknown question")?;
+            if question.status == QuestionStatus::Dismissed {
+                return Ok(question.clone());
+            }
+            anyhow::ensure!(question.status.is_open(), "question was already delivered");
+            question.run_id.clone()
+        };
+        let run = self.recorded_run(&run_id)?;
+        self.check_terminal_absent(&run)
+            .await
+            .map_err(|error| anyhow::anyhow!("Dismiss refused: {error:#}"))?;
+        let _guard = self.interactions.lock().await;
+        self.endpoint_for_run(&run)?;
+        let question = {
+            let mut store = self.store.lock().unwrap();
+            Self::recheck_run_identity(&store, &run)?;
+            store.dismiss_question(id)?
+        };
+        self.answered.notify_waiters();
+        Ok(question)
     }
 
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
@@ -2665,7 +2700,7 @@ impl Hub {
                         .data
                         .questions
                         .iter()
-                        .filter(|q| q.status != QuestionStatus::Delivered)
+                        .filter(|q| q.status.is_open())
                         .map(|q| q.run_id.as_str())
                         .collect();
                     let attention_ids: HashSet<String> = if filter.attention {
@@ -2886,6 +2921,12 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::DismissQuestion { question_id } => {
+                match self.dismiss_question(&question_id).await {
+                    Ok(question) => Response::Question { ok: true, question },
+                    Err(e) => err(e),
+                }
+            }
             Request::DismissHostWarning { outage_id } => match self
                 .store
                 .lock()
@@ -3094,6 +3135,9 @@ impl Hub {
                     .remote_answer_receipts
                     .contains(&format!("{binding}:{}", q.id))
                 {
+                    continue;
+                }
+                if q.status == QuestionStatus::Dismissed {
                     continue;
                 }
                 let Some(answer) = q.answer.clone() else {
@@ -6032,6 +6076,75 @@ for line in sys.stdin:
             assert!(matches!(task.await, Err(error) if error.is_cancelled()));
             drop(held);
         }
+    }
+
+    #[tokio::test]
+    async fn dismissal_requires_verified_absence_and_is_audited_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let panes = dir.path().join("panes");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", panes.display())).unwrap();
+        std::fs::write(
+            &panes,
+            r#"{"panes":[{"pane_id":"w2:p2","terminal_id":"recorded"}]}"#,
+        )
+        .unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
+        let question = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Archive").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let run = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.pane_id = Some("w1:p1".into());
+                    r.terminal_id = Some("recorded".into());
+                })
+                .unwrap();
+            let q = store
+                .ask_question(&run.id, "Keep this question?", &[])
+                .unwrap();
+            store.answer_question(&q.id, "Keep this answer").unwrap()
+        };
+        let request = || {
+            serde_json::from_value(serde_json::json!({
+                "op": "dismiss_question", "question_id": question.id
+            }))
+            .expect("owner dismissal request must be supported")
+        };
+        assert!(matches!(hub.handle(request()).await, Response::Err { .. }));
+        std::fs::write(&panes, r#"{"panes":[]}"#).unwrap();
+        let fault = dir.path().join("state.json.tmp");
+        std::fs::create_dir(&fault).unwrap();
+        assert!(matches!(hub.handle(request()).await, Response::Err { .. }));
+        assert_eq!(
+            hub.store.lock().unwrap().question(&question.id),
+            Some(&question)
+        );
+        std::fs::remove_dir(&fault).unwrap();
+        assert!(matches!(
+            hub.handle(request()).await,
+            Response::Question { ok: true, .. }
+        ));
+        drop(hub);
+        let store = Store::open(dir.path().join("state.json")).unwrap();
+        let saved = serde_json::to_value(store.question(&question.id).unwrap()).unwrap();
+        assert_eq!(saved["status"], "dismissed");
+        assert_eq!(saved["text"], question.text);
+        assert_eq!(saved["answer"], "Keep this answer");
+        let events = store.ledger_events().unwrap();
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "question_dismissed")
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].actor, "owner");
+        assert_eq!(matching[0].outcome.as_deref(), Some(question.id.as_str()));
+        assert!(matching[0].at_ms >= question.answered_ms.unwrap());
     }
 
     #[tokio::test]

@@ -199,7 +199,8 @@ const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
 // Browser preferences survive refresh/restart, with an in-memory fallback.
 const runGroupPrefs = {};
 function runGroupOpen(key) { try { return (runGroupPrefs[key] ?? localStorage.getItem('drover.run-group:'+key)) === 'true'; } catch { return runGroupPrefs[key] === 'true'; } }
-function runNeedsAttention(r) { return D.questions.some(q=>q.run_id===r.id && q.status!=='delivered') || r.native_blocked || r.awaiting_owner || unacknowledgedInputs(r).length || (D.artifact_data?.attention ?? []).some(a=>a.run_id===r.id && a.active && !a.acknowledged_ms); }
+function questionOpen(q) { return q.status==='waiting'||q.status==='answer_saved'; }
+function runNeedsAttention(r) { return D.questions.some(q=>q.run_id===r.id && questionOpen(q)) || r.native_blocked || r.awaiting_owner || unacknowledgedInputs(r).length || (D.artifact_data?.attention ?? []).some(a=>a.run_id===r.id && a.active && !a.acknowledged_ms); }
 function finishedRun(r) { return !!r.completed_ms && !runNeedsAttention(r); }
 function runGroups(rs, scope, row, includeArchived=true) {
  const active=rs.filter(r=>!r.archived_ms&&!finishedRun(r)), finished=rs.filter(r=>!r.archived_ms&&finishedRun(r)), archived=rs.filter(r=>r.archived_ms);
@@ -209,7 +210,7 @@ function runGroups(rs, scope, row, includeArchived=true) {
 function runRow(r) { return `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(runName(r))}</strong>${kindTag(r)} <span class="muted">${esc(r.cli)}</span><span class="t muted">${r.archived_ms?'Archived · ':''}${esc(r.detail)}${r.adopted?' (adopted)':''}${r.reported_status?' · Agent says: '+esc(r.reported_status):''}</span><span class="chip ${r.verification.state==='verified'?'ok':'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state==='verified'?'Verified':r.verification.state==='unchecked'?'Not checked':esc(r.verification.state)}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}">Restore</button>`:''}</div>`; }
 function archiveControls(r) {
  if(r.archived_ms) return `<p>Archived · History, claims and ticket links are preserved.</p><button class="b" data-restore-run="${esc(r.id)}">Restore</button>`;
- const pending=D.questions.filter(q=>q.run_id===r.id&&q.status!=='delivered');
+ const pending=D.questions.filter(q=>q.run_id===r.id&&questionOpen(q));
  let reason;
  if(pending.some(q=>q.status==='waiting')) reason='Answer the pending questions and let the original agent retrieve the answers before archiving.';
  else if(pending.length) reason='The original agent needs to retrieve the saved answer before you can archive. If the run stopped, resume it if possible.';
@@ -217,6 +218,7 @@ function archiveControls(r) {
  else if(r.proven_never_started) return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="false">Archive</button>`;
  else if(r.status==='failed') reason='Archive is unavailable for failed launches.';
  else if(r.status==='unknown') reason=r.host==='local'?'Drover could not verify the local launch outcome. Archive is unavailable for this run.':'Reconnect the original spoke so Drover can check the launch outcome.';
+ else if(r.status==='launching') reason='Wait for Drover to reconcile the launch outcome.';
  else if(r.verification.state==='verified') reason='A live pane blocks archive. Open the pane to finish or exit it.';
  else if(r.verification.state!=='gone') reason='Host or run state is unknown. '+r.verification.reason;
  if(reason) return `<p class="muted" data-archive-blocker>${esc(reason)}</p><button class="b" disabled>Archive</button>`;
@@ -226,7 +228,7 @@ const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s 
 const lnk = (s, label) => `<a class="lnk" data-sel="${esc(s)}">${esc(label)}</a>`;
 const STATUS = (r) => r.awaiting_owner && r.status === 'launching' ? 'Waiting for owner' : r.status === 'unknown' ? 'Launch outcome unknown' : r.status[0].toUpperCase() + r.status.slice(1);
 const dotOf = (r) => r.awaiting_owner && r.status === 'launching' ? 'waiting' : r.status;
-const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered' };
+const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered', dismissed: 'Dismissed' };
 
 function banner(msg) { $('banner').textContent = msg; $('banner').hidden = !msg; }
 
@@ -304,7 +306,7 @@ const unacknowledgedInputs = r => uncertainInputIds(r).filter(id=>!(r.delivery_a
 function allNeeds() {
   const items = [];
   for(const map of D.planning.maps) for(const ticket of map.snapshot?.tickets ?? []) if(ticket.owner_decision && ticket.status==='open' && ticket.reason==='needs owner decision') items.push({id:'map-decision:'+map.id+':'+ticket.number,kind:'map',map,ticket,project_id:map.project_id,ms:ticket.decision_since_ms ?? map.snapshot.read_ms});
-  for (const q of D.questions) if (q.status !== 'delivered') items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
+  for (const q of D.questions) if (questionOpen(q)) items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
   for (const r of D.runs) {
     const uncertain = unacknowledgedInputs(r).length>0;
     if (uncertain || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
@@ -362,6 +364,7 @@ function rail() {
 }
 
 // ---- detail -------------------------------------------------------------------
+let dismissingQuestion;
 function qcard(q, withRun) {
   const run = runOf(q.run_id);
   let h = `<div class="card ${q.status === 'waiting' ? 'urgent' : ''}" data-question="${esc(q.id)}" data-status="${q.status}"><span class="chip ${q.status === 'waiting' ? 'bad' : q.status === 'delivered' ? 'ok' : ''}">${QLABEL[q.status] ?? q.status}</span> <span class="muted">${esc(q.id)} · ${ago(q.asked_ms)} ago${withRun && run ? ' · ' + lnk('run:' + run.id, runName(run)) : ''}</span><p style="font-size:14px;margin:8px 0">${esc(q.text)}</p>`;
@@ -369,8 +372,14 @@ function qcard(q, withRun) {
     h += `<div class="actions">${q.choices.map(c => `<button class="b" data-answer="${esc(q.id)}" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div>`;
     h += `<form class="actions" data-answer-form="${esc(q.id)}"><input data-key="a:${esc(q.id)}" placeholder="${q.choices.length ? 'Or type an answer' : 'Your answer'}" aria-label="Your answer" ${q.choices.length ? '' : 'required'}><button class="b primary">Answer</button></form>`;
   } else {
-    h += `<p>Answer: ${esc(q.answer)}</p>`;
+    if (q.answer != null) h += `<p>Answer: ${esc(q.answer)}</p>`;
     if (q.status === 'answer_saved') h += `<p class="muted">Saved. ${q.wake_outcome === 'submitted' ? 'A wake-up was submitted; retrieval is not yet confirmed.' : q.wake_outcome ? 'Wake-up delivery is unknown; inspect the pane before acting.' : 'Drover will wake the recorded session when it is verified idle. It can retrieve the answer by question ID.'}</p>`;
+  }
+  if (questionOpen(q) && run?.verification.state === 'gone') {
+    const id = esc(q.id);
+    h += dismissingQuestion === q.id
+      ? `<div class="card warn" data-question-dismissal><h3>Dismiss this question?</h3><p>The question and any saved answer stay in run history. Drover will close the question without requiring delivery.</p><button class="b" data-confirm-question-dismissal="${id}">Dismiss question</button> <button class="b" data-cancel-question-dismissal>Cancel</button></div>`
+      : `<button class="b" data-dismiss-question="${id}">Dismiss question…</button>`;
   }
   return h + '</div>';
 }
@@ -736,7 +745,7 @@ function render() {
   deferredRender = false;
   deferredHistorySections.clear();
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer', 'run-group', 'archive-run', 'restore-run', 'include-archived'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'dismiss-question', 'confirm-question-dismissal', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer', 'run-group', 'archive-run', 'restore-run', 'include-archived'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : '#detail ') : '';
   const disclosures=[...document.querySelectorAll('details[data-disclosure][open]')].map(e=>e.dataset.disclosure);
@@ -823,6 +832,12 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
+  if ((t = c('[data-dismiss-question]'))) {dismissingQuestion=t.dataset.dismissQuestion;return render();}
+  if (c('[data-cancel-question-dismissal]')) {dismissingQuestion=null;return render();}
+  if ((t = c('[data-confirm-question-dismissal]'))) {
+    const id=t.dataset.confirmQuestionDismissal;
+    return act(async()=>{await post('/questions/'+encodeURIComponent(id)+'/dismiss',{});dismissingQuestion=null;},'Dismiss refused','dismiss-question:'+id);
+  }
   if ((t = c('[data-answer]'))) return act(() => post(`/questions/${encodeURIComponent(t.dataset.answer)}/answer`, { answer: t.dataset.v }), 'Answer refused');
   if((t=c('[data-ack-uncertain]'))) {if(!confirm('Acknowledge this uncertain input after inspecting the pane? This clears its reminder. Delivery remains unknown and no input will be resent.')) return;return act(()=>post('/runs/'+encodeURIComponent(t.dataset.ackUncertain)+'/uncertainty/ack',{expected:JSON.parse(t.dataset.inputs)}),'Acknowledgement refused','uncertainty:'+t.dataset.ackUncertain);}
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');

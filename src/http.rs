@@ -92,6 +92,7 @@ pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
         )
         .route("/questions", get(questions))
         .route("/questions/:id/answer", post(answer_question))
+        .route("/questions/:id/dismiss", post(dismiss_question))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -455,6 +456,10 @@ async fn resolve_reference(State(app): State<Shared>, Json(b): Json<ReferenceBod
 
 async fn questions(State(app): State<Shared>) -> Response {
     forward(&app, Request::Questions).await
+}
+
+async fn dismiss_question(State(app): State<Shared>, Path(question_id): Path<String>) -> Response {
+    forward(&app, Request::DismissQuestion { question_id }).await
 }
 
 #[derive(Deserialize)]

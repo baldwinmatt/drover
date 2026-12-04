@@ -39,3 +39,7 @@ The MCP bridge has no owner run-list tool/caller: its scoped report/question/ans
 Ticket 16 lifecycle metadata (`completed_ms` and `archived_ms`) remains in every summary. The UI retains its explicit Finished/Archived disclosures and restore controls; paging never archives or removes a record. The lifecycle browser harness uses summaries for status and explicit details for full saved source identity.
 
 Ticket 14 pinned `herdr_target` metadata remains in summaries, so doctor and run diagnostics stay exact without loading saved prompts. Ticket 14 target and ticket 15 artifact browser callers use the versioned summaries API.
+
+## Owner question dismissal
+
+`POST /api/questions/{id}/dismiss` requires an authenticated owner session and a fresh Herdr snapshot showing the recorded terminal is absent. It closes a waiting or saved-answer question as `dismissed`, retains its text and any saved answer, and records an owner-attributed `question_dismissed` ledger event. A dismissed question leaves the attention queue and no longer blocks archive. The run-scoped MCP tools remain agent-facing. A local agent retrieving a dismissed question receives its dismissal status. A spoke may already hold a copy of an answer sent before dismissal.

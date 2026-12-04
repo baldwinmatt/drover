@@ -41,10 +41,14 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
     use VerificationState::*;
     // A launch held up by a CLI dialog can still be opened to answer it.
     let waiting = run.status == RunStatus::Launching && run.awaiting_owner.is_some();
+    let instance = matching_instance(run, panes, server_session);
     if run.status != RunStatus::Running && !waiting {
-        return v(Unverified, "the run is not running");
+        return match instance {
+            Err(absence) if absence.state == Gone => absence,
+            _ => v(Unverified, "the run is not running"),
+        };
     }
-    match matching_instance(run, panes, server_session) {
+    match instance {
         Err(why) => why,
         Ok(_) => Verification {
             state: Verified,
