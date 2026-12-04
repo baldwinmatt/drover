@@ -4432,9 +4432,20 @@ fn map_definite_nonlaunch_releases_own_claim_but_unknown_launch_keeps_it() {
             run_view(&h, &c, id)["status"] == if unknown { "unknown" } else { "failed" }
         });
         if unknown {
-            assert!(std::fs::read_to_string(root.join("issues/01-ticket.md"))
-                .unwrap()
-                .contains("Status: claimed"));
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                assert!(
+                    std::fs::read_to_string(root.join("issues/01-ticket.md"))
+                        .unwrap()
+                        .contains("Status: claimed"),
+                    "unknown launch claim released during a later sweep"
+                );
+                assert_eq!(run_view(&h, &c, id)["status"], "unknown");
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         } else {
             wait_until("matching claim released", || {
                 std::fs::read_to_string(root.join("issues/01-ticket.md"))
