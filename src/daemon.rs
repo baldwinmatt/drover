@@ -3655,6 +3655,22 @@ fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result
     Ok(listener)
 }
 
+fn call_deadline(value: &serde_json::Value) -> Duration {
+    // Owner HTTP calls have a deadline. MCP answer waits keep their requested
+    // long-poll duration, plus transport grace, instead of being cut short.
+    let grace = Duration::from_secs(30);
+    let wait = if value["op"] == "agent" {
+        &value["request"]
+    } else {
+        value
+    };
+    if wait["op"] == "wait_answer" {
+        Duration::from_millis(wait["wait_ms"].as_u64().unwrap_or(0)).saturating_add(grace)
+    } else {
+        grace
+    }
+}
+
 /// One-shot client used by the HTTP service.
 pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Value> {
     let value = serde_json::to_value(req)?;
@@ -3663,20 +3679,7 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
     if line.len() as u64 > MAX_LINE {
         return Ok(serde_json::to_value(oversized_line())?);
     }
-    // Owner HTTP calls have a deadline. MCP answer waits keep their requested
-    // long-poll duration, plus transport grace, instead of being cut short.
-    let grace = Duration::from_secs(30);
-    let wait = if value["op"] == "agent" {
-        &value["request"]
-    } else {
-        &value
-    };
-    let deadline = if wait["op"] == "wait_answer" {
-        Duration::from_millis(wait["wait_ms"].as_u64().unwrap_or(0)).saturating_add(grace)
-    } else {
-        grace
-    };
-    tokio::time::timeout(deadline, async {
+    tokio::time::timeout(call_deadline(&value), async {
         let mut stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("hub daemon unreachable at {}", socket.display()))?;
@@ -4713,9 +4716,21 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn answer_wait_deadline_includes_transport_grace() {
+        let wait = serde_json::json!({"op":"wait_answer","wait_ms":45000});
+        let nested = serde_json::json!({"op":"agent","request":wait});
+        assert_eq!(call_deadline(&wait), Duration::from_secs(75));
+        assert_eq!(call_deadline(&nested), Duration::from_secs(75));
+        assert_eq!(
+            call_deadline(&serde_json::json!({"op":"overview"})),
+            Duration::from_secs(30)
+        );
+    }
+
     #[tokio::test]
-    async fn nested_remote_answer_wait_outlives_transport_grace() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn nested_remote_answer_wait_receives_the_daemon_reply() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("wait.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -4723,7 +4738,6 @@ mod tests {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(31)).await;
             reader
                 .get_mut()
                 .write_all(b"{\"ok\":true}\n")
