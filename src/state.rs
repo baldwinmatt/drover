@@ -168,6 +168,17 @@ impl Run {
                 || matches!(self.source_stage, Some(Preparing | Claimed)))
     }
 
+    /// A failed Map run whose ticket claim has not been confirmed released.
+    pub fn source_release_pending(&self) -> bool {
+        self.status == RunStatus::Failed
+            && self.source_stage != Some(crate::planning::SourceStage::Released)
+            && self.source_request_id.is_some()
+            && matches!(
+                self.source_preview.as_ref().map(|p| &p.source),
+                Some(crate::planning::RunSource::Map { .. })
+            )
+    }
+
     pub fn uncertain_input_ids(&self) -> std::collections::BTreeSet<String> {
         let mut ids = std::collections::BTreeSet::new();
         if self.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown) {

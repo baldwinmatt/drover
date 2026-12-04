@@ -1386,6 +1386,20 @@ impl Hub {
     }
 
     async fn archive_run(&self, id: &str, anyway: bool) -> Result<Run> {
+        let release_pending = {
+            let store = self.store.lock().unwrap();
+            let run = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .context("unknown run")?;
+            run.proven_never_started() && run.source_release_pending()
+        };
+        if release_pending {
+            // Hiding the run would hide the retained-claim diagnostic with it.
+            self.release_failed_source(id).await;
+        }
         let run = {
             let mut store = self.store.lock().unwrap();
             let run = store
@@ -1395,6 +1409,11 @@ impl Hub {
                 .find(|r| r.id == id)
                 .context("unknown run")?;
             if run.proven_never_started() {
+                anyhow::ensure!(
+                    !run.source_release_pending(),
+                    "Archive refused: the ticket claim has not been released yet. {}",
+                    run.detail
+                );
                 return store.set_run_archived(id, true, anyway);
             }
             run.clone()
@@ -6272,6 +6291,70 @@ for line in sys.stdin:
             .unwrap()
             .archived_ms
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn never_started_archive_waits_for_the_ticket_claim_release() {
+        use crate::planning::{MapSource, RunSource, SourceStage};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let id = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Archive").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let settings = crate::workflow::EffectiveLaunch {
+                agent_kind: crate::state::AgentKind::None,
+                workstream_id: workstream.id.clone(),
+                workflow_id: "wf".into(),
+                workflow_revision: 1,
+                workflow_name: "Frozen".into(),
+                host: "local".into(),
+                cwd: "/tmp".into(),
+                cli: "claude".into(),
+                model: None,
+                instructions: String::new(),
+                prompt: String::new(),
+                final_prompt: String::new(),
+            };
+            let source = MapSource {
+                host: "offline-host".into(),
+                checkout: "/c".into(),
+                path: ".scratch/m".into(),
+                spoke_id: None,
+                herdr_session: "none".into(),
+            };
+            let run = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Failed;
+                    r.source_stage = Some(SourceStage::Claimed);
+                    r.source_request_id = Some("token".into());
+                    r.source_preview = Some(crate::planning::SourcePreview {
+                        request: crate::planning::SourceRequest::Document {
+                            attachment_id: "a".into(),
+                        },
+                        options: Default::default(),
+                        source: RunSource::Map {
+                            map_id: "m".into(),
+                            ticket: 1,
+                            ticket_path: "1.md".into(),
+                            revision: "r".into(),
+                            source: source.clone(),
+                            registration: Box::new(source),
+                        },
+                        settings,
+                        execution_spoke_id: None,
+                        execution_session: None,
+                    });
+                })
+                .unwrap()
+                .id
+        };
+        let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
+        assert!(error.contains("claim"), "{error}");
+        assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
     }
 
     #[tokio::test]
