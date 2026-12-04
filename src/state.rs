@@ -653,21 +653,20 @@ impl Store {
 
     /// Pin (or with `None`, unpin) the spoke identity of host `id`.
     pub fn set_host_pin(&mut self, id: &str, spoke_id: Option<&str>) -> Result<()> {
-        let h = self
+        let index = self
             .data
             .hosts
-            .iter_mut()
-            .find(|h| h.id == id)
+            .iter()
+            .position(|h| h.id == id)
             .with_context(|| format!("unknown host {id}"))?;
-        let previous = h.spoke_id.clone();
-        h.spoke_id = spoke_id.map(str::to_string);
+        let h = &mut self.data.hosts[index];
+        let previous = h.clone();
+        if h.spoke_id.as_deref() != spoke_id {
+            h.spoke_id = spoke_id.map(str::to_string);
+            h.herdr_target = None;
+        }
         if let Err(e) = self.save() {
-            self.data
-                .hosts
-                .iter_mut()
-                .find(|h| h.id == id)
-                .unwrap()
-                .spoke_id = previous;
+            self.data.hosts[index] = previous;
             return Err(e);
         }
         Ok(())
@@ -681,7 +680,11 @@ impl Store {
             .position(|h| h.id == id)
             .with_context(|| format!("unknown host {id}"))?;
         let previous_target = self.data.hosts[index].herdr_target.clone();
-        if self.data.hosts[index].herdr_target.is_none() {
+        if self.data.hosts[index].herdr_target.is_none()
+            && status.state == crate::host::HostState::Connected
+            && status.spoke_id.is_some()
+            && status.spoke_id == self.data.hosts[index].spoke_id
+        {
             self.data.hosts[index].herdr_target = status.herdr_target.clone();
         }
         let previous = self.data.hosts[index].link_status.replace(status.clone());
@@ -2390,6 +2393,47 @@ mod tests {
         std::fs::write(&path, b"{nope").unwrap();
         assert!(Store::open(&path).is_err());
     }
+    #[test]
+    fn explicit_rebind_allows_replacement_herdr_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        store.upsert_host("remote", "example").unwrap();
+        store.set_host_pin("remote", Some("original")).unwrap();
+        let mut status = crate::host::LinkStatus {
+            herdr_target: Some(crate::herdr::HerdrTarget::tui("original")),
+            state: crate::host::HostState::Connected,
+            detail: String::new(),
+            spoke_id: Some("original".into()),
+            herdr_session: Some("original".into()),
+            last_seen_ms: Some(1),
+            down_since_ms: None,
+            outage: 0,
+            dismissed_outage: None,
+        };
+        store.set_host_status("remote", &status).unwrap();
+        let original = status.herdr_target.clone();
+        status.herdr_session = Some("replacement".into());
+        status.herdr_target = Some(crate::herdr::HerdrTarget::tui("replacement"));
+        store.set_host_status("remote", &status).unwrap();
+        assert_eq!(store.data.hosts[0].herdr_target, original);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store.set_host_pin("remote", Some("replacement")).is_err());
+        assert_eq!(store.data.hosts[0].herdr_target, original);
+        std::fs::remove_dir(tmp).unwrap();
+        store.set_host_pin("remote", Some("replacement")).unwrap();
+        status.spoke_id = Some("replacement".into());
+        store.set_host_status("remote", &status).unwrap();
+        let reopened = Store::open(path).unwrap();
+        assert_eq!(reopened.data.hosts[0].herdr_target, status.herdr_target);
+        assert!(reopened
+            .ledger_events()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "host_rebound"));
+    }
+
     #[test]
     fn target_migration_is_once_only_and_never_guesses_an_unbound_remote() {
         let dir = tempfile::tempdir().unwrap();

@@ -56,7 +56,7 @@ drover doctor --cli claude --host user@linux-host --spoke-socket /short/private/
 drover hub --state-dir /short/private/drover-hub --host linux=user@linux-host --spoke-socket /short/private/drover-spoke/spoke.sock
 ```
 
-Configure the project's Linux checkout and host in the UI, then preview and launch a workflow, map ticket or document run. `--remote-drover /absolute/path/drover` selects a remote binary outside PATH. Doctor checks SSH and the spoke protocol without saving a binding; the hub pins the first spoke ID and requires explicit rebind if it changes. Outages retain last-known state and disable host-dependent controls. A lost launch reply remains uncertain and is reconciled without repeating the launch.
+Configure the project's Linux checkout and host in the UI, then preview and launch a workflow, map ticket or document run. `--remote-drover /absolute/path/drover` selects a remote binary outside PATH. Doctor checks SSH and the spoke protocol without saving a binding; the hub pins the first spoke ID and requires explicit rebind if it changes. After verifying a replacement spoke, use **Rebind** on the host to accept its identity and pin its Herdr target. If the same spoke unexpectedly reports a different target, restart it with the original Herdr configuration. Outages retain last-known state and disable host-dependent controls. A lost launch reply remains uncertain and is reconciled without repeating the launch.
 
 The normal Herdr instance is the default. To isolate a demo, explicitly create a **new named** test server and pass the same selection to Drover:
 

@@ -96,6 +96,28 @@ fn event(
 /// Compare durable domain values, never serialization of private run records.
 pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
     let mut out = vec![];
+    for host in &new.hosts {
+        if host.spoke_id.is_some()
+            && old.hosts.iter().any(|previous| {
+                previous.id == host.id
+                    && previous.spoke_id.is_some()
+                    && previous.spoke_id != host.spoke_id
+            })
+        {
+            out.push(event(
+                new,
+                "host_rebound",
+                "owner",
+                EventContext {
+                    ws: None,
+                    project: None,
+                    run: None,
+                    artifact: None,
+                },
+                Some(host.id.clone()),
+            ));
+        }
+    }
     for p in &new.projects {
         match old.projects.iter().find(|o| o.id == p.id) {
             None => out.push(event(
