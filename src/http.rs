@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -106,16 +107,26 @@ async fn require_loopback_host(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let host = headers
+    let allowed = headers
         .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.rsplit_once(':').map_or(host, |(h, _)| h)
-    };
-    if matches!(name, "127.0.0.1" | "localhost" | "::1") {
+        .and_then(|header| header.to_str().ok())
+        .filter(|host| !host.contains('@'))
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .is_some_and(|authority| {
+            let host = authority.host();
+            if authority.as_str().len() != host.len() && authority.port().is_none() {
+                return false;
+            }
+            let name = host.strip_suffix('.').unwrap_or(host);
+            name.eq_ignore_ascii_case("localhost")
+                || host
+                    .strip_prefix('[')
+                    .and_then(|ip| ip.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+    if allowed {
         next.run(req).await
     } else {
         (
@@ -126,16 +137,18 @@ async fn require_loopback_host(
     }
 }
 
-fn cookie_value(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';')
-        .filter_map(|p| p.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
-        .map(|(_, v)| v.to_string())
+fn cookie_value(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
+        .filter_map(|pair| std::str::from_utf8(pair).ok()?.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, value)| value)
 }
 
 fn is_authed(app: &App, headers: &HeaderMap) -> bool {
-    cookie_value(headers).is_some_and(|c| app.sessions.lock().unwrap().contains(&c))
+    cookie_value(headers).is_some_and(|c| app.sessions.lock().unwrap().contains(c))
 }
 
 async fn require_auth(

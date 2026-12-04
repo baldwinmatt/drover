@@ -438,6 +438,49 @@ fn json(s: &str) -> serde_json::Value {
 }
 
 #[test]
+fn loopback_host_headers_match_the_supported_listen_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = start(dir.path(), "demo");
+    for host in [
+        "127.0.0.2:8080",
+        "LOCALHOST:8080",
+        "localhost.:8080",
+        "[0:0:0:0:0:0:0:1]:8080",
+    ] {
+        assert_eq!(req(hub.port, "GET", "/", host, None, None).0, 200, "{host}");
+    }
+    for host in [
+        "128.0.0.1",
+        "localhost.example",
+        "[::2]:8080",
+        "[::1]suffix",
+    ] {
+        assert_eq!(req(hub.port, "GET", "/", host, None, None).0, 403, "{host}");
+    }
+}
+
+#[test]
+fn session_cookie_authenticates_alongside_other_cookie_bytes_and_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = start(dir.path(), "demo");
+    let session = login(&hub);
+    for cookies in [
+        format!("other=é; {session}"),
+        format!("other=value\r\nCookie: {session}"),
+    ] {
+        let (status, _, body) = req(
+            hub.port,
+            "GET",
+            "/api/overview",
+            "localhost",
+            Some(&cookies),
+            None,
+        );
+        assert_eq!(status, 200, "{cookies:?}: {body}");
+    }
+}
+
+#[test]
 fn full_flow_with_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = start(dir.path(), "demo");
