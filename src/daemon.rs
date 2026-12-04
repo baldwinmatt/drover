@@ -3605,6 +3605,7 @@ pub fn bind_spoke(socket: &Path) -> Result<BoundSocket> {
 }
 
 fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
+    use std::io::{Read, Seek, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -3613,7 +3614,7 @@ fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
     name.push(socket.file_name().context("socket path needs a filename")?);
     name.push(".lock");
     let lease_path = socket.with_file_name(name);
-    let lease = std::fs::OpenOptions::new()
+    let mut lease = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -3630,7 +3631,14 @@ fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
         }
         return Err(error).with_context(|| format!("locking socket {}", socket.display()));
     }
-    let listener = bind_with(&socket, role, || {})?;
+    let mut previous = String::new();
+    let _ = (&mut lease).take(256).read_to_string(&mut previous);
+    let listener = bind_with(&socket, role, &previous, || {})?;
+    let identity = socket_identity(&std::fs::symlink_metadata(&socket)?);
+    lease.rewind()?;
+    lease.set_len(0)?;
+    lease.write_all(identity.as_bytes())?;
+    lease.sync_data()?;
     Ok(BoundSocket {
         listener,
         _lease: lease,
@@ -3663,10 +3671,32 @@ fn canonical_socket_path(socket: &Path) -> Result<std::path::PathBuf> {
     Ok(canonical)
 }
 
-fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result<UnixListener> {
+fn socket_identity(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+fn bind_with(
+    socket: &Path,
+    role: &str,
+    previous_identity: &str,
+    before_publish: impl FnOnce(),
+) -> Result<UnixListener> {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 
+    let refuse_unleased = || {
+        anyhow::anyhow!(
+            "Unleased socket at {}; stop the old {role}, remove the socket, then retry",
+            socket.display()
+        )
+    };
     match std::fs::symlink_metadata(socket) {
         Ok(metadata) => {
             anyhow::ensure!(
@@ -3674,16 +3704,24 @@ fn bind_with(socket: &Path, role: &str, before_publish: impl FnOnce()) -> Result
                 "refusing to replace a non-socket path: {}",
                 socket.display()
             );
-            // Retain live sockets from older Drover instances as well.
+            // An empty lease file (including one created by a refused bind) is
+            // not proof. Legacy listeners never cooperated with our lock.
+            if socket_identity(&metadata) != previous_identity {
+                return Err(refuse_unleased());
+            }
             match std::os::unix::net::UnixStream::connect(socket) {
                 Ok(_) => anyhow::bail!("a {role} is already listening on {}", socket.display()),
-                Err(error) if matches!(error.kind(), ConnectionRefused | NotFound) => {
-                    match std::fs::remove_file(socket) {
-                        Ok(()) => {}
+                Err(error) if error.kind() == ConnectionRefused => {
+                    match std::fs::symlink_metadata(socket) {
+                        Ok(current) if socket_identity(&current) == previous_identity => {
+                            std::fs::remove_file(socket)?;
+                        }
                         Err(error) if error.kind() == NotFound => {}
+                        Ok(_) => return Err(refuse_unleased()),
                         Err(error) => return Err(error.into()),
                     }
                 }
+                Err(error) if error.kind() == NotFound => {}
                 Err(error) => {
                     return Err(error).with_context(|| format!("probing {}", socket.display()))
                 }
@@ -4782,7 +4820,7 @@ mod tests {
         let results = std::thread::scope(|threads| {
             let bind = || {
                 let _runtime = runtime.enter();
-                super::bind_with(&socket, "hub daemon", || {
+                super::bind_with(&socket, "hub daemon", "", || {
                     ready.wait();
                 })
             };
@@ -4943,6 +4981,34 @@ mod tests {
             .to_string()
             .contains("shorter --state-dir"));
         assert!(!long.join("hub.sock").exists());
+    }
+
+    #[tokio::test]
+    async fn binding_refuses_live_and_stale_unleased_sockets_with_recovery_steps() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        let live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let original = std::fs::symlink_metadata(&socket).unwrap().ino();
+        let assert_refused = || {
+            let error = bind(&socket).unwrap_err().to_string();
+            assert!(error.contains("stop the old hub daemon"), "{error}");
+            assert!(error.contains("remove the socket"), "{error}");
+            assert_eq!(std::fs::symlink_metadata(&socket).unwrap().ino(), original);
+        };
+        assert_refused();
+        let _client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        live.accept().unwrap();
+        drop(live);
+        assert_refused();
+        std::fs::remove_file(&socket).unwrap();
+        drop(bind(&socket).unwrap());
+        std::fs::remove_file(&socket).unwrap();
+        let later_legacy = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let error = bind(&socket).unwrap_err().to_string();
+        assert!(error.contains("Unleased socket"), "{error}");
+        let _client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        later_legacy.accept().unwrap();
     }
 
     #[tokio::test]
