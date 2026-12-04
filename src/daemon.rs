@@ -536,20 +536,25 @@ type MapObservationLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 struct MapObservation<'a> {
     locks: &'a MapObservationLocks,
     id: &'a str,
-    gate: Arc<tokio::sync::Mutex<()>>,
+    gate: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl MapObservation<'_> {
     async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.gate.lock().await
+        self.gate.as_ref().unwrap().lock().await
     }
 }
 
 impl Drop for MapObservation<'_> {
     fn drop(&mut self) {
         let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
-        // The remaining references are the registry's and this operation's.
-        if Arc::strong_count(&self.gate) == 2 {
+        // Release this reference while the registry is locked so concurrent
+        // drops can reliably identify the last user.
+        drop(self.gate.take());
+        if locks
+            .get(self.id)
+            .is_some_and(|gate| Arc::strong_count(gate) == 1)
+        {
             locks.remove(self.id);
         }
     }
@@ -3815,7 +3820,7 @@ impl Hub {
         MapObservation {
             locks: &self.source_observations,
             id,
-            gate,
+            gate: Some(gate),
         }
     }
     async fn artifact_map_location(
