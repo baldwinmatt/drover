@@ -68,12 +68,12 @@ pub struct RemoteSync {
     pub next: Option<u64>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Channel {
     run: Run,
     token: String,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Data {
     #[serde(default)]
     herdr_targets_migrated: bool,
@@ -165,6 +165,7 @@ impl Durable {
         let old = self.data.clone();
         let result = f(&mut self.data);
         match result {
+            Ok(v) if self.data == old => Ok(v),
             Ok(v) => match self.save() {
                 Ok(()) => Ok(v),
                 Err(e) => {
@@ -855,6 +856,25 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap(),
         )
     }
+    #[test]
+    fn idle_execution_host_sync_does_not_write_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("s.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        let path = dir.path().join("agent-state.json");
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // Any attempted atomic save now fails; a read-only sync must still work.
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        for _ in 0..3 {
+            assert!(mcp.sync(&[], &[], 0).unwrap().events.is_empty());
+        }
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), before);
+    }
+
     #[tokio::test]
     async fn rejected_remote_answers_receipt_and_leave_valid_traffic_flowing() {
         for bad in ["unknown", "choice", "empty", "overlong"] {
@@ -1663,17 +1683,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mcp.sync(&[], &[], 0).unwrap().events[0].id, event_id);
-        assert!(mcp
+        let rejected = mcp
             .sync(
                 &[],
                 &[RemoteAnswer {
                     run_id: b.id,
                     question_id: id.clone(),
-                    answer: "yes".into()
+                    answer: "yes".into(),
                 }],
-                0
+                0,
             )
-            .is_err());
+            .unwrap();
+        assert_eq!(rejected.answer_receipts, vec![id.clone()]);
+        let unanswered = mcp
+            .agent(
+                &ta,
+                Request::WaitAnswer {
+                    run_id: a.id.clone(),
+                    question_id: id.clone(),
+                    wait_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            unanswered["question"]["answer"].is_null(),
+            "wrong-run answer must never be applied"
+        );
         mcp.sync(
             std::slice::from_ref(&event_id),
             &[RemoteAnswer {
