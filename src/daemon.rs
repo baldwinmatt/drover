@@ -2720,10 +2720,18 @@ impl Hub {
                                         None,
                                     ) && local_outage)
                                     || store.data.hosts.iter().any(|h| {
-                                        h.id == r.host
-                                            && h.link_status
-                                                .as_ref()
-                                                .is_some_and(|s| s.state != HostState::Connected)
+                                        h.link_status.as_ref().is_some_and(|status| {
+                                            status.state != HostState::Connected
+                                                && affected_by_outage(
+                                                    r,
+                                                    &h.id,
+                                                    status
+                                                        .herdr_session
+                                                        .as_deref()
+                                                        .unwrap_or_default(),
+                                                    h.spoke_id.as_deref(),
+                                                )
+                                        })
                                     })
                             })
                             .map(|r| r.id.clone())
@@ -6420,6 +6428,70 @@ echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
         let error = lock_state_directory(dir.path(), "test.lock", "hub").unwrap_err();
         let message = error.to_string();
         assert!(message.contains("0775") && message.contains("chmod go-w"));
+    }
+
+    #[tokio::test]
+    async fn remote_outage_attention_excludes_completed_and_archived_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let active = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Outage").unwrap();
+            let ws = store.create_workstream(&project.id, "Runs").unwrap();
+            store.upsert_host("remote", "example").unwrap();
+            store.set_host_pin("remote", Some("spoke")).unwrap();
+            store
+                .set_host_status(
+                    "remote",
+                    &crate::host::LinkStatus {
+                        herdr_target: None,
+                        state: HostState::Unreachable,
+                        detail: "offline".into(),
+                        spoke_id: Some("spoke".into()),
+                        herdr_session: Some("session".into()),
+                        last_seen_ms: Some(1),
+                        down_since_ms: Some(2),
+                        outage: 1,
+                        dismissed_outage: None,
+                    },
+                )
+                .unwrap();
+            let mut active = String::new();
+            for (completed, archived) in [(None, None), (Some(1), None), (None, Some(1))] {
+                let run = store
+                    .create_run_on("remote", &ws.id, "claude", "/tmp", "session")
+                    .unwrap();
+                store
+                    .update_run(&run.id, |run| {
+                        run.spoke_id = Some("spoke".into());
+                        run.status = RunStatus::Running;
+                        run.completed_ms = completed;
+                        run.archived_ms = archived;
+                    })
+                    .unwrap();
+                if completed.is_none() && archived.is_none() {
+                    active = run.id;
+                }
+            }
+            active
+        };
+        let Response::RunSummariesV1 { runs, .. } = hub
+            .handle(Request::RunSummariesV1 {
+                cursor: None,
+                limit: None,
+                filter: crate::run_list::RunFilter {
+                    attention: true,
+                    ..Default::default()
+                },
+            })
+            .await
+        else {
+            panic!("missing summary page");
+        };
+        assert_eq!(
+            runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            [active]
+        );
     }
 
     #[tokio::test]
