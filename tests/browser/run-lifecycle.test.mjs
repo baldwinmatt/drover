@@ -64,8 +64,16 @@ try {
  await click('#detail [data-restore-run="finished"]');await page.waitForFunction(()=>!D.runs.find(r=>r.id==='finished').archived_ms);await page.waitForSelector('#detail [data-run-group="ws:w:Finished"]');assert.equal(await page.$('#detail [data-run="finished"]'),null,'finished defaults collapsed');
  await click('#detail [data-run-group="ws:w:Finished"]');await page.waitForSelector('#detail [data-run="finished"]');
  await page.waitForFunction(()=>document.querySelector('[data-workstream-history]')?.innerText.includes('Run restored'));assert.match(await page.$eval('[data-workstream-history]',e=>e.innerText),/Run archived/);
- await navigate('run:pending');
  const dismissSelector = '[data-dismiss-question="'+q.id+'"]';
+ assert((await api('/runs/pending/summary/v1')).run.exited_ms,'pending run has a durable exit');
+ writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term_a',workspace_id:'w1'}]}));
+ await navigate('run:pending');
+ await page.waitForFunction(()=>runOf('pending')?.verification.state==='gone'&&!runOf('pending').verification.terminal_absent);
+ assert.equal(await page.$(dismissSelector),null,'the same terminal shell cannot offer question dismissal');
+ assert.equal((await api('/questions/'+q.id+'/dismiss',{})).ok,false,'the endpoint requires actual terminal disappearance');
+ snapshot(false);
+ await navigate('run:pending');
+ await page.waitForSelector(dismissSelector);
  await click(dismissSelector);
  await page.waitForSelector('[data-question-dismissal]');
  await click('[data-cancel-question-dismissal]');

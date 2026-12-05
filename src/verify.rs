@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum VerificationState {
     /// The live pane matches the run: controls are available.
     Verified,
-    /// The pane no longer exists.
+    /// The recorded conversation is gone. Its terminal may still hold a shell.
     Gone,
     /// The pane ID exists but holds a different terminal or agent session.
     Reused,
@@ -25,6 +25,9 @@ pub enum VerificationState {
 pub struct Verification {
     pub state: VerificationState,
     pub reason: String,
+    /// The recorded terminal is absent rather than holding an exited shell.
+    #[serde(default)]
+    pub terminal_absent: bool,
     /// Actions the owner may take on this run right now.
     pub controls: Vec<String>,
 }
@@ -33,6 +36,7 @@ fn v(state: VerificationState, reason: &str) -> Verification {
     Verification {
         state,
         reason: reason.into(),
+        terminal_absent: false,
         controls: Vec::new(),
     }
 }
@@ -62,6 +66,7 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
         Ok(_) => Verification {
             state: Verified,
             reason: "the pane matches the recorded server, terminal and agent".into(),
+            terminal_absent: false,
             controls: vec!["focus".into()],
         },
     }
@@ -118,10 +123,13 @@ pub fn matching_instance<'a>(
                 "Herdr now reports this terminal under a different pane ID",
             ));
         }
-        return Err(v(
-            Gone,
-            "the recorded terminal is absent from the Herdr snapshot",
-        ));
+        return Err(Verification {
+            terminal_absent: true,
+            ..v(
+                Gone,
+                "the recorded terminal is absent from the Herdr snapshot",
+            )
+        });
     };
     match &live.terminal_id {
         None => return Err(v(Unverified, "Herdr did not report the pane's terminal")),

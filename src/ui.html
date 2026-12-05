@@ -714,7 +714,7 @@ function qcard(q, withRun) {
     if (q.answer != null) h += `<p>Answer: ${esc(q.answer)}</p>`;
     if (q.status === 'answer_saved') h += `<p class="muted">Saved. ${q.wake_outcome === 'submitted' ? 'A wake-up was submitted; retrieval is not yet confirmed.' : q.wake_outcome ? 'Wake-up delivery is unknown; inspect the pane before acting.' : 'Drover will wake the recorded session when it is verified idle. It can retrieve the answer by question ID.'}</p>`;
   }
-  if (questionOpen(q) && run?.verification.state === 'gone') {
+  if (questionOpen(q) && run?.verification.terminal_absent) {
     const id = esc(q.id);
     h += dismissingQuestion === q.id
       ? `<div class="card warn" data-question-dismissal><h3>Dismiss this question?</h3><p>The question and any saved answer stay in run history. Drover will close the question without requiring delivery.</p><button class="b" data-confirm-question-dismissal="${id}">Dismiss question</button> <button class="b" data-cancel-question-dismissal>Cancel</button></div>`

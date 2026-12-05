@@ -2352,6 +2352,7 @@ impl Hub {
             Err(error) => Verification {
                 state: crate::verify::VerificationState::Unverified,
                 reason: format!("Execution target uncertain: {error:#}"),
+                terminal_absent: false,
                 controls: Vec::new(),
             },
             Ok(endpoint) => match panes {
@@ -3491,7 +3492,7 @@ impl Hub {
         let session = endpoint.session();
         match matching_instance(run, &panes, &session) {
             Ok(_) => anyhow::bail!("live pane. Open the pane to finish or exit it"),
-            Err(v) if v.state == crate::verify::VerificationState::Gone => Ok(()),
+            Err(v) if v.terminal_absent => Ok(()),
             Err(_)
                 if matches!(absence, TerminalAbsence::GoneOrExitedShell)
                     && run.exited_ms.is_some()
