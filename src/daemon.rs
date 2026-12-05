@@ -936,6 +936,9 @@ impl Hub {
     }
 
     async fn preflight_remote_direct(&self, host: &str, cwd: &str) -> Result<()> {
+        if let Some(target) = self.configured_herdr_target(host) {
+            target.ensure_supported()?;
+        }
         self.ensure_host_connected(
             host,
             &format!("host {host} is not connected, so nothing was launched"),
@@ -1736,24 +1739,29 @@ impl Hub {
                     .clone(),
             )
         };
+        let target = self
+            .configured_herdr_target(host)
+            .context("Herdr target is unverified; no fallback was attempted")?;
+        target.ensure_supported()?;
+        anyhow::ensure!(
+            endpoint.target() == Some(target),
+            "Herdr target changed or is unverified; no fallback was attempted"
+        );
+        Ok(endpoint)
+    }
+
+    fn configured_herdr_target(&self, host: &str) -> Option<HerdrTarget> {
         let store = self.store.lock().unwrap();
-        let configured = if host == LOCAL_HOST {
-            store.data.local_herdr_target.as_ref()
+        if host == LOCAL_HOST {
+            store.data.local_herdr_target.clone()
         } else {
             store
                 .data
                 .hosts
                 .iter()
                 .find(|h| h.id == host)
-                .and_then(|h| h.herdr_target.as_ref())
-        };
-        let target = configured.context("Herdr target is unverified; no fallback was attempted")?;
-        target.ensure_supported()?;
-        anyhow::ensure!(
-            endpoint.target().as_ref() == Some(target),
-            "Herdr target changed or is unverified; no fallback was attempted"
-        );
-        Ok(endpoint)
+                .and_then(|h| h.herdr_target.clone())
+        }
     }
 
     async fn refresh_github(&self) -> Result<()> {
