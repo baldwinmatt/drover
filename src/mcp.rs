@@ -497,17 +497,22 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
     Ok(())
 }
 
-/// How long the bridge keeps finishing replies after stdin closes.
-const EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the bridge keeps finishing calls after stdin closes.
+const EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Stdin closed, so the agent is gone. Abort calls that have not begun
-/// writing a reply (an unanswered question must not consume an answer nobody
-/// will see), let replies already being written finish, and time-box the rest.
+/// Stdin closed, so the agent is gone. Let calls finish for `grace`, then abort
+/// those that have not begun writing a reply (an unanswered question must not
+/// consume an answer nobody will see), and give replies already being written
+/// one more `grace` before giving up.
 async fn drain_after_eof(
     inflight: &InFlight,
     tasks: &mut tokio::task::JoinSet<()>,
     grace: std::time::Duration,
 ) {
+    let finish = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(grace, finish).await.is_ok() {
+        return;
+    }
     for (task, sending) in inflight.lock().unwrap().drain().map(|(_, v)| v) {
         if !sending.swap(true, Ordering::AcqRel) {
             task.abort();
@@ -648,7 +653,7 @@ mod tests {
         // Untracked work is time-boxed too.
         tasks.spawn(async move { tokio::time::sleep(hour).await });
         let started = std::time::Instant::now();
-        drain_after_eof(&inflight, &mut tasks, std::time::Duration::from_secs(1)).await;
+        drain_after_eof(&inflight, &mut tasks, std::time::Duration::from_millis(500)).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         assert!(wrote.load(Ordering::Acquire), "started reply must finish");
         assert!(tasks.is_empty());
