@@ -695,10 +695,17 @@ mod tests {
         .unwrap();
         assert!(s.begin_continuation("stale", &expected).is_err());
         assert_eq!(s.data.runs.len(), 1);
-        assert!(preview(&s.data, &run, Action::Resume)
-            .unwrap_err()
-            .to_string()
-            .contains("No process-verified native session"));
+        let refusal = if cfg!(target_os = "macos") {
+            "No process-verified native session; Resume is unavailable"
+        } else {
+            "Native resume is unverified for this CLI/host"
+        };
+        assert_eq!(
+            preview(&s.data, &run, Action::Resume)
+                .unwrap_err()
+                .to_string(),
+            refusal
+        );
         for session in [
             "",
             "latest",
