@@ -12,6 +12,14 @@ A successful start confirmed from the same spoke journal and native conversation
 
 Uncertain launches and input are never repeated automatically. Reconnect the same spoke, inspect the recorded outcome and current verified pane, and let Drover reconcile. An uncertain launch keeps its map claim. Inspect **Unknown** outcomes before taking further action; no new launch is proof of the old launch failing.
 
+## Hub socket connections
+
+A socket client can close its write half after sending its request and still read
+the reply, including for `wait_answer` and `decide_trust`. Closing the
+connection cancels the pending request. A client that calls `shutdown` on both
+halves but keeps the descriptor open is detected on Linux only; on macOS the
+request is cancelled when the descriptor closes or `wait_ms` elapses.
+
 ## Ledger-only recovery
 
 With private state and working files lost, preserve the surviving ledger and print a project outline:
