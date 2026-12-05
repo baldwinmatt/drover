@@ -30,7 +30,7 @@ The state directory (`--state-dir`, default `./drover-data` for the hub, `~/.dro
 
 ## Upgrading
 
-- **State compatibility.** `state.json` carries no schema version. Open state written by a newer build only with that build or newer; an older build can silently drop fields it does not know. Keep a copy of `state.json` before upgrading, and downgrading is unsupported.
+- **State compatibility.** `state.json` carries no schema version. Open state written by a newer build only with that build or newer; an older build may not preserve fields it does not know. Keep a copy of `state.json` before upgrading; downgrading is not tested.
 - **Browser sessions.** The session cookie is now `drover_session_<port>`; sign in once with the login token after upgrading. Sessions are in memory, so every hub restart also needs a new sign-in.
 - **State directory.** It must be user-owned and not group- or other-writable (`chmod go-w`).
 - **Sockets.** A hub or spoke refuses a socket without a lease (`Unleased socket at ...`). Stop the old daemon, remove that socket and retry.
