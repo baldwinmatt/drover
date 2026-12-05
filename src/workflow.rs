@@ -89,10 +89,9 @@ pub fn supported_cli(cli: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_prompt_text(text: &str, field: &str) -> Result<()> {
-    if text
-        .chars()
-        .any(|c| c.is_ascii_control() && !matches!(c, '\n' | '\t'))
-    {
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+    }) {
         bail!("{field} contains a control character; use only text, tabs, and newlines");
     }
     Ok(())
@@ -258,6 +257,20 @@ pub(crate) fn resolve_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prompt_text_rejects_c1_controls_and_unicode_line_separators() {
+        for bad in [
+            "a\u{9b}31m",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{7f}b",
+            "a\u{1b}b",
+        ] {
+            assert!(validate_prompt_text(bad, "x").is_err(), "{bad:?}");
+        }
+        assert!(validate_prompt_text("ok\n\tline é 日本", "x").is_ok());
+    }
     use crate::state::Store;
     #[test]
     fn workflow_text_refuses_terminal_controls_but_keeps_tabs_and_newlines() {
