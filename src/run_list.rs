@@ -202,20 +202,23 @@ pub(crate) fn select(
     indices.sort_by(|&a, &b| {
         (runs[b].created_ms, &runs[b].id).cmp(&(runs[a].created_ms, &runs[a].id))
     });
-    let total = indices.len();
+    let wanted = |i: usize| attention.is_none_or(|ids| ids.contains(&runs[i].id));
+    // Total and the continuation cursor count only runs that can be returned.
+    let total = indices.iter().filter(|&&i| wanted(i)).count();
     let mut selected = Vec::new();
     let mut next = offset;
-    for i in indices.into_iter().skip(offset) {
+    for &i in indices.iter().skip(offset) {
         next += 1;
-        if attention.is_none_or(|ids| ids.contains(&runs[i].id)) {
+        if wanted(i) {
             selected.push(i);
         }
         if selected.len() == limit {
             break;
         }
     }
+    let more = indices.iter().skip(next).any(|&i| wanted(i));
     let indices = selected;
-    let next_cursor = (next < total)
+    let next_cursor = more
         .then(|| {
             serde_json::to_string(&Cursor {
                 version: 1,
@@ -231,4 +234,51 @@ pub(crate) fn select(
         total,
         next_cursor,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    fn runs(count: usize) -> Vec<Run> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::state::Store::open(dir.path().join("s.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        for _ in 0..count {
+            s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        }
+        s.data.runs.clone()
+    }
+    #[test]
+    fn attention_pages_count_and_continue_only_over_matching_runs() {
+        let runs = runs(6);
+        let filter = RunFilter {
+            attention: true,
+            ..RunFilter::default()
+        };
+        let all = select(&runs, None, Some(50), &RunFilter::default(), None, None).unwrap();
+        let id = |n: usize| runs[all.indices[n]].id.clone();
+        // Only the first two of six match: no trailing empty page.
+        let early: HashSet<String> = [id(0), id(1)].into();
+        let page = select(&runs, None, Some(2), &filter, None, Some(&early)).unwrap();
+        assert_eq!(page.indices.len(), 2);
+        assert_eq!(page.total, 2);
+        assert!(page.next_cursor.is_none());
+        // A later match still continues, and the last page ends the walk.
+        let late: HashSet<String> = [id(0), id(1), id(5)].into();
+        let first = select(&runs, None, Some(2), &filter, None, Some(&late)).unwrap();
+        assert_eq!(first.total, 3);
+        let second = select(
+            &runs,
+            first.next_cursor.as_deref(),
+            Some(2),
+            &filter,
+            None,
+            Some(&late),
+        )
+        .unwrap();
+        assert_eq!(second.indices.len(), 1);
+        assert!(second.next_cursor.is_none());
+    }
 }
