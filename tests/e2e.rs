@@ -2300,7 +2300,8 @@ fn status_artifact_syntax_is_preflighted_before_any_report_is_saved() {
         "runtime refusal silently dropped later artifacts"
     );
     assert!(
-        summary.contains("Status reported")
+        summary.contains("Status already reported; do not resend it")
+            && summary.contains("Only the refused artifacts need resending")
             && summary.contains("three")
             && summary.contains("four")
             && summary.contains("one"),

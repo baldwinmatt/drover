@@ -35,15 +35,11 @@ fn tools() -> Value {
     let reference = json!({
         "type":"object","properties":{
             "kind":{"enum":["url","file"]},
-            "url":{"type":"string","description":"URL for kind=url."},
+            "url":{"type":"string","description":"Required when kind=url."},
             "host":{"type":"string","default":"local","description":"Execution host for kind=file. Omit for the agent's own host."},
-            "path":{"type":"string","description":"Absolute path for kind=file."}
+            "path":{"type":"string","description":"Required when kind=file: an absolute path."}
         },
-        "required":["kind"],
-        "allOf":[
-            {"if":{"properties":{"kind":{"const":"file"}}},"then":{"required":["path"]}},
-            {"if":{"properties":{"kind":{"const":"url"}}},"then":{"required":["url"]}}
-        ]
+        "required":["kind"]
     });
     json!([
         {
@@ -296,7 +292,7 @@ impl Bridge {
                 }
                 if failed {
                     anyhow::bail!(
-                        "Status {}. Artifact results: {}",
+                        "Status already {}; do not resend it. Only the refused artifacts need resending (the others are recorded; an exact retry with the same report_id is safe). Artifact results: {}",
                         if result["queued"] == true {
                             "queued durably"
                         } else {
@@ -678,6 +674,40 @@ mod tests {
                 && detail.contains("nothing was recorded"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn tool_schemas_use_only_flat_keywords_and_validate_the_reference_at_runtime() {
+        // F4 #12: restricted schema validators reject if/then/allOf.
+        fn walk(value: &Value, found: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        if ["allOf", "anyOf", "oneOf", "if", "then", "else", "not"]
+                            .contains(&key.as_str())
+                        {
+                            found.push(key.clone());
+                        }
+                        walk(child, found);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|i| walk(i, found)),
+                _ => {}
+            }
+        }
+        let mut found = vec![];
+        walk(&tools(), &mut found);
+        assert!(found.is_empty(), "{found:?}");
+        let bridge = Bridge {
+            socket: "/nonexistent-mcp-test.sock".into(),
+            run: "r".into(),
+            token: None,
+        };
+        for reference in [json!({"kind":"file"}), json!({"kind":"url"})] {
+            assert!(bridge
+                .artifact_request(&json!({"report_id":"r","reference":reference}))
+                .is_err());
+        }
     }
 
     #[test]
