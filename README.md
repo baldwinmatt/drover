@@ -12,7 +12,7 @@ herdr                         # open your normal Herdr instance
 ./target/debug/drover hub       # prints URL and login token
 ```
 
-Browser sessions use a cookie named `drover_session_<port>`, using the hub’s bound HTTP port. After upgrading from an older hub, sign in once with the login token.
+Browser sessions use a cookie named `drover_session_<port>`, using the hub’s bound HTTP port. After upgrading from an older hub, sign in once with the login token. The hub answers only on loopback host names and refuses cross-origin changes and framing; see [Browser access and security](docs/quickstart.md#browser-access-and-security).
 
 Known limitation: browsers do not separate cookies by port. Two hubs that bind the same port number on different machines, reached through different forwarded ports under one host name (for example `localhost` via `ssh -L`), share a cookie name and can sign each other out. Give each hub its own bound port, or use a different host name per hub, such as `127.0.0.1` and `localhost`.
 
