@@ -180,7 +180,7 @@ impl Cache {
         force: bool,
         attempt: &ObservationAttempt,
     ) -> Observation {
-        if !matches!(selection.cli.as_str(), "claude" | "codex" | "opencode")
+        if !crate::workflow::is_supported_cli(&selection.cli)
             || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
         {
             let mut result = unavailable(selection, host, target, "Not supported on this host");
@@ -263,7 +263,7 @@ impl Cache {
             alternative,
         };
         *attempt.resolved.lock().unwrap() = Some((key, result.clone()));
-        if !matches!(selection.cli.as_str(), "claude" | "codex" | "opencode")
+        if !crate::workflow::is_supported_cli(&selection.cli)
             || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
         {
             result.status = Status::Unsupported;
@@ -518,7 +518,7 @@ fn resolve(selection: &Selection, path: &str) -> (Option<PathBuf>, bool) {
         });
         return (usable, false);
     }
-    if !matches!(selection.cli.as_str(), "claude" | "codex" | "opencode") {
+    if !crate::workflow::is_supported_cli(&selection.cli) {
         return (None, false);
     }
     for dir in std::env::split_paths(path) {

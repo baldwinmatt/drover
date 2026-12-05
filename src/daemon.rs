@@ -2138,9 +2138,7 @@ impl Hub {
         if !self.store.lock().unwrap().has_workstream(workstream_id) {
             anyhow::bail!("unknown workstream {workstream_id}");
         }
-        if !matches!(cli, "claude" | "codex" | "opencode") {
-            anyhow::bail!("unsupported agent CLI {cli}");
-        }
+        crate::workflow::supported_cli(cli)?;
         self.ensure_host_connected(
             host,
             &format!("host {host} is not connected, so nothing was launched"),

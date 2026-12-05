@@ -81,8 +81,12 @@ impl LaunchOptions {
     }
 }
 
+pub fn is_supported_cli(cli: &str) -> bool {
+    matches!(cli, "claude" | "codex" | "opencode")
+}
+
 pub fn supported_cli(cli: &str) -> Result<()> {
-    if !matches!(cli, "claude" | "codex" | "opencode") {
+    if !is_supported_cli(cli) {
         bail!("unsupported agent CLI {cli}");
     }
     Ok(())
