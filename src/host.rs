@@ -1160,6 +1160,40 @@ mod tests {
         assert!(CREATE_TAB_TIMEOUT >= Duration::from_secs(3 * 5 + 2));
         assert!(CREATE_TAB_TIMEOUT > CALL_TIMEOUT);
     }
+    /// Write an executable test script that can be exec'd at once. Another
+    /// test's `fork` can copy our write descriptor and hold it until its own
+    /// `exec`, and Linux refuses to exec a script someone still has open for
+    /// writing (ETXTBSY). Probe with a side-effect-free run, bounded, until
+    /// no such copy remains.
+    fn write_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let body = body.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\n[ -n \"$DROVER_SCRIPT_PROBE\" ] && exit 0\n",
+            1,
+        );
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match std::process::Command::new(path)
+                .env("DROVER_SCRIPT_PROBE", "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                Ok(_) => return,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("test script {} cannot run: {error}", path.display()),
+            }
+        }
+    }
     fn config() -> RemoteConfig {
         RemoteConfig {
             id: "test".into(),
@@ -1178,13 +1212,15 @@ mod tests {
     }
     impl Peer {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let hello = dir.path().join("hello");
             let held = dir.path().join("held");
             let release = dir.path().join("release");
             let script = dir.path().join("ssh");
-            std::fs::write(&script, format!(r#"#!/bin/sh
+            write_script(
+                &script,
+                &format!(
+                    r#"#!/bin/sh
 hello=$(cat '{}')
 while IFS= read -r line; do
  case "$line" in
@@ -1196,8 +1232,12 @@ while IFS= read -r line; do
  *) printf '%s\n' '{{"ok":true,"data":null}}' ;;
  esac
 done
-"#, hello.display(), held.display(), release.display())).unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+                    hello.display(),
+                    held.display(),
+                    release.display()
+                ),
+            );
             let mut cfg = config();
             cfg.ssh_bin = script.to_string_lossy().into_owned();
             let peer = Self {
@@ -1267,15 +1307,14 @@ done
         let peer = Peer::new();
         let script = std::path::Path::new(&peer.config.ssh_bin);
         let original = std::fs::read_to_string(script).unwrap();
-        std::fs::write(
+        write_script(
             script,
-            original.replacen(
+            &original.replacen(
                 "#!/bin/sh\n",
                 "#!/bin/sh\necho OLD_LOGIN_BANNER >&2; sleep 0.1\n",
                 1,
             ),
-        )
-        .unwrap();
+        );
         let link = peer.link();
         assert!(link.ping().await);
         std::fs::write(&peer.release, "go").unwrap();
@@ -1674,23 +1713,20 @@ done
     #[tokio::test]
     async fn a_spoke_of_another_protocol_version_is_refused_with_an_upgrade_message() {
         // F2b #5: the handshake gate must name both versions and the remedy.
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(crate::spoke::PROTOCOL, 5);
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("ssh");
         for old in [4u32, 6] {
-            std::fs::write(
+            write_script(
                 &script,
-                format!(
+                &format!(
                     r#"#!/bin/sh
 while IFS= read -r line; do
  printf '%s\n' '{{"ok":true,"data":{{"protocol":{old},"spoke_id":"s","herdr_session":"demo"}}}}'
 done
 "#
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            );
             let mut cfg = config();
             cfg.ssh_bin = script.to_string_lossy().into_owned();
             let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
@@ -1707,12 +1743,14 @@ done
 
     #[tokio::test]
     async fn interleaved_sockets_and_rebind_never_retarget_private_sync() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let hello_path = dir.path().join("hello");
         let log = dir.path().join("received");
         let script = dir.path().join("ssh");
-        std::fs::write(&script, format!(r#"#!/bin/sh
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
 hello=$(cat '{}')
 while IFS= read -r line; do
  case "$line" in
@@ -1720,8 +1758,11 @@ while IFS= read -r line; do
  *) printf '%s\n' "$line" >> '{}'; printf '%s\n' '{{"ok":true,"data":{{"events":[],"answer_receipts":[],"next":null}}}}' ;;
  esac
 done
-"#, hello_path.display(), log.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+                hello_path.display(),
+                log.display()
+            ),
+        );
         let hello = |spoke: &str, session: &str| {
             std::fs::write(&hello_path, serde_json::json!({"ok":true,"data":{"protocol":crate::spoke::PROTOCOL,"spoke_id":spoke,"herdr_session":session}}).to_string()).unwrap();
         };
@@ -1736,11 +1777,11 @@ done
         );
         // Socket B stays open while a second socket's heartbeat observes A.
         hello("original", "B");
-        assert!(link.ping().await);
+        assert!(link.ping().await, "{:?}", link.status());
         let b = link.idle.lock().unwrap().take().unwrap();
         let another_b = link.connect().await.unwrap();
         hello("original", "A");
-        assert!(link.ping().await);
+        assert!(link.ping().await, "{:?}", link.status());
         let _a = link.idle.lock().unwrap().take().unwrap();
         assert_eq!(link.status().herdr_session.as_deref(), Some("A"));
         *link.idle.lock().unwrap() = Some(b);
