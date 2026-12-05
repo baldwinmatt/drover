@@ -2105,9 +2105,26 @@ impl Hub {
                     registration_revision,
                 );
                 match result {
-                    Ok(_) => match self.refresh_map(&map_id).await {
+                    Ok(released) => match self.refresh_map(&map_id).await {
                         Ok(map) => Response::Map { ok: true, map },
-                        Err(e) => err(e),
+                        // The number is already free and saved. A refused or
+                        // failed refresh must not report the release as failed
+                        // (a retry would say "not retired"); the next sweep
+                        // re-reads the map.
+                        Err(_) => Response::Map {
+                            ok: true,
+                            map: self
+                                .store
+                                .lock()
+                                .unwrap()
+                                .data
+                                .planning
+                                .maps
+                                .iter()
+                                .find(|m| m.id == map_id)
+                                .cloned()
+                                .unwrap_or(released),
+                        },
                     },
                     Err(e) => err(e),
                 }
@@ -4528,17 +4545,25 @@ impl Hub {
             };
             let observed = if map.source.host == LOCAL_HOST {
                 self.herdr_for(LOCAL_HOST)?;
-                let admission = self.admit_local_map_read(id)?;
-                let worker = tokio::task::spawn_blocking(move || {
-                    // The read can outlive its caller's deadline on a stalled mount.
-                    let _admission = admission;
-                    crate::planning::execute_sync(operation)
-                });
-                match tokio::time::timeout(crate::host::SOURCE_TIMEOUT, worker).await {
-                    Ok(reply) => reply.context("map read worker failed")?,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "source operation timed out; its outcome is uncertain"
-                    )),
+                match self.admit_local_map_read(id) {
+                    // The explicit refusal stays an error for the caller.
+                    Err(e) if e.to_string().contains("still in progress") => return Err(e),
+                    // Capacity exhaustion leaves the map unreadable, so record it.
+                    Err(e) => Err(e),
+                    Ok(admission) => {
+                        let worker = tokio::task::spawn_blocking(move || {
+                            // The read can outlive its caller's deadline on a stalled mount.
+                            let _admission = admission;
+                            crate::planning::execute_sync(operation)
+                        });
+                        match tokio::time::timeout(crate::host::SOURCE_TIMEOUT, worker).await {
+                            Ok(Ok(reply)) => reply,
+                            Ok(Err(e)) => Err(anyhow::anyhow!("map read worker failed: {e}")),
+                            Err(_) => Err(anyhow::anyhow!(
+                                "source operation timed out; its outcome is uncertain"
+                            )),
+                        }
+                    }
                 }
             } else {
                 self.source_call(&map.source, operation)
@@ -6882,6 +6907,87 @@ for line in sys.stdin:
         }
         assert!(active.is_empty(), "{active:?}");
         assert!(hosts.is_empty());
+    }
+
+    fn retired_map(hub: &Hub, checkout: &Path) -> (String, u64) {
+        let mut store = hub.store.lock().unwrap();
+        let project = store.create_project("Maps").unwrap();
+        let source = crate::planning::MapSource {
+            host: "local".into(),
+            checkout: checkout.to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "none".into(),
+        };
+        store
+            .data
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project.id)
+            .unwrap()
+            .checkouts
+            .insert("local".into(), source.checkout.clone());
+        let mut retired = std::collections::BTreeSet::new();
+        retired.insert(3);
+        store.data.planning.maps.push(crate::planning::TrackedMap {
+            id: "m".into(),
+            project_id: project.id,
+            source,
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: retired,
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+        });
+        ("m".into(), 1)
+    }
+
+    #[tokio::test]
+    async fn a_release_that_committed_is_not_reported_as_refused_when_the_refresh_is_busy() {
+        // F2b #18: the number is free; a retry would say "not retired".
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (map, revision) = retired_map(&hub, dir.path());
+        hub.local_map_reads.lock().unwrap().insert(map.clone());
+        let response = hub
+            .handle(Request::ReleaseRetiredTicket {
+                map_id: map.clone(),
+                ticket: 3,
+                registration_revision: revision,
+            })
+            .await;
+        assert!(
+            matches!(response, Response::Map { ok: true, .. }),
+            "{response:?}"
+        );
+        assert!(hub.store.lock().unwrap().data.planning.maps[0]
+            .retired_numbers
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn exhausted_local_map_read_capacity_marks_the_map_unavailable() {
+        // F2b #18 (second half): an unreadable map must not keep a stale snapshot.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (map, _) = retired_map(&hub, dir.path());
+        for n in 0..16 {
+            hub.local_map_reads
+                .lock()
+                .unwrap()
+                .insert(format!("other{n}"));
+        }
+        let tracked = hub.refresh_map(&map).await.unwrap();
+        assert!(
+            tracked
+                .unavailable
+                .as_deref()
+                .is_some_and(|u| u.contains("capacity")),
+            "{tracked:?}"
+        );
     }
 
     #[tokio::test]
