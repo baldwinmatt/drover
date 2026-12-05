@@ -232,7 +232,7 @@ async fn main() -> Result<()> {
                 .or_else(|| std::env::var_os("DROVER_STATE_DIR").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("./drover-data"));
             let reply = daemon::call(
-                &dir.join("hub.sock"),
+                &state::socket_path(&dir),
                 &daemon::Request::Wayfinder {
                     map,
                     ticket,
@@ -241,7 +241,7 @@ async fn main() -> Result<()> {
             )
             .await
             .context("dispatch response unavailable; reconcile with the same --request-id")?;
-            drover::cli_launch::present_response(&dir.join("hub.sock"), &reply)
+            drover::cli_launch::present_response(&state::socket_path(&dir), &reply)
         }
         Cmd::Doctor(options) => {
             let checks = drover::doctor::diagnose(options).await;
@@ -436,7 +436,7 @@ async fn main() -> Result<()> {
             if herdr_session.trim().is_empty() {
                 bail!("--herdr-session must not be empty");
             }
-            let socket = socket.unwrap_or_else(|| state_dir.join("hub.sock"));
+            let socket = socket.unwrap_or_else(|| state::socket_path(&state_dir));
             let mut herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
             if let Some(installation) = &service {
                 herdr = herdr.with_path(drover::service::captured_path(installation).into());
@@ -447,7 +447,7 @@ async fn main() -> Result<()> {
             let tcp = tokio::net::TcpListener::bind(listen)
                 .await
                 .with_context(|| format!("binding {listen}"))?;
-            let token = load_or_create_token(&state_dir.join("auth-token"))?;
+            let token = load_or_create_token(&state::auth_token_path(&state_dir))?;
             let store = state::Store::open(state::state_path(&state_dir))?;
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,

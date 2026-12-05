@@ -19,10 +19,11 @@ struct Confirmation {
 
 pub fn socket(state_dir: Option<PathBuf>, explicit: Option<PathBuf>) -> PathBuf {
     explicit.unwrap_or_else(|| {
-        state_dir
-            .or_else(|| std::env::var_os("DROVER_STATE_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("./drover-data"))
-            .join("hub.sock")
+        crate::state::socket_path(
+            &state_dir
+                .or_else(|| std::env::var_os("DROVER_STATE_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("./drover-data")),
+        )
     })
 }
 fn validate_id(id: &str) -> Result<()> {

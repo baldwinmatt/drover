@@ -2301,6 +2301,23 @@ pub fn state_path(dir: &Path) -> PathBuf {
     dir.join("state.json")
 }
 
+/// Lock file names inside a state directory.
+pub const HUB_LOCK: &str = "hub.lock";
+pub const OPEN_LOCK: &str = "open.lock";
+pub const SPOKE_LOCK: &str = "spoke.lock";
+
+pub fn socket_path(dir: &Path) -> PathBuf {
+    dir.join("hub.sock")
+}
+
+pub fn auth_token_path(dir: &Path) -> PathBuf {
+    dir.join("auth-token")
+}
+
+pub fn login_control_path(dir: &Path) -> PathBuf {
+    dir.join("login-control.json")
+}
+
 impl Store {
     pub(crate) fn checkpoint_remote_sync(
         &mut self,

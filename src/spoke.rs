@@ -229,7 +229,7 @@ impl Spoke {
     }
 
     pub fn lock_state(dir: &Path) -> Result<std::fs::File> {
-        crate::daemon::lock_state_directory(dir, "spoke.lock", "spoke")
+        crate::daemon::lock_state_directory(dir, crate::state::SPOKE_LOCK, "spoke")
     }
 
     pub fn open_with_state_lock(

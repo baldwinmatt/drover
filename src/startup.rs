@@ -48,13 +48,13 @@ fn try_lock(dir: &Path, name: &str) -> Result<Option<File>> {
     }
 }
 pub fn lock_hub(dir: &Path) -> Result<File> {
-    crate::daemon::lock_state_directory(dir, "hub.lock", "hub daemon")
+    crate::daemon::lock_state_directory(dir, crate::state::HUB_LOCK, "hub daemon")
 }
 
 /// Serializes selected-state startup and native service ownership changes.
 pub async fn lock_operation(dir: &Path) -> Result<File> {
     for _ in 0..300 {
-        if let Some(lock) = try_lock(dir, "open.lock")? {
+        if let Some(lock) = try_lock(dir, crate::state::OPEN_LOCK)? {
             return Ok(lock);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -71,7 +71,7 @@ pub async fn open(dir: &Path) -> Result<String> {
     if let Ok(url) = crate::browser_login::mint(&dir).await {
         return Ok(url);
     }
-    let mut child = if let Some(lock) = try_lock(&dir, "hub.lock")? {
+    let mut child = if let Some(lock) = try_lock(&dir, crate::state::HUB_LOCK)? {
         // Release before the child claims it. A racing foreground hub is safe:
         // only one hub can own state; discovery still uses selected-state auth.
         drop(lock);
@@ -115,7 +115,7 @@ pub async fn open(dir: &Path) -> Result<String> {
                 if let Ok(url) = crate::browser_login::mint(&dir).await {
                     return Ok(url);
                 }
-                if try_lock(&dir, "hub.lock")?.is_none() {
+                if try_lock(&dir, crate::state::HUB_LOCK)?.is_none() {
                     // The winner may still be binding its listeners. Keep the
                     // startup deadline instead of failing a valid race.
                     child = None;

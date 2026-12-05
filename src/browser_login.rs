@@ -154,7 +154,7 @@ pub fn bind_control(dir: &Path, socket: &Path) -> Result<crate::daemon::BoundSoc
     match std::fs::symlink_metadata(&socket) {
         Ok(metadata) => {
             let previous: Locator = serde_json::from_slice(
-                &std::fs::read(dir.join("login-control.json"))
+                &std::fs::read(crate::state::login_control_path(dir))
                     .context("refusing occupied login socket without selected-state ownership")?,
             )?;
             ensure!(
@@ -193,8 +193,8 @@ pub fn publish_locator(dir: &Path, socket: &Path) -> Result<()> {
     let result = (|| {
         file.write_all(serde_json::to_vec(&locator)?.as_slice())?;
         file.sync_all()?;
-        std::fs::rename(&temporary, dir.join("login-control.json"))?;
-        crate::sync_parent(&dir.join("login-control.json"))
+        std::fs::rename(&temporary, crate::state::login_control_path(dir))?;
+        crate::sync_parent(&crate::state::login_control_path(dir))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
@@ -203,7 +203,8 @@ pub fn publish_locator(dir: &Path, socket: &Path) -> Result<()> {
 }
 
 pub fn control_socket(dir: &Path) -> Result<std::path::PathBuf> {
-    let locator: Locator = serde_json::from_slice(&std::fs::read(dir.join("login-control.json"))?)?;
+    let locator: Locator =
+        serde_json::from_slice(&std::fs::read(crate::state::login_control_path(dir))?)?;
     Ok(locator.socket)
 }
 
@@ -220,7 +221,7 @@ pub struct Minted {
     pub pid: u32,
 }
 pub async fn mint_with_pid(dir: &Path) -> Result<Minted> {
-    let token = std::fs::read_to_string(dir.join("auth-token"))?;
+    let token = std::fs::read_to_string(crate::state::auth_token_path(dir))?;
     let token = token.trim();
     ensure!(!token.is_empty(), "empty hub token");
     let state_dir = dir
