@@ -14,6 +14,8 @@ herdr                         # open your normal Herdr instance
 
 Browser sessions use a cookie named `drover_session_<port>`, using the hub’s bound HTTP port. After upgrading from an older hub, sign in once with the login token.
 
+Known limitation: browsers do not separate cookies by port. Two hubs that bind the same port number on different machines, reached through different forwarded ports under one host name (for example `localhost` via `ssh -L`), share a cookie name and can sign each other out. Give each hub its own bound port, or use a different host name per hub, such as `127.0.0.1` and `localhost`.
+
 Open the printed URL, sign in with the token, create a project and workstream. Hub and spoke use the host's normal Herdr instance by default; no dedicated named session is needed. Herdr must already be running.
 Use `--herdr-session <name>` to target an existing named session. An unavailable override never falls back to another session. State lives in `<state-dir>/state.json` (default `./drover-data`).
 Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir path is long.
