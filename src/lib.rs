@@ -72,16 +72,14 @@ pub(crate) async fn accept_unix(
 /// timed-out walk on a hung mount cannot be cancelled, so it keeps its permit
 /// until the kernel lets it go; once this many are stuck, new probes are
 /// refused instead of queueing behind them in the shared blocking pool.
-static FILESYSTEM_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_FILESYSTEM_WORKERS: usize = 16;
+pub(crate) static FILESYSTEM_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub(crate) const MAX_FILESYSTEM_WORKERS: usize = 16;
 
+/// The process-wide permit count, for tests that must prove they left it alone.
 #[cfg(test)]
-pub(crate) fn fill_filesystem_workers_for_test() {
-    FILESYSTEM_WORKERS.fetch_add(MAX_FILESYSTEM_WORKERS, std::sync::atomic::Ordering::SeqCst);
-}
-#[cfg(test)]
-pub(crate) fn release_filesystem_workers_for_test() {
-    FILESYSTEM_WORKERS.fetch_sub(MAX_FILESYSTEM_WORKERS, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn filesystem_workers_in_flight() -> usize {
+    FILESYSTEM_WORKERS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 struct FilesystemWorker(&'static std::sync::atomic::AtomicUsize);
@@ -116,7 +114,7 @@ pub(crate) async fn bounded_filesystem<T: Send + 'static>(
     bounded_filesystem_in(&FILESYSTEM_WORKERS, MAX_FILESYSTEM_WORKERS, limit, probe).await
 }
 
-async fn bounded_filesystem_in<T: Send + 'static>(
+pub(crate) async fn bounded_filesystem_in<T: Send + 'static>(
     counter: &'static std::sync::atomic::AtomicUsize,
     max: usize,
     limit: std::time::Duration,

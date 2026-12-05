@@ -937,8 +937,21 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
 /// Inspecting or locating an artifact runs under the shared stuck-worker cap.
 const ARTIFACT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
+    execute_in(
+        &crate::FILESYSTEM_WORKERS,
+        crate::MAX_FILESYSTEM_WORKERS,
+        op,
+    )
+    .await
+}
+/// `execute` against a given stuck-worker counter, so a test can fill its own.
+async fn execute_in(
+    counter: &'static std::sync::atomic::AtomicUsize,
+    max: usize,
+    op: SourceOperation,
+) -> Result<SourceReply> {
     if let SourceOperation::InspectArtifact { path } = op {
-        return crate::bounded_filesystem(ARTIFACT_PROBE_TIMEOUT, move || {
+        return crate::bounded_filesystem_in(counter, max, ARTIFACT_PROBE_TIMEOUT, move || {
             Ok(SourceReply {
                 artifact_path: None,
                 artifact_detection: Some(crate::artifacts::detect_file("local", &path)),
@@ -950,7 +963,9 @@ pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
     }
 
     if let SourceOperation::LocateArtifact { checkout, path } = op {
-        return crate::bounded_filesystem(
+        return crate::bounded_filesystem_in(
+            counter,
+            max,
             ARTIFACT_PROBE_TIMEOUT,
             move || -> Result<SourceReply> {
                 let root =
@@ -2071,12 +2086,13 @@ mod tests {
                 path: file,
             },
         ];
+        // F4 #1: a private counter, so no other test's probe sees it full.
+        static FULL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
         for op in ops {
-            crate::fill_filesystem_workers_for_test();
-            let result = execute(op).await;
-            crate::release_filesystem_workers_for_test();
+            let result = execute_in(&FULL, 3, op).await;
             let error = result.unwrap_err().to_string();
             assert!(error.contains("too many filesystem checks"), "{error}");
+            assert_eq!(crate::filesystem_workers_in_flight(), 0);
         }
     }
     #[test]
