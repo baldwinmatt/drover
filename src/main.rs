@@ -410,7 +410,7 @@ async fn main() -> Result<()> {
             }
             let state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
             let state_dir = drover::startup::directory(&state_dir)?;
-            let _state_lock = daemon::lock_state_directory(&state_dir, "hub.lock", "hub daemon")?;
+            let _state_lock = drover::startup::lock_hub(&state_dir)?;
             let service =
                 drover::service::hub_installation(&state_dir, service_generation.as_deref())?;
             // The CLI-selected directory is authoritative. A stored destination is
@@ -454,10 +454,25 @@ async fn main() -> Result<()> {
                 socket: std::fs::canonicalize(&socket)?,
                 dir: std::fs::canonicalize(&state_dir)?.join("mcp"),
             };
+            let address = tcp.local_addr()?;
+            let tickets = std::sync::Arc::new(drover::browser_login::Tickets::default());
+            let login_path = drover::browser_login::adjacent_socket(&socket)?;
+            let login = drover::browser_login::bind_control(&state_dir, &login_path)?;
+            let login_path = std::fs::canonicalize(login_path)?;
+            drover::browser_login::publish_locator(&state_dir, &login_path)?;
+            let login = drover::browser_login::serve(
+                login,
+                token.clone(),
+                state_dir
+                    .to_str()
+                    .context("state directory must be UTF-8")?
+                    .into(),
+                address,
+                tickets.clone(),
+            );
             let d = tokio::spawn(daemon::run_configured(
                 unix, store, herdr, mcp, remotes, settings,
             ));
-            let address = tcp.local_addr()?;
             println!("Drover hub");
             println!("  web UI:        http://{address}");
             println!("  daemon socket: {}", socket.display());
@@ -473,21 +488,6 @@ async fn main() -> Result<()> {
             if service.is_none() {
                 println!("  login token:   {token}");
             }
-            let tickets = std::sync::Arc::new(drover::browser_login::Tickets::default());
-            let login_path = drover::browser_login::adjacent_socket(&socket)?;
-            let login = drover::browser_login::bind_control(&state_dir, &login_path)?;
-            let login_path = std::fs::canonicalize(login_path)?;
-            drover::browser_login::publish_locator(&state_dir, &login_path)?;
-            let login = drover::browser_login::serve(
-                login,
-                token.clone(),
-                state_dir
-                    .to_str()
-                    .context("state directory must be UTF-8")?
-                    .into(),
-                tcp.local_addr()?,
-                tickets.clone(),
-            );
             let app = http::router_with_service(
                 socket,
                 token,

@@ -303,9 +303,10 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
         std::thread::sleep(Duration::from_millis(300));
         if child.try_wait().unwrap().is_some() {
             failures.push(format!(
-                "{} exited after descriptor exhaustion ({} held connections)",
+                "{} exited after descriptor exhaustion ({} held connections): {}",
                 if spoke_mode { "spoke" } else { "hub" },
-                connections.len()
+                connections.len(),
+                std::fs::read_to_string(&log).unwrap_or_default()
             ));
             continue;
         }
@@ -3797,16 +3798,20 @@ fn explicitly_selected_state_directories_keep_existing_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let hub_state = dir.path().join("hub");
     let spoke_state = dir.path().join("spoke");
-    for state in [&hub_state, &spoke_state] {
+    let expected_modes = [&hub_state, &spoke_state].map(|state| {
         std::fs::create_dir(state).unwrap();
         std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o2755)).unwrap();
-    }
+        // Some macOS filesystems clear setgid during chmod for an unprivileged owner.
+        let mode = std::fs::metadata(state).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode & 0o777, 0o755);
+        mode
+    });
     let _hub = start(&hub_state, "demo");
     let _spoke = start_spoke(&spoke_state, &[]);
-    for state in [&hub_state, &spoke_state] {
+    for (state, expected) in [&hub_state, &spoke_state].into_iter().zip(expected_modes) {
         assert_eq!(
             std::fs::metadata(state).unwrap().permissions().mode() & 0o7777,
-            0o2755,
+            expected,
             "{}",
             state.display()
         );

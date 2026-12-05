@@ -935,6 +935,27 @@ impl Hub {
         Ok(())
     }
 
+    async fn preflight_remote_direct(&self, host: &str, cwd: &str) -> Result<()> {
+        self.ensure_host_connected(
+            host,
+            &format!("host {host} is not connected, so nothing was launched"),
+        )?;
+        anyhow::ensure!(
+            Path::new(cwd).is_absolute(),
+            "working directory must be an absolute path"
+        );
+        let exists = self
+            .herdr_for(host)?
+            .directory_exists(cwd)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        anyhow::ensure!(
+            exists,
+            "working directory does not exist on host {host}: {cwd}"
+        );
+        Ok(())
+    }
+
     fn authentication_operation(req: &Request) -> &'static str {
         match req {
             Request::ContinueRun { expected, .. }
@@ -1117,6 +1138,10 @@ impl Hub {
         req: Option<&Request>,
         force: bool,
     ) -> Result<crate::cli_auth::Observation> {
+        if settings.host != LOCAL_HOST && matches!(req, Some(Request::LaunchRun { .. })) {
+            self.preflight_remote_direct(&settings.host, &settings.cwd)
+                .await?;
+        }
         anyhow::ensure!(
             Path::new(&settings.cwd).is_absolute(),
             "working directory must be an absolute path"
@@ -5198,30 +5223,8 @@ impl Hub {
                 let host = host.as_str();
                 let agent_kind = launch.agent_kind;
                 if host != LOCAL_HOST {
-                    if let Err(e) = self.ensure_host_connected(
-                        host,
-                        &format!("host {host} is not connected, so nothing was launched"),
-                    ) {
-                        return err(e);
-                    }
-                    // Probe exactly the directory that will be launched.
-                    if !Path::new(&cwd).is_absolute() {
-                        return err(anyhow::anyhow!(
-                            "working directory must be an absolute path"
-                        ));
-                    }
-                    let endpoint = match self.herdr_for(host) {
-                        Ok(endpoint) => endpoint,
-                        Err(e) => return err(e),
-                    };
-                    match endpoint.directory_exists(&cwd).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return err(anyhow::anyhow!(
-                                "working directory does not exist on host {host}: {cwd}"
-                            ))
-                        }
-                        Err(e) => return err(anyhow::anyhow!(e.message)),
+                    if let Err(error) = self.preflight_remote_direct(host, &cwd).await {
+                        return err(error);
                     }
                 }
                 match self
