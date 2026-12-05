@@ -285,10 +285,32 @@ impl GitHub {
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
             request = request.bearer_auth(token);
         }
-        let response = request
+        let mut response = request
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+        // A secondary rate limit is a 403 whose only marker is its message.
+        let mut secondary = false;
+        if response.status() == reqwest::StatusCode::FORBIDDEN
+            && response.headers().get("retry-after").is_none()
+            && !response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v == "0")
+        {
+            let (status, headers) = (response.status(), response.headers().clone());
+            let body = response
+                .bytes()
+                .await
+                .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+            secondary = String::from_utf8_lossy(&body[..body.len().min(64 * 1024)])
+                .to_ascii_lowercase()
+                .contains("rate limit");
+            let mut rebuilt = axum::http::Response::new(body);
+            *rebuilt.status_mut() = status;
+            *rebuilt.headers_mut() = headers;
+            response = reqwest::Response::from(rebuilt);
+        }
         let retry = response
             .headers()
             .get("retry-after")
@@ -307,6 +329,7 @@ impl GitHub {
             .is_some_and(|v| v == "0");
         let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
             || exhausted
+            || secondary
             || (retry.is_some() && response.status() == reqwest::StatusCode::FORBIDDEN);
         if limited {
             let reset = response
@@ -326,7 +349,10 @@ impl GitHub {
                 .max(now + 1);
             let mut session = self.session.lock().unwrap();
             session.limited.insert(scope, until);
-            if !response.status().is_success() {
+            // A conditional 304 still has its cached body to serve.
+            if !response.status().is_success()
+                && response.status() != reqwest::StatusCode::NOT_MODIFIED
+            {
                 return Err(rate_limit_error(until));
             }
         }
@@ -2016,6 +2042,89 @@ mod tests {
             1,
             "rate-limited credentials kept making requests"
         );
+    }
+
+    #[tokio::test]
+    async fn not_modified_with_exhausted_quota_serves_the_cache_and_secondary_limits_back_off() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let secondary_calls = Arc::new(AtomicUsize::new(0));
+        let counter = secondary_calls.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+                    let counter = counter.clone();
+                    async move {
+                        if uri.path() == "/secondary" {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::FORBIDDEN,
+                                [("content-type", "application/json")],
+                                r#"{"message":"You have exceeded a secondary rate limit."}"#
+                                    .to_string(),
+                            );
+                        }
+                        if headers.contains_key("if-none-match") {
+                            return (
+                                StatusCode::NOT_MODIFIED,
+                                [("x-ratelimit-remaining", "0")],
+                                String::new(),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            [("etag", "\"v1\"")],
+                            r#"{"ok":true}"#.to_string(),
+                        )
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        assert_eq!(
+            github.get("example/repo", "/cached").await.unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            github.get("example/repo", "/cached").await.unwrap()["ok"],
+            true
+        );
+        let github2 = GitHub {
+            session: Default::default(),
+            client: github.client.clone(),
+            base: github.base.clone(),
+            tokens: BTreeMap::new(),
+        };
+        let first = github2
+            .get("example/repo", "/secondary")
+            .await
+            .unwrap_err()
+            .to_string();
+        let second = github2
+            .get("example/repo", "/secondary")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        assert!(first.contains("rate limited until"), "{first}");
+        assert!(second.contains("rate limited until"), "{second}");
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
