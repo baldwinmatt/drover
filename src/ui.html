@@ -113,7 +113,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 
 // ---- API ----------------------------------------------------------------------
 async function api(path, opts = {}) {
-  const res = await fetch('/api' + path, { credentials: 'same-origin', signal:AbortSignal.timeout(35000), ...opts, headers: opts.body ? { 'content-type': 'application/json' } : {} });
+  const res = await fetch('/api' + path, { credentials: 'same-origin', signal:AbortSignal.timeout(110000), ...opts, headers: opts.body ? { 'content-type': 'application/json' } : {} });
   let body = null;
   try { body = await res.json(); } catch {}
   if (res.status === 401 && path !== '/login') { showLogin(); throw new Error('not authenticated'); }

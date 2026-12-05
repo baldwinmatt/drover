@@ -122,7 +122,9 @@ impl HerdrClient {
     }
 
     /// Create a background tab in `workspace` running a shell in `cwd`.
-    /// A failure here means nothing was launched.
+    /// An error can follow successful tab creation (`bad_output`, `signal`,
+    /// `timeout`, or a `cwd_mismatch` whose tab could not be closed), so only
+    /// the error `kind` says whether the outcome is certain; see [`HerdrError`].
     pub async fn create_tab(
         &self,
         workspace: &str,
@@ -159,15 +161,21 @@ impl HerdrClient {
                     "Herdr opened the tab in {actual:?} instead of {cwd:?}; no agent was started"
                 );
                 let mut error = HerdrError::new("cwd_mismatch", detail);
-                if let Some(tab_id) = tab.tab_id.as_deref() {
-                    if let Err(close_error) =
-                        self.exec(&["tab", "close", tab_id], self.timeout).await
-                    {
-                        error.message.push_str(&format!(
-                            "; could not close the shell tab: {}",
-                            close_error.message
-                        ));
+                match tab.tab_id.as_deref() {
+                    Some(tab_id) => {
+                        if let Err(close_error) =
+                            self.exec(&["tab", "close", tab_id], self.timeout).await
+                        {
+                            error.message.push_str(&format!(
+                                "; could not close the shell tab: {}; the idle shell pane {} was left open",
+                                close_error.message, tab.pane_id
+                            ));
+                        }
                     }
+                    None => error.message.push_str(&format!(
+                        "; the idle shell pane {} was left open",
+                        tab.pane_id
+                    )),
                 }
                 return Err(error);
             }

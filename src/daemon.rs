@@ -1020,7 +1020,10 @@ impl Hub {
             match saved {
                 Ok(updated) => run = updated,
                 Err(error) => {
-                    // Report the state just observed; the next observation retries.
+                    // Store::update_run keeps the in-memory change when the write
+                    // fails, so the flag stands and the next successful save of
+                    // any kind persists it; later observations do not re-save.
+                    // Report the state just observed.
                     eprintln!("could not save attention state for {}: {error:#}", run.id);
                     run.attention_since_ms = since;
                 }
@@ -3934,6 +3937,9 @@ fn bind_with(
     Ok(listener)
 }
 
+/// Longest summed timeout chain of a compound source operation, plus grace.
+const COMPOUND_CALL_DEADLINE: Duration = Duration::from_secs(100);
+
 fn call_deadline(value: &serde_json::Value) -> Duration {
     // Owner HTTP calls have a deadline. MCP answer waits keep their requested
     // long-poll duration, plus transport grace, instead of being cut short.
@@ -3945,6 +3951,22 @@ fn call_deadline(value: &serde_json::Value) -> Duration {
     };
     if wait["op"] == "wait_answer" {
         Duration::from_millis(wait["wait_ms"].as_u64().unwrap_or(0)).saturating_add(grace)
+    } else if matches!(
+        value["op"].as_str(),
+        Some(
+            "resolve_map_decision"
+                | "preview_source"
+                | "launch_source"
+                | "register_map"
+                | "refresh_map"
+                | "register_artifact_map"
+                | "preview_artifact_map"
+        )
+    ) {
+        // These chain several source and observation-lock waits (up to about
+        // 70 s with the hub's own per-step timeouts); cutting them off at 30 s
+        // reports a false failure while the handler still commits.
+        COMPOUND_CALL_DEADLINE
     } else {
         grace
     }
@@ -3972,7 +3994,7 @@ pub async fn call<T: Serialize>(socket: &Path, req: &T) -> Result<serde_json::Va
         serde_json::from_str(&reply).context("daemon sent invalid JSON")
     })
     .await
-    .context("hub daemon response timed out")?
+    .context("hub daemon response timed out; the request may still complete, so check its result before retrying")?
 }
 
 impl Hub {
@@ -5104,6 +5126,60 @@ mod tests {
             call_deadline(&serde_json::json!({"op":"overview"})),
             Duration::from_secs(30)
         );
+        // F2b #20: compound source operations outlast their 70 s timeout chains.
+        for op in [
+            "resolve_map_decision",
+            "launch_source",
+            "register_artifact_map",
+        ] {
+            assert!(
+                call_deadline(&serde_json::json!({"op":op})) >= Duration::from_secs(75),
+                "{op}"
+            );
+        }
+    }
+
+    /// A daemon that answers one request after `delay` of (paused) time.
+    async fn slow_daemon(socket: &Path, delay: Duration) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            tokio::time::sleep(delay).await;
+            let _ = reader.get_mut().write_all(b"{\"ok\":true}\n").await;
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_gives_up_at_its_deadline_and_says_the_request_may_still_complete() {
+        // F2b #32/#20: the flat deadline applies to ordinary requests only.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("slow.sock");
+        let _server = slow_daemon(&socket, Duration::from_secs(40)).await;
+        let error = call(&socket, &serde_json::json!({"op":"overview"}))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("may still complete"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_waits_out_a_long_answer_wait_and_a_compound_source_operation() {
+        // F2b #32/#20: a flat 30 s call() would cut these off.
+        for request in [
+            serde_json::json!({"op":"wait_answer","wait_ms":45000}),
+            serde_json::json!({"op":"resolve_map_decision"}),
+        ] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let socket = dir.path().join("slow.sock");
+            let _server = slow_daemon(&socket, Duration::from_secs(50)).await;
+            let reply = call(&socket, &request).await.unwrap();
+            assert_eq!(reply["ok"], true, "{request}");
+        }
     }
 
     #[tokio::test]
@@ -5386,7 +5462,22 @@ mod tests {
         let live = bind(&path).unwrap();
         assert!(bind(&path).is_err(), "live socket must be refused");
         drop(live);
-        let replacement = bind(&path).unwrap();
+        // Another test's child can sit between fork and exec holding copies of
+        // the lease flock and listener fds (every fd we open is CLOEXEC, so
+        // this ends at exec). Retry only that transient refusal, bounded.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let replacement = loop {
+            match bind(&path) {
+                Ok(bound) => break bound,
+                Err(error)
+                    if error.to_string().contains("already listening")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("stale socket was not replaced: {error:#}"),
+            }
+        };
         drop(replacement);
     }
 
@@ -5459,6 +5550,35 @@ mod tests {
             resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    #[tokio::test]
+    async fn a_shared_map_observation_gate_outlives_every_observer_but_the_last() {
+        // F2b #32: dropping one of several observers must not retire the gate,
+        // or a later observer would get a second gate and overlap with them.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let first = hub.observation_lock("shared");
+        let second = hub.observation_lock("shared");
+        let third = hub.observation_lock("shared");
+        assert_eq!(hub.source_observations.lock().unwrap().len(), 1);
+        drop(second);
+        assert_eq!(hub.source_observations.lock().unwrap().len(), 1);
+        let fourth = hub.observation_lock("shared");
+        assert!(Arc::ptr_eq(
+            first.gate.as_ref().unwrap(),
+            fourth.gate.as_ref().unwrap()
+        ));
+        let held = first.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), fourth.lock())
+                .await
+                .is_err(),
+            "a later observer overlapped the holder"
+        );
+        drop(held);
+        drop((first, third, fourth));
+        assert!(hub.source_observations.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -5941,7 +6061,7 @@ fi
             });
             tokio::task::yield_now().await;
             if gate == "probe" {
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(Duration::from_secs(30), async {
                     while !observed.exists() {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
@@ -5971,7 +6091,7 @@ fi
             Arc::get_mut(&mut restarted).unwrap().herdr =
                 HerdrClient::fixture_script(&script, "none");
             restarted.resume_first_prompt(&id);
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while !prompt_observed.exists() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
@@ -6001,7 +6121,7 @@ fi
             interrupted.resume_first_prompt(&id);
             assert!(interrupted.resuming_prompts.lock().unwrap().is_empty());
             std::fs::write(&prompt_release, "reply").unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while restarted.recorded_run(&id).unwrap().launch_prompt_outcome
                     != Some(InputOutcome::Submitted)
                 {
@@ -6387,7 +6507,8 @@ for line in sys.stdin:
             );
         }
         let worker = tokio::spawn(monitor(hub.clone()));
-        let result = tokio::time::timeout(Duration::from_secs(1), async {
+        let result = // Slack for a loaded machine; a sequential monitor would need >10 s.
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if std::fs::read_to_string(&log)
                     .unwrap_or_default()
@@ -6619,7 +6740,6 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn a_failed_attention_save_is_still_reflected_in_the_view() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
         let run = {
@@ -6633,9 +6753,10 @@ for line in sys.stdin:
                 })
                 .unwrap()
         };
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // A directory where the temp file belongs fails the write for every
+        // uid, root included (chmod is ignored by root).
+        std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
         let view = hub.view(run, &Ok(Vec::new())).await;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(
             view.run.attention_since_ms.is_some(),
             "attention state must not depend on a successful save"
@@ -7282,7 +7403,9 @@ echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
             let hub = hub.clone();
             tasks.spawn(async move { hub.handle(Request::Panes).await });
         }
-        tokio::time::timeout(Duration::from_millis(700), async {
+        // The single-snapshot assertion below pins sharing; the bound only
+        // keeps a hung test from stalling the suite.
+        tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(result) = tasks.join_next().await {
                 assert!(matches!(
                     result.unwrap(),
@@ -7312,7 +7435,7 @@ case "$3 $4" in
 'agent read') cat <<'SCREEN'
 {screen}SCREEN
 ;;
-'agent send-keys') echo keys >> '{}'; sleep 4; echo '{{"result":{{}}}}';;
+'agent send-keys') echo keys >> '{}'; exec sleep 4;;
 esac
 "#, calls.display())).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
