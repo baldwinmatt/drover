@@ -20,6 +20,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Prefix of the error for a reply that never arrived within its budget.
+const NO_REPLY: &str = "no reply within";
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The spoke's create_tab chains up to three 5 s Herdr steps (tab create, cwd
 /// probe, then tab close or terminal backfill), plus transport grace.
@@ -567,7 +569,7 @@ impl Link {
             Ok(reply)
         };
         let reply = match tokio::time::timeout(timeout, io).await {
-            Err(_) => return Err(format!("no reply within {timeout:?}")),
+            Err(_) => return Err(format!("{NO_REPLY} {timeout:?}")),
             Ok(Err(e)) => {
                 // Give the stderr reader a moment to collect ssh's reason.
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -751,7 +753,9 @@ impl Link {
                         message: "the spoke reported a failure".into(),
                     })))
                 }
-                Err(_) if retry_idle_read => {
+                // A timeout means the peer is slow, not that the cached pipe was
+                // stale; retrying would double the caller's wait.
+                Err(e) if retry_idle_read && !e.starts_with(NO_REPLY) => {
                     retry_idle_read = false;
                     drop(conn);
                     conn = self.connect().await?;
@@ -1335,6 +1339,32 @@ done
         );
         assert_eq!(link.status().outage, before);
         assert_eq!(link.status().state, HostState::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_read_on_a_cached_connection_is_not_retried_for_a_second_wait() {
+        let peer = Peer::new();
+        let link = peer.link();
+        assert!(link.ping().await);
+        assert!(link.idle.lock().unwrap().is_some());
+        let started = std::time::Instant::now();
+        let error = link
+            .call(
+                SpokeRequest::Outcome {
+                    request_id: "held".into(),
+                },
+                false,
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap_err();
+        std::fs::write(&peer.release, "go").unwrap();
+        assert!(error.message.contains("no reply within"), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "a timeout was retried on a fresh connection: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
