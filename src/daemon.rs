@@ -2,7 +2,7 @@
 //! line-delimited JSON protocol on a Unix socket (mode 0600).
 
 use crate::herdr::NewTab;
-use crate::herdr::{is_trust_dialog, trust_keys, HerdrClient, HerdrError, Pane};
+use crate::herdr::{is_trust_dialog, trust_keys, HerdrClient, HerdrError, HerdrTarget, Pane};
 use crate::host::{Herdr, HostState, Link, RemoteConfig};
 use crate::spoke::{tab_from, Outcome};
 use crate::state::LOCAL_HOST;

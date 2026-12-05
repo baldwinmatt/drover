@@ -122,4 +122,12 @@ try {
   await page.setViewport({width:390,height:844});await navigate('run:uncertain');await page.waitForSelector('[data-auto-close-phase="uncertain"]');if(evidence)await page.screenshot({path:join(evidence,'auto-close-phone.png'),fullPage:true});assert.deepEqual(errors,[]);
   console.log(JSON.stringify({result:'passed',browser:await browser.version(),mode:'Controlled Herdr + actual Chrome/Unix MCP/native PTY fixture (not upstream capability proof)',timed:process.argv.includes('--timed'),checks:['explicit success attestation and legacy unknown refusal','non-prefix failed/blocked completed reports remain needs-attention','existing priority admission for reported outcomes','progress cancels attested success','closed controls cache refresh','default/project/workstream opt-in',process.argv.includes('--timed')?'actual sixty-second timed grace':'grace deadline and explicit Close now (timed path not run)','visible native Exit method','durable Keep open','explicit Close now','immutable duplicate confirmation','late question','question after durable Exit intent before input','pane replacement','fresh resolved Answer/hash','source change/new full grace','required review','source outage','restart cancellation/new full grace','lost reply no repeat','identity/history/claims/files retained','phone']}));
  }
-} finally {for(const manager of nativeClients){if(manager.exitCode===null){const done=new Promise(r=>manager.once('exit',r));manager.kill();await done;}}for(const b of bridges)b.kill();await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}
+} finally {
+ for(const child of [...nativeClients,...bridges]){
+  if(child.exitCode!==null||child.signalCode!==null)continue;
+  const done=new Promise(resolve=>child.once('exit',resolve));child.kill();await done;
+ }
+ await browser?.close();
+ await stop();
+ rmSync(dir,{recursive:true,force:true,maxRetries:3,retryDelay:50});
+}
