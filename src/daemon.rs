@@ -3493,9 +3493,16 @@ impl Hub {
             .host_panes(&run.host)
             .await
             .map_err(|e| anyhow::anyhow!("host state unknown: {}", e.message))?;
-        match matching_instance(run, &panes, &endpoint.session()) {
+        let session = endpoint.session();
+        match matching_instance(run, &panes, &session) {
             Ok(_) => anyhow::bail!("live pane. Open the pane to finish or exit it"),
             Err(v) if v.state == crate::verify::VerificationState::Gone => Ok(()),
+            Err(_)
+                if run.exited_ms.is_some()
+                    && crate::verify::cli_absent_in_recorded_terminal(run, &panes, &session) =>
+            {
+                Ok(())
+            }
             Err(v) => anyhow::bail!("reconcile run identity first: {}", v.reason),
         }
     }
@@ -3580,6 +3587,7 @@ impl Hub {
         // arriving during that check must still block the archive.
         let mut store = self.store.lock().unwrap();
         Self::recheck_run_identity(&store, &run)?;
+        self.validate_recorded_endpoint(&store.data, &run)?;
         store.set_run_archived(id, true, anyway)
     }
 
@@ -3623,6 +3631,7 @@ impl Hub {
         let question = {
             let mut store = self.store.lock().unwrap();
             Self::recheck_run_identity(&store, &run)?;
+            self.validate_recorded_endpoint(&store.data, &run)?;
             store.dismiss_question(id)?
         };
         self.answered.notify_waiters();
@@ -3630,30 +3639,25 @@ impl Hub {
     }
 
     async fn verify_archive_absence(&self, run: &Run) -> Result<()> {
-        let endpoint = self.endpoint_for_run(run)?;
-        let panes = self
-            .host_panes(&run.host)
-            .await
-            .map_err(|e| anyhow::anyhow!("Archive refused: host state unknown: {}", e.message))?;
-        // A host rebind during the read cannot establish absence for the old spoke.
-        self.endpoint_for_run(run)?;
-        // Failed is durable proof that nothing started. Only an entirely absent
-        // pane identity qualifies; partial tab creation still needs reconciliation.
+        // Scope actions still verify the recorded endpoint for failed runs with
+        // no pane identity. Partial tab creation needs reconciliation.
         if run.status == RunStatus::Failed && run.pane_id.is_none() && run.terminal_id.is_none() {
+            self.endpoint_for_run(run)?;
+            self.host_panes(&run.host).await.map_err(|e| {
+                anyhow::anyhow!("Archive refused: host state unknown: {}", e.message)
+            })?;
+            self.endpoint_for_run(run)?;
             return Ok(());
         }
         anyhow::ensure!(
             run.status == RunStatus::Running,
             "Archive refused: run state is unknown or not reconciled"
         );
-        match matching_instance(run, &panes, &endpoint.session()) {
-            Ok(_) => anyhow::bail!("Archive refused: live pane. Open the pane to finish or exit it; archive never exits panes"),
-            Err(v) if v.state == crate::verify::VerificationState::Gone => Ok(()),
-            // Native /exit leaves a shell in the recorded terminal. A fresh,
-            // identity-bound absence of its CLI is sufficient after exit was observed.
-            Err(_) if run.exited_ms.is_some() && crate::verify::cli_absent_in_recorded_terminal(run,&panes,&endpoint.session()) => Ok(()),
-            Err(v) => anyhow::bail!("Archive refused: reconcile run identity first: {}", v.reason),
-        }
+        self.check_terminal_absent(run)
+            .await
+            .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
+        self.endpoint_for_run(run)?;
+        Ok(())
     }
 
     /// Called while the final Store lock is held, closing the gap between
