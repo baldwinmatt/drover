@@ -114,7 +114,7 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
         "Reconcile uncertain input before continuing"
     );
     ensure!(
-        run.exited_ms.is_some() || run.status == RunStatus::Failed,
+        run.exited_ms.is_some() || run.proven_never_started(),
         "The previous conversation must be confirmed stopped first"
     );
     ensure!(
@@ -678,9 +678,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut s, run) = fixture(&dir.path().join("state.json"));
         let expected = preview(&s.data, &run, Action::LaunchAgain).unwrap();
-        let edits: [fn(&mut Run); 4] = [
+        let edits: [fn(&mut Run); 5] = [
             |r: &mut Run| r.status = RunStatus::Unknown,
             |r: &mut Run| r.exited_ms = None,
+            |r: &mut Run| {
+                r.status = RunStatus::Failed;
+                r.exited_ms = None;
+                r.pane_id = None;
+                r.terminal_id = None;
+            },
             |r: &mut Run| r.archived_ms = Some(1),
             |r: &mut Run| r.launch = None,
         ];
@@ -898,6 +904,7 @@ mod receipt_and_host_tests {
         let old = store
             .update_run(&old.id, |r| {
                 r.status = RunStatus::Failed;
+                r.no_herdr_launch_attempt = true;
             })
             .unwrap();
         let expected = preview(&store.data, &old, Action::LaunchAgain).unwrap();

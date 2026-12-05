@@ -28,6 +28,11 @@ struct LaunchSelection<'a> {
     agent_kind: crate::state::AgentKind,
 }
 
+enum TerminalAbsence {
+    Gone,
+    GoneOrExitedShell,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -2323,19 +2328,21 @@ impl Hub {
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
         // Summary/detail/background reads reconcile the same native evidence
         // as controls; opening a control sheet is never required to see exit.
-        let observation_saved = match self.record_run_observation(&run, panes) {
-            Ok(updated) => {
-                run = updated;
-                true
-            }
+        match self.record_run_observation(&run, panes) {
+            Ok(updated) => run = updated,
             Err(error) => {
                 eprintln!(
                     "could not save observed native state for {}: {error:#}",
                     run.id
                 );
-                false
+                use crate::run_controls::Identity;
+                if let Ok(current) = self.recorded_run(&run.id) {
+                    if Identity::of(&current, String::new()) == Identity::of(&run, String::new()) {
+                        run.attention_since_ms = current.attention_since_ms;
+                    }
+                }
             }
-        };
+        }
         let presence = panes
             .as_ref()
             .ok()
@@ -2359,22 +2366,6 @@ impl Hub {
                         && p.agent_status.as_deref() == Some("blocked")
                 })
             });
-        // Attention is a view of the observation, even when its timestamp
-        // could not be saved. Exit and control receipts still require durability.
-        if !observation_saved {
-            let active = run.completion_needs_attention()
-                || !run.unacknowledged_input_ids().is_empty()
-                || (run.status == RunStatus::Launching
-                    && run.awaiting_owner.is_some()
-                    && verification.state == crate::verify::VerificationState::Verified)
-                || native_blocked;
-            if active {
-                run.attention_since_ms
-                    .get_or_insert_with(crate::state::now_ms);
-            } else if panes.is_ok() {
-                run.attention_since_ms = None;
-            }
-        }
         let trust_request_id = if run.host == LOCAL_HOST
             && run.cli == "claude"
             && run.awaiting_owner.as_deref() == Some("trust_folder")
@@ -2422,13 +2413,13 @@ impl Hub {
         use crate::run_controls::Identity;
         let endpoint = self.endpoint_for_run(expected).ok();
         let mut store = self.store.lock().unwrap();
-        let current = store
+        let index = store
             .data
             .runs
             .iter()
-            .find(|r| r.id == expected.id)
-            .context("unknown run")?
-            .clone();
+            .position(|r| r.id == expected.id)
+            .context("unknown run")?;
+        let current = store.data.runs[index].clone();
         anyhow::ensure!(
             Identity::of(&current, String::new()) == Identity::of(expected, String::new()),
             "Run identity changed during native observation"
@@ -2461,11 +2452,15 @@ impl Hub {
         if updated == current {
             return Ok(current);
         }
+        let attention_since_ms = updated.attention_since_ms;
         let previous = store.data.clone();
         match store.update_run(&current.id, |r| *r = updated) {
             Ok(run) => Ok(run),
             Err(error) => {
                 store.data = previous;
+                // Keep the observed queue age in memory. Exit and control
+                // evidence can authorize later actions and stays rolled back.
+                store.data.runs[index].attention_since_ms = attention_since_ms;
                 Err(error)
             }
         }
@@ -3482,8 +3477,8 @@ impl Hub {
         self.reconcile_auto_close_attempt(id)
     }
 
-    /// Only a fresh, verified absence permits archiving. Never sends pane input.
-    async fn check_terminal_absent(&self, run: &Run) -> Result<()> {
+    /// Verify terminal absence or an explicitly allowed durably exited shell.
+    async fn check_terminal_absence(&self, run: &Run, absence: TerminalAbsence) -> Result<()> {
         anyhow::ensure!(
             run.terminal_id.is_some(),
             "no terminal was recorded for this run"
@@ -3498,7 +3493,8 @@ impl Hub {
             Ok(_) => anyhow::bail!("live pane. Open the pane to finish or exit it"),
             Err(v) if v.state == crate::verify::VerificationState::Gone => Ok(()),
             Err(_)
-                if run.exited_ms.is_some()
+                if matches!(absence, TerminalAbsence::GoneOrExitedShell)
+                    && run.exited_ms.is_some()
                     && crate::verify::cli_absent_in_recorded_terminal(run, &panes, &session) =>
             {
                 Ok(())
@@ -3577,7 +3573,7 @@ impl Hub {
             run.status == RunStatus::Running,
             "Archive refused: run state is unknown or not reconciled"
         );
-        self.check_terminal_absent(&run)
+        self.check_terminal_absence(&run, TerminalAbsence::GoneOrExitedShell)
             .await
             .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
         let _guard = self.interactions.lock().await;
@@ -3623,7 +3619,7 @@ impl Hub {
             question.run_id.clone()
         };
         let run = self.recorded_run(&run_id)?;
-        self.check_terminal_absent(&run)
+        self.check_terminal_absence(&run, TerminalAbsence::Gone)
             .await
             .map_err(|error| anyhow::anyhow!("Dismiss refused: {error:#}"))?;
         let _guard = self.interactions.lock().await;
@@ -3641,7 +3637,7 @@ impl Hub {
     async fn verify_archive_absence(&self, run: &Run) -> Result<()> {
         // Scope actions still verify the recorded endpoint for failed runs with
         // no pane identity. Partial tab creation needs reconciliation.
-        if run.status == RunStatus::Failed && run.pane_id.is_none() && run.terminal_id.is_none() {
+        if run.proven_never_started() && run.pane_id.is_none() && run.terminal_id.is_none() {
             self.endpoint_for_run(run)?;
             self.host_panes(&run.host).await.map_err(|e| {
                 anyhow::anyhow!("Archive refused: host state unknown: {}", e.message)
@@ -3653,7 +3649,7 @@ impl Hub {
             run.status == RunStatus::Running,
             "Archive refused: run state is unknown or not reconciled"
         );
-        self.check_terminal_absent(run)
+        self.check_terminal_absence(run, TerminalAbsence::GoneOrExitedShell)
             .await
             .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
         self.endpoint_for_run(run)?;
@@ -9469,6 +9465,15 @@ mod tests {
                 .unwrap();
             (crate::lifecycle::Scope::Project(p.id), r.id)
         };
+        let blockers = h.set_scope_archived(&scope, true, true).await.unwrap();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].run_id, run_id);
+        assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_none());
+        h.store
+            .lock()
+            .unwrap()
+            .update_run(&run_id, |r| r.no_herdr_launch_attempt = true)
+            .unwrap();
         assert!(h
             .set_scope_archived(&scope, true, true)
             .await
@@ -10608,6 +10613,8 @@ for line in sys.stdin:
                     r.status = RunStatus::Running;
                     r.pane_id = Some("w1:p1".into());
                     r.terminal_id = Some("recorded".into());
+                    r.agent_session = Some("original-conversation".into());
+                    r.exited_ms = Some(1);
                 })
                 .unwrap();
             let q = store
@@ -10621,6 +10628,12 @@ for line in sys.stdin:
             }))
             .expect("owner dismissal request must be supported")
         };
+        assert!(matches!(hub.handle(request()).await, Response::Err { .. }));
+        std::fs::write(
+            &panes,
+            r#"{"panes":[{"pane_id":"w1:p1","terminal_id":"recorded"}]}"#,
+        )
+        .unwrap();
         assert!(matches!(hub.handle(request()).await, Response::Err { .. }));
         std::fs::write(&panes, r#"{"panes":[]}"#).unwrap();
         let fault = dir.path().join("state.json.tmp");
@@ -10720,6 +10733,79 @@ for line in sys.stdin:
         assert!(
             view.run.attention_since_ms.is_some(),
             "attention state must not depend on a successful save"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_attention_stays_in_the_queue_when_saving_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("herdr");
+        let frame = serde_json::json!({"panes": [{
+            "pane_id": "w1:p1",
+            "terminal_id": "recorded",
+            "agent": "claude",
+            "agent_session": "recorded-session",
+            "agent_status": "blocked",
+        }]});
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{frame}'\n")).unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&script, "none");
+        let (older, newer) = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Queue").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let older = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            store
+                .update_run(&older.id, |run| {
+                    run.status = RunStatus::Running;
+                    run.pane_id = Some("w1:p1".into());
+                    run.terminal_id = Some("recorded".into());
+                    run.agent_session = Some("recorded-session".into());
+                    run.created_ms = 1;
+                })
+                .unwrap();
+            let newer = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            (older.id, newer.id)
+        };
+        let fetch = |attention| {
+            hub.handle(Request::RunSummariesV1 {
+                cursor: None,
+                limit: Some(1),
+                filter: crate::run_list::RunFilter {
+                    attention,
+                    ..Default::default()
+                },
+            })
+        };
+        let Response::RunSummariesV1 { runs, .. } = Box::pin(fetch(false)).await else {
+            panic!("missing recent page");
+        };
+        assert_eq!(runs[0].id, newer);
+        let previous = std::fs::read(dir.path().join("state.json")).unwrap();
+        std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+        let snapshot = hub.host_panes(LOCAL_HOST).await;
+        assert!(snapshot.is_ok());
+        hub.record_attention_observation(LOCAL_HOST, &snapshot);
+        let since = hub
+            .recorded_run(&older)
+            .unwrap()
+            .attention_since_ms
+            .expect("background observation retains queue age before a detail read");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        hub.record_attention_observation(LOCAL_HOST, &snapshot);
+        let Response::RunSummariesV1 { runs, .. } = Box::pin(fetch(true)).await else {
+            panic!("missing attention page");
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, older);
+        assert_eq!(runs[0].attention_since_ms, Some(since));
+        assert_eq!(
+            std::fs::read(dir.path().join("state.json")).unwrap(),
+            previous
         );
     }
 

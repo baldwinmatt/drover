@@ -39,4 +39,17 @@ try{
   snapshot(cli,'blocked');await page.waitForFunction(()=>/cannot be addressed safely/.test(document.querySelector('#detail').innerText),{timeout:15000});assert.match(await page.$eval('[data-focus]',e=>e.innerText),/Open pane/);bridge.kill();
  }
  assert.deepEqual(errors,[]);console.log('interaction browser test passed: interrupted intent recovery, trust, adapters, saved answers, wake, native fallback');
-}finally{for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});}
+}finally{
+ for(const bridge of bridges){
+  bridge.stdin.destroy();
+  bridge.stdout.destroy();
+ }
+ await browser?.close();
+ await Promise.all([...bridges,hub].map(async child=>{
+  if(child.exitCode!==null||child.signalCode!==null)return;
+  const exited=new Promise(resolve=>child.once('exit',resolve));
+  child.kill();
+  await exited;
+ }));
+ rmSync(dir,{recursive:true,force:true,maxRetries:3,retryDelay:50});
+}
