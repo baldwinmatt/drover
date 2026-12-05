@@ -1373,7 +1373,7 @@ impl Hub {
             let settings = match self.authentication_launch(&original) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
-                    let result = self.dispatch(original, Some(pending.2)).await;
+                    let result = Box::pin(self.dispatch(original, Some(pending.2))).await;
                     return self.finish_authentication(&confirmation_id, result);
                 }
                 Err(e) => return self.finish_authentication(&confirmation_id, error(e)),
@@ -1410,7 +1410,7 @@ impl Hub {
                 admissions: &self.authentication_admissions,
                 key,
             };
-            let result = self.dispatch(original, Some(pending.2)).await;
+            let result = Box::pin(self.dispatch(original, Some(pending.2))).await;
             return self.finish_authentication(&confirmation_id, result);
         }
         if let Request::AuthenticationConfirmationStatus { confirmation_id } = req {
@@ -1467,7 +1467,9 @@ impl Hub {
             );
             return Response::AuthenticationRequired{ok:false,error:format!("{}. The native pane execution environment is not verified against this CLI-owned probe. Review this exact launch and explicitly choose Launch anyway",observation.reason),authentication:observation,preview:settings,operation:Self::authentication_operation(&req).into(),confirmation_id:Some(id)};
         }
-        self.dispatch(req, None).await
+        // The composed dispatch state machine is large in debug builds.
+        // Keep it out of the enclosing request future's inline storage.
+        Box::pin(self.dispatch(req, None)).await
     }
     fn finish_authentication(&self, id: &str, result: Response) -> Response {
         let result = serde_json::to_value(result).unwrap();
@@ -2288,9 +2290,19 @@ impl Hub {
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
         // Summary/detail/background reads reconcile the same native evidence
         // as controls; opening a control sheet is never required to see exit.
-        if let Ok(updated) = self.record_run_observation(&run, panes) {
-            run = updated;
-        }
+        let observation_saved = match self.record_run_observation(&run, panes) {
+            Ok(updated) => {
+                run = updated;
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "could not save observed native state for {}: {error:#}",
+                    run.id
+                );
+                false
+            }
+        };
         let presence = panes
             .as_ref()
             .ok()
@@ -2314,6 +2326,22 @@ impl Hub {
                         && p.agent_status.as_deref() == Some("blocked")
                 })
             });
+        // Attention is a view of the observation, even when its timestamp
+        // could not be saved. Exit and control receipts still require durability.
+        if !observation_saved {
+            let active = run.completion_needs_attention()
+                || !run.unacknowledged_input_ids().is_empty()
+                || (run.status == RunStatus::Launching
+                    && run.awaiting_owner.is_some()
+                    && verification.state == crate::verify::VerificationState::Verified)
+                || native_blocked;
+            if active {
+                run.attention_since_ms
+                    .get_or_insert_with(crate::state::now_ms);
+            } else if panes.is_ok() {
+                run.attention_since_ms = None;
+            }
+        }
         let trust_request_id = if run.host == LOCAL_HOST
             && run.cli == "claude"
             && run.awaiting_owner.as_deref() == Some("trust_folder")

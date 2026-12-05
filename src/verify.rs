@@ -49,6 +49,15 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
         };
     }
     match instance {
+        Err(_)
+            if run.exited_ms.is_some()
+                && cli_absent_in_recorded_terminal(run, panes, server_session) =>
+        {
+            v(
+                Gone,
+                "the recorded CLI exited; its same terminal now holds a shell",
+            )
+        }
         Err(why) => why,
         Ok(_) => Verification {
             state: Verified,

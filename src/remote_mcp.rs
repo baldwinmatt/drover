@@ -1421,9 +1421,10 @@ mod tests {
         let tmp = dir.path().join("agent-state.json.tmp");
         std::fs::create_dir(&tmp).unwrap();
         assert!(mcp.retire(std::slice::from_ref(&run.id)).await.is_err());
-        assert!(
-            mcp.sync(&[], &[], 0).is_err(),
-            "failed persistence remains refused"
+        assert_eq!(
+            mcp.sync(&[], &[], 0).unwrap().events,
+            before,
+            "read-only replay remains available after failed retirement"
         );
         std::fs::remove_dir(&tmp).unwrap();
         assert_eq!(
