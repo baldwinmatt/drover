@@ -397,7 +397,10 @@ impl RemoteMcp {
                     eprintln!("unknown remote question {}; receipting rejected answer", answer.question_id);
                     continue;
                 };
-                ensure!(d.channels.get(&answer.run_id).is_some_and(|channel| channel.run.herdr_target.as_ref() == Some(&self.herdr.target())), "answer run target is unverified or changed");
+                if !d.channels.get(&answer.run_id).is_some_and(|channel| channel.run.herdr_target.as_ref() == Some(&self.herdr.target())) {
+                    eprintln!("answer run target is unverified or changed for {}; receipting rejected answer", answer.question_id);
+                    continue;
+                }
                 if let Some(existing) = &q.answer {
                     if existing != &answer.answer {
                         eprintln!("conflicting answer for already-answered remote question {}; keeping saved answer and receipting replay", q.id);
@@ -1114,6 +1117,64 @@ mod tests {
                 .unwrap();
             assert_eq!(reply["question"]["answer"], "accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn answer_for_run_with_changed_herdr_target_is_receipted_and_batch_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, live) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("s.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(old.clone()).unwrap();
+        mcp.prepare(live.clone()).unwrap();
+        let mut ids = vec![];
+        for r in [&old, &live] {
+            let token = mcp.store.lock().unwrap().data.channels[&r.id].token.clone();
+            let reply = mcp
+                .agent(
+                    &token,
+                    Request::AskQuestion {
+                        run_id: r.id.clone(),
+                        text: "Q?".into(),
+                        choices: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(reply["question"]["id"].as_str().unwrap().to_owned());
+        }
+        mcp.store
+            .lock()
+            .unwrap()
+            .edit(|d| {
+                d.channels.get_mut(&old.id).unwrap().run.herdr_target =
+                    Some(crate::herdr::HerdrTarget::tui("old-session"));
+                Ok(())
+            })
+            .unwrap();
+        let batch = [
+            RemoteAnswer {
+                run_id: old.id.clone(),
+                question_id: ids[0].clone(),
+                answer: "stale".into(),
+            },
+            RemoteAnswer {
+                run_id: live.id.clone(),
+                question_id: ids[1].clone(),
+                answer: "fresh".into(),
+            },
+        ];
+        for _ in 0..2 {
+            let result = mcp.sync(&[], &batch, 0).expect("batch must not fail");
+            assert_eq!(result.answer_receipts, ids);
+        }
+        let d = &mcp.store.lock().unwrap().data;
+        assert_eq!(d.questions[0].answer, None);
+        assert_eq!(d.questions[1].answer.as_deref(), Some("fresh"));
     }
 
     #[tokio::test]
