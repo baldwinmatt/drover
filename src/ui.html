@@ -130,13 +130,16 @@ let historyPage = {workstream_id:null,cursor:null,previous:[],report_day:null,pa
 let D = { projects: [], workstreams: [], workflows: [], runs: [], questions: [], panes: null, session: '', hosts: [], planning: {maps:[],project_workstreams:{}} };
 let runPageCount=1, searchPageCount=1, runFilterTimer=null, runNextCursor=null, runTotal=0, listedRunCount=0;
 const runDetails=new Map(), runDetailRequests=new Map(), runDetailErrors=new Map();
-const linkedSummaryRequests=new Map(), missingRunSummaries=new Set();
+const linkedSummaryRequests=new Map(), missingRunSummaries=new Set(), linkedSummaryCache=new Map(), LINKED_SUMMARY_TTL_MS=30000;
 let sig = '', hubDown = false, timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = { cwd: localStorage.getItem('drover.cwd') || '', host: 'local' };
 const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => {const summary=D.runs.find(r=>r.id===id), detail=runDetails.get(id);return detail ? {...detail,...summary} : summary;};
 function fetchLinkedSummary(id) {
+  // Polling re-asks for every linked run outside the loaded pages; answer from a short cache.
+  const cached=linkedSummaryCache.get(id);
+  if(cached&&Date.now()-cached.at<LINKED_SUMMARY_TTL_MS) return Promise.resolve(cached.run);
   if(!linkedSummaryRequests.has(id)) {
-    const task=api('/runs/'+encodeURIComponent(id)+'/summary/v1').then(value=>value.run).catch(error=>{if(error.definitive)missingRunSummaries.add(id);return null;}).finally(()=>linkedSummaryRequests.delete(id));
+    const task=api('/runs/'+encodeURIComponent(id)+'/summary/v1').then(value=>{linkedSummaryCache.delete(id);linkedSummaryCache.set(id,{at:Date.now(),run:value.run});while(linkedSummaryCache.size>200)linkedSummaryCache.delete(linkedSummaryCache.keys().next().value);return value.run;}).catch(error=>{if(error.definitive)missingRunSummaries.add(id);return null;}).finally(()=>linkedSummaryRequests.delete(id));
     linkedSummaryRequests.set(id,task);
   }
   return linkedSummaryRequests.get(id);
@@ -169,9 +172,11 @@ function runListScope() {
   return q.toString();
 }
 async function readSummaryPages(query,pages) {
-  const runs=[];let cursor=null,total=0;
-  for(let page=0;page<pages;page++) {
-    const value=await api('/run-summaries/v1?limit=50'+(query?'&'+query:'')+(cursor?'&cursor='+encodeURIComponent(cursor):''));
+  // Read `pages` pages' worth of runs in as few requests as the server allows (limit 200).
+  const runs=[],want=pages*50;let cursor=null,total=0;
+  while(runs.length<want) {
+    const limit=Math.min(200,want-runs.length);
+    const value=await api('/run-summaries/v1?limit='+limit+(query?'&'+query:'')+(cursor?'&cursor='+encodeURIComponent(cursor):''));
     runs.push(...value.runs);total=value.total;cursor=value.next_cursor;
     if(!cursor)break;
   }
@@ -200,12 +205,17 @@ const runsOf = (w) => D.runs.filter(r => r.workstream_id === w);
 const runGroupPrefs = {};
 function runGroupOpen(key) { try { return (runGroupPrefs[key] ?? localStorage.getItem('drover.run-group:'+key)) === 'true'; } catch { return runGroupPrefs[key] === 'true'; } }
 function questionOpen(q) { return q.status==='waiting'||q.status==='answer_saved'; }
-function runNeedsAttention(r) { return D.questions.some(q=>q.run_id===r.id && questionOpen(q)) || r.native_blocked || r.awaiting_owner || unacknowledgedInputs(r).length || (D.artifact_data?.attention ?? []).some(a=>a.run_id===r.id && a.active && !a.acknowledged_ms); }
+// Trust and native requests count only while a verified pane can answer them: the Needs you queue and run grouping share these.
+const liveTrustRequest = r => !!r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified';
+const liveNativeRequest = r => !!r.native_blocked && r.verification.state === 'verified';
+function runNeedsAttention(r) { return D.questions.some(q=>q.run_id===r.id && questionOpen(q)) || liveNativeRequest(r) || liveTrustRequest(r) || unacknowledgedInputs(r).length || (D.artifact_data?.attention ?? []).some(a=>a.run_id===r.id && a.active && !a.acknowledged_ms); }
 function finishedRun(r) { return !!r.completed_ms && !runNeedsAttention(r); }
-function runGroups(rs, scope, row, includeArchived=true) {
+// Every group lists newest first; one key orders all of them.
+const newestFirst = items => [...items].sort((a,b)=>b.created_ms-a.created_ms||(a.id<b.id?1:a.id>b.id?-1:0));
+function runGroups(rs, scope, row, includeArchived) {
  const active=rs.filter(r=>!r.archived_ms&&!finishedRun(r)), finished=rs.filter(r=>!r.archived_ms&&finishedRun(r)), archived=rs.filter(r=>r.archived_ms);
- const group=(name,items)=>{const key=scope+':'+name, enabled=name!=='Archived'||includeArchived, expanded=enabled&&runGroupOpen(key);return `<button class="b" data-run-group="${esc(key)}" aria-expanded="${expanded}" ${enabled?'':'disabled title="Enable Include archived to show these runs"'}>${name} (${items.length})</button>${expanded?items.map(row).join(''):''}`;};
- return [...active].reverse().map(row).join('')+group('Finished',finished)+group('Archived',archived);
+ const group=(name,items)=>{const key=scope+':'+name, enabled=name!=='Archived'||includeArchived, expanded=enabled&&runGroupOpen(key);return `<button class="b" data-run-group="${esc(key)}" aria-expanded="${expanded}" ${enabled?'':'disabled title="Enable Include archived to show these runs"'}>${name} (${items.length})</button>${expanded?newestFirst(items).map(row).join(''):''}`;};
+ return newestFirst(active).map(row).join('')+group('Finished',finished)+group('Archived',archived);
 }
 function runRow(r) { return `<div class="item click" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><span class="dot ${dotOf(r)}"></span><strong>${esc(runName(r))}</strong>${kindTag(r)} <span class="muted">${esc(r.cli)}</span><span class="t muted">${r.archived_ms?'Archived · ':''}${esc(r.detail)}${r.adopted?' (adopted)':''}${r.reported_status?' · Agent says: '+esc(r.reported_status):''}</span><span class="chip ${r.verification.state==='verified'?'ok':'warn'}" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state==='verified'?'Verified':r.verification.state==='unchecked'?'Not checked':esc(r.verification.state)}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}">Restore</button>`:''}</div>`; }
 function archiveControls(r) {
@@ -310,7 +320,7 @@ function allNeeds() {
   for (const q of D.questions) if (questionOpen(q)) items.push({ id: 'q:' + q.id, kind: q.status === 'waiting' ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
   for (const r of D.runs) {
     const uncertain = unacknowledgedInputs(r).length>0;
-    if (uncertain || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
+    if (uncertain || liveTrustRequest(r) || liveNativeRequest(r)) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : 'native', run: r, ms: r.attention_since_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
   for (const h of D.hosts) if (h.warning) items.push({ id: "h:" + h.id, kind: "host", host: h, ms: h.down_since_ms || 0 });
@@ -554,10 +564,10 @@ function wsPanel(w) {
   return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')}</div><h2>${esc(w.name)}</h2>${priorityControls(w, 'workstream')}${nameEditor(w,'workstream')}
    <h3>Launch an agent</h3><div class="card"><form class="actions" data-launch="${esc(w.id)}" style="margin:0">${D.hosts.some(x => !x.local) ? `<select data-key="host" aria-label="Host">${D.hosts.map(x => `<option value="${esc(x.id)}" ${x.state === 'connected' ? '' : 'disabled'} ${(drafts.host || 'local') === x.id ? 'selected' : ''}>${esc(x.id)}${x.state === 'connected' ? '' : ' (' + esc(HSTATE[x.state] ?? x.state).toLowerCase() + ')'}</option>`).join('')}</select>` : ''}<input data-key="cwd" placeholder="Absolute working directory on this host" aria-label="Working directory" required><select data-key="cli" aria-label="Agent CLI">${[['claude','Claude Code'],['codex','Codex'],['opencode','OpenCode']].map(([v,n]) => `<option value="${v}" ${(drafts.cli ?? 'claude') === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${kindSelect('launch-kind:'+w.id)}<button class="b primary">Launch agent</button></form></div>
    ${workflowLauncher(w)}
-   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'ws:'+w.id,runRow) : '<div class="empty">No runs loaded.</div>'}
+   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'ws:'+w.id,runRow,!!drafts.includeArchived) : '<div class="empty">No runs loaded.</div>'}
    ${artifactPanel({kind:'workstream',id:w.id})}
    ${historyPanel(w)}
-   ${kindSelect('adopt-kind:'+w.id)}<h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${panes}`;
+   <h3>Adopt a live pane <span class="muted" style="text-transform:none;letter-spacing:0">into ${esc(w.name)}</span></h3>${kindSelect('adopt-kind:'+w.id)}${panes}`;
 }
 function projPanel(p) {
   const wss = D.workstreams.filter(w => w.project_id === p.id).sort(byPriority);
@@ -688,7 +698,7 @@ function hostPanel(x) {
    ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
      <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true" data-outage="${x.outage}">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}" data-spoke="${esc(x.spoke_id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
    <p class="mono" data-herdr-target>${esc(targetLabel(x.herdr_target))}</p><dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${x.last_seen_ms ? ago(x.last_seen_ms) + ' ago' : 'never'}</dd>`}</dl>
-   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow) : '<div class="muted">No runs on this host.</div>'}`;
+   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow,!!drafts.includeArchived) : '<div class="muted">No runs on this host.</div>'}`;
 }
 function home() {
   return D.projects.length ? `<div class="empty">${needs().length ? 'Pick something from Needs you.' : 'Nothing needs you. Pick a workstream to launch an agent.'}</div>`
@@ -790,7 +800,17 @@ async function refresh(force) {
     $('session').classList.toggle('bad', !!p.error);
     if (hubDown) { hubDown = false; banner(''); }
     void refreshHistory();
-  } catch (err) { if (generation===refreshGeneration && err.message !== 'not authenticated') { hubDown = true; banner('Hub unreachable: ' + err.message); } } finally {refreshing--;}
+  } catch (err) {
+    if (generation===refreshGeneration && err.message !== 'not authenticated') {
+      hubDown = true;
+      if (/restart pagination/.test(err.message)) {
+        // The list changed under a cursor: start again from the first page, not an outage.
+        runPageCount = 1; searchPageCount = 1;
+        banner('The run list changed; reloading from the first page…');
+        setTimeout(() => void refresh(true), 0);
+      } else banner('Hub unreachable: ' + err.message);
+    }
+  } finally {refreshing--;}
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden && !$('shell').hidden) void refresh(true);});
 const actionBusy = new Set();
