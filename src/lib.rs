@@ -26,7 +26,38 @@ pub fn random_hex(bytes: usize) -> String {
     use rand::RngCore;
     let mut buf = vec![0u8; bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    hex(&buf)
+}
+
+/// Lowercase hexadecimal encoding of `bytes`.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Lowercase-hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+/// Lowercase-hex SHA-256 of the JSON serialization of `value`.
+pub fn json_sha256_hex(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    Ok(sha256_hex(&serde_json::to_vec(value)?))
+}
+
+#[cfg(test)]
+mod hash_tests {
+    #[test]
+    fn hex_helpers_match_golden_values() {
+        assert_eq!(super::hex(&[0, 15, 16, 255]), "000f10ff");
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            super::json_sha256_hex(&serde_json::json!({"a": 1})).unwrap(),
+            super::sha256_hex(br#"{"a":1}"#)
+        );
+    }
 }
 
 pub mod remote_mcp;

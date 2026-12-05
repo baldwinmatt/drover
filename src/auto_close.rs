@@ -224,11 +224,7 @@ pub fn evaluate(
             .collect::<Vec<_>>(),
     ))
     .expect("Auto-close metadata is serializable");
-    let activity_revision = ring::digest::digest(&ring::digest::SHA256, &activity)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let activity_revision = crate::sha256_hex(&activity);
     Evaluation {
         activity_revision,
         rules,

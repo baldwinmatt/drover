@@ -246,16 +246,7 @@ impl GitHub {
             .get(repository.split('/').next().unwrap_or(""))
             .map(String::as_bytes)
             .unwrap_or_default();
-        let digest = ring::digest::digest(&ring::digest::SHA256, token);
-        format!(
-            "{}:{}",
-            self.base,
-            digest
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )
+        format!("{}:{}", self.base, crate::sha256_hex(token))
     }
     async fn response(&self, repository: &str, path: &str) -> Result<reqwest::Response> {
         let scope = self.credential_scope(repository);

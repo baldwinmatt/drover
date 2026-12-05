@@ -162,12 +162,7 @@ struct Cursor {
     filter: String,
 }
 fn filter_digest(filter: &RunFilter) -> anyhow::Result<String> {
-    let bytes = serde_json::to_vec(filter)?;
-    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(crate::json_sha256_hex(filter)?)
 }
 pub(crate) struct Selection {
     pub indices: Vec<usize>,
@@ -211,12 +206,7 @@ pub(crate) fn select(
         hash.update(run.id.as_bytes());
         hash.update(&run.created_ms.to_be_bytes());
     }
-    let stamp: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let stamp = crate::hex(hash.finish().as_ref());
     let digest = filter_digest(filter)?;
     let offset = cursor.as_ref().map_or(0, |c| c.offset);
     anyhow::ensure!(
@@ -332,5 +322,15 @@ mod tests {
         .unwrap();
         assert_eq!(second.indices.len(), 1);
         assert!(second.next_cursor.is_none());
+    }
+}
+#[cfg(test)]
+mod digest_tests {
+    #[test]
+    fn filter_digest_is_stable_for_existing_cursors() {
+        assert_eq!(
+            super::filter_digest(&super::RunFilter::default()).unwrap(),
+            "f48a2c77b280ba2c892efa69afd7f9ab22f490c1a40c4f4ee4947f3792d44bfb"
+        );
     }
 }

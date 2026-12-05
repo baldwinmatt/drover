@@ -118,12 +118,7 @@ fn label(dir: &Path) -> String {
     format!("org.drover.hub.{}", &fingerprint(input.as_bytes())[..32])
 }
 fn fingerprint(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::sha256_hex(bytes)
 }
 fn bounded(value: &str) -> Result<()> {
     ensure!(

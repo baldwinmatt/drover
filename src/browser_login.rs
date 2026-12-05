@@ -35,14 +35,13 @@ impl Tickets {
     }
 }
 fn proof(token: &str, message: &str) -> String {
-    hmac::sign(
-        &hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes()),
-        message.as_bytes(),
+    crate::hex(
+        hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes()),
+            message.as_bytes(),
+        )
+        .as_ref(),
     )
-    .as_ref()
-    .iter()
-    .map(|b| format!("{b:02x}"))
-    .collect()
 }
 fn verified(token: &str, message: &str, signature: &str) -> bool {
     let expected = proof(token, message);

@@ -403,8 +403,7 @@ impl StateData {
             &self.planning,
             &self.workflows,
         ))?;
-        let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
-        let revision = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let revision = crate::sha256_hex(&bytes);
         Ok(Preview {
             target: target.clone(),
             confirmation,

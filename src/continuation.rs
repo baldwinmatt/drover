@@ -69,12 +69,7 @@ pub struct Receipt {
     pub result_run_id: String,
 }
 fn confirmation_hash(expected: &Preview) -> Result<String> {
-    let bytes = serde_json::to_vec(expected)?;
-    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(crate::json_sha256_hex(expected)?)
 }
 pub fn view(data: &StateData, run: &Run) -> View {
     let capability = |action| match preview(data, run, action) {

@@ -443,14 +443,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:016x}", h.finish())
 }
 fn decision_digest(bytes: &[u8]) -> String {
-    let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
-    format!(
-        "sha256:{}",
-        hash.as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    )
+    format!("sha256:{}", crate::sha256_hex(bytes))
 }
 /// Frozen compatibility reader for markers written by 64-bit Rust 1.95's
 /// DefaultHasher: SipHash-1-3, zero keys, and Hash<[u8]>'s u64 length prefix.
