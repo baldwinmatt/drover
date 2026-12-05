@@ -99,8 +99,66 @@ pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
         .route("/api/login", post(login))
         .route("/api/session", get(session))
         .nest("/api", api)
+        .layer(middleware::from_fn(require_same_origin))
         .layer(middleware::from_fn(require_loopback_host))
+        .layer(middleware::from_fn(forbid_framing))
         .with_state(app)
+}
+
+/// Forbid embedding any response in a frame (click-capture defence).
+async fn forbid_framing(req: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
+}
+
+/// Refuse a state-changing request that a page from another origin sent.
+/// Browsers attach Origin and Sec-Fetch-Site to such requests; ports are not
+/// part of SameSite, so the cookie alone cannot tell this origin from another
+/// port on the same host name. A request with neither header is not a browser
+/// cross-origin request and carries no ambient cookie risk.
+async fn require_same_origin(
+    headers: HeaderMap,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    use axum::http::Method;
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if !safe && !same_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Drover only accepts changes from its own page",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        if !matches!(site.to_str(), Ok("same-origin" | "none")) {
+            return false;
+        }
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    match (
+        origin.to_str().ok().and_then(|o| o.strip_prefix("http://")),
+        host,
+    ) {
+        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
+        _ => false,
+    }
 }
 
 /// Reject requests whose Host is not a loopback name (DNS-rebinding defence).
@@ -116,7 +174,9 @@ async fn require_loopback_host(
         .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
         .is_some_and(|authority| {
             let host = authority.host();
-            if authority.as_str().len() != host.len() && authority.port().is_none() {
+            // Only an optional ":port" may follow the host.
+            let rest = &authority.as_str()[host.len()..];
+            if !rest.is_empty() && (!rest.starts_with(':') || authority.port().is_none()) {
                 return false;
             }
             let name = host.strip_suffix('.').unwrap_or(host);
@@ -139,19 +199,25 @@ async fn require_loopback_host(
     }
 }
 
-fn cookie_value<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+/// Every value offered under the session cookie's name. Another page on this
+/// host can plant a same-named cookie with a longer Path that browsers list
+/// first, so any live session among them must authenticate.
+fn cookie_values<'a>(
+    headers: &'a HeaderMap,
+    cookie_name: &'a str,
+) -> impl Iterator<Item = &'a str> + 'a {
     headers
         .get_all(header::COOKIE)
         .iter()
         .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
         .filter_map(|pair| std::str::from_utf8(pair).ok()?.trim().split_once('='))
-        .find(|(name, _)| *name == cookie_name)
+        .filter(move |(name, _)| *name == cookie_name)
         .map(|(_, value)| value)
 }
 
 fn is_authed(app: &App, headers: &HeaderMap) -> bool {
-    cookie_value(headers, &app.cookie_name)
-        .is_some_and(|c| app.sessions.lock().unwrap().contains(c))
+    let sessions = app.sessions.lock().unwrap();
+    cookie_values(headers, &app.cookie_name).any(|c| sessions.contains(c))
 }
 
 async fn require_auth(

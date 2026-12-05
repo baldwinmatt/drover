@@ -442,6 +442,18 @@ fn req(
     cookie: Option<&str>,
     body: Option<&str>,
 ) -> (u16, String, String) {
+    req_with(port, method, path, host, cookie, body, &[])
+}
+
+fn req_with(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    cookie: Option<&str>,
+    body: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (u16, String, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -449,6 +461,9 @@ fn req(
     let mut r = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(c) = cookie {
         r += &format!("Cookie: {c}\r\n");
+    }
+    for (name, value) in extra {
+        r += &format!("{name}: {value}\r\n");
     }
     if !body.is_empty() {
         r += &format!(
@@ -554,9 +569,127 @@ fn loopback_host_headers_match_the_supported_listen_addresses() {
         "localhost.example",
         "[::2]:8080",
         "[::1]suffix",
+        "[::1]junk:8080",
+        "[::1].:8080",
+        "[::1]evil.com:8080",
     ] {
         assert_eq!(req(hub.port, "GET", "/", host, None, None).0, 403, "{host}");
     }
+}
+
+#[test]
+fn state_changing_requests_must_come_from_the_hubs_own_origin() {
+    // F2b #6: a credentialed no-cors POST from another port must not run.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = start(dir.path(), "demo");
+    let session = login(&hub);
+    let host = format!("localhost:{}", hub.port);
+    let own_origin = format!("http://{host}");
+    let status = |extra: &[(&str, &str)]| {
+        req_with(
+            hub.port,
+            "POST",
+            "/api/runs/run_missing/restore",
+            &host,
+            Some(&session),
+            None,
+            extra,
+        )
+        .0
+    };
+    for foreign in [
+        vec![("Origin", "http://localhost:3000")],
+        vec![("Origin", "null")],
+        vec![("Origin", "http://evil.example")],
+        vec![("Sec-Fetch-Site", "same-site")],
+        vec![("Sec-Fetch-Site", "cross-site")],
+        vec![
+            ("Origin", own_origin.as_str()),
+            ("Sec-Fetch-Site", "same-site"),
+        ],
+    ] {
+        assert_eq!(status(&foreign), 403, "{foreign:?}");
+    }
+    for own in [
+        vec![],
+        vec![("Origin", own_origin.as_str())],
+        vec![("Sec-Fetch-Site", "same-origin")],
+        vec![("Sec-Fetch-Site", "none")],
+    ] {
+        assert_ne!(status(&own), 403, "{own:?}");
+    }
+    // Sign-in is a state change too.
+    let (login_status, _, _) = req_with(
+        hub.port,
+        "POST",
+        "/api/login",
+        &host,
+        None,
+        Some(&format!(r#"{{"token":"{}"}}"#, hub.token)),
+        &[("Origin", "http://localhost:3000")],
+    );
+    assert_eq!(login_status, 403);
+    // Reads are unaffected.
+    let (read, _, _) = req_with(
+        hub.port,
+        "GET",
+        "/api/overview",
+        &host,
+        Some(&session),
+        None,
+        &[("Origin", "http://localhost:3000")],
+    );
+    assert_eq!(read, 200);
+}
+
+#[test]
+fn every_response_forbids_framing() {
+    // F2b #14.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = start(dir.path(), "demo");
+    let session = login(&hub);
+    let host = format!("127.0.0.1:{}", hub.port);
+    for (path, cookie, host) in [
+        ("/", None, host.as_str()),
+        ("/api/overview", None, host.as_str()),
+        ("/api/overview", Some(session.as_str()), host.as_str()),
+        ("/", None, "evil.example"),
+    ] {
+        let (_, head, _) = req(hub.port, "GET", path, host, cookie, None);
+        assert!(head.contains("x-frame-options: deny"), "{path}: {head}");
+        assert!(
+            head.contains("content-security-policy: frame-ancestors 'none'"),
+            "{path}: {head}"
+        );
+    }
+}
+
+#[test]
+fn a_same_named_cookie_planted_with_another_path_cannot_lock_the_owner_out() {
+    // F2b #7: browsers list the longer Path first; any live session must do.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = start(dir.path(), "demo");
+    let session = login(&hub);
+    let name = session.split_once('=').unwrap().0;
+    let planted = format!("{name}=planted; {session}");
+    let (status, _, body) = req(
+        hub.port,
+        "GET",
+        "/api/overview",
+        "localhost",
+        Some(&planted),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, _) = req(
+        hub.port,
+        "GET",
+        "/api/overview",
+        "localhost",
+        Some(&format!("{name}=planted")),
+        None,
+    );
+    assert_eq!(status, 401);
 }
 
 #[test]
