@@ -136,7 +136,16 @@ struct Cursor {
     high_water: usize,
     prefix: String,
     offset: usize,
-    filter: RunFilter,
+    /// Digest of the filter plus search text: a long search must still page.
+    filter: String,
+}
+fn filter_digest(filter: &RunFilter) -> anyhow::Result<String> {
+    let bytes = serde_json::to_vec(filter)?;
+    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 pub(crate) struct Selection {
     pub indices: Vec<usize>,
@@ -186,12 +195,13 @@ pub(crate) fn select(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    let digest = filter_digest(filter)?;
     let offset = cursor.as_ref().map_or(0, |c| c.offset);
     anyhow::ensure!(
         cursor.as_ref().is_none_or(|c| c.version == 1
             && c.prefix == stamp
             && c.offset <= high_water
-            && &c.filter == filter),
+            && c.filter == digest),
         "run source or cursor changed; restart pagination"
     );
     let mut indices: Vec<usize> = (0..high_water)
@@ -225,7 +235,7 @@ pub(crate) fn select(
                 high_water,
                 prefix: stamp,
                 offset: next,
-                filter: filter.clone(),
+                filter: digest,
             })
         })
         .transpose()?;
@@ -249,6 +259,26 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
         }
         s.data.runs.clone()
+    }
+    #[test]
+    fn a_long_search_still_pages() {
+        // F4 #6: the cursor once embedded the whole filter and outgrew 1024 bytes.
+        let runs = runs(6);
+        let filter = RunFilter {
+            search: Some("x".repeat(3000)),
+            ..RunFilter::default()
+        };
+        let first = select(&runs, None, Some(2), &filter, None, None).unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert!(cursor.len() <= 1024, "{}", cursor.len());
+        let second = select(&runs, Some(&cursor), Some(2), &filter, None, None).unwrap();
+        assert_eq!(second.indices.len(), 2);
+        // A different filter is still refused.
+        let other = RunFilter {
+            search: Some("y".into()),
+            ..RunFilter::default()
+        };
+        assert!(select(&runs, Some(&cursor), Some(2), &other, None, None).is_err());
     }
     #[test]
     fn attention_pages_count_and_continue_only_over_matching_runs() {
