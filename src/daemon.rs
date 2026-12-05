@@ -3642,10 +3642,25 @@ pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::f
         if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
             anyhow::bail!("a {role} is already using {}", dir.display());
         }
-        return Err(error)
-            .with_context(|| format!("locking {role} state directory {}", dir.display()));
+        return Err(error).with_context(|| {
+            format!(
+                "locking {role} state directory {}: the state directory needs a filesystem with flock support (NFSv3 without a lock manager and some FUSE mounts lack it); use a local --state-dir (for a spoke, also pass --spoke-socket to the hub)",
+                dir.display()
+            )
+        });
     }
     Ok(file)
+}
+
+/// Leases written by earlier builds were `dev:ino:sec:nsec`; keep recognising
+/// them by dropping the device number.
+fn lease_identity(recorded: &str) -> String {
+    let fields: Vec<&str> = recorded.trim().split(':').collect();
+    if fields.len() == 4 {
+        fields[1..].join(":")
+    } else {
+        recorded.trim().to_owned()
+    }
 }
 
 /// A published listener and the lease that protects its pathname.
@@ -3696,10 +3711,16 @@ fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
         if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
             anyhow::bail!("a {role} is already listening on {}", socket.display());
         }
-        return Err(error).with_context(|| format!("locking socket {}", socket.display()));
+        return Err(error).with_context(|| {
+            format!(
+                "locking socket {}: the socket directory needs a filesystem with flock support; use a local --state-dir or --socket (for a spoke, also pass --spoke-socket to the hub)",
+                socket.display()
+            )
+        });
     }
     let mut previous = String::new();
     let _ = (&mut lease).take(256).read_to_string(&mut previous);
+    let previous = lease_identity(&previous);
     // The identity is durable before the socket is published, so a kill at any
     // point leaves a lease that recognises the socket or no socket at all.
     let listener = bind_with(
@@ -3747,13 +3768,14 @@ fn canonical_socket_path(socket: &Path) -> Result<std::path::PathBuf> {
     Ok(canonical)
 }
 
-/// Device, inode and modification time. Not ctime: chmod, chown and linking
-/// change it, and the staged socket is hard-linked into place after recording.
+/// Inode and modification time. Not ctime: chmod, chown and linking change it,
+/// and the staged socket is hard-linked into place after recording. Not the
+/// device number either: a remount or re-attached volume renumbers it, and the
+/// lease file beside the socket already scopes the identity to one directory.
 fn socket_identity(metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!(
-        "{}:{}:{}:{}",
-        metadata.dev(),
+        "{}:{}:{}",
         metadata.ino(),
         metadata.mtime(),
         metadata.mtime_nsec()
@@ -3854,7 +3876,12 @@ fn bind_with(
             anyhow::bail!("a {role} is already listening on {}", socket.display());
         }
         Err(error) => {
-            return Err(error).with_context(|| format!("publishing {}", socket.display()))
+            return Err(error).with_context(|| {
+                format!(
+                    "publishing {}: the filesystem may not support hard links to sockets; use a --state-dir or --socket on a local filesystem",
+                    socket.display()
+                )
+            })
         }
     }
     Ok(listener)
@@ -4925,6 +4952,13 @@ mod tests {
             1,
             "{results:?}"
         );
+        // The loser's private staging directory must not outlive it.
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hub.sock"], "staging debris");
         let winner = results.into_iter().find_map(|result| result.ok()).unwrap();
         let client = tokio::net::UnixStream::connect(&socket).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), winner.accept())
@@ -5133,6 +5167,81 @@ mod tests {
             super::bind_with(&socket, "hub daemon", &recorded, |_| Ok(()), || {})
                 .expect("socket published before the lease write must still be recognised"),
         );
+    }
+
+    #[tokio::test]
+    async fn a_changed_device_number_does_not_strand_our_own_stale_socket() {
+        // F2b #3: a remount renumbers st_dev; the lease must still match.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        let lease = dir.path().join(".drover-hub.sock.lock");
+        drop(bind(&socket).unwrap());
+        let recorded = std::fs::read_to_string(&lease).unwrap();
+        assert_eq!(
+            recorded.split(':').count(),
+            3,
+            "no device number: {recorded}"
+        );
+        // A lease written by the earlier build carried a (now different) device.
+        std::fs::write(&lease, format!("987654321:{recorded}")).unwrap();
+        drop(bind(&socket).expect("a legacy four-field lease must still be recognised"));
+        // And a modern lease survives whatever the device number does.
+        drop(bind(&socket).expect("a three-field lease is recognised"));
+    }
+
+    #[tokio::test]
+    async fn the_lease_identity_is_durable_before_the_socket_is_published() {
+        // F2b #32: restoring record-after-publish brings back "Unleased socket".
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        let recorded = std::cell::Cell::new(false);
+        let listener = super::bind_with(
+            &socket,
+            "hub daemon",
+            "",
+            |_| {
+                recorded.set(true);
+                Ok(())
+            },
+            || {
+                assert!(
+                    recorded.get(),
+                    "identity must be recorded before publication"
+                );
+                assert!(!socket.exists(), "socket must not exist before publication");
+            },
+        )
+        .unwrap();
+        assert!(socket.exists());
+        drop(listener);
+        // A failed lease write must publish nothing and leave no staging debris.
+        std::fs::remove_file(&socket).unwrap();
+        let failed = super::bind_with(
+            &socket,
+            "hub daemon",
+            "",
+            |_| anyhow::bail!("disk full"),
+            || panic!("must not publish after a failed lease write"),
+        );
+        assert!(failed.is_err());
+        assert!(!socket.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "staging debris: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_lease_is_refused_not_followed() {
+        // F2b #32: O_NOFOLLOW keeps a planted link from being truncated.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("hub.sock");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(".drover-hub.sock.lock")).unwrap();
+        assert!(bind(&socket).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
     }
 
     #[tokio::test]

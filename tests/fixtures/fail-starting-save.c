@@ -255,3 +255,39 @@ interpose_bind __attribute__((section("__DATA,__interpose"))) = { (const void *)
 #else
 int bind(int fd,const struct sockaddr *address,socklen_t length) {return observed_bind(fd,address,length);}
 #endif
+
+// TEST_FAIL_LINK: model a filesystem that creates socket inodes but rejects
+// hard links (std::fs::hard_link uses link or linkat depending on the OS).
+static int observed_link(const char *from, const char *to) {
+    if (getenv("TEST_FAIL_LINK")) {
+        errno = EPERM;
+        return -1;
+    }
+#ifdef __APPLE__
+    return link(from, to);
+#else
+    int (*real_link)(const char *, const char *) = dlsym(RTLD_NEXT, "link");
+    return real_link(from, to);
+#endif
+}
+static int observed_linkat(int from_dir, const char *from, int to_dir, const char *to, int flags) {
+    if (getenv("TEST_FAIL_LINK")) {
+        errno = EPERM;
+        return -1;
+    }
+#ifdef __APPLE__
+    return linkat(from_dir, from, to_dir, to, flags);
+#else
+    int (*real_linkat)(int, const char *, int, const char *, int) = dlsym(RTLD_NEXT, "linkat");
+    return real_linkat(from_dir, from, to_dir, to, flags);
+#endif
+}
+#ifdef __APPLE__
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_link __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_link, (const void *)link };
+__attribute__((used)) static struct { const void *replacement; const void *original; }
+interpose_linkat __attribute__((section("__DATA,__interpose"))) = { (const void *)observed_linkat, (const void *)linkat };
+#else
+int link(const char *from, const char *to) { return observed_link(from, to); }
+int linkat(int from_dir, const char *from, int to_dir, const char *to, int flags) { return observed_linkat(from_dir, from, to_dir, to, flags); }
+#endif

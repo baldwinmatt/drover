@@ -3534,7 +3534,41 @@ fn unsupported_state_lock_is_not_reported_as_an_existing_daemon() {
             "{stderr}"
         );
         assert!(!stderr.contains("already using"), "{stderr}");
+        // F2b #23: the failure names the flock requirement and a remedy.
+        assert!(
+            stderr.contains("flock") && stderr.contains("local --state-dir"),
+            "{stderr}"
+        );
     }
+}
+
+#[test]
+fn a_filesystem_without_socket_hard_links_gets_an_actionable_startup_error() {
+    // F2b #24: publishing needs link(2); say so instead of a bare EPERM.
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let injection = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    let state = dir.path().join("hub");
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["hub", "--state-dir"])
+        .arg(&state)
+        .env(injection, &shim)
+        .env("TEST_FAIL_LINK", "1")
+        .stdout(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("publishing")
+            && stderr.contains("hard link")
+            && stderr.contains("--socket"),
+        "{stderr}"
+    );
 }
 
 #[test]
