@@ -594,9 +594,16 @@ impl Link {
             Ok(r) => r,
             Err(e) => return Err(CallErr::NotSent(e)),
         };
+        let spoke_protocol = hello.data.get("protocol").and_then(Value::as_u64);
+        if hello.ok && spoke_protocol != Some(crate::spoke::PROTOCOL as u64) {
+            return Err(CallErr::NotSent(format!(
+                "the spoke speaks protocol {} but this hub needs protocol {}; \
+                 upgrade Drover on the older of the hub and the spoke so both run the same version",
+                spoke_protocol.map_or("unknown".to_string(), |v| v.to_string()),
+                crate::spoke::PROTOCOL
+            )));
+        }
         if !hello.ok
-            || hello.data.get("protocol").and_then(Value::as_u64)
-                != Some(crate::spoke::PROTOCOL as u64)
             || hello
                 .data
                 .get("herdr_session")
@@ -1636,6 +1643,40 @@ done
             assert_eq!(link.pinned(), pin, "{operation} retains pin");
             assert_eq!(link.pinned.lock().unwrap().epoch, epoch);
             assert!(link.idle.lock().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spoke_of_another_protocol_version_is_refused_with_an_upgrade_message() {
+        // F2b #5: the handshake gate must name both versions and the remedy.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(crate::spoke::PROTOCOL, 5);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        for old in [4u32, 6] {
+            std::fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":{old},"spoke_id":"s","herdr_session":"demo"}}}}'
+done
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut cfg = config();
+            cfg.ssh_bin = script.to_string_lossy().into_owned();
+            let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+            let error = match link.connect().await {
+                Err(CallErr::NotSent(message)) => message,
+                _ => panic!("a protocol {old} spoke must be refused"),
+            };
+            assert!(
+                error.contains(&format!("protocol {old}")) && error.contains("upgrade"),
+                "{error}"
+            );
         }
     }
 
