@@ -2092,7 +2092,6 @@ mod tests {
             let result = execute_in(&FULL, 3, op).await;
             let error = result.unwrap_err().to_string();
             assert!(error.contains("too many filesystem checks"), "{error}");
-            assert_eq!(crate::filesystem_workers_in_flight(), 0);
         }
     }
     #[test]

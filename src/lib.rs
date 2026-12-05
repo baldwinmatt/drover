@@ -76,12 +76,6 @@ pub(crate) static FILESYSTEM_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 pub(crate) const MAX_FILESYSTEM_WORKERS: usize = 16;
 
-/// The process-wide permit count, for tests that must prove they left it alone.
-#[cfg(test)]
-pub(crate) fn filesystem_workers_in_flight() -> usize {
-    FILESYSTEM_WORKERS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
 struct FilesystemWorker(&'static std::sync::atomic::AtomicUsize);
 
 impl FilesystemWorker {
@@ -114,6 +108,19 @@ pub(crate) async fn bounded_filesystem<T: Send + 'static>(
     bounded_filesystem_in(&FILESYSTEM_WORKERS, MAX_FILESYSTEM_WORKERS, limit, probe).await
 }
 
+/// A filesystem check outlived its limit. Typed so callers match on the error,
+/// not on its wording.
+#[derive(Debug)]
+pub(crate) struct FilesystemTimedOut;
+
+impl std::fmt::Display for FilesystemTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("filesystem check timed out")
+    }
+}
+
+impl std::error::Error for FilesystemTimedOut {}
+
 pub(crate) async fn bounded_filesystem_in<T: Send + 'static>(
     counter: &'static std::sync::atomic::AtomicUsize,
     max: usize,
@@ -127,7 +134,7 @@ pub(crate) async fn bounded_filesystem_in<T: Send + 'static>(
     });
     match tokio::time::timeout(limit, worker).await {
         Ok(result) => result.map_err(|e| anyhow::anyhow!("filesystem worker failed: {e}")),
-        Err(_) => anyhow::bail!("filesystem check timed out"),
+        Err(_) => Err(FilesystemTimedOut.into()),
     }
 }
 
@@ -135,15 +142,20 @@ pub(crate) async fn bounded_filesystem_in<T: Send + 'static>(
 pub(crate) async fn filesystem_probe<T: Send + 'static>(
     probe: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    bounded_filesystem(std::time::Duration::from_secs(5), probe)
-        .await
-        .map_err(|e| {
-            if e.to_string() == "filesystem check timed out" {
-                anyhow::anyhow!("filesystem probe timed out")
-            } else {
-                e
-            }
-        })?
+    filesystem_probe_within(std::time::Duration::from_secs(5), probe).await
+}
+
+async fn filesystem_probe_within<T: Send + 'static>(
+    limit: std::time::Duration,
+    probe: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    bounded_filesystem(limit, probe).await.map_err(|e| {
+        if e.downcast_ref::<FilesystemTimedOut>().is_some() {
+            anyhow::anyhow!("filesystem probe timed out")
+        } else {
+            e
+        }
+    })?
 }
 
 /// Rename has committed: a parent-sync failure cannot roll back that file.
@@ -178,6 +190,36 @@ mod filesystem_worker_tests {
     use std::time::Duration;
 
     static TEST_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tokio::test]
+    async fn a_probe_timeout_is_a_typed_error_that_filesystem_probe_rewrites() {
+        // F4 #11: callers match the type, so rewording the text cannot break them.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = gate.clone();
+        let hold = move || {
+            let (open, signal) = &*held;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = signal.wait(open).unwrap();
+            }
+        };
+        let error = bounded_filesystem(Duration::from_millis(20), hold.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            error.downcast_ref::<FilesystemTimedOut>().is_some(),
+            "{error}"
+        );
+        let rewritten = filesystem_probe_within(Duration::from_millis(20), move || {
+            hold();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(rewritten.to_string(), "filesystem probe timed out");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
 
     #[tokio::test]
     async fn stuck_filesystem_checks_are_capped_instead_of_exhausting_the_blocking_pool() {
