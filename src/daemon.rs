@@ -5310,6 +5310,25 @@ mod tests {
         assert!(!long.join("hub.sock").exists());
     }
 
+    /// `bind` after a lease was dropped. Another test's child can sit between
+    /// fork and exec holding copies of the lease flock and listener fds (every
+    /// fd we open is CLOEXEC, so this ends at exec), which makes a released
+    /// lease look live. Retry only that transient refusal, bounded.
+    fn bind_settled(path: &Path) -> Result<BoundSocket> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match bind(path) {
+                Err(error)
+                    if error.to_string().contains("already listening")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn binding_refuses_live_and_stale_unleased_sockets_with_recovery_steps() {
         use std::os::unix::fs::MetadataExt;
@@ -5329,10 +5348,10 @@ mod tests {
         drop(live);
         assert_refused();
         std::fs::remove_file(&socket).unwrap();
-        drop(bind(&socket).unwrap());
+        drop(bind_settled(&socket).unwrap());
         std::fs::remove_file(&socket).unwrap();
         let later_legacy = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let error = bind(&socket).unwrap_err().to_string();
+        let error = bind_settled(&socket).unwrap_err().to_string();
         assert!(error.contains("Unleased socket"), "{error}");
         let _client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         later_legacy.accept().unwrap();
@@ -5462,22 +5481,7 @@ mod tests {
         let live = bind(&path).unwrap();
         assert!(bind(&path).is_err(), "live socket must be refused");
         drop(live);
-        // Another test's child can sit between fork and exec holding copies of
-        // the lease flock and listener fds (every fd we open is CLOEXEC, so
-        // this ends at exec). Retry only that transient refusal, bounded.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let replacement = loop {
-            match bind(&path) {
-                Ok(bound) => break bound,
-                Err(error)
-                    if error.to_string().contains("already listening")
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("stale socket was not replaced: {error:#}"),
-            }
-        };
+        let replacement = bind_settled(&path).expect("stale socket was not replaced");
         drop(replacement);
     }
 
