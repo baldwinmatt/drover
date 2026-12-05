@@ -309,23 +309,50 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
         }
         drop(connections);
         std::thread::sleep(Duration::from_millis(1200));
-        let mut socket = UnixStream::connect(socket).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        writeln!(
-            socket,
-            "{}",
-            if spoke_mode {
-                r#"{"op":"hello"}"#
-            } else {
-                r#"{"op":"overview"}"#
+        // The kernel keeps the closed connections queued, so the daemon drains
+        // them in a burst and can hit the limit again. On macOS an accept(2)
+        // that fails with EMFILE also discards the connection at the head of
+        // the queue, which can be this probe. Probe until one is answered.
+        let request = if spoke_mode {
+            r#"{"op":"hello"}"#
+        } else {
+            r#"{"op":"overview"}"#
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut attempts = Vec::new();
+        loop {
+            let reply = (|| -> Result<String, String> {
+                let mut probe = UnixStream::connect(&socket).map_err(|e| e.to_string())?;
+                probe
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|e| e.to_string())?;
+                writeln!(probe, "{request}").map_err(|e| e.to_string())?;
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(probe), &mut line)
+                    .map_err(|e| e.to_string())?;
+                let value: serde_json::Value =
+                    serde_json::from_str(&line).map_err(|e| format!("{e}: {line:?}"))?;
+                if value["ok"] == true {
+                    Ok(line)
+                } else {
+                    Err(line)
+                }
+            })();
+            match reply {
+                Ok(_) => break,
+                Err(error) => attempts.push(error),
             }
-        )
-        .unwrap();
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(socket), &mut line).unwrap();
-        assert_eq!(json(&line)["ok"], true);
+            assert!(
+                Instant::now() < deadline,
+                "{} never answered after resources returned: {attempts:?}",
+                if spoke_mode { "spoke" } else { "hub" }
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "daemon exited while recovering: {attempts:?}"
+        );
         #[cfg(target_os = "linux")]
         {
             use std::io::BufRead;
