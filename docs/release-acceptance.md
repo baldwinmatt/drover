@@ -1,6 +1,6 @@
 # Release-candidate acceptance report
 
-> **Status: candidate `d6ae13067c1be14803a7b2c9ee84b9f3f7e0ee77` (0.1.0) cut December 5, 2026. Owner provenance sign-off and real-CLI acceptance are PENDING; nothing here is signed off.** The candidate is identified by its commit SHA only (no tag). The archives below are bound to that commit, not to the docs commit that records them (this docs commit follows the candidate and is not part of any archive). The older evidence further down was produced on December 2, 2026 for the earlier candidate `89edb794df68987cdc3272a2bf46c3abcede6d5b` and does not cover the new candidate.
+> **Status: candidate `d6ae13067c1be14803a7b2c9ee84b9f3f7e0ee77` (0.1.0) cut December 5, 2026. The owner signed off on this candidate on December 5, 2026 (see the sign-off line below). The SSH mixed-host acceptance was waived and the Linux browser gate was not run.** The candidate is identified by its commit SHA only (no tag). The archives below are bound to that commit, not to the docs commit that records them (this docs commit follows the candidate and is not part of any archive). The older evidence further down was produced on December 2, 2026 for the earlier candidate `89edb794df68987cdc3272a2bf46c3abcede6d5b` and does not cover the new candidate.
 >
 > Re-cut checklist for `d6ae130` (an unchecked box means not done):
 > - [x] Candidate frozen from a clean `main` at `d6ae130`.
@@ -9,7 +9,7 @@
 > - [x] Archives regenerated with `tools/package-release.py` for macOS and Linux (hashes below) and smoke-tested (`--help`, `doctor`, hub login page, authenticated API call, state-directory modes, second-hub refusal).
 > - [x] `tests/acceptance/local.mjs` (real Claude/Codex/OpenCode): **run by the owner (not an agent) on December 5, 2026** against a checkout built at `d6ae130` with `cargo build --locked`, one CLI per run, on macOS with Herdr 0.9.5. All three passed (see "Owner-run local acceptance" below). This is a record of results, not a sign-off.
 > - [ ] `tests/acceptance/mixed.mjs` (real SSH mixed host and Linux single host): **waived by owner, no SSH target available; not run.** This is not a pass.
-> - [ ] Fresh owner provenance sign-off bound to `d6ae130` and the archive hashes below: **pending, owner only.**
+> - [x] Owner provenance sign-off bound to `d6ae130` and the archive hashes below: **given by the owner on December 5, 2026.** This line records the owner's statement that 0.1.0 is signed off; it is not a new review. The sign-off was given with the mixed-host run waived and the Linux browser gate not run (both listed above and under Known gaps).
 
 ### Owner-run local acceptance (December 5, 2026, candidate `d6ae130`)
 
@@ -25,7 +25,7 @@ The first Codex attempt failed because Codex showed a self-update prompt (0.173.
 
 The raw per-CLI result files, state-only snapshots and surviving ledgers are kept locally by the owner and are not committed. The temporary run directories used by the fixture are not durable.
 
-Not run: `tests/acceptance/mixed.mjs` (waived by the owner; no SSH target available) and the Linux browser gate. Owner provenance sign-off is pending.
+Not run: `tests/acceptance/mixed.mjs` (waived by the owner; no SSH target available) and the Linux browser gate. The owner signed off on the candidate on December 5, 2026 with those two items outstanding.
 
 ### Candidate d6ae130 archives (December 5, 2026)
 
@@ -74,7 +74,7 @@ All Drover-generated first-task non-submission diagnostics, including legacy rea
 
 - **Release version.** The release is 0.1.0 and Cargo.toml stays 0.1.0 (owner decision, 2026-12-05); there is no 1.0.0 bump.
 - **Version naming.** Releases shift right with a leading zero: what planning called v1.0 is 0.1.0 and v1.1 is 0.1.1.
-- **Local real-CLI acceptance recorded; sign-off still pending.** The owner ran `tests/acceptance/local.mjs` against `d6ae130` on December 5, 2026 (results below). Owner provenance sign-off has not been given.
+- **Local real-CLI acceptance recorded; owner sign-off given.** The owner ran `tests/acceptance/local.mjs` against `d6ae130` on December 5, 2026 (results below) and signed off on the candidate the same day.
 - **Mixed-host SSH acceptance waived.** `tests/acceptance/mixed.mjs` was waived by the owner on December 5, 2026 because no SSH target is available; it was not run. Only the existing fake-ssh/e2e coverage applies, so the Linux-spoke and mixed-host behaviors (remote launch/reconcile, lost launch reply, spoke protocol 5 over real SSH, Linux single-host hub via SSH forwarding, remote map/document flow) remain unverified against real SSH for this candidate.
 - **Run moves descoped.** Moving a run between workstreams is not part of 0.1.0; old `run_moved` ledger records still display.
 - **Include archived gating (F4 #8)** and **`sync_committed_parent` is log-only (F4 #10):** left as is for 0.1.0.
