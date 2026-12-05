@@ -22,7 +22,7 @@ Choose a frontier ticket, review its workstream, host, workflow, CLI, model and 
 
 The run receives a targeted Wayfinder invocation with the authoritative map path and exact ticket, plus the Drover reporting/question instructions. The run and ticket are linked, but run completion does not resolve a ticket automatically.
 
-A confirmed failure to start releases only that dispatch's claim token. An uncertain launch retains the claim and is never automatically repeated. Interrupted pre-launch intents recover as confirmed non-launches, and their own claims are released when the authoritative host is reachable. A lost browser response offers **Check accepted run**, then an explicit same-ID retry if the hub never accepted it. Independent browser tabs keep separate recovery records.
+A confirmed failure to start releases only that dispatch's claim token. Archiving such a failed run retries the release first and is refused while the release is unconfirmed (`claim_release_pending` in the run summary). If the claim can never be released, **Archive anyway** abandons it (`Claim abandoned by owner` appears in the run detail) and the ticket stays claimed in the map until you free it there. An uncertain launch retains the claim and is never automatically repeated. Interrupted pre-launch intents recover as confirmed non-launches, and their own claims are released when the authoritative host is reachable. A lost browser response offers **Check accepted run**, then an explicit same-ID retry if the hub never accepted it. Independent browser tabs keep separate recovery records.
 
 Local Wayfinder callers use the same cooperative claim operation:
 
