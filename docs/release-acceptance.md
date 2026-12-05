@@ -7,9 +7,25 @@
 > - [x] macOS gates at `d6ae130` (Rust 1.95.0): `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (257 library + 143 `e2e` + 3 `run_names`, all passing), the 19 Chrome suites chained by `npm test` in `tests/browser` (Chrome 158.0.8127.108), and 5 Python packager tests.
 > - [x] Linux gates at `d6ae130` in native aarch64 container `drover20-linux-native` as UID 65534, built from the verified source archive (idle: load average 0.27 at start): fmt, clippy, `cargo test --locked` (255 library + 143 `e2e` + 3 `run_names`, all passing) and 5 Python tests. The container has no Chrome, so the Linux browser gate was not run.
 > - [x] Archives regenerated with `tools/package-release.py` for macOS and Linux (hashes below) and smoke-tested (`--help`, `doctor`, hub login page, authenticated API call, state-directory modes, second-hub refusal).
-> - [ ] `tests/acceptance/local.mjs` (real Claude/Codex/OpenCode): **not run**; the owner has not approved paid runs for this session. Owner must run it.
+> - [x] `tests/acceptance/local.mjs` (real Claude/Codex/OpenCode): **run by the owner (not an agent) on December 5, 2026** against a checkout built at `d6ae130` with `cargo build --locked`, one CLI per run, on macOS with Herdr 0.9.5. All three passed (see "Owner-run local acceptance" below). This is a record of results, not a sign-off.
 > - [ ] `tests/acceptance/mixed.mjs` (real SSH mixed host and Linux single host): **waived by owner, no SSH target available; not run.** This is not a pass.
 > - [ ] Fresh owner provenance sign-off bound to `d6ae130` and the archive hashes below: **pending, owner only.**
+
+### Owner-run local acceptance (December 5, 2026, candidate `d6ae130`)
+
+The owner (not an agent) ran `node tests/acceptance/local.mjs <cli>` from a checkout built at `d6ae13067c1be14803a7b2c9ee84b9f3f7e0ee77` with `cargo build --locked`, one CLI per run, on macOS with Herdr 0.9.5. Each run exercised the actual MCP bridge, a state-only hub restart, a browser answer and a verified delayed wake, and each reported conversation identity, state-only restart, delayed wake and the ledger-only outline as true.
+
+| CLI | Version | Result |
+| --- | --- | --- |
+| Claude Code | 2.1.337 | PASS; also PASS for actual Claude adoption and exact browser native Exit |
+| Codex | 0.173.0 | PASS (second attempt; see below) |
+| OpenCode | 2.4.2 | PASS |
+
+The first Codex attempt failed because Codex showed a self-update prompt (0.173.0 to 0.174.0) on first launch. Drover correctly reported that Codex was waiting on a native request and to open the pane, and Herdr refused to type into the blocked pane. The owner chose "Skip until next version" and re-ran; that run passed. See the [recovery and release guide](recovery-and-release.md) for the pre-run step.
+
+The raw per-CLI result files, state-only snapshots and surviving ledgers are kept locally by the owner and are not committed. The temporary run directories used by the fixture are not durable.
+
+Not run: `tests/acceptance/mixed.mjs` (waived by the owner; no SSH target available) and the Linux browser gate. Owner provenance sign-off is pending.
 
 ### Candidate d6ae130 archives (December 5, 2026)
 
@@ -27,7 +43,7 @@ Verification date for the earlier candidate `89edb79`: December 2, 2026. The arc
 | --- | --- |
 | Setup and diagnostics | Pinned Rust 1.95.0 / Cargo.lock native builds. `doctor` names missing dependencies, missing/current Herdr session integrations, unavailable selected sessions, invalid checkout, MCP stdio/socket prerequisites and last-known run-scoped report evidence and SSH spoke handshake. Process tests verify failure remedies and no files created in the diagnostic working directory. Actual local fixture checks doctor against its launched CLI, checkout, hub socket and run. |
 | Priority queue | Rust and Chrome: now before next, parked hidden, raising priority admits immediately, project map decisions follow project priority, equal-priority age ordering. |
-| All three CLIs | Actual macOS Claude 2.1.334, Codex 0.172.0 and OpenCode 2.4.2 launch/status/artifact/question/browser answer. Each restarts the hub from only state.json and receives a later same-conversation wake/retrieval after its one-second live wait ends. |
+| All three CLIs | At the December 2 candidate `89edb79`: actual macOS Claude 2.1.334, Codex 0.172.0 and OpenCode 2.4.2 launch/status/artifact/question/browser answer. Each restarts the hub from only state.json and receives a later same-conversation wake/retrieval after its one-second live wait ends. |
 | Native approvals | Exact local Claude startup Trust folder/Exit; fresh identity and directory/menu recheck. Rust/Chrome reject stale/unknown/reused requests and preserve uncertain outcomes. Codex, OpenCode and remote unsupported approvals use Open pane; no App Server/HTTP approval ownership claimed. |
 | Adoption/workflows | Actual local Claude adoption records native conversation/terminal; Rust/Chrome verify reuse refusal, immutable workflow revisions and override previews across edits. |
 | GitHub observation/handoff | Live public rust-lang/rustlings PR 2457 through a transparent GET-only recorder: agent report/provider observation share one artifact; browser acknowledgment survives refresh and hub restart, retaining provider PR state. Ten GETs; unavailable protected policy endpoints do not imply known policy. No private-repository coverage claimed. |
@@ -58,7 +74,7 @@ All Drover-generated first-task non-submission diagnostics, including legacy rea
 
 - **Release version.** The release is 0.1.0 and Cargo.toml stays 0.1.0 (owner decision, 2026-12-05); there is no 1.0.0 bump.
 - **Version naming.** Releases shift right with a leading zero: what planning called v1.0 is 0.1.0 and v1.1 is 0.1.1.
-- **Re-cut acceptance not yet run.** `tests/acceptance/local.mjs` has not been run against `d6ae130`; the owner must run it before sign-off. Nothing here records it as done.
+- **Local real-CLI acceptance recorded; sign-off still pending.** The owner ran `tests/acceptance/local.mjs` against `d6ae130` on December 5, 2026 (results below). Owner provenance sign-off has not been given.
 - **Mixed-host SSH acceptance waived.** `tests/acceptance/mixed.mjs` was waived by the owner on December 5, 2026 because no SSH target is available; it was not run. Only the existing fake-ssh/e2e coverage applies, so the Linux-spoke and mixed-host behaviors (remote launch/reconcile, lost launch reply, spoke protocol 5 over real SSH, Linux single-host hub via SSH forwarding, remote map/document flow) remain unverified against real SSH for this candidate.
 - **Run moves descoped.** Moving a run between workstreams is not part of 0.1.0; old `run_moved` ledger records still display.
 - **Include archived gating (F4 #8)** and **`sync_committed_parent` is log-only (F4 #10):** left as is for 0.1.0.
