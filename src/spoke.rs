@@ -552,6 +552,25 @@ pub async fn relay(socket: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Reopen a state directory just released. Another test's child can sit
+    /// between fork and exec holding a copy of the released flock descriptor
+    /// (all of ours are CLOEXEC, so it ends at exec); retry only that
+    /// transient refusal, bounded.
+    fn reopen(dir: &Path) -> Result<Spoke> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match Spoke::open(dir, HerdrClient::new("herdr-unused", "none")) {
+                Err(error)
+                    if error.to_string().contains("already using")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[test]
     fn the_journal_is_private_even_in_a_directory_left_world_readable() {
         // F2b #11.
@@ -614,7 +633,7 @@ mod tests {
         );
         drop(first);
         assert!(
-            Spoke::open(dir.path(), herdr).is_ok(),
+            reopen(dir.path()).is_ok(),
             "released state lock remained held"
         );
     }
@@ -663,7 +682,7 @@ mod tests {
             j.entries.insert("r2".into(), JournalEntry { reply: None });
             j.save().unwrap();
         }
-        let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
+        let spoke = reopen(dir.path()).unwrap();
         let out = spoke
             .handle(SpokeRequest::Outcome {
                 request_id: "r2".into(),
