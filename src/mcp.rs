@@ -493,8 +493,31 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
             running.insert(k, (task, sending));
         }
     }
-    while tasks.join_next().await.is_some() {}
+    drain_after_eof(&inflight, &mut tasks, EOF_GRACE).await;
     Ok(())
+}
+
+/// How long the bridge keeps finishing replies after stdin closes.
+const EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stdin closed, so the agent is gone. Abort calls that have not begun
+/// writing a reply (an unanswered question must not consume an answer nobody
+/// will see), let replies already being written finish, and time-box the rest.
+async fn drain_after_eof(
+    inflight: &InFlight,
+    tasks: &mut tokio::task::JoinSet<()>,
+    grace: std::time::Duration,
+) {
+    for (task, sending) in inflight.lock().unwrap().drain().map(|(_, v)| v) {
+        if !sending.swap(true, Ordering::AcqRel) {
+            task.abort();
+        }
+    }
+    let finish = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(grace, finish).await.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
 }
 
 /// Write the MCP config file for `run_id` and return the extra arguments that
@@ -606,6 +629,30 @@ pub fn launch_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stdin_eof_aborts_unanswered_calls_but_lets_a_started_reply_finish() {
+        let inflight: InFlight = Arc::default();
+        let mut tasks = tokio::task::JoinSet::new();
+        let hour = std::time::Duration::from_secs(3600);
+        let waiting = Arc::new(AtomicBool::new(false));
+        let h = tasks.spawn(async move { tokio::time::sleep(hour).await });
+        inflight.lock().unwrap().insert("1".into(), (h, waiting));
+        let sending = Arc::new(AtomicBool::new(true));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let w = wrote.clone();
+        let h = tasks.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            w.store(true, Ordering::Release);
+        });
+        inflight.lock().unwrap().insert("2".into(), (h, sending));
+        // Untracked work is time-boxed too.
+        tasks.spawn(async move { tokio::time::sleep(hour).await });
+        let started = std::time::Instant::now();
+        drain_after_eof(&inflight, &mut tasks, std::time::Duration::from_secs(1)).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(wrote.load(Ordering::Acquire), "started reply must finish");
+        assert!(tasks.is_empty());
+    }
     #[tokio::test]
     async fn invalid_status_artifact_identifies_the_item_and_unapplied_status() {
         let bridge = Bridge {
