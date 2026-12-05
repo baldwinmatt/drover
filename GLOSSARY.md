@@ -44,6 +44,15 @@ The Drover instance on a managed remote execution host that connects its local a
 A planning record owned by one project that names a destination and tracks the decision tickets needed to reach it.  
 _Avoid_: Wayfinder map
 
+**Needs you**  
+The UI name for the attention queue.
+
+**Execution host**  
+A machine where agent runs execute: the hub's own machine (host `local`) or a remote machine managed through a spoke over SSH.
+
+**Ledger**  
+The append-only `ledger.jsonl` history of owner-visible events. It feeds history and recovery; `state.json` remains authoritative for current work.
+
 **Frontier**  
 The open, unblocked, unclaimed decision tickets on a map.
 
@@ -52,3 +61,15 @@ A work product or reference tracked in Drover, such as a document, pull request,
 
 **PR handoff**  
 An agent's explicit request for the owner to take over a pull request.
+
+**Attachment**  
+The association of an artifact with a project, workstream or run.
+
+**Ticket**  
+A decision or work item listed on a map. **Dispatch** starts a run for a frontier ticket; a **claim** marks the ticket as taken so no other writer dispatches it.
+
+**Document run**  
+An agent run seeded from an attached document, which reads it and asks the owner for direction.
+
+**Archive**  
+An explicit owner action that hides a finished or failed run from the default lists. It never exits a pane or resolves a ticket, and **Restore** reverses it.

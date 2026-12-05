@@ -2,7 +2,7 @@
 
 Issues and specs for this repo live as markdown files in `.scratch/`.
 
-The active Wayfinder map is [Drover v1.0](../../.scratch/drover-v1/map.md).
+The active map is Drover v1.0 at `.scratch/drover-v1/map.md`. `.scratch/` is Git-ignored, so it exists only in a local checkout that has the planning tree; it is not part of a public clone.
 
 ## Conventions
 

@@ -50,7 +50,7 @@ Drover records the selected session with each run. Restarting with the same sele
 ## Tests
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets && cargo test
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 cargo build && (cd tests/browser && npm ci && npm test)   # headless Chrome UI test
 ```
 

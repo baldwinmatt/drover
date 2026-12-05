@@ -6,7 +6,7 @@ Build the frontier ticket of type `build` on the Drover v1 map. Any agent can ru
 
 ## Procedure
 
-1. **Orient.** Read `AGENTS.md`, `GLOSSARY.md`, `docs/agents/issue-tracker.md`, `.scratch/drover-v1/spec.md` and `.scratch/drover-v1/map.md`. Use glossary terms in code, tickets and reports.
+1. **Orient.** This procedure requires the local, Git-ignored `.scratch/drover-v1/` planning tree; without it, stop and ask for it. Read `AGENTS.md`, `GLOSSARY.md`, `docs/agents/issue-tracker.md`, `.scratch/drover-v1/spec.md` and `.scratch/drover-v1/map.md`. Use glossary terms in code, tickets and reports.
 
 2. **Take the frontier.** Apply the tracker's **Frontier** operation to `Type: build` tickets, lowest number first. Branch on what you find:
    - **Frontier ticket exists:** take it.
@@ -23,7 +23,7 @@ Build the frontier ticket of type `build` on the Drover v1 map. Any agent can ru
 5. **Branch.** Create `slice-<NN>-<slug>` from `main`, or from the previous slice's branch while that slice is unmerged. Commit on this branch only; the owner pushes and merges.
 
 6. **Implement and verify.** Done when all of these hold:
-   - `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` are clean.
+   - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` are clean.
    - The ticket's demo has run end to end in a real browser.
    - The demo has run against a real local Herdr session when `herdr` is installed.
 

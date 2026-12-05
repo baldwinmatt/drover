@@ -1,12 +1,12 @@
 # Drover
 
-You are operating in the context of a wider project called Drover. This project uses custom instructions, capabilities and data to optimize ChatGPT for a more narrow set of tasks.
+Drover tracks a developer’s coding-agent work and the results it produces. It is a Rust hub/spoke tracker for Claude Code, Codex and OpenCode runs.
 
 ## Agent skills
 
 ### Issue tracker
 
-Issues and Wayfinder maps live in local Markdown under `.scratch/`. See `docs/agents/issue-tracker.md`.
+Issues and maps live in local Markdown under `.scratch/`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

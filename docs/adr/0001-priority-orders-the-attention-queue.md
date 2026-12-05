@@ -1,8 +1,8 @@
 # Priority gates and orders the attention queue
 
-The attention queue is ordered by priority, then age (oldest first), and only items at priority `next` or higher appear. Workstreams and projects each carry a priority (`now`, `next`, `later`, `parked`; raised or lowered with `+`/`-`). An item inherits its workstream's priority, and a Wayfinder map decision inherits its project's. Items below `next` stay on their workstream or project but never enter the queue.
+The attention queue is ordered by priority, then age (oldest first), and only items at priority `next` or higher appear. Workstreams and projects each carry a priority (`now`, `next`, `later`, `parked`; raised or lowered with `+`/`-`). An item inherits its workstream's priority, and a map decision inherits its project's. Items below `next` stay on their workstream or project but never enter the queue.
 
-This replaces the by-type ordering (approvals, questions, decisions, PRs, host warnings) from [What goes to the top of the attention queue?](../../.scratch/drover-v1/issues/08-queue.md). The owner decides what matters by ranking the work, so one setting controls both what interrupts them and in what order. The by-type ordering ranked an approval in a parked workstream above a PR in the one they are focused on.
+This replaces the original by-type ordering (approvals, then questions, decisions, PRs and host warnings, each by nearest deadline, then age), which was recorded in the v1 planning ticket "What goes to the top of the attention queue?". The owner decides what matters by ranking the work, so one setting controls both what interrupts them and in what order. The by-type ordering ranked an approval in a parked workstream above a PR in the one they are focused on.
 
 ## Considered options
 

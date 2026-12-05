@@ -71,4 +71,4 @@ The `skipped_records` count in `/api/ledger` covers malformed complete records i
 
 ## Verification
 
-Run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, `cargo build`, then `npm ci --prefix tests/browser && npm test --prefix tests/browser`. The artifact Chrome suite uses a read-only synthetic GitHub API and checks report replay, scoped detach/reattach, identity reuse, recurring triggers, acknowledgments, provider failure and restart without the ledger. Rust tests cover atomic failures, local file aliases and credential/private-text exclusion.
+Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`, then `npm ci --prefix tests/browser && npm test --prefix tests/browser`. The artifact Chrome suite uses a read-only synthetic GitHub API and checks report replay, scoped detach/reattach, identity reuse, recurring triggers, acknowledgments, provider failure and restart without the ledger. Rust tests cover atomic failures, local file aliases and credential/private-text exclusion.
