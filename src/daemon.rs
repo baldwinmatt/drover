@@ -3838,16 +3838,7 @@ impl Hub {
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
     /// never receives the action.
     async fn focus(&self, run_id: &str) -> Result<RunView> {
-        let run = self
-            .store
-            .lock()
-            .unwrap()
-            .data
-            .runs
-            .iter()
-            .find(|r| r.id == run_id)
-            .cloned()
-            .with_context(|| format!("unknown run {run_id}"))?;
+        let run = self.recorded_run(run_id)?;
         let panes = self
             .host_panes(&run.host)
             .await
