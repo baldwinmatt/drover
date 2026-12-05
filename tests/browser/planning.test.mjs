@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {clickStable} from './actions.mjs';
 // Real Chrome + real hub + synthetic tracker, documents and panes.
 import puppeteer from 'puppeteer-core';
@@ -26,6 +28,13 @@ try{
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
  await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name',{visible:true});
+ const focusMapDecision=async selector=>{const disclosure=await page.$eval(selector,e=>{const d=e.closest('details[data-disclosure^="map-record:"]');return d&&!d.open?d.dataset.disclosure:null;});if(disclosure)await clickStable(page,`details[data-disclosure="${disclosure}"] > summary`);
+  // A passive render can detach Puppeteer's queried handle before page.focus uses it.
+  const focused=await page.evaluate(selector=>{const target=document.querySelector(selector);if(!target?.isConnected||target.disabled)return false;target.focus();return target===document.activeElement;},selector);
+  assert(focused,'current connected decision field must actually receive focus');
+  assert(await page.evaluate(selector=>document.querySelector(selector)===document.activeElement,selector),'decision field must actually retain focus');
+ };
+ const expandMapGroup=async group=>{const selector=`details[data-map-group="${group}"]`;if(!await page.$eval(selector,e=>e.open))await clickStable(page,selector+' > summary');await page.waitForFunction(group=>document.querySelector(`details[data-map-group="${group}"]`)?.open,{},group);};
  const api=async(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,{method:b===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(JSON.stringify(v));return v;},path,body);
  const waitForRunning=async()=>page.waitForSelector('#detail [data-status="running"]').catch(async e=>{console.error('planning launch did not reach running',await page.$eval('#banner',e=>e.innerText),((await api('/run-summaries/v1')).runs??[]).map(({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})=>({id,status,detail,awaiting_owner,source_stage,launch_prompt_outcome})));throw e;});
  // A map and its owner decisions can be tracked before any workstream exists.
@@ -50,15 +59,29 @@ try{
  assert(await page.$eval('[data-update-map]',f=>f.closest('details').open),'timestamp-only poll collapsed the map form');
  await page.evaluate(()=>render());
  assert(await page.$eval('[data-update-map]',f=>f.closest('details').open),'a meaningful rerender collapsed the map form');
+ // A poll can render synchronously before the browser delivers a disclosure's toggle event.
+ const groupRenders=await page.evaluate(()=>{
+  const events=[],detail=document.getElementById('detail'),group='resolved',id=document.querySelector('[data-map-group="resolved"]').dataset.mapId,key=mapGroupKey(id,group);
+  const listener=e=>{if(e.target.matches?.('[data-map-group]'))events.push({open:e.target.open,connected:e.target.isConnected});};document.addEventListener('toggle',listener,true);
+  const state=()=>({open:document.querySelector('[data-map-group="resolved"]').open,preference:mapGroupPreferences.get(key)??null,stored:localStorage.getItem(key),events:events.length,rows:detail.querySelectorAll('[data-map-ticket]').length,scrollHeight:detail.scrollHeight,scrollTop:detail.scrollTop,focus:document.activeElement?.dataset.key??document.activeElement?.tagName});
+  const results=[];try{for(const desired of [true,false]){const group=document.querySelector('[data-map-group="resolved"]');if(group.open!==desired)group.querySelector('summary').click();detail.scrollTop=detail.scrollHeight;const before=state();render();results.push({desired,before,after:state()});}}finally{document.removeEventListener('toggle',listener,true);}return results;
+ });
+ for(const result of groupRenders){assert.equal(result.after.open,result.desired,'a render lost the current disclosure state before toggle delivery: '+JSON.stringify(result));assert.equal(result.after.scrollTop,result.before.scrollTop,'a disclosure rerender moved the reading position');assert.equal(result.after.focus,result.before.focus,'a disclosure rerender changed focus');}
+ // Expand the counted resolved group to retain an overflowing reading fixture.
+ await page.$eval('[data-map-group="resolved"]',e=>e.open=true);
  // Restoring focus during a real render must preserve the owner's reading position.
- await page.focus('[data-map-decision] textarea');
+ await focusMapDecision('[data-map-ticket="1"] [data-map-decision] textarea');
  const scroll=await page.evaluate(()=>{const detail=document.getElementById('detail');if(detail.scrollHeight<=detail.clientHeight)throw Error('scroll regression needs overflowing content');detail.scrollTop=detail.scrollHeight;const before=detail.scrollTop;if(before<500)throw Error('scroll fixture is too short');render();return {before,after:detail.scrollTop};});
  assert.equal(scroll.after,scroll.before,'restored focus scrolled the detail pane');
+ if(process.env.MAP_GROUP_ONLY==='1'){assert.deepEqual(errors,[]);console.log('map disclosure immediate-render open/closed, focus and scroll regression passed');}
+ else {
  await page.$eval('[data-update-map]',f=>f.closest('details').open=false);
  // Ordinary textarea blur must not release the pressed rail node early.
- await page.focus('[data-map-decision] textarea');
- const projectPoint=await page.$eval(`#rail [data-sel="proj:${empty}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
- await page.mouse.move(projectPoint.x,projectPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-register-map]');
+ await focusMapDecision('[data-map-ticket="1"] [data-map-decision] textarea');
+ // Query and measure in one page turn: a polled rail can detach a Puppeteer $eval handle.
+ const projectPoint=await page.evaluate(selector=>{const row=document.querySelector(selector);if(!row?.isConnected)return null;const r=row.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;if(!r.width||!r.height||document.elementFromPoint(x,y)?.closest('[data-sel]')!==row)return null;return{x,y};},`#rail [data-sel="proj:${empty}"]`);assert(projectPoint,'the actual project press requires a connected visible hit-tested target');
+ const pointerTrace=[];const tracePointer=async phase=>pointerTrace.push({phase,...await page.evaluate(({point,project})=>{const element=document.elementFromPoint(point.x,point.y),row=document.querySelector(`#rail [data-sel="proj:${project}"]`),rect=row?.getBoundingClientRect();return {sel,hit:element?.closest('[data-sel]')?.dataset.sel,hitTag:element?.tagName,rowConnected:row?.isConnected,rect:rect&&{x:rect.x,y:rect.y,width:rect.width,height:rect.height},railScroll:$('rail').scrollTop,held:pointerRenderHeld,pointers:[...renderingPointers],deferred:deferredRender,scope:connection.scope,mutations:mutationsAvailable(),refreshing};},{point:projectPoint,project:empty})});
+ await tracePointer('before-move');await page.mouse.move(projectPoint.x,projectPoint.y);await tracePointer('before-down');await page.mouse.down();await tracePointer('after-down');await page.evaluate(()=>refresh(true));await tracePointer('after-refresh');await page.mouse.up();await tracePointer('after-up');await page.waitForSelector('[data-register-map]').catch(async error=>{await tracePointer('failure');console.log(JSON.stringify({phase:'planning-pointer-failure',point:projectPoint,pointerTrace}));throw error;});console.log(JSON.stringify({phase:'planning-pointer-success',point:projectPoint,pointerTrace}));
  await clickStable(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
  // Every positive cancellation path must release a deferred render without a mouseup.
  for(const release of ['blur','pointercancel','lostpointercapture']) {
@@ -76,13 +99,15 @@ try{
  // Refresh observes revised wording during the press, but the owner still
  // sees the original form. Its displayed revision must authorize submission.
  await page.type('[data-map-decision] textarea','Outdated wording must not receive this answer');
+ await page.$eval('[data-map-answer]',e=>e.scrollIntoView({block:'center'}));
  const decisionPoint=await page.$eval('[data-map-answer]',e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
+ assert(await page.evaluate(({x,y})=>x>=0&&x<innerWidth&&y>=0&&y<innerHeight&&!!document.elementFromPoint(x,y)?.closest('[data-map-answer]'),decisionPoint),'the stale-answer gesture must target the visible owner action');
  await page.mouse.move(decisionPoint.x,decisionPoint.y);await page.mouse.down();
  writeFileSync(join(checkout,'independent/issues/01-choice.md'),'# Revised owner decision wording\nType: task\nStatus: open\nOwner decision: yes\n');
  await api('/maps/'+emptyMap.id+'/refresh',{});await page.evaluate(()=>refresh(true));
  assert(!await page.$eval('#detail',e=>e.innerText.includes('Revised owner decision wording')),'pressed form changed before release');
- const staleDecisionReply=page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname===`/api/maps/${emptyMap.id}/decisions/1`);
- await page.mouse.up();assert.equal((await(await staleDecisionReply).json()).outcome.kind,'refused','an answer must bind the displayed wording revision');await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('No decision files were written'));
+ const staleDecisionReply=page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname===`/api/maps/${emptyMap.id}/decisions/1/prepare`);
+ await page.mouse.up();assert.equal((await staleDecisionReply).status(),400,'an answer must bind the displayed wording revision before admission');await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('No decision files were written'));
  assert.match(readFileSync(join(checkout,'independent/issues/01-choice.md'),'utf8'),/Status: open/);assert(!readFileSync(join(checkout,'independent/map.md'),'utf8').includes('Outdated wording'));
  await page.waitForSelector('[data-map-decision] textarea');await page.$eval('[data-map-decision] textarea',e=>{e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));});
  await page.type('[data-map-decision] textarea','Choose green before a destination');await page.$eval('[data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>!document.querySelector('[data-map-decision]'));
@@ -96,8 +121,8 @@ try{
  await page.type('[data-map-ticket="2"] textarea:not([readonly])','Unsent original text');
  // Hold a definitive old-authority refusal until a new-authority draft exists.
  await page.setRequestInterception(true);let heldRefusal;
- const holdRefusal=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/2')&&req.method()==='POST'&&!heldRefusal){const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:JSON.stringify({...JSON.parse(req.postData()),revision:oldAuthorityMap.snapshot.revision})}),body=await r.json();assert.equal(body.outcome.kind,'refused');heldRefusal={req,body};return;}await req.continue();});page.on('request',holdRefusal);
- writeFileSync(join(checkout,'independent/map.md'),readFileSync(join(checkout,'independent/map.md'),'utf8')+'\nExternal update before old answer\n');await page.$eval('[data-map-ticket="2"] [data-decision-authority]',f=>f.requestSubmit());
+ const holdRefusal=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/2')&&req.method()==='POST'&&!heldRefusal){writeFileSync(join(checkout,'independent/map.md'),readFileSync(join(checkout,'independent/map.md'),'utf8')+'\nExternal update after preparation\n');const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()}),body=await r.json();assert.equal(body.outcome.kind,'refused');heldRefusal={req,body};return;}await req.continue();});page.on('request',holdRefusal);
+ await page.$eval('[data-map-ticket="2"] [data-decision-authority]',f=>f.requestSubmit());
  for(let i=0;!heldRefusal;i++){assert(i<100,'old refusal not received');await new Promise(r=>setTimeout(r,50));}
  const originalPending=await page.evaluate(map=>{const request_id=crypto.randomUUID(),storage_key='drover.mapDecision:'+map.id+':2:'+request_id,p={request_id,storage_key,answer:'Answer for original authority',revision:map.snapshot.revision,authority:{registration:map.source,registration_revision:map.registration_revision,checkout:map.snapshot.checkout,location:map.snapshot.location}};localStorage.setItem(storage_key,JSON.stringify(p));const orphan_id=crypto.randomUUID(),orphan_key='drover.mapDecision:'+map.id+':3:'+orphan_id;localStorage.setItem(orphan_key,JSON.stringify({...p,request_id:orphan_id,storage_key:orphan_key,answer:'Answer for absent original ticket'}));return p;},oldAuthorityMap);
  mkdirSync(join(checkout,'replacement'));mkdirSync(join(checkout,'replacement/issues'));writeFileSync(join(checkout,'replacement/map.md'),'# Replacement source\n');writeFileSync(join(checkout,'replacement/issues/02-new-choice.md'),'# Replacement choice\nType: task\nStatus: open\nOwner decision: yes\n');
@@ -114,7 +139,7 @@ try{
  const relocated=await browser.newPage();await relocated.goto(page.url());await relocated.waitForSelector('[data-map-ticket="2"] [data-decision-authority] textarea');assert.equal(await relocated.$eval('[data-map-ticket="2"] [data-decision-authority] textarea',e=>e.value),'');await relocated.type('[data-map-ticket="2"] [data-decision-authority] textarea','Answer for replacement only');await relocated.$eval('[data-map-ticket="2"] [data-decision-authority]',f=>f.requestSubmit());await relocated.waitForFunction(()=>!document.querySelector('[data-map-ticket="2"] [data-decision-authority]'));await relocated.close();
  await page.reload();await page.waitForSelector(`[data-frozen-decision="${originalPending.request_id}"]`);assert.equal(await page.$eval(`[data-frozen-decision="${originalPending.request_id}"]`,e=>e.value),'Answer for original authority');
  assert.equal(await page.evaluate(key=>JSON.parse(localStorage.getItem(key)).answer,originalPending.storage_key),'Answer for original authority');assert.doesNotMatch(readFileSync(join(checkout,'independent/issues/02-pending.md'),'utf8'),/## Answer/);assert.equal(readFileSync(join(checkout,'replacement/issues/02-new-choice.md'),'utf8').match(/Answer for replacement only/g).length,1);
- await page.$eval(`[data-decision-request="${originalPending.request_id}"]`,f=>f.requestSubmit());await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('authority changed'));
+ await page.$eval(`[data-decision-request="${originalPending.request_id}"]`,f=>f.requestSubmit());await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('Only a settled not-sent'));
  const discard=`[data-decision-request="${originalPending.request_id}"] [data-discard-decision]`;
  assert(await page.$(discard),'obsolete authority must offer explicit local recovery discard');
  page.once('dialog',dialog=>dialog.dismiss());await page.$eval(discard,e=>e.click());
@@ -127,12 +152,12 @@ try{
  const project=(await api('/projects',{name:'Planning project'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Source work'})).workstream.id;
  await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await clickStable(page, `#rail [data-sel="proj:${project}"]`);if(await page.$eval(`#rail [data-sel="proj:${project}"]`,e=>e.getAttribute('aria-expanded')==='false'))await clickStable(page, `#rail [data-sel="proj:${project}"] [data-tog]`);
  await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForFunction(()=>[...document.querySelectorAll('#rail .map')].some(e=>e.innerText.includes('Browser map')));const map=(await api('/planning')).planning.maps.find(m=>m.project_id===project).id;
- await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);await click('−');await page.waitForFunction(()=>!document.querySelector('#rail [data-sel^="map-decision:"]'));assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);await click('+');await page.waitForSelector(`#rail [data-sel="map-decision:${map}:5"]`);
- await clickStable(page, `#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
+ await page.waitForSelector(`#rail .qrow[data-sel="map:${map}"]`);await click('−');await page.waitForFunction(()=>!document.querySelector('#rail .qrow[data-sel^="map:"]'));assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);await click('+');await page.waitForSelector(`#rail .qrow[data-sel="map:${map}"]`);
+ await clickStable(page, `#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');await expandMapGroup('claimed');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
  // Restore the build ticket for the later dispatch-frontier scenario.
  writeFileSync(join(checkout,'issues/03-ticket.md'),'# Ticket 3\nType: build\nStatus: open\nBlocked by: 1\n\n## Demo\nSynthetic task only.\n');
  await api('/maps/'+map+'/refresh',{});await page.evaluate(()=>refresh(true));
- const form='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(form);await page.$eval(form,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/exact ticket 01[\s\S]*drover_ask_question/);
+ const form='[data-map-ticket="1"] [data-source-preview]';await page.waitForSelector(form);await page.$eval(form,f=>f.closest('details[data-panel-group]').open=true);await page.$eval(form,f=>f.requestSubmit());await page.waitForSelector('[data-confirm-source]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/exact ticket 01[\s\S]*drover_ask_question/);
  // Hub accepts dispatch, browser loses reply. Reload must retain a recovery action even though tracker is now claimed.
  await page.setRequestInterception(true);let dropped=false;
  const intercept=guardRequest(interceptionErrors,async req=>{if(!dropped&&req.url().endsWith('/api/source-launches')&&req.method()==='POST'){dropped=true;const response=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert(response.ok);await response.json();await req.abort('failed');}else await req.continue();});page.on('request',intercept);
@@ -141,10 +166,10 @@ try{
  // A structured question from the exact run can be answered and delivered while the map keeps the claim.
  const bridge=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(dir,'state/hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(bridge);let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',d=>{buffer+=d;const line=buffer.split('\n').find(l=>l.includes('"id":1'));if(line)resolve(JSON.parse(line));}));bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Which fixture option?',choices:['blue','green'],wait_seconds:30}}})+'\n');await page.waitForSelector('#questions [data-status="waiting"]');await click('green');assert.match((await reply).result.content[0].text,/green/);bridge.kill();
  // Explicit decisions use project priority, resolve through source and add map context exactly once.
- await clickStable(page, `#rail [data-sel="map-decision:${map}:5"]`);await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
+ await clickStable(page, `#rail .qrow[data-sel="map:${map}"]`);await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
  // A structured no-write stale refusal restores an editable answer and permits a fresh ID.
- const staleIds=[];const observeDecision=req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST')staleIds.push(JSON.parse(req.postData()).request_id);};page.on('request',observeDecision);
- const staleResponse=page.waitForResponse(r=>r.url().endsWith('/decisions/5')&&r.request().method()==='POST');await page.evaluate(()=>banner(''));
+ const staleIds=[];const observeDecision=req=>{if(/\/decisions\/5(?:\/prepare)?$/.test(req.url())&&req.method()==='POST')staleIds.push(JSON.parse(req.postData()).request_id);};page.on('request',observeDecision);
+ const staleResponse=page.waitForResponse(r=>r.url().endsWith('/decisions/5/prepare')&&r.request().method()==='POST');await page.evaluate(()=>banner(''));
  writeFileSync(join(checkout,'issues/02-ticket.md'),'# Other ticket changed\nType: build\nStatus: open\n');await page.$eval('[data-map-ticket="5"] [data-map-decision]',f=>f.requestSubmit());
  await staleResponse;
  await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('No decision files were written')&&document.querySelector('[data-map-ticket="5"] [data-map-decision] textarea')?.readOnly===false&&document.querySelector('[data-map-ticket="5"] [data-map-decision] textarea')?.value==='Use the fixture choice');
@@ -154,6 +179,8 @@ try{
  writeFileSync(join(checkout,'map.md.drover-lock'),'');chmodSync(checkout,0o500);
  await page.setRequestInterception(true);let decisionReplyLost=false;const decisionIds=[];
  const decisionIntercept=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/5')&&req.method()==='POST'){decisionIds.push(JSON.parse(req.postData()).request_id);if(!decisionReplyLost){decisionReplyLost=true;const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()});assert.equal(r.status,200);assert.equal((await r.json()).outcome.kind,'uncertain');await req.abort('failed');return;}}await req.continue();});page.on('request',decisionIntercept);
+ // The uncertain write resolves the ticket before showing its saved-answer recovery in Resolved.
+ await expandMapGroup('resolved');
  await page.$eval('[data-map-ticket="5"] [data-map-decision]',f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-ticket="5"] [data-map-decision]')?.innerText.includes('Retry saved decision'));
  assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');assert.notEqual(staleIds[0],decisionIds[0]);
  assert.match(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),/Status: resolved/);assert.doesNotMatch(readFileSync(join(checkout,'map.md'),'utf8'),/Use the fixture choice/);
@@ -163,17 +190,26 @@ try{
  await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.select('[data-update-map] select[data-key$=":workstream"]','');await page.$eval('[data-update-map]',f=>f.requestSubmit());await page.waitForFunction(async mid=>(await(await fetch('/api/planning')).json()).planning.maps.find(m=>m.id===mid).default_workstream_id===null,{},map);
  assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).registration_revision,partialAuthority);
  chmodSync(checkout,0o700);await page.reload();await page.waitForSelector('[data-frozen-decision]');assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');await click('Refresh map');await page.waitForSelector('[data-frozen-decision]');assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');
- // Simulate simultaneous submissions from independent tabs. Each frozen request owns its key.
+ // An independent legacy recovery record has no authoritative admission receipt.
+ const partialBytes=[readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),readFileSync(join(checkout,'map.md'),'utf8')];
  const second=await browser.newPage();await second.goto(page.url());await second.waitForSelector('[data-frozen-decision]');
  const competing=await second.evaluate(mid=>{const key=Object.keys(localStorage).find(k=>k.startsWith('drover.mapDecision:'+mid+':5:')),p=JSON.parse(localStorage.getItem(key)),request_id=crypto.randomUUID(),storage_key=key.slice(0,key.lastIndexOf(':')+1)+request_id;localStorage.setItem(storage_key,JSON.stringify({...p,request_id,storage_key,answer:'Competing tab answer'}));return request_id;},map);
- await second.reload();await second.waitForSelector(`[data-decision-request="${competing}"]`);await second.$eval(`[data-decision-request="${competing}"]`,f=>f.requestSubmit());await second.waitForFunction(id=>!document.querySelector(`[data-decision-request="${id}"]`),{},competing);await second.close();
- assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');await click('Retry saved decision');await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="5"] [data-map-decision]'));page.off('request',observeDecision);
- page.off('request',decisionIntercept);await page.setRequestInterception(false);assert.equal(decisionIds.length,2);assert.equal(decisionIds[0],decisionIds[1]);assert.equal(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8').match(/Use the fixture choice/g).length,1);assert.equal(readFileSync(join(checkout,'map.md'),'utf8').match(/Use the fixture choice/g).length,1);
+ await second.reload();await second.waitForSelector(`[data-decision-request="${competing}"]`);assert(await second.$eval(`[data-decision-request="${competing}"] [data-map-answer]`,button=>button.disabled));await second.$eval(`[data-decision-request="${competing}"]`,form=>form.requestSubmit());
+ await second.$eval(`[data-decision-request="${competing}"] [data-check-decision]`,button=>button.click());await second.waitForFunction(()=>document.getElementById('banner').innerText.includes('Outcome unknown or partial'));assert(await second.$eval(`[data-decision-request="${competing}"] [data-map-answer]`,button=>button.disabled));
+ second.once('dialog',dialog=>dialog.accept());await second.$eval(`[data-decision-request="${competing}"] [data-discard-decision]`,button=>button.click());await second.close();
+ assert.equal(await page.$eval('[data-frozen-decision]',e=>e.value),'Use the fixture choice');assert(await page.$eval('[data-decision-request] [data-map-answer]',button=>button.disabled));await page.$eval('[data-decision-request] [data-check-decision]',button=>button.click());await page.waitForFunction(()=>document.getElementById('banner').innerText.includes('Outcome unknown or partial'));
+ assert.deepEqual([readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),readFileSync(join(checkout,'map.md'),'utf8')],partialBytes,'read-only checks cannot finish the partial source write');assert.equal(decisionIds.length,1);
+ // Explicit external fixture repair represents manual source reconciliation, never a UI replay.
+ const marker=partialBytes[0].match(/<!-- drover-decision:5:[^>]+-->/)[0];writeFileSync(join(checkout,'map.md'),partialBytes[1]+'\n- Use the fixture choice '+marker+'\n');const repairedBytes=[readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),readFileSync(join(checkout,'map.md'),'utf8')];
+ await page.$eval('[data-decision-request] [data-check-decision]',button=>button.click());await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="5"] [data-map-decision]'));page.off('request',observeDecision);
+ page.off('request',decisionIntercept);await page.setRequestInterception(false);assert.equal(decisionIds.length,1);assert.deepEqual([readFileSync(join(checkout,'issues/05-ticket.md'),'utf8'),readFileSync(join(checkout,'map.md'),'utf8')],repairedBytes);assert.equal(readFileSync(join(checkout,'issues/05-ticket.md'),'utf8').match(/Use the fixture choice/g).length,1);assert.equal(readFileSync(join(checkout,'map.md'),'utf8').match(/Use the fixture choice/g).length,1);
  await api('/artifacts/attach',{scope:{kind:'workstream',id:ws},reference:{kind:'file',host:'local',path:document},group:'doc',title:'Proposal'});
  // Resolve an actual background refresh while the owner is pressing the row.
  // The original node must survive through click dispatch, not just pointerup.
+ await page.$eval(`#rail [data-sel="ws:${ws}"]`,e=>e.scrollIntoView({block:'center'}));
  const workstreamPoint=await page.$eval(`#rail [data-sel="ws:${ws}"]`,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
- await page.mouse.move(workstreamPoint.x,workstreamPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-read-document]');await clickStable(page, '[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);
+ assert(await page.evaluate(({point,ws})=>document.elementFromPoint(point.x,point.y)?.closest('[data-sel]')?.dataset.sel==='ws:'+ws,{point:workstreamPoint,ws}),'the workstream gesture must target its visible row');
+ await page.mouse.move(workstreamPoint.x,workstreamPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-read-document]');await clickStable(page, '[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);assert(await page.evaluate(async()=>{const result=await(await fetch('/api/runs/'+sel.slice(4)+'/detail/v1')).json();return settledRequestIds.has(result.run.source_request_id);}),'a normal accepted source POST settles its request terminally');
  // Resolved dependencies no longer appear as blockers on an eligible frontier ticket.
  writeFileSync(join(checkout,'issues/01-ticket.md'),'# Ticket 1\nType: build\nStatus: resolved\n');
  await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
@@ -209,4 +245,5 @@ try{
  // Unavailable source retains the last known view but no dispatch button.
  rmSync(join(checkout,'map.md'));await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
  assert.deepEqual(errors,[]);console.log('planning browser test passed: map source, project decision priority, claim before launch, lost reply/reload replay, structured answer, document seed, inaccessible source');
+ }
 }finally{chmodSync(checkout,0o700);for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}

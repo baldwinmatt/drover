@@ -1,0 +1,42 @@
+# Host diagnostics
+
+Open **Settings → Diagnostics**, select Local or a configured host, and choose **Run checks**. Results name the execution host, resolved Herdr target, context, method and observation time. **Re-check** makes a new read-only observation. Polling and reconnect do not rerun the checks. Changing the host configuration invalidates the prior snapshot; a failed refresh leaves any prior observations visibly last-known.
+
+The four outcomes are **Pass**, **Fail**, **Warn** and **Unable to determine**. Each has text and a distinct icon. Totals count them separately; an inconclusive result never increases Pass. A warning describes a degraded context, such as a CLI missing from the captured service PATH. An unavailable host, timeout, unsupported diagnostic operation or unparseable version produces an explicit reason rather than a successful result. A configured Core target is displayed but cannot be probed through the TUI adapter. Invalid standalone remote options report the requested SSH host and an unverified target before any Local or SSH probe. An overall host-route timeout retains the stored target selected when the request started, even if Settings changes while it is pending.
+
+Checks cover executable versions, Herdr integrations and the exact selected session, registered project checkouts, and MCP initialization/catalog prerequisites. Local results also identify the hub-socket prerequisite and installed service environment. Remote results use the existing configured SSH/spoke route and pin, with strict host-key verification and no saved binding or trust update. Remote CLI checks cover Claude; Codex and OpenCode are not supported on remote hosts. An old spoke that lacks the optional diagnostic operation stays Unable to determine; nothing falls back to Local.
+
+Doctor does not start agents or sessions, change setup, read credential files, or run remedies. Version and integration probes do not establish CLI authentication or a currently attached MCP client. Authentication checks use CLI-owned status commands and normalized, bounded replies; launch policy and exact preview-bound confirmation are described in [CLI authentication](cli-authentication.md). `guidance` contains explanatory prose. `remedy` contains only a shell command for the exact execution host, with a quoted SSH prefix for remote results. Neither is executed automatically. A failed CLI probe offers an optional vendor installer for macOS/Linux; first check the reported cause and execution PATH. Custom executable paths and Herdr get exact quoted executable verification commands, with separate guidance to restore or select the intended path. A service PATH discrepancy offers status for the exact state directory; installing a CLI elsewhere does not update an existing service environment.
+
+The displayed standalone installers follow the official [Claude Code setup](https://code.claude.com/docs/en/setup), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli), and [OpenCode](https://opencode.ai/docs/) instructions (checked December 4, 2026). They require `curl` and the indicated shell. Review vendor platform/version choices before installing; the OpenCode command currently selects v2. These commands make no authentication or runtime-control claim.
+
+## CLI compatibility
+
+The existing stdout contract remains a JSON **array of checks**:
+
+```sh
+drover doctor --cli claude --checkout /absolute/project
+drover doctor --socket /private/state/hub.sock --run run_EXAMPLE
+drover doctor --state-dir /private/state
+```
+
+`--state-dir` explicitly selects the service installation to inspect. A socket path alone is not assumed to identify its parent directory as service state. Standalone CLI probes identify their own selected session separately from stored hub/run targets; they never retarget those records.
+
+Each check adds authoritative `outcome` (`pass`, `fail`, `warn`, `unable_to_determine`), `host`, `target`, `context`, `method`, `observed_ms` and optional `remedy` (command) and `guidance` (prose), while retaining `check` and bounded `detail`. The legacy `ok` field is deprecated and means **Pass only**. It is false for Fail, Warn and Unable to determine, preserving conservative array consumers such as `checks.every(c => c.ok)`.
+
+Separate Pass/Fail/Warn/Unable totals go to **stderr**, leaving stdout parseable as before. Exit status is zero when there are only Pass/Warn results, and nonzero when any Fail or Unable result remains. Consumers needing the four-way distinction should read `outcome`; successful process exit does not mean every check passed.
+
+## Bounds and privacy
+
+Subprocesses have a five-second bound, with at most 64 KiB stdout and 4 KiB stderr. Version results retain only a parsed numeric version, discarding unrelated output. Failure details redact sensitive lines and remove terminal controls. Raw authentication output is discarded in memory after whitelisted normalization; it is never returned, logged or persisted. Provider lists, configured keys and unreadable/unknown replies remain inconclusive. Filesystem observations run in bounded workers without reading checkout contents. Reports include at most 32 checkout observations and 64 checks; an exceeded report limit adds an inconclusive item rather than silently passing omitted work. Details and remedies have separate size limits. Commands over 600 characters or containing control characters are omitted in full with limitation guidance; executable commands are never shortened or rewritten.
+
+`GET /api/diagnostics/<configured-host-id>` is authenticated and returns `{ "ok": true, "diagnostics": { "checks": [], "totals": {}, "observed_ms": 0 } }` using the same check model. The host route has a 30-second overall bound. The browser retains snapshots only for their host/settings/target context and validates totals against the returned outcomes. An environment not visible to this process is never described as the owner's interactive shell. Service PATH comparisons inspect captured installation metadata and verified executable locations in the invoking process; they do not source shell profiles or query/change the native service manager.
+
+## Verification
+
+```sh
+cargo test doctor -- --test-threads=2
+node tests/browser/doctor.test.mjs
+```
+
+The browser fixture uses an owned hub and synthetic dependencies by default. It covers exact metadata/totals, explicit re-check, timeout, privacy, remote failure without Local fallback, unsupported target and retained settings edits. `--live-herdr` requires `HERDR_ENV=1` and an explicit coordinated verification window: it creates only a unique empty owned session, never a coding-agent turn. A failed fixture retains state and any owned native session for inspection. Native service PATH verification requires an independently reviewed disposable service fixture; ordinary tests never install a user service.

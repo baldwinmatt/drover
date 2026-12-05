@@ -50,6 +50,14 @@ try:
                 deadline = time.monotonic() + 12
                 while hold.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
+        retire_drop = os.environ.get('FAKE_SSH_RETIRE_DROP')
+        if req.get('op') == 'retire_agents' and json.loads(reply).get('ok') is True and retire_drop:
+            trigger = pathlib.Path(retire_drop)
+            if trigger.exists():
+                trigger.unlink()
+                pathlib.Path(str(trigger) + '.observed').write_text('durable retirement reply lost')
+                pathlib.Path(os.environ['FAKE_SSH_DOWN']).touch()
+                break
         sys.stdout.buffer.write(reply)
         sys.stdout.buffer.flush()
 finally:

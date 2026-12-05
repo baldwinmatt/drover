@@ -25,6 +25,8 @@ pub enum Priority {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     #[serde(default)]
+    pub archive: Option<crate::lifecycle::Archive>,
+    #[serde(default)]
     pub default_host: Option<String>,
     #[serde(default)]
     pub checkouts: std::collections::BTreeMap<String, String>,
@@ -40,6 +42,8 @@ pub struct Project {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Workstream {
+    #[serde(default)]
+    pub archive: Option<crate::lifecycle::Archive>,
     pub id: String,
     pub project_id: String,
     pub name: String,
@@ -87,8 +91,66 @@ impl AgentKind {
     }
 }
 
+/// Explicit agent attestation, separate from the legacy "finished" marker.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionOutcome {
+    Succeeded,
+    Blocked,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompletionIdentity {
+    pub host: String,
+    pub spoke_id: Option<String>,
+    pub target: crate::herdr::HerdrTarget,
+    pub herdr_session: String,
+    pub cli: String,
+    pub pane_id: String,
+    pub terminal_id: String,
+    pub conversation: String,
+}
+impl CompletionIdentity {
+    pub fn of(run: &Run) -> Option<Self> {
+        Some(Self {
+            host: run.host.clone(),
+            spoke_id: run.spoke_id.clone(),
+            target: run.herdr_target.clone()?,
+            herdr_session: run.herdr_session.clone(),
+            cli: run.cli.clone(),
+            pane_id: run.pane_id.clone()?,
+            terminal_id: run.terminal_id.clone()?,
+            conversation: run.agent_session.clone()?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
+    #[serde(default)]
+    pub native_session: Option<crate::continuation::NativeSession>,
+    #[serde(default)]
+    pub predecessor_run_id: Option<String>,
+    #[serde(default)]
+    pub continuations: Vec<crate::continuation::Attempt>,
+    #[serde(default)]
+    pub completion_outcome: Option<CompletionOutcome>,
+    #[serde(default)]
+    pub completion_identity: Option<CompletionIdentity>,
+    #[serde(default)]
+    pub auto_close: crate::auto_close::State,
+    #[serde(default)]
+    pub native_approval_pending: bool,
+    #[serde(default)]
+    pub exited_approval_dismissed_ms: Option<u64>,
+    #[serde(default)]
+    pub archive_cascade: Option<String>,
+    #[serde(default)]
+    pub control_actions: Vec<crate::run_controls::Attempt>,
+    #[serde(default)]
+    pub exited_ms: Option<u64>,
     #[serde(default)]
     pub archived_ms: Option<u64>,
     #[serde(default)]
@@ -185,6 +247,73 @@ impl Run {
             )
     }
 
+    pub fn completion_phase_started_ms(&self) -> u64 {
+        self.continuations
+            .iter()
+            .filter(|a| a.preview.action == crate::continuation::Action::Resume)
+            .filter_map(|a| a.confirmed_ms)
+            .max()
+            .unwrap_or(0)
+    }
+    pub fn successfully_completed(&self) -> bool {
+        self.completed_ms.is_some()
+            && self
+                .reported_ms
+                .is_some_and(|at| at >= self.completion_phase_started_ms())
+            && self.completion_outcome == Some(CompletionOutcome::Succeeded)
+            && self
+                .completion_identity
+                .as_ref()
+                .is_some_and(|identity| CompletionIdentity::of(self).as_ref() == Some(identity))
+    }
+    pub fn completion_needs_attention(&self) -> bool {
+        match self.completion_outcome {
+            Some(CompletionOutcome::Succeeded) => !self.successfully_completed(),
+            Some(_) => true,
+            None => false, // Legacy completion still works for manual lifecycle; never auto-close.
+        }
+    }
+    fn record_completion(
+        &mut self,
+        message: String,
+        completed: bool,
+        outcome: Option<CompletionOutcome>,
+        at: u64,
+        verified_instance: bool,
+    ) {
+        self.reported_status = Some(message);
+        self.reported_ms = Some(at);
+        self.completed_ms = completed.then_some(at);
+        self.completion_outcome = if !completed && outcome == Some(CompletionOutcome::Succeeded) {
+            None
+        } else {
+            outcome
+        };
+        self.completion_identity = if verified_instance && self.completion_outcome.is_some() {
+            CompletionIdentity::of(self)
+        } else {
+            None
+        };
+    }
+    pub fn observe_native_approval(&mut self, observed: Option<bool>) {
+        if let Some(pending) = observed {
+            if pending && !self.native_approval_pending {
+                self.exited_approval_dismissed_ms = None;
+            }
+            self.native_approval_pending = pending;
+        }
+    }
+
+    pub fn pending_native_approval(&self) -> bool {
+        self.native_approval_pending && self.exited_approval_dismissed_ms.is_none()
+    }
+    pub fn pending_exited_approval(&self) -> bool {
+        self.exited_ms.is_some() && self.pending_native_approval()
+    }
+
+    pub fn controls_unsettled(&self) -> bool {
+        self.control_actions.iter().any(|a| a.unsettled())
+    }
     pub fn uncertain_input_ids(&self) -> std::collections::BTreeSet<String> {
         let mut ids = std::collections::BTreeSet::new();
         if self.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown) {
@@ -305,6 +434,14 @@ impl QuestionStatus {
 /// A structured request for owner input from one agent run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Question {
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub recommendation: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub shared_note: Option<String>,
     pub id: String,
     pub run_id: String,
     pub text: String,
@@ -321,6 +458,132 @@ pub struct Question {
     pub wake_outcome: Option<InputOutcome>,
 }
 
+/// Immutable agent input; a recommendation is never an accepted owner answer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchQuestionInput {
+    pub text: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub recommendation: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchAnswer {
+    pub question_id: String,
+    pub answer: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchSubmission {
+    pub request_id: String,
+    pub version: u64,
+    pub answers: Vec<BatchAnswer>,
+    #[serde(default)]
+    pub shared_note: Option<String>,
+}
+/// Owned entirely by run_id: deletion removes this record alongside its questions.
+/// Receipts retain the original reviewed payload so a retry cannot change intent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionBatch {
+    pub id: String,
+    pub run_id: String,
+    pub request_id: String,
+    pub input: Vec<BatchQuestionInput>,
+    pub question_ids: Vec<String>,
+    pub version: u64,
+    #[serde(default)]
+    pub submissions: Vec<BatchSubmission>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionBatchView {
+    pub batch: QuestionBatch,
+    pub questions: Vec<Question>,
+}
+pub(crate) fn request_identity(value: &str) -> Result<()> {
+    anyhow::ensure!(
+        !value.is_empty()
+            && value.len() <= 120
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)),
+        "invalid request identity"
+    );
+    Ok(())
+}
+fn batch_text(value: &str, what: &str, max: usize) -> Result<()> {
+    clean_text(value, what, max)?;
+    anyhow::ensure!(
+        value.chars().count() <= max,
+        "{what} must be at most {max} characters"
+    );
+    Ok(())
+}
+pub(crate) fn validate_batch_input(input: &[BatchQuestionInput]) -> Result<()> {
+    anyhow::ensure!(
+        !input.is_empty() && input.len() <= 20,
+        "a batch needs 1 to 20 questions"
+    );
+    for q in input {
+        batch_text(&q.text, "question", MAX_TEXT)?;
+        anyhow::ensure!(q.choices.len() <= MAX_CHOICES, "too many choices");
+        for choice in &q.choices {
+            batch_text(choice, "choice", MAX_NAME)?;
+            anyhow::ensure!(
+                choice.trim() == choice,
+                "choice must not have surrounding whitespace"
+            );
+        }
+        let unique: std::collections::BTreeSet<_> = q.choices.iter().collect();
+        anyhow::ensure!(unique.len() == q.choices.len(), "duplicate choices");
+        if let Some(answer) = &q.recommendation {
+            batch_text(answer, "recommendation", MAX_TEXT)?;
+            anyhow::ensure!(
+                q.choices.is_empty() || q.choices.contains(answer),
+                "recommendation must be an offered choice"
+            );
+        }
+    }
+    Ok(())
+}
+pub(crate) fn new_question_batch(
+    run_id: &str,
+    request_id: &str,
+    input: Vec<BatchQuestionInput>,
+) -> Result<QuestionBatchView> {
+    request_identity(request_id)?;
+    validate_batch_input(&input)?;
+    let id = format!("qb_{}", crate::random_hex(16));
+    let questions: Vec<_> = input
+        .iter()
+        .map(|q| Question {
+            id: format!("q_{}", crate::random_hex(16)),
+            run_id: run_id.into(),
+            batch_id: Some(id.clone()),
+            recommendation: q.recommendation.clone(),
+            text: q.text.clone(),
+            choices: q.choices.clone(),
+            status: QuestionStatus::Waiting,
+            answer: None,
+            note: None,
+            shared_note: None,
+            asked_ms: now_ms(),
+            answered_ms: None,
+            wake_outcome: None,
+        })
+        .collect();
+    let batch = QuestionBatch {
+        id,
+        run_id: run_id.into(),
+        request_id: request_id.into(),
+        input,
+        question_ids: questions.iter().map(|q| q.id.clone()).collect(),
+        version: 1,
+        submissions: vec![],
+    };
+    Ok(QuestionBatchView { batch, questions })
+}
+
 /// One observed outage of a named local execution host. Its identity and owner
 /// dismissal survive browser views and hub restarts until an observed reconnect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -332,6 +595,18 @@ pub struct HostOutage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
+    #[serde(default)]
+    pub continuation_receipts: std::collections::BTreeMap<String, crate::continuation::Receipt>,
+    #[serde(default)]
+    pub retired_runs: std::collections::BTreeMap<String, crate::deletion::RetiredRun>,
+
+    /// Effective launch defaults loaded from config.json; not duplicated in state.
+    #[serde(skip)]
+    pub launch_defaults: crate::settings::LaunchDefaults,
+    #[serde(skip)]
+    pub remote_config_epochs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub question_batches: Vec<QuestionBatch>,
     /// Deleted records reserve their last slug in the original uniqueness scope.
     #[serde(default)]
     pub project_slug_tombstones: std::collections::BTreeSet<String>,
@@ -483,7 +758,16 @@ impl Store {
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = store.migrate_slugs();
         dirty |= store.migrate_run_names()?;
+        for map in &mut store.data.planning.maps {
+            dirty |= map.migrate_attention_age();
+        }
         for r in &mut store.data.runs {
+            let auto_close_intent = r
+                .auto_close
+                .request_id
+                .as_ref()
+                .is_some_and(|id| r.control_actions.iter().any(|a| &a.request_id == id));
+            dirty |= r.auto_close.on_restart(now_ms(), auto_close_intent);
             if !store.data.herdr_targets_migrated
                 && r.herdr_target.is_none()
                 && !r.herdr_session.trim().is_empty()
@@ -515,6 +799,14 @@ impl Store {
             if r.launch_prompt_outcome == Some(InputOutcome::Sending) {
                 r.launch_prompt_outcome = Some(InputOutcome::DeliveryUnknown);
                 dirty = true;
+            }
+            for attempt in &mut r.control_actions {
+                if attempt.unsettled() {
+                    attempt.outcome = crate::run_controls::Outcome::Uncertain;
+                    attempt.detail =
+                        "Hub restarted; reconcile observation without resending".into();
+                    dirty = true;
+                }
             }
             if let Some(decision) = &mut r.trust_decision {
                 if matches!(
@@ -846,10 +1138,19 @@ impl Store {
         herdr_session: &str,
         launch: Option<crate::workflow::EffectiveLaunch>,
     ) -> Result<Run> {
-        if !self.data.workstreams.iter().any(|w| w.id == workstream_id) {
-            bail!("unknown workstream {workstream_id}");
-        }
+        self.data.ensure_active_workstream(workstream_id)?;
         let run = Run {
+            native_session: None,
+            predecessor_run_id: None,
+            continuations: Vec::new(),
+            completion_outcome: None,
+            completion_identity: None,
+            auto_close: Default::default(),
+            native_approval_pending: false,
+            exited_approval_dismissed_ms: None,
+            archive_cascade: None,
+            control_actions: Vec::new(),
+            exited_ms: None,
             archived_ms: None,
             completed_ms: None,
             no_herdr_launch_attempt: false,
@@ -910,6 +1211,10 @@ impl Store {
     }
 
     pub(crate) fn insert_run(&mut self, mut run: Run) -> Result<Run> {
+        anyhow::ensure!(
+            !self.data.retired_runs.contains_key(&run.id),
+            "Run capability retired; identity cannot be reused"
+        );
         let previous = self.data.run_kind_counters.clone();
         run.kind_number = self.allocate_kind_number(&run.workstream_id, run.agent_kind)?;
         self.data.runs.push(run.clone());
@@ -921,7 +1226,11 @@ impl Store {
         Ok(run)
     }
 
-    fn allocate_kind_number(&mut self, workstream: &str, kind: AgentKind) -> Result<u64> {
+    pub(crate) fn allocate_kind_number(
+        &mut self,
+        workstream: &str,
+        kind: AgentKind,
+    ) -> Result<u64> {
         let counter = self
             .data
             .run_kind_counters
@@ -1170,12 +1479,21 @@ impl Store {
             .iter()
             .position(|r| r.id == id)
             .context("unknown run")?;
+        if !archived {
+            self.data
+                .ensure_active_workstream(&self.data.runs[i].workstream_id)?;
+        }
         if self.data.runs[i].archived_ms.is_some() == archived {
             return Ok(self.data.runs[i].clone());
         }
         if archived {
             anyhow::ensure!(
-                self.data.runs[i].awaiting_owner.is_none()
+                !self.data.runs[i].pending_native_approval()
+                    && self.data.runs[i].awaiting_owner.is_none()
+                    && self.data.runs[i]
+                        .control_actions
+                        .iter()
+                        .all(|a| !a.unsettled())
                     && self.data.runs[i].unacknowledged_input_ids().is_empty(),
                 "Resolve pending approvals and uncertain input before archiving"
             );
@@ -1191,6 +1509,7 @@ impl Store {
         }
         let previous = self.data.clone();
         self.data.runs[i].archived_ms = archived.then(now_ms);
+        self.data.runs[i].archive_cascade = None;
         if let Err(error) = self.save() {
             self.data = previous;
             return Err(error);
@@ -1199,12 +1518,19 @@ impl Store {
     }
 
     pub fn report_completion(&mut self, id: &str, message: &str, completed: bool) -> Result<Run> {
+        self.report_completion_outcome(id, message, completed, None)
+    }
+    pub fn report_completion_outcome(
+        &mut self,
+        id: &str,
+        message: &str,
+        completed: bool,
+        outcome: Option<CompletionOutcome>,
+    ) -> Result<Run> {
         let message = clean_text(message, "status", MAX_TEXT)?;
         let previous = self.data.clone();
         let result = self.update_run(id, |r| {
-            r.reported_status = Some(message);
-            r.reported_ms = Some(now_ms());
-            r.completed_ms = completed.then(now_ms);
+            r.record_completion(message, completed, outcome, now_ms(), true)
         });
         if result.is_err() {
             self.data = previous;
@@ -1230,6 +1556,11 @@ impl Store {
             .iter()
             .find(|r| r.id == run_id)
             .with_context(|| format!("unknown run {run_id}"))?;
+        anyhow::ensure!(
+            run.archived_ms.is_none(),
+            "Restore the archived run before asking questions"
+        );
+        self.data.ensure_active_workstream(&run.workstream_id)?;
         if matches!(run.status, RunStatus::Failed) {
             bail!("run {run_id} did not start, so it cannot ask questions");
         }
@@ -1242,6 +1573,10 @@ impl Store {
             .map(|c| clean_text(c, "choice", MAX_NAME))
             .collect::<Result<Vec<_>>>()?;
         let q = Question {
+            batch_id: None,
+            recommendation: None,
+            note: None,
+            shared_note: None,
             id: format!("q_{}", crate::random_hex(6)),
             run_id: run_id.to_string(),
             text,
@@ -1260,6 +1595,152 @@ impl Store {
         Ok(q)
     }
 
+    pub fn question_batch(&self, run_id: &str, batch_id: &str) -> Result<QuestionBatchView> {
+        let batch = self
+            .data
+            .question_batches
+            .iter()
+            .find(|b| b.id == batch_id && b.run_id == run_id)
+            .context("unknown batch for this run")?
+            .clone();
+        let questions = batch
+            .question_ids
+            .iter()
+            .map(|id| self.question(id).cloned().context("batch question missing"))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(QuestionBatchView { batch, questions })
+    }
+    pub fn ask_question_batch(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        input: Vec<BatchQuestionInput>,
+    ) -> Result<QuestionBatchView> {
+        request_identity(request_id)?;
+        if let Some(batch) = self
+            .data
+            .question_batches
+            .iter()
+            .find(|b| b.run_id == run_id && b.request_id == request_id)
+        {
+            anyhow::ensure!(
+                batch.input == input,
+                "batch request ID already belongs to another payload"
+            );
+            return self.question_batch(run_id, &batch.id);
+        }
+        let run = self
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .context("unknown run")?;
+        anyhow::ensure!(
+            run.archived_ms.is_none() && run.status != RunStatus::Failed,
+            "run cannot ask questions"
+        );
+        self.data.ensure_active_workstream(&run.workstream_id)?;
+        let view = new_question_batch(run_id, request_id, input)?;
+        let previous = self.data.clone();
+        self.data.questions.extend(view.questions.clone());
+        self.data.question_batches.push(view.batch.clone());
+        if let Err(error) = self.save() {
+            self.data = previous;
+            return Err(error);
+        }
+        Ok(view)
+    }
+    /// Validate every answer against the version the owner reviewed, then save once.
+    /// A receipt retry returns current state; altered retries and stale edits are refused.
+    pub fn answer_question_batch(
+        &mut self,
+        batch_id: &str,
+        submission: BatchSubmission,
+    ) -> Result<QuestionBatchView> {
+        request_identity(&submission.request_id)?;
+        let index = self
+            .data
+            .question_batches
+            .iter()
+            .position(|b| b.id == batch_id)
+            .context("unknown batch")?;
+        let batch = &self.data.question_batches[index];
+        if let Some(previous) = batch
+            .submissions
+            .iter()
+            .find(|s| s.request_id == submission.request_id)
+        {
+            anyhow::ensure!(
+                previous == &submission,
+                "answer request ID already belongs to another payload"
+            );
+            return self.question_batch(&batch.run_id, batch_id);
+        }
+        anyhow::ensure!(
+            submission.version == batch.version,
+            "batch changed; refresh and review before submitting"
+        );
+        anyhow::ensure!(
+            !submission.answers.is_empty() && submission.answers.len() <= batch.question_ids.len(),
+            "submit at least one answered question"
+        );
+        let mut ids = std::collections::BTreeSet::new();
+        for answer in &submission.answers {
+            anyhow::ensure!(
+                ids.insert(&answer.question_id) && batch.question_ids.contains(&answer.question_id),
+                "duplicate or unrelated question"
+            );
+            let q = self
+                .question(&answer.question_id)
+                .context("missing question")?;
+            anyhow::ensure!(
+                q.status == QuestionStatus::Waiting,
+                "question already answered"
+            );
+            let cleaned = clean_text(&answer.answer, "answer", MAX_TEXT)?;
+            anyhow::ensure!(
+                cleaned == answer.answer,
+                "answer must not have surrounding whitespace"
+            );
+            anyhow::ensure!(
+                q.choices.is_empty() || q.choices.contains(&answer.answer),
+                "answer must be an offered choice"
+            );
+            if let Some(note) = &answer.note {
+                batch_text(note, "note", MAX_TEXT)?;
+            }
+        }
+        if let Some(note) = &submission.shared_note {
+            batch_text(note, "shared note", MAX_TEXT)?;
+        }
+        let run_id = batch.run_id.clone();
+        let previous = self.data.clone();
+        for answer in &submission.answers {
+            let q = self
+                .data
+                .questions
+                .iter_mut()
+                .find(|q| q.id == answer.question_id)
+                .unwrap();
+            q.status = QuestionStatus::AnswerSaved;
+            q.answer = Some(answer.answer.clone());
+            q.note = answer.note.clone();
+            q.shared_note = submission.shared_note.clone();
+            q.answered_ms = Some(now_ms());
+        }
+        self.data.question_batches[index].version += 1;
+        self.data.question_batches[index]
+            .submissions
+            .push(submission);
+        if let Err(error) = self.save() {
+            self.data = previous;
+            return Err(error);
+        }
+        self.question_batch(&run_id, batch_id)
+    }
+
+    /// Initial intent is transactional: a failed save means no input may be
+    /// sent, and later saves must not invent an attempt that never occurred.
     /// Persist acknowledgment of the currently displayed uncertain inputs.
     pub fn acknowledge_uncertain_inputs(&mut self, id: &str, expected: &[String]) -> Result<Run> {
         let index = self
@@ -1352,6 +1833,10 @@ impl Store {
         if q.status == QuestionStatus::Dismissed && q.answer.is_none() {
             bail!("question was dismissed; answer not saved");
         }
+        anyhow::ensure!(
+            q.batch_id.is_none(),
+            "answer this question through its reviewed batch"
+        );
         if q.status != QuestionStatus::Waiting {
             return Ok(q.clone());
         }
@@ -1469,7 +1954,10 @@ impl Store {
         let run = &mut self.data.runs[index];
         if run.archived_ms.is_some()
             || run.status != RunStatus::Running
-            || run.launch.is_none()
+            || run
+                .launch
+                .as_ref()
+                .is_none_or(|l| l.final_prompt.is_empty())
             || run.launch_prompt_outcome.is_some()
         {
             return Ok(false);
@@ -1750,6 +2238,7 @@ impl Store {
         let name = clean_name(name, "project")?;
         let slug = allocate_slug(&name, "project", slug, &self.project_slugs(None))?;
         let p = Project {
+            archive: None,
             default_host: None,
             checkouts: Default::default(),
             id: format!("prj_{}", crate::random_hex(6)),
@@ -1783,10 +2272,9 @@ impl Store {
             slug,
             &self.workstream_slugs(project_id, None),
         )?;
-        if !self.data.projects.iter().any(|p| p.id == project_id) {
-            bail!("unknown project {project_id}");
-        }
+        self.data.ensure_active_project(project_id)?;
         let w = Workstream {
+            archive: None,
             id: format!("ws_{}", crate::random_hex(6)),
             project_id: project_id.to_string(),
             name,
@@ -1882,6 +2370,10 @@ impl Store {
         session: &str,
         event: &crate::remote_mcp::RemoteEvent,
     ) -> Result<()> {
+        anyhow::ensure!(
+            !self.data.retired_runs.contains_key(&event.run_id),
+            "Run capability retired; deleted records reject delayed reports"
+        );
         if self.remote_event_seen(spoke, &event.id) {
             return Ok(());
         }
@@ -1902,12 +2394,29 @@ impl Store {
             }
             use crate::remote_mcp::RemotePayload;
             match &event.payload {
-                RemotePayload::Status { message, completed } => {
+                RemotePayload::Status {
+                    message,
+                    completed,
+                    completion_outcome,
+                } => {
                     let text = clean_text(message, "status", MAX_TEXT)?;
                     let run = &mut self.data.runs[index];
-                    run.reported_status = Some(text);
-                    run.reported_ms = Some(event.emitted_ms);
-                    run.completed_ms = completed.then_some(event.emitted_ms);
+                    let verified = event
+                        .instance
+                        .as_ref()
+                        .is_some_and(|instance| instance.agent_session.is_some());
+                    // An unseen delayed status must not revive success after newer progress.
+                    if event.emitted_ms >= run.completion_phase_started_ms()
+                        && run.reported_ms.is_none_or(|at| event.emitted_ms >= at)
+                    {
+                        run.record_completion(
+                            text,
+                            *completed,
+                            *completion_outcome,
+                            event.emitted_ms,
+                            verified,
+                        );
+                    }
                 }
                 RemotePayload::Question { question: q } => {
                     anyhow::ensure!(
@@ -1918,7 +2427,11 @@ impl Store {
                         "invalid remote question identity"
                     );
                     anyhow::ensure!(
-                        q.status == QuestionStatus::Waiting
+                        q.batch_id.is_none()
+                            && q.recommendation.is_none()
+                            && q.note.is_none()
+                            && q.shared_note.is_none()
+                            && q.status == QuestionStatus::Waiting
                             && q.answer.is_none()
                             && q.choices.len() <= MAX_CHOICES,
                         "invalid remote question state"
@@ -1937,6 +2450,73 @@ impl Store {
                         );
                     } else {
                         self.data.questions.push(q.clone());
+                    }
+                }
+                RemotePayload::QuestionBatch { view } => {
+                    let run = &self.data.runs[index];
+                    anyhow::ensure!(
+                        run.archived_ms.is_none() && run.status != RunStatus::Failed,
+                        "run cannot ask questions"
+                    );
+                    self.data.ensure_active_workstream(&run.workstream_id)?;
+                    let b = &view.batch;
+                    request_identity(&b.request_id)?;
+                    request_identity(&b.id)?;
+                    validate_batch_input(&b.input)?;
+                    anyhow::ensure!(
+                        b.run_id == event.run_id
+                            && b.id.starts_with("qb_")
+                            && b.version == 1
+                            && b.submissions.is_empty()
+                            && b.input.len() == view.questions.len()
+                            && b.question_ids
+                                == view
+                                    .questions
+                                    .iter()
+                                    .map(|q| q.id.clone())
+                                    .collect::<Vec<_>>(),
+                        "invalid remote batch"
+                    );
+                    let mut ids = std::collections::BTreeSet::new();
+                    for (q, input) in view.questions.iter().zip(&b.input) {
+                        request_identity(&q.id)?;
+                        anyhow::ensure!(
+                            ids.insert(&q.id)
+                                && q.id.starts_with("q_")
+                                && q.run_id == event.run_id
+                                && q.batch_id.as_ref() == Some(&b.id)
+                                && q.text == input.text
+                                && q.choices == input.choices
+                                && q.recommendation == input.recommendation
+                                && q.status == QuestionStatus::Waiting
+                                && q.answer.is_none()
+                                && q.note.is_none()
+                                && q.shared_note.is_none()
+                                && q.wake_outcome.is_none()
+                                && q.answered_ms.is_none(),
+                            "invalid remote batch question"
+                        );
+                    }
+                    if let Some(old) = self.data.question_batches.iter().find(|old| {
+                        old.id == b.id || (old.run_id == b.run_id && old.request_id == b.request_id)
+                    }) {
+                        anyhow::ensure!(
+                            old.id == b.id
+                                && old.run_id == b.run_id
+                                && old.request_id == b.request_id
+                                && old.input == b.input
+                                && old.question_ids == b.question_ids,
+                            "batch identity reused"
+                        );
+                    } else {
+                        anyhow::ensure!(
+                            view.questions
+                                .iter()
+                                .all(|q| self.question(&q.id).is_none()),
+                            "question identity reused"
+                        );
+                        self.data.question_batches.push(b.clone());
+                        self.data.questions.extend(view.questions.clone());
                     }
                 }
                 RemotePayload::Delivered { question_id } => {
@@ -2052,6 +2632,155 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch_fixture() -> (tempfile::TempDir, Store, String, QuestionBatchView) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let p = store.create_project("Batch project").unwrap();
+        let w = store.create_workstream(&p.id, "Batch workstream").unwrap();
+        let run = store.create_run(&w.id, "claude", "/tmp", "test").unwrap();
+        let view = store
+            .ask_question_batch(
+                &run.id,
+                "ask-1",
+                vec![
+                    BatchQuestionInput {
+                        text: "PRIVATE_QUESTION".into(),
+                        choices: vec!["blue".into(), "green".into()],
+                        recommendation: Some("blue".into()),
+                    },
+                    BatchQuestionInput {
+                        text: "Anything else?".into(),
+                        choices: vec![],
+                        recommendation: None,
+                    },
+                ],
+            )
+            .unwrap();
+        (dir, store, run.id, view)
+    }
+    fn batch_submission(view: &QuestionBatchView) -> BatchSubmission {
+        BatchSubmission {
+            request_id: "save-1".into(),
+            version: view.batch.version,
+            answers: vec![BatchAnswer {
+                question_id: view.questions[0].id.clone(),
+                answer: "green".into(),
+                note: Some("PRIVATE_NOTE".into()),
+            }],
+            shared_note: Some("PRIVATE_SHARED".into()),
+        }
+    }
+    #[test]
+    fn batch_atomic_subset_receipts_version_and_privacy_survive_restart() {
+        let (dir, mut s, run, view) = batch_fixture();
+        assert!(view.questions.iter().all(|q| q.answer.is_none()));
+        let retry = s
+            .ask_question_batch(&run, "ask-1", view.batch.input.clone())
+            .unwrap();
+        assert_eq!(view.batch, retry.batch);
+        let mut changed = view.batch.input.clone();
+        changed[0].text = "Changed".into();
+        assert!(s.ask_question_batch(&run, "ask-1", changed).is_err());
+        assert!(s.answer_question(&view.questions[0].id, "blue").is_err());
+        let input = batch_submission(&view);
+        let saved = s
+            .answer_question_batch(&view.batch.id, input.clone())
+            .unwrap();
+        assert_eq!(saved.batch.version, 2);
+        assert_eq!(saved.questions[0].status, QuestionStatus::AnswerSaved);
+        assert_eq!(saved.questions[0].note.as_deref(), Some("PRIVATE_NOTE"));
+        assert_eq!(
+            saved.questions[0].shared_note.as_deref(),
+            Some("PRIVATE_SHARED")
+        );
+        assert_eq!(saved.questions[1].status, QuestionStatus::Waiting);
+        assert!(s.set_run_archived(&run, true, false).is_err());
+        drop(s);
+        let mut s = Store::open(state_path(dir.path())).unwrap();
+        assert_eq!(
+            s.answer_question_batch(&view.batch.id, input.clone())
+                .unwrap(),
+            saved
+        );
+        let mut changed = input.clone();
+        changed.answers[0].answer = "blue".into();
+        assert!(s.answer_question_batch(&view.batch.id, changed).is_err());
+        let mut stale = input;
+        stale.request_id = "save-2".into();
+        stale.answers[0].question_id = view.questions[1].id.clone();
+        assert!(s
+            .answer_question_batch(&view.batch.id, stale.clone())
+            .is_err());
+        stale.version = 2;
+        stale.answers[0].answer = "PRIVATE_ANSWER".into();
+        s.answer_question_batch(&view.batch.id, stale).unwrap();
+        let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
+        for secret in [
+            "PRIVATE_QUESTION",
+            "PRIVATE_NOTE",
+            "PRIVATE_SHARED",
+            "PRIVATE_ANSWER",
+        ] {
+            assert!(!ledger.contains(secret));
+        }
+    }
+    #[test]
+    fn batch_invalid_subset_and_storage_failure_save_nothing() {
+        let (dir, mut s, _, view) = batch_fixture();
+        let before = s.data.clone();
+        let mut input = batch_submission(&view);
+        input.answers.push(BatchAnswer {
+            question_id: view.questions[1].id.clone(),
+            answer: " ".into(),
+            note: None,
+        });
+        assert!(s.answer_question_batch(&view.batch.id, input).is_err());
+        assert_eq!(s.data, before);
+        let mut input = batch_submission(&view);
+        input.answers.push(input.answers[0].clone());
+        assert!(s.answer_question_batch(&view.batch.id, input).is_err());
+        assert_eq!(s.data, before);
+        let tmp = state_path(dir.path()).with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(s
+            .answer_question_batch(&view.batch.id, batch_submission(&view))
+            .is_err());
+        assert_eq!(s.data, before);
+        assert!(s
+            .ask_question_batch(&view.batch.run_id, "ask-2", view.batch.input.clone())
+            .is_err());
+        assert_eq!(s.data, before);
+        std::fs::remove_dir(tmp).unwrap();
+        s.answer_question_batch(&view.batch.id, batch_submission(&view))
+            .unwrap();
+    }
+    #[test]
+    fn batch_recommendations_bounds_scope_and_legacy_state() {
+        let (_, mut s, run, view) = batch_fixture();
+        assert!(s.question_batch("other-run", &view.batch.id).is_err());
+        for bad in [
+            vec![],
+            vec![BatchQuestionInput {
+                text: "Q".into(),
+                choices: vec!["a".into()],
+                recommendation: Some("b".into()),
+            }],
+            vec![BatchQuestionInput {
+                text: "x".repeat(4001),
+                choices: vec![],
+                recommendation: None,
+            }],
+        ] {
+            assert!(s.ask_question_batch(&run, "bad", bad).is_err());
+        }
+        let legacy:Question=serde_json::from_value(serde_json::json!({"id":"q_old","run_id":run,"text":"Q","choices":[],"status":"waiting","asked_ms":1})).unwrap();
+        assert!(legacy.batch_id.is_none());
+        assert!(legacy.note.is_none());
+        let mut bad = batch_submission(&view);
+        bad.shared_note = Some("x".repeat(4001));
+        assert!(s.answer_question_batch(&view.batch.id, bad).is_err());
+    }
 
     #[test]
     fn late_answer_to_dismissed_waiting_question_fails() {

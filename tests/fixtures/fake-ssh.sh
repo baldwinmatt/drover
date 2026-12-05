@@ -29,7 +29,7 @@ if [ -n "$known_hosts" ] && { [ "$strict" != yes ] || [ "$update" != no ]; }; th
 fi
 shift  # the target
 [ -n "$FAKE_SSH_PIDFILE" ] && echo $$ >> "$FAKE_SSH_PIDFILE"
-if [ -n "$FAKE_SSH_RELEASE_HOLD" ] || [ -n "$FAKE_SSH_CLAIM_FAULT" ] || [ -n "$FAKE_SSH_PROMPT_HOLD" ] || [ -n "$FAKE_SSH_CLAIM_HOLD" ] || [ -n "$FAKE_SSH_SOURCE_LOG" ]; then
+if [ -n "$FAKE_SSH_RETIRE_DROP" ] || [ -n "$FAKE_SSH_RELEASE_HOLD" ] || [ -n "$FAKE_SSH_CLAIM_FAULT" ] || [ -n "$FAKE_SSH_PROMPT_HOLD" ] || [ -n "$FAKE_SSH_CLAIM_HOLD" ] || [ -n "$FAKE_SSH_SOURCE_LOG" ]; then
   exec python3 "$(dirname "$0")/source-relay.py" "$*"
 fi
 exec sh -c "exec $*"

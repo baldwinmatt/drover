@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // Real hub/spoke protocol + Chrome; synthetic SSH/Herdr, never a live host.
 // Association must use current checkout + verified spoke/session, not host labels.
 import puppeteer from 'puppeteer-core';

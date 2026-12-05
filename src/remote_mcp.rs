@@ -6,7 +6,7 @@ use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +32,8 @@ pub struct RemoteInstance {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemotePayload {
     Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion_outcome: Option<crate::state::CompletionOutcome>,
         #[serde(default)]
         completed: bool,
         message: String,
@@ -41,6 +43,9 @@ pub enum RemotePayload {
     },
     Question {
         question: Question,
+    },
+    QuestionBatch {
+        view: crate::state::QuestionBatchView,
     },
     Delivered {
         question_id: String,
@@ -55,6 +60,12 @@ pub struct RemoteAnswer {
     pub run_id: String,
     pub question_id: String,
     pub answer: String,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub shared_note: Option<String>,
 }
 /// A page stays comfortably below the spoke's one MiB frame limit, even
 /// with JSON escaping and reply envelopes. No accepted event exceeds half a page.
@@ -75,6 +86,10 @@ struct Channel {
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Data {
+    #[serde(default)]
+    retired_runs: BTreeSet<String>,
+    #[serde(default)]
+    question_batches: Vec<crate::state::QuestionBatch>,
     #[serde(default)]
     herdr_targets_migrated: bool,
     #[serde(default)]
@@ -163,7 +178,31 @@ impl Durable {
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
         let old = self.data.clone();
-        let result = f(&mut self.data);
+        let result = f(&mut self.data).and_then(|value| {
+            ensure!(
+                self.data
+                    .channels
+                    .keys()
+                    .all(|id| !self.data.retired_runs.contains(id))
+                    && self
+                        .data
+                        .questions
+                        .iter()
+                        .all(|q| !self.data.retired_runs.contains(&q.run_id))
+                    && self
+                        .data
+                        .question_batches
+                        .iter()
+                        .all(|b| !self.data.retired_runs.contains(&b.run_id))
+                    && self
+                        .data
+                        .outbox
+                        .iter()
+                        .all(|e| !self.data.retired_runs.contains(&e.run_id)),
+                "Run capability retired; delayed records rejected"
+            );
+            Ok(value)
+        });
         match result {
             Ok(v) if self.data == old => Ok(v),
             Ok(v) => match self.save() {
@@ -231,6 +270,21 @@ fn question(d: &Data, run: &str, id: &str) -> Result<Question> {
         .context("unknown question for this run")
 }
 
+fn batch_view(d: &Data, run: &str, id: &str) -> Result<crate::state::QuestionBatchView> {
+    let batch = d
+        .question_batches
+        .iter()
+        .find(|b| b.id == id && b.run_id == run)
+        .context("unknown batch for this run")?
+        .clone();
+    let questions = batch
+        .question_ids
+        .iter()
+        .map(|id| question(d, run, id))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(crate::state::QuestionBatchView { batch, questions })
+}
+
 pub struct RemoteMcp {
     store: Mutex<Durable>,
     dir: PathBuf,
@@ -290,6 +344,10 @@ impl RemoteMcp {
             "unsupported remote CLI or execution session"
         );
         let token = self.store.lock().unwrap().edit(|d| {
+            ensure!(
+                !d.retired_runs.contains(&run.id),
+                "Run capability retired; registration refused"
+            );
             if let Some(c) = d.channels.get(&run.id) {
                 ensure!(
                     c.run.cli == run.cli
@@ -299,7 +357,9 @@ impl RemoteMcp {
                         && c.run.herdr_target == run.herdr_target
                         && c.run.herdr_session == run.herdr_session
                         && c.run.host == run.host
-                        && c.run.launch == run.launch,
+                        && c.run.launch == run.launch
+                        && c.run.source_request_id == run.source_request_id
+                        && c.run.source_preview == run.source_preview,
                     "run registration changed"
                 );
                 return Ok(c.token.clone());
@@ -314,12 +374,13 @@ impl RemoteMcp {
             );
             Ok(token)
         })?;
-        crate::mcp::launch_args_scoped(
+        crate::mcp::launch_args_with_context(
             &self.dir.join("mcp"),
             &self.exe,
             &self.socket,
             &run.id,
             Some(&token),
+            crate::planning::WorkerContext::for_run(&run).as_ref(),
         )
     }
     /// Record the terminal before starting the CLI, so its first MCP report can
@@ -377,6 +438,40 @@ impl RemoteMcp {
             Ok(())
         });
     }
+    /// Idempotent scoped revocation after the hub has durably deleted a run.
+    /// Serializes with native wake/prompt work and never sends terminal input.
+    pub async fn retire(&self, run_ids: &[String]) -> Result<()> {
+        ensure!(
+            run_ids.len() <= SYNC_ITEMS
+                && run_ids.iter().all(|id| id.starts_with("run_")
+                    && id.len() <= 80
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')),
+            "Invalid retirement batch"
+        );
+        let _guard = self.input.lock().await;
+        self.store.lock().unwrap().edit(|d| {
+            for id in run_ids {
+                if let Some(channel) = d.channels.get(id) {
+                    ensure!(
+                        channel.run.herdr_target.as_ref() == Some(&self.herdr.target()),
+                        "Retirement target changed"
+                    );
+                }
+                d.retired_runs.insert(id.clone());
+                d.channels.remove(id);
+            }
+            d.questions.retain(|q| !run_ids.contains(&q.run_id));
+            d.question_batches.retain(|b| !run_ids.contains(&b.run_id));
+            d.outbox.retain(|e| !run_ids.contains(&e.run_id));
+            d.tool_reports.retain(|key, _| {
+                serde_json::from_str::<(String, String, String)>(key)
+                    .map_or(true, |(run, _, _)| !run_ids.contains(&run))
+            });
+            Ok(())
+        })?;
+        self.answered.notify_waiters();
+        Ok(())
+    }
     pub fn sync(
         &self,
         acks: &[String],
@@ -411,10 +506,22 @@ impl RemoteMcp {
                     eprintln!("answer not in choices for {}; receipting rejected answer", q.id);
                     continue;
                 }
-                let Ok(answer) = text(&answer.answer, 4000) else {
+                let answer_row = answer;
+                let Ok(answer) = text(&answer_row.answer, 4000) else {
                     eprintln!("invalid answer text for {}; receipting rejected answer", q.id);
                     continue;
                 };
+                if q.batch_id != answer_row.batch_id {
+                    eprintln!("answer belongs to another batch for {}; receipting rejected answer", q.id);
+                    continue;
+                }
+                if [&answer_row.note, &answer_row.shared_note].into_iter()
+                    .flatten().any(|note| text(note, 4000).is_err()) {
+                    eprintln!("invalid answer note for {}; receipting rejected answer", q.id);
+                    continue;
+                }
+                q.note = answer_row.note.clone();
+                q.shared_note = answer_row.shared_note.clone();
                 q.answer = Some(answer);
                 q.status = QuestionStatus::AnswerSaved;
                 q.answered_ms = Some(crate::state::now_ms());
@@ -453,6 +560,8 @@ impl RemoteMcp {
             [
                 "report_status",
                 "ask_question",
+                "ask_question_batch",
+                "get_question_batch",
                 "wait_answer",
                 "ack_delivery",
                 "report_artifact",
@@ -505,7 +614,14 @@ impl RemoteMcp {
             *type_detection = None;
             match reference {
                 ArtifactReference::File { host, path } => {
-                    let run_host = self.store.lock().unwrap().data.channels[&run_id]
+                    let run_host = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .data
+                        .channels
+                        .get(&run_id)
+                        .context("Run capability retired")?
                         .run
                         .host
                         .clone();
@@ -581,12 +697,23 @@ impl RemoteMcp {
         let operation = serde_json::to_value(&request)?;
         match request {
             Request::ReportStatus {
-                message, completed, ..
+                message,
+                completed,
+                completion_outcome,
+                ..
             } => {
                 self.capture(&run_id).await;
                 let message = text(&message, 4000)?;
                 self.store.lock().unwrap().edit(|d| {
-                    event(d, &run_id, RemotePayload::Status { message, completed });
+                    event(
+                        d,
+                        &run_id,
+                        RemotePayload::Status {
+                            message,
+                            completed,
+                            completion_outcome,
+                        },
+                    );
                     Ok(())
                 })?;
                 Ok(json!({"ok":true,"queued":true}))
@@ -602,6 +729,10 @@ impl RemoteMcp {
                     .map(|s| text(s, 200))
                     .collect::<Result<Vec<_>>>()?;
                 let q = Question {
+                    batch_id: None,
+                    recommendation: None,
+                    note: None,
+                    shared_note: None,
                     id: format!("q_{}", crate::random_hex(16)),
                     run_id: run_id.clone(),
                     text: question_text,
@@ -624,6 +755,46 @@ impl RemoteMcp {
                     Ok(())
                 })?;
                 Ok(json!({"ok":true,"question":q}))
+            }
+            Request::AskQuestionBatch {
+                request_id,
+                questions,
+                ..
+            } => {
+                self.capture(&run_id).await;
+                let view = self.store.lock().unwrap().edit(|d| {
+                    crate::state::request_identity(&request_id)?;
+                    if let Some(batch) = d
+                        .question_batches
+                        .iter()
+                        .find(|b| b.run_id == run_id && b.request_id == request_id)
+                    {
+                        ensure!(
+                            batch.input == questions,
+                            "batch request ID already belongs to another payload"
+                        );
+                        return batch_view(d, &run_id, &batch.id);
+                    }
+                    let view = crate::state::new_question_batch(&run_id, &request_id, questions)?;
+                    // A batch is one existing outbox event, committed with all questions.
+                    ensure!(
+                        serde_json::to_vec(&view)?.len() < SYNC_BYTES / 2,
+                        "question batch too large"
+                    );
+                    d.questions.extend(view.questions.clone());
+                    d.question_batches.push(view.batch.clone());
+                    event(
+                        d,
+                        &run_id,
+                        RemotePayload::QuestionBatch { view: view.clone() },
+                    );
+                    Ok(view)
+                })?;
+                Ok(json!({"ok":true,"queued":true,"view":view}))
+            }
+            Request::GetQuestionBatch { batch_id, .. } => {
+                let view = batch_view(&self.store.lock().unwrap().data, &run_id, &batch_id)?;
+                Ok(json!({"ok":true,"view":view}))
             }
             Request::WaitAnswer {
                 question_id,
@@ -948,6 +1119,9 @@ mod tests {
                     run_id: run.id.clone(),
                     question_id: id.clone(),
                     answer: "yes".into(),
+                    batch_id: None,
+                    note: None,
+                    shared_note: None,
                 })
                 .collect::<Vec<_>>(),
             0,
@@ -1081,6 +1255,9 @@ mod tests {
                 ids.push(reply["question"]["id"].as_str().unwrap().to_owned());
             }
             let invalid = RemoteAnswer {
+                batch_id: None,
+                note: None,
+                shared_note: None,
                 run_id: run.id.clone(),
                 question_id: if bad == "unknown" {
                     "missing".into()
@@ -1097,6 +1274,9 @@ mod tests {
                 run_id: run.id.clone(),
                 question_id: ids[1].clone(),
                 answer: "accepted".into(),
+                batch_id: None,
+                note: None,
+                shared_note: None,
             };
             let result = mcp.sync(&[], &[invalid.clone(), valid], 0).expect(bad);
             assert_eq!(
@@ -1161,11 +1341,17 @@ mod tests {
                 run_id: old.id.clone(),
                 question_id: ids[0].clone(),
                 answer: "stale".into(),
+                batch_id: None,
+                note: None,
+                shared_note: None,
             },
             RemoteAnswer {
                 run_id: live.id.clone(),
                 question_id: ids[1].clone(),
                 answer: "fresh".into(),
+                batch_id: None,
+                note: None,
+                shared_note: None,
             },
         ];
         for _ in 0..2 {
@@ -1175,6 +1361,334 @@ mod tests {
         let d = &mcp.store.lock().unwrap().data;
         assert_eq!(d.questions[0].answer, None);
         assert_eq!(d.questions[1].answer.as_deref(), Some("fresh"));
+    }
+
+    #[tokio::test]
+    async fn retirement_is_durable_idempotent_and_rejects_racing_or_replayed_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, other) = runs(dir.path());
+        let open = || {
+            RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("spoke.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap()
+        };
+        let mcp = open();
+        mcp.prepare(run.clone()).unwrap();
+        mcp.prepare(other.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let other_token = mcp.store.lock().unwrap().data.channels[&other.id]
+            .token
+            .clone();
+        let status = |id: &str| Request::ReportStatus {
+            completion_outcome: None,
+            run_id: id.into(),
+            message: "private payload".into(),
+            completed: false,
+        };
+        mcp.agent(&token, status(&run.id)).await.unwrap();
+        mcp.agent(
+            &token,
+            Request::AskQuestion {
+                run_id: run.id.clone(),
+                text: "private question".into(),
+                choices: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let batch = mcp
+            .agent(
+                &token,
+                Request::AskQuestionBatch {
+                    run_id: run.id.clone(),
+                    request_id: "private-batch".into(),
+                    questions: vec![crate::state::BatchQuestionInput {
+                        text: "private batch question".into(),
+                        choices: vec![],
+                        recommendation: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let batch_id = batch["view"]["batch"]["id"].as_str().unwrap().to_string();
+        let before = mcp.sync(&[], &[], 0).unwrap().events;
+        let tmp = dir.path().join("agent-state.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(mcp.retire(std::slice::from_ref(&run.id)).await.is_err());
+        assert!(
+            mcp.sync(&[], &[], 0).is_err(),
+            "failed persistence remains refused"
+        );
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(
+            mcp.sync(&[], &[], 0).unwrap().events,
+            before,
+            "failed retirement loses no reports"
+        );
+        mcp.retire(std::slice::from_ref(&run.id)).await.unwrap();
+        // A lost retirement reply leads to the same exact idempotent purge.
+        mcp.retire(std::slice::from_ref(&run.id)).await.unwrap();
+        assert!(mcp.agent(&token, status(&run.id)).await.is_err());
+        assert!(mcp.prepare(run.clone()).is_err());
+        assert!(mcp.sync(&[], &[], 0).unwrap().events.is_empty());
+        assert!(mcp.store.lock().unwrap().data.questions.is_empty());
+        assert!(mcp.store.lock().unwrap().data.question_batches.is_empty());
+        assert!(mcp
+            .agent(
+                &token,
+                Request::GetQuestionBatch {
+                    run_id: run.id.clone(),
+                    batch_id
+                }
+            )
+            .await
+            .is_err());
+        assert!(
+            mcp.store
+                .lock()
+                .unwrap()
+                .edit(|d| {
+                    event(
+                        d,
+                        &run.id,
+                        RemotePayload::Status {
+                            completion_outcome: None,
+                            message: "raced report".into(),
+                            completed: false,
+                        },
+                    );
+                    Ok(())
+                })
+                .is_err(),
+            "in-flight token validation cannot enqueue after retirement"
+        );
+        mcp.agent(&other_token, status(&other.id)).await.unwrap();
+        drop(mcp);
+        let mcp = open();
+        assert!(mcp.prepare(run.clone()).is_err());
+        assert!(mcp.agent(&token, status(&run.id)).await.is_err());
+        assert_eq!(
+            mcp.sync(&[], &[], 0).unwrap().events.len(),
+            1,
+            "other run remains intact"
+        );
+        let persisted = std::fs::read_to_string(dir.path().join("agent-state.json")).unwrap();
+        assert!(!persisted.contains("private question"));
+        assert!(!persisted.contains("private batch question"));
+        assert!(!persisted.contains("raced report"));
+    }
+
+    #[test]
+    fn auto_close_legacy_status_wire_hash_and_accepted_receipt_stay_compatible() {
+        // Original pre-upgrade outbox wire shape, including the sender's timestamp/identity.
+        let original = json!({"sequence":1,"id":"legacy-status","run_id":"legacy-run","emitted_ms":17,
+            "payload":{"kind":"status","completed":true,"message":"Finished"},
+            "instance":{"pane_id":"pane","terminal_id":"terminal","agent_session":"conversation"}});
+        let canonical_hash = |value: &Value| {
+            ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(value).unwrap())
+                .as_ref()
+                .to_vec()
+        };
+        let accepted_hash = canonical_hash(&original);
+        let upgraded: RemoteEvent = serde_json::from_value(original.clone()).unwrap();
+        let serialized = serde_json::to_value(&upgraded).unwrap();
+        assert_eq!(
+            serialized, original,
+            "absent optional outcome must stay omitted on the wire"
+        );
+        assert_eq!(
+            canonical_hash(&serialized),
+            accepted_hash,
+            "legacy accepted canonical payload stays identical"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.json");
+        let mut store = crate::state::Store::open(&path).unwrap();
+        store
+            .data
+            .remote_event_ids
+            .insert("spoke:legacy-status".into());
+        store.save().unwrap();
+        drop(store);
+        let mut store = crate::state::Store::open(&path).unwrap();
+        store
+            .apply_remote_event("linux", "spoke", "demo", &upgraded)
+            .unwrap();
+        assert!(
+            store.data.runs.is_empty(),
+            "accepted legacy retry remains a no-op without resurrecting a run"
+        );
+        let mut explicit = serialized;
+        explicit["payload"]["completion_outcome"] = json!("succeeded");
+        assert_ne!(
+            canonical_hash(&explicit),
+            accepted_hash,
+            "adding explicit evidence changes the immutable payload"
+        );
+        let request: Request = serde_json::from_value(json!({"op":"report_status","run_id":"legacy-run","message":"Finished","completed":true})).unwrap();
+        assert!(serde_json::to_value(request)
+            .unwrap()
+            .get("completion_outcome")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_outbox_restart_reconnect_notes_scope_and_exact_replay() {
+        use crate::state::{
+            BatchAnswer, BatchQuestionInput, BatchSubmission, QuestionBatchView, Store,
+        };
+        let hub_dir = tempfile::tempdir().unwrap();
+        let spoke_dir = tempfile::tempdir().unwrap();
+        let (run, other) = runs(hub_dir.path());
+        let mut hub = Store::open(hub_dir.path().join("hub.json")).unwrap();
+        let run = hub
+            .update_run(&run.id, |r| {
+                r.host = "linux".into();
+                r.spoke_id = Some("spoke".into());
+                r.status = RunStatus::Running;
+            })
+            .unwrap();
+        let open = || {
+            RemoteMcp::open(
+                spoke_dir.path(),
+                &spoke_dir.path().join("spoke.sock"),
+                HerdrClient::new("missing", "demo"),
+            )
+            .unwrap()
+        };
+        let mcp = open();
+        mcp.prepare(run.clone()).unwrap();
+        mcp.prepare(other.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let request = || Request::AskQuestionBatch {
+            run_id: run.id.clone(),
+            request_id: "ask-1".into(),
+            questions: vec![
+                BatchQuestionInput {
+                    text: "Question one".into(),
+                    choices: vec!["a".into(), "b".into()],
+                    recommendation: Some("a".into()),
+                },
+                BatchQuestionInput {
+                    text: "Question two".into(),
+                    choices: vec![],
+                    recommendation: None,
+                },
+            ],
+        };
+        let result = mcp.agent(&token, request()).await.unwrap();
+        let view: QuestionBatchView = serde_json::from_value(result["view"].clone()).unwrap();
+        drop(mcp);
+        let mcp = open();
+        let result = mcp.agent(&token, request()).await.unwrap();
+        assert_eq!(result["view"]["batch"]["id"], view.batch.id);
+        assert!(mcp
+            .agent(
+                &token,
+                Request::GetQuestionBatch {
+                    run_id: other.id,
+                    batch_id: view.batch.id.clone()
+                }
+            )
+            .await
+            .is_err());
+        let events = mcp.sync(&[], &[], 0).unwrap().events;
+        assert_eq!(events.len(), 1);
+        hub.apply_remote_event("linux", "spoke", "demo", &events[0])
+            .unwrap();
+        hub.apply_remote_event("linux", "spoke", "demo", &events[0])
+            .unwrap();
+        assert_eq!(hub.data.questions.len(), 2);
+        assert_eq!(hub.data.question_batches.len(), 1);
+        let input = BatchSubmission {
+            request_id: "save-1".into(),
+            version: 1,
+            answers: vec![BatchAnswer {
+                question_id: view.questions[0].id.clone(),
+                answer: "b".into(),
+                note: Some("individual".into()),
+            }],
+            shared_note: Some("shared".into()),
+        };
+        assert!(
+            mcp.agent(
+                &token,
+                Request::AnswerQuestionBatch {
+                    batch_id: view.batch.id.clone(),
+                    submission: input.clone()
+                }
+            )
+            .await
+            .is_err(),
+            "Run capability cannot invoke owner batch saves"
+        );
+        let saved = hub
+            .answer_question_batch(&view.batch.id, input.clone())
+            .unwrap();
+        let q = &saved.questions[0];
+        let answer = RemoteAnswer {
+            run_id: run.id.clone(),
+            question_id: q.id.clone(),
+            answer: q.answer.clone().unwrap(),
+            batch_id: q.batch_id.clone(),
+            note: q.note.clone(),
+            shared_note: q.shared_note.clone(),
+        };
+        let received = mcp.sync(&[], std::slice::from_ref(&answer), 0).unwrap();
+        assert_eq!(received.answer_receipts, vec![q.id.clone()]);
+        mcp.sync(&[], std::slice::from_ref(&answer), 0).unwrap();
+        drop(mcp);
+        let mcp = open();
+        let result = mcp
+            .agent(
+                &token,
+                Request::GetQuestionBatch {
+                    run_id: run.id.clone(),
+                    batch_id: view.batch.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["view"]["questions"][0]["note"], "individual");
+        assert_eq!(result["view"]["questions"][0]["shared_note"], "shared");
+        assert_eq!(result["view"]["questions"][1]["status"], "waiting");
+        mcp.agent(
+            &token,
+            Request::AckDelivery {
+                run_id: run.id.clone(),
+                question_id: q.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let events = mcp.sync(&[], &[], 0).unwrap().events;
+        for e in &events {
+            hub.apply_remote_event("linux", "spoke", "demo", e).unwrap();
+        }
+        assert_eq!(
+            hub.question(&q.id).unwrap().status,
+            QuestionStatus::Delivered
+        );
+        assert_eq!(
+            hub.question(&view.questions[1].id).unwrap().status,
+            QuestionStatus::Waiting
+        );
+        assert!(hub.set_run_archived(&run.id, true, false).is_err());
+        assert_eq!(
+            hub.answer_question_batch(&view.batch.id, input)
+                .unwrap()
+                .questions[0]
+                .status,
+            QuestionStatus::Delivered
+        );
     }
 
     #[tokio::test]
@@ -1188,6 +1702,9 @@ mod tests {
                 r.host = "linux".into();
                 r.spoke_id = Some("spoke".into());
                 r.status = RunStatus::Running;
+                r.pane_id = Some("pane".into());
+                r.terminal_id = Some("terminal".into());
+                r.agent_session = Some("conversation".into());
             })
             .unwrap();
         let open = || {
@@ -1206,6 +1723,7 @@ mod tests {
         mcp.agent(
             &token,
             Request::ReportStatus {
+                completion_outcome: Some(crate::state::CompletionOutcome::Succeeded),
                 run_id: run.id.clone(),
                 message: "Finished".into(),
                 completed: true,
@@ -1221,9 +1739,14 @@ mod tests {
             .unwrap();
         let completed = hub.data.runs[0].completed_ms;
         assert!(completed.is_some());
+        assert!(hub.data.runs[0].successfully_completed());
+        drop(hub);
+        let mut hub = crate::state::Store::open(hub_dir.path().join("hub.json")).unwrap();
+        assert!(hub.data.runs[0].successfully_completed());
         mcp.agent(
             &token,
             Request::ReportStatus {
+                completion_outcome: None,
                 run_id: run.id.clone(),
                 message: "Follow-up".into(),
                 completed: false,
@@ -1240,11 +1763,33 @@ mod tests {
             hub.data.runs[0].completed_ms, None,
             "old replay cannot restore completion"
         );
+        assert!(hub.data.runs[0].completion_outcome.is_none());
+        assert!(hub.data.runs[0].completion_identity.is_none());
+        let mut delayed = events[0].clone();
+        delayed.id = "unseen-delayed-success".into();
+        delayed.emitted_ms = events[1].emitted_ms.saturating_sub(1);
+        hub.apply_remote_event("linux", "spoke", "demo", &delayed)
+            .unwrap();
+        assert!(
+            hub.data.runs[0].completed_ms.is_none(),
+            "unseen older success cannot replace newer progress"
+        );
+        let mut unverified = events[0].clone();
+        unverified.emitted_ms = events[1].emitted_ms + 1;
+        unverified.id = "legacy-unbound-success".into();
+        unverified.instance = None;
+        hub.apply_remote_event("linux", "spoke", "demo", &unverified)
+            .unwrap();
+        assert!(
+            !hub.data.runs[0].successfully_completed(),
+            "legacy remote identity cannot attest current success"
+        );
         let legacy: RemotePayload =
             serde_json::from_value(json!({"kind":"status","message":"old client"})).unwrap();
         assert!(matches!(
             legacy,
             RemotePayload::Status {
+                completion_outcome: None,
                 completed: false,
                 ..
             }
@@ -1331,6 +1876,9 @@ mod tests {
             ids.push(result["question"]["id"].as_str().unwrap().to_owned());
         }
         let answer = |index: usize, text: &str| RemoteAnswer {
+            batch_id: None,
+            note: None,
+            shared_note: None,
             run_id: run.id.clone(),
             question_id: ids[index].clone(),
             answer: text.into(),
@@ -1744,6 +2292,7 @@ mod tests {
                         d,
                         &run.id,
                         RemotePayload::Status {
+                            completion_outcome: None,
                             completed: false,
                             message: "x".repeat(4000),
                         },
@@ -1754,6 +2303,9 @@ mod tests {
             .unwrap();
         let answers: Vec<_> = (0..300)
             .map(|n| RemoteAnswer {
+                batch_id: None,
+                note: None,
+                shared_note: None,
                 run_id: run.id.clone(),
                 question_id: format!("question_{n}"),
                 answer: "a".repeat(4000),
@@ -1823,6 +2375,9 @@ mod tests {
             .sync(
                 &[],
                 &[RemoteAnswer {
+                    batch_id: None,
+                    note: None,
+                    shared_note: None,
                     run_id: run.id.clone(),
                     question_id: id.into(),
                     answer: "next answer".into(),
@@ -1875,6 +2430,7 @@ mod tests {
             .agent(
                 &ta,
                 Request::ReportStatus {
+                    completion_outcome: None,
                     completed: false,
                     run_id: b.id.clone(),
                     message: "wrong run".into()
@@ -1916,6 +2472,9 @@ mod tests {
             .sync(
                 &[],
                 &[RemoteAnswer {
+                    batch_id: None,
+                    note: None,
+                    shared_note: None,
                     run_id: b.id,
                     question_id: id.clone(),
                     answer: "yes".into(),
@@ -1942,6 +2501,9 @@ mod tests {
         mcp.sync(
             std::slice::from_ref(&event_id),
             &[RemoteAnswer {
+                batch_id: None,
+                note: None,
+                shared_note: None,
                 run_id: a.id.clone(),
                 question_id: id.clone(),
                 answer: "yes".into(),
@@ -2010,6 +2572,7 @@ mod tests {
             .agent(
                 &token,
                 Request::ReportStatus {
+                    completion_outcome: None,
                     completed: false,
                     run_id: run.id.clone(),
                     message: "not saved".into()
@@ -2022,6 +2585,7 @@ mod tests {
         mcp.agent(
             &token,
             Request::ReportStatus {
+                completion_outcome: None,
                 completed: false,
                 run_id: run.id,
                 message: "saved".into(),

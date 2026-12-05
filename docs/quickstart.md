@@ -23,10 +23,10 @@ herdr integration status
 herdr                    # open the host's normal instance
 # In another terminal:
 drover doctor --cli claude --checkout /absolute/project/checkout
-drover hub --state-dir /short/private/drover-state
+drover open --state-dir /short/private/drover-state
 ```
 
-Open the printed loopback URL and sign in with the private token. Create a project and workstream. Enter the absolute checkout, choose the installed CLI, and launch. Complete a startup trust dialog only for a checkout you trust. Ask the agent to report status and use `drover_ask_question` with a choice and `wait_seconds: 1`. Let its turn finish, then answer in the browser. The answer is saved first; the verified idle conversation is prompted to retrieve it. **Delivered** means the MCP answer result was written, rather than merely that a wake was submitted. **Open pane** handles native requests outside the matrix's verified controls.
+The browser opens an authenticated loopback UI. Repeating `drover open` reuses this selected hub. See [browser login and startup](startup.md) for SSH access, browser-opening fallback and manual token recovery. Create a project and workstream. Enter the absolute checkout, choose the installed CLI, and launch. Complete a startup trust dialog only for a checkout you trust. Ask the agent to report status and use `drover_ask_question` with a choice and `wait_seconds: 1`. Let its turn finish, then answer in the browser. The answer is saved first; the verified idle conversation is prompted to retrieve it. **Delivered** means the MCP answer result was written, rather than merely that a wake was submitted. **Open pane** handles native requests outside the matrix's verified controls.
 
 Check a launched local run's MCP prerequisites with the socket and run ID from this hub:
 

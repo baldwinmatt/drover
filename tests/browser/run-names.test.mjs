@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {activate,setValue} from './actions.mjs';
 // Real Chrome + hub. Opt in to an isolated real Herdr session with DROVER_REAL_HERDR=1.
 import puppeteer from 'puppeteer-core';

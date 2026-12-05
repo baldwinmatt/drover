@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {clickStable} from './actions.mjs';
 // Drives the web UI in headless Chrome against a real `drover hub` and the
 // synthetic fake Herdr. Run `cargo build` first, then `npm ci && npm test`.
@@ -153,7 +155,17 @@ try {
   mcp2.stdin.write(JSON.stringify(ask(1, 'Name the branch?')) + '\n');
   const field = '#questions [data-status="waiting"] input';
   await page.waitForSelector(field, { visible: true, timeout: 15000 });
-  await page.type(field, 'ab');
+  // Resolve and focus together so a poll cannot detach Puppeteer's input handle.
+  await page.evaluate(selector => {
+    const input = document.querySelector(selector);
+    if (!input?.isConnected || input.disabled) throw Error('answer input is unavailable');
+    input.focus();
+    if (document.activeElement !== input) throw Error('answer input did not receive focus');
+  }, field);
+  await page.keyboard.type('ab');
+  assert.deepEqual(await page.evaluate(() => {
+    const input = document.activeElement; return [input.tagName, input.value, input.selectionStart];
+  }), ['INPUT', 'ab', 2], 'typing precondition before another question arrives');
   mcp2.stdin.write(JSON.stringify(ask(2, 'Another one?')) + '\n');
   await page.waitForFunction(() => document.querySelectorAll('#questions [data-status="waiting"]').length === 2, { timeout: 15000 });
   const kept = await page.evaluate(() => { const a = document.activeElement; return [a.tagName, a.value, a.selectionStart]; });

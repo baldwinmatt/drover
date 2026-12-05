@@ -9,16 +9,16 @@ cargo build --locked
 herdr integration install claude
 herdr                         # open your normal Herdr instance
 # In another terminal:
-./target/debug/drover hub       # prints URL and login token
+./target/debug/drover open      # starts/reuses this directory's hub and signs in
 ```
 
 Browser sessions use a cookie named `drover_session_<port>`, using the hub’s bound HTTP port. After upgrading from an older hub, sign in once with the login token. The hub answers only on loopback host names and refuses cross-origin changes and framing; see [Browser access and security](docs/quickstart.md#browser-access-and-security).
 
 Known limitation: browsers do not separate cookies by port. Two hubs that bind the same port number on different machines, reached through different forwarded ports under one host name (for example `localhost` via `ssh -L`), share a cookie name and can sign each other out. Give each hub its own bound port, or use a different host name per hub, such as `127.0.0.1` and `localhost`.
 
-Open the printed URL, sign in with the token, create a project and workstream. Hub and spoke use the host's normal Herdr instance by default; no dedicated named session is needed. Herdr must already be running.
+Create a project and workstream in the browser. `drover open --state-dir /short/private/state` selects a different hub. Repeat calls reuse its active configuration. See [browser login and startup](docs/startup.md) for headless access and manual recovery. Hub and spoke use the host's normal Herdr instance by default; no dedicated named session is needed. Herdr must already be running.
 Use `--herdr-session <name>` to target an existing named session. An unavailable override never falls back to another session. State lives in `<state-dir>/state.json` (default `./drover-data`).
-Unix socket paths are limited to ~100 bytes: pass `--socket` if the state dir path is long.
+Unix socket paths are limited to ~100 bytes: start `drover hub --socket /short/hub.sock` explicitly if the state dir path is long; browser login uses an adjacent socket of the same path length.
 
 Launch: in the UI, enter an absolute working directory on a workstream, select the installed CLI and press **Launch agent**. Each launch has isolated MCP settings; shared CLI and checkout configuration are not edited.
 
@@ -29,6 +29,8 @@ Questions: a launched run gets its own MCP server (`drover mcp`, configured for 
 Archive is an explicit owner action. A failed launch can be archived directly when Drover recorded that it stopped before requesting a Herdr launch. Other archive actions require verified terminal absence.
 
 Trust dialog: if Claude Code asks to trust a new working directory, the run stays `launching` as **Waiting for owner** and offers **Trust folder** / **Exit** only for the verified two-option dialog. The hub rechecks the pane and exact request, reads the current selection, persists the decision and sends the required selection keys. Unknown or changed dialogs fall back to **Open pane**. A repeated decision cannot send input twice. Drover sees the dialog close and moves the run to `running`, or to `unknown` if Claude Code left the pane.
+
+Desktop: the workspace follows the system light or dark theme and keeps **Needs you** visible while you inspect work. Workstreams show compact agent rows, counted maps and artifact groups, and recorded history. **All agent runs** shows each run’s project and workstream; **Start agent run** on a map ticket opens its existing checked launch settings.
 
 Priority: select a project or workstream and use the **+** / **−** buttons (or `+` / `-` keys) to move between `now`, `next`, `later`, and `parked`. New and older records default to `next`. The rail shows priority and sorts workstreams within each project. Priority persists across reloads and restarts; Needs you admits only `now` and `next` workstreams, ordered by priority then age. Hidden counts show below the queue and in the rail.
 
@@ -55,6 +57,13 @@ cargo build && (cd tests/browser && npm ci && npm test)   # headless Chrome UI t
 ```
 
 The browser test uses the synthetic fake Herdr, so it needs only Chrome (`CHROME_PATH` overrides the lookup). CI runs both on every push to `main` and every pull request.
+
+Archive and restore are available on workstreams and projects. Archive checks every descendant against fresh host state and refuses live or unknown panes, pending questions, saved undelivered answers and unresolved input. It never exits an agent. The confirmation explicitly covers absent runs that have not reported completion. A project archive cascades atomically; restore restores only children archived by that action, preserving earlier individual archives. Restore a parent before its children. Archived work stays out of the default rail, filter and attention queue, and cannot launch, adopt or dispatch new runs. Enable **Include archived** to find it; history, claims and source files stay intact.
+
+Delete is available only for archived runs, workstreams and projects. **Review deletion** shows affected Drover record counts, shared artifacts retained and every recorded host checkout path left in place. Confirm by typing the current project/workstream slug or run name. The hub rechecks the preview, descendants and fresh native absence before one durable state change; changed records, live/reused panes and unknown hosts refuse deletion. Source files, Markdown claims, Git branches, PRs and panes stay unchanged. Sanitized ledger history remains; slug reservations and run-number counters prevent reuse. Deleted run capabilities reject delayed reports immediately, while exact-target remote token retirement reconciles through outages without sending pane input. Settings for missing scopes remain inert and hidden until a later settings save removes the orphan keys.
+
+Configure hosts, effective launch defaults and restart settings in **Settings**. See [Settings and effective configuration](docs/settings.md) for flag precedence, target safety, migration and auto-close preferences.
+Verified interrupt/exit methods and uncertain-action recovery are documented in [Conversation controls](docs/run-controls.md). Opt-in [auto-close](docs/auto-close.md) adds a cancellable60second grace for eligible completed runs, using those same verified Exit methods.
 
 Artifacts, read-only GitHub observation and ledger behavior are documented in [Artifacts](docs/artifacts.md).
 

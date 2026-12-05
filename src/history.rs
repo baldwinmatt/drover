@@ -575,7 +575,30 @@ fn label(event: &LedgerEvent) -> &'static str {
     match event.kind.as_str() {
         "workstream_created" => "Workstream created",
         "run_launched" => "Run launched",
+        "run_resumed" => "Conversation resumed",
+        "run_continuation" => match event.outcome.as_deref() {
+            Some("resume") => "Resume requested",
+            _ => "New conversation confirmed",
+        },
         "run_adopted" => "Run adopted",
+        "project_archived" => "Project archived",
+        "project_restored" => "Project restored",
+        "workstream_archived" => "Workstream archived",
+        "workstream_restored" => "Workstream restored",
+        "run_deleted" => "Run deleted",
+        "workstream_deleted" => "Workstream deleted",
+        "project_deleted" => "Project deleted",
+        "run_control" => "Agent control outcome",
+        "auto_close" => match event.outcome.as_deref() {
+            Some("grace") => "Auto-close grace started",
+            Some("keptopen") => "Auto-close cancelled: kept open",
+            Some("closing") => "Auto-close requested",
+            Some("closed") => "Auto-close confirmed",
+            Some("uncertain") => "Auto-close outcome needs reconciliation",
+            _ => "Auto-close skipped or cancelled",
+        },
+        "exited_approval_dismissed" => "Exited native request dismissed",
+        "agent_exited" => "Agent exited",
         "run_archived" => "Run archived",
         "run_restored" => "Run restored",
         "run_named" => "Run name or kind changed",
@@ -641,6 +664,7 @@ mod tests {
     }
     fn event(id: &str, kind: &str, at_ms: u64) -> LedgerEvent {
         LedgerEvent {
+            auto_close: None,
             run_name: None,
             agent_kind: None,
             push: None,

@@ -175,6 +175,7 @@ pub struct Link {
     controls: tokio::sync::RwLock<()>,
     status_writes: Mutex<()>,
     diagnostic_ssh: bool,
+    retired: AtomicBool,
     #[cfg(test)]
     checkpoint_reached: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
@@ -238,6 +239,7 @@ impl Link {
             controls: tokio::sync::RwLock::new(()),
             status_writes: Mutex::new(()),
             diagnostic_ssh: false,
+            retired: AtomicBool::new(false),
             #[cfg(test)]
             checkpoint_reached: Mutex::new(None),
         })
@@ -251,12 +253,32 @@ impl Link {
         link
     }
 
+    /// Inspect the exact configured route and current pin without persisting
+    /// a binding, outage or SSH trust update as a diagnostic side effect.
+    pub(crate) fn diagnostic_copy(&self) -> Arc<Self> {
+        let mut copy = Self::new(
+            self.cfg.clone(),
+            self.pinned(),
+            Some(self.status()),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        Arc::get_mut(&mut copy).unwrap().diagnostic_ssh = true;
+        copy
+    }
+
+    /// Invalidate all existing and future connections after an owner config edit.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.idle.lock().unwrap().take();
+    }
     pub fn status(&self) -> LinkStatus {
         self.status.lock().unwrap().clone()
     }
 
     pub fn is_connected(&self) -> bool {
-        self.status.lock().unwrap().state == HostState::Connected
+        !self.retired.load(Ordering::SeqCst)
+            && self.status.lock().unwrap().state == HostState::Connected
     }
 
     pub fn pinned(&self) -> Option<String> {
@@ -439,7 +461,8 @@ impl Link {
     // Both binding transitions and observation checkpoints hold status_writes.
     fn current_identity(&self, identity: &ConnectionIdentity) -> bool {
         let binding = self.pinned.lock().unwrap();
-        identity.alive.load(Ordering::SeqCst)
+        !self.retired.load(Ordering::SeqCst)
+            && identity.alive.load(Ordering::SeqCst)
             && binding.epoch == identity.epoch
             && binding.spoke.as_deref() == Some(identity.spoke.as_str())
     }
@@ -590,6 +613,11 @@ impl Link {
 
     /// Open a connection and check the spoke's identity.
     async fn connect(&self) -> Result<Conn, CallErr> {
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(CallErr::Obsolete(
+                "host configuration changed; no input sent".into(),
+            ));
+        }
         let epoch = self.pinned.lock().unwrap().epoch;
         let mut conn = self.spawn().await.map_err(CallErr::NotSent)?;
         let hello = match Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT).await {
@@ -822,11 +850,94 @@ impl Link {
             .await
     }
 
+    pub async fn authentication(
+        &self,
+        target: &HerdrTarget,
+        selection: crate::cli_auth::Selection,
+        force: bool,
+    ) -> Result<crate::cli_auth::Observation, HerdrError> {
+        target.ensure_supported().map_err(|e| HerdrError {
+            kind: "unsupported".into(),
+            message: e.to_string(),
+        })?;
+        let cli = selection.cli.clone();
+        let value = self
+            .call_for(
+                SpokeRequest::Authentication { selection, force },
+                false,
+                Duration::from_secs(5),
+                Some(&target.session),
+                Some(target),
+            )
+            .await?;
+        let observation: crate::cli_auth::Observation = serde_json::from_value(value)
+            .map_err(|_| bad("authentication status", "invalid normalized response"))?;
+        if observation.target != *target
+            || observation.cli != cli
+            || observation.reason.len() > 1200
+            || observation.context.len() > 1200
+            || observation.context_id.len() > 128
+            || observation
+                .executable
+                .as_ref()
+                .is_some_and(|p| p.len() > 4096)
+        {
+            return Err(bad(
+                "authentication status",
+                "mismatched or oversized normalized observation",
+            ));
+        }
+        Ok(observation)
+    }
+
+    /// A read-only optional operation on the already configured route. Keep
+    /// its target and connection pin checks, without journaling any input.
+    pub async fn diagnostics(
+        &self,
+        target: &HerdrTarget,
+        checkouts: Vec<String>,
+    ) -> Result<Vec<crate::doctor::Check>, HerdrError> {
+        target.ensure_supported().map_err(|e| HerdrError {
+            kind: "unsupported".into(),
+            message: e.to_string(),
+        })?;
+        let _guard = self.controls.read().await;
+        let value = self
+            .call_for(
+                SpokeRequest::Diagnostics { checkouts },
+                false,
+                Duration::from_secs(25),
+                Some(&target.session),
+                Some(target),
+            )
+            .await?;
+        let checks: Vec<crate::doctor::Check> =
+            serde_json::from_value(value).map_err(|e| bad("diagnostic checks", e))?;
+        if checks.len() > 64 || checks.iter().any(|c| c.target.as_ref() != Some(target)) {
+            return Err(bad("diagnostic target", "mismatched or oversized report"));
+        }
+        Ok(checks)
+    }
+
     /// Check the link; opens it if needed.
     pub async fn ping(&self) -> bool {
         self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
             .await
             .is_ok()
+    }
+
+    pub async fn retire_agents(
+        &self,
+        identity: &RequestIdentity<'_>,
+        run_ids: Vec<String>,
+    ) -> Result<(), HerdrError> {
+        self.bound_call(
+            SpokeRequest::RetireAgents { run_ids },
+            identity,
+            CALL_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn sync_agents(
@@ -1116,6 +1227,27 @@ impl Herdr {
         }
     }
 
+    pub async fn resume_native(
+        &self,
+        identity: RequestIdentity<'_>,
+        tab: &NewTab,
+        native: &crate::continuation::NativeSession,
+        session: &str,
+        args: &[String],
+    ) -> Result<(), HerdrError> {
+        match self {
+            Herdr::Local(client)
+                if identity.target == Some(&client.target())
+                    && identity.session == client.session =>
+            {
+                client.resume_native(tab, native, session, args).await
+            }
+            _ => Err(HerdrError {
+                kind: "resume_refused".into(),
+                message: "Native resume is unverified on this execution endpoint".into(),
+            }),
+        }
+    }
     pub async fn read_agent(&self, pane: &str) -> Result<String, HerdrError> {
         match self {
             Herdr::Local(c) => c.read_agent(pane).await,
@@ -1800,6 +1932,9 @@ done
             ..expected_b
         };
         let private = crate::remote_mcp::RemoteAnswer {
+            batch_id: None,
+            note: None,
+            shared_note: None,
             run_id: "run".into(),
             question_id: "q".into(),
             answer: "private".into(),
@@ -1830,6 +1965,10 @@ done
         // An acknowledgment selected for the old spoke is equally immutable.
         assert!(link
             .sync_agents(&expected_a, vec!["old-event-private".into()], vec![], 0)
+            .await
+            .is_err());
+        assert!(link
+            .retire_agents(&expected_a, vec!["run_retired_private".into()])
             .await
             .is_err());
         let received = std::fs::read_to_string(&log).unwrap();

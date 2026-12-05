@@ -22,6 +22,14 @@ pub const PROTOCOL: u32 = 5;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SpokeRequest {
+    Authentication {
+        selection: crate::cli_auth::Selection,
+        #[serde(default)]
+        force: bool,
+    },
+    Diagnostics {
+        checkouts: Vec<String>,
+    },
     Source {
         operation: crate::planning::SourceOperation,
     },
@@ -31,6 +39,9 @@ pub enum SpokeRequest {
     },
     PrepareRun {
         run: Box<crate::state::Run>,
+    },
+    RetireAgents {
+        run_ids: Vec<String>,
     },
     SyncAgents {
         #[serde(default)]
@@ -159,6 +170,7 @@ impl Journal {
 }
 
 pub struct Spoke {
+    authentication: crate::cli_auth::Cache,
     pub spoke_id: String,
     _state_lock: std::fs::File,
     herdr: HerdrClient,
@@ -228,6 +240,7 @@ impl Spoke {
     ) -> Result<Self> {
         Ok(Self {
             _state_lock: state_lock,
+            authentication: Default::default(),
             spoke_id: load_or_create_id(dir)?,
             herdr: herdr.clone(),
             journal: Mutex::new(Journal::open(dir.join("journal.json"))?),
@@ -284,6 +297,51 @@ impl Spoke {
 
     pub async fn handle(&self, req: SpokeRequest) -> SpokeReply {
         match req {
+            SpokeRequest::Authentication { selection, force } => {
+                if selection.cli.len() > 20
+                    || selection.cwd.len() > 4096
+                    || selection.arguments.len() > 32
+                    || selection.arguments.iter().any(|v| v.len() > 4096)
+                    || selection.executable.is_some()
+                    || selection.executable_image.is_some()
+                    || !Path::new(&selection.cwd).is_absolute()
+                {
+                    return SpokeReply::err(HerdrError {
+                        kind: "bad_request".into(),
+                        message: "Invalid remote authentication selection".into(),
+                    });
+                }
+                let value = self
+                    .authentication
+                    .observe(
+                        &selection,
+                        "remote",
+                        &self.herdr.target(),
+                        self.herdr.environment_path(),
+                        force,
+                    )
+                    .await;
+                SpokeReply::ok(serde_json::to_value(value).unwrap())
+            }
+            SpokeRequest::Diagnostics { checkouts } => {
+                if checkouts.len() > 32 || checkouts.iter().any(|p| p.len() > 4096) {
+                    return SpokeReply::err(HerdrError {
+                        kind: "bad_request".into(),
+                        message: "diagnostic checkout limit exceeded".into(),
+                    });
+                }
+                SpokeReply::ok(
+                    serde_json::to_value(
+                        crate::doctor::inspect_host(
+                            &self.herdr,
+                            vec!["claude".into()],
+                            checkouts.into_iter().map(PathBuf::from).collect(),
+                        )
+                        .await,
+                    )
+                    .unwrap(),
+                )
+            }
             SpokeRequest::Source { operation } => SpokeReply::from(
                 crate::planning::execute(operation)
                     .await
@@ -303,6 +361,9 @@ impl Spoke {
                     });
                 }
                 SpokeReply::from(self.remote_mcp.prepare(*run).map_err(Into::into))
+            }
+            SpokeRequest::RetireAgents { run_ids } => {
+                SpokeReply::from(self.remote_mcp.retire(&run_ids).await.map_err(Into::into))
             }
             SpokeRequest::SyncAgents {
                 acks,

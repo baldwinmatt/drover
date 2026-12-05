@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {activate,setValue} from './actions.mjs';
 // Ticket 12: migration, independent names/slugs, scoped errors and defaults.
 // Optional --live-herdr runs the same browser demo against an isolated real TUI.

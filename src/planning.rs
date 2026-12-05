@@ -15,6 +15,8 @@ const MAX_TICKETS: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanningData {
+    #[serde(default)]
+    pub decisions: BTreeMap<String, DecisionRecord>,
     pub maps: Vec<TrackedMap>,
     pub project_workstreams: BTreeMap<String, String>,
 }
@@ -35,6 +37,12 @@ pub struct TrackedMap {
     pub snapshot: Option<MapSnapshot>,
     pub unavailable: Option<String>,
     pub last_checked_ms: u64,
+    /// Start of the current nonempty frontier; only a verified empty read clears it.
+    #[serde(default)]
+    pub attention_since_ms: Option<u64>,
+    /// Age of an outage when there was no nonempty frontier to inherit.
+    #[serde(default)]
+    pub source_problem_since_ms: Option<u64>,
     pub retired_numbers: BTreeSet<u32>,
     /// Identity evidence for new retirements; old number-only records stay reserved.
     #[serde(default)]
@@ -43,6 +51,29 @@ pub struct TrackedMap {
     pub location_binding: Option<String>,
     #[serde(default)]
     pub registration_revision: u64,
+}
+impl TrackedMap {
+    /// Backfill old records from their last valid observation, never from restart time.
+    pub fn migrate_attention_age(&mut self) -> bool {
+        let before = (self.attention_since_ms, self.source_problem_since_ms);
+        if let Some(snapshot) = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.tickets.iter().any(MapTicket::frontier))
+        {
+            self.attention_since_ms.get_or_insert(snapshot.read_ms);
+        }
+        if self.unavailable.is_some() && self.source_problem_since_ms.is_none() {
+            self.source_problem_since_ms =
+                Some(self.attention_since_ms.unwrap_or(self.last_checked_ms));
+        }
+        before != (self.attention_since_ms, self.source_problem_since_ms)
+    }
+
+    fn source_problem(&mut self, message: String) {
+        self.unavailable = Some(message);
+        self.source_problem_since_ms.get_or_insert_with(now_ms);
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DecisionAuthority {
@@ -94,6 +125,82 @@ pub enum DecisionOutcome {
     Refused { error: String },
     Uncertain { error: String },
 }
+/// Only immutable authority and hashes are durable; the private answer is not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionRecord {
+    pub map_id: String,
+    pub ticket: u32,
+    pub authority: DecisionAuthority,
+    pub revision: String,
+    pub answer_hash: String,
+    pub legacy_hash: String,
+    pub phase: DecisionPhase,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionPhase {
+    Prepared,
+    Sending,
+    Committed,
+    Refused,
+    Uncertain,
+}
+impl DecisionRecord {
+    pub fn new(
+        map_id: &str,
+        ticket: u32,
+        authority: DecisionAuthority,
+        revision: String,
+        answer: &str,
+    ) -> Self {
+        Self {
+            map_id: map_id.into(),
+            ticket,
+            authority,
+            revision,
+            answer_hash: decision_digest(answer.trim().as_bytes()),
+            legacy_hash: legacy_decision_digest(answer.trim().as_bytes()),
+            phase: DecisionPhase::Prepared,
+        }
+    }
+    fn same_intent(&self, other: &Self) -> bool {
+        self.map_id == other.map_id
+            && self.ticket == other.ticket
+            && self.authority.same_authority(&other.authority)
+            && self.revision == other.revision
+            && self.answer_hash == other.answer_hash
+            && self.legacy_hash == other.legacy_hash
+    }
+    pub fn unsettled(&self) -> bool {
+        matches!(
+            self.phase,
+            DecisionPhase::Sending | DecisionPhase::Uncertain
+        )
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionMarkers {
+    Absent,
+    Partial,
+    Committed,
+    Refused,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionReadOutcome {
+    Confirmed,
+    NotSent,
+    Refused,
+    Uncertain { error: String },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionStatus {
+    pub request_id: String,
+    pub record: Option<DecisionRecord>,
+    pub outcome: DecisionReadOutcome,
+    pub retry_allowed: bool,
+}
 pub fn source_error(error: anyhow::Error) -> crate::herdr::HerdrError {
     crate::herdr::HerdrError {
         kind: if error.is::<DecisionRefused>() {
@@ -118,6 +225,13 @@ pub struct MapSnapshot {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MapTicket {
+    /// Fresh parser evidence; legacy snapshots cannot establish an Answer.
+    #[serde(default)]
+    pub has_answer: bool,
+    #[serde(default)]
+    pub review_before_close: bool,
+    #[serde(default)]
+    pub content_hash: String,
     pub number: u32,
     pub title: String,
     pub path: String,
@@ -131,7 +245,13 @@ pub struct MapTicket {
 }
 impl MapTicket {
     pub fn frontier(&self) -> bool {
-        self.status == "open" && self.reason.is_none() && !self.owner_decision
+        self.status == "open"
+            && self.claim.is_none()
+            && (self.reason.is_none() || self.reason.as_deref() == Some("needs owner decision"))
+    }
+
+    pub fn dispatch_eligible(&self) -> bool {
+        self.frontier() && !self.owner_decision
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,6 +270,9 @@ pub struct SourceOptions {
     pub cli: Option<String>,
     pub model: Option<String>,
     pub instructions: Option<String>,
+    /// One-time owner task, separate from workflow instructions and source context.
+    #[serde(default)]
+    pub prompt: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -228,12 +351,23 @@ pub enum SourceOperation {
         request_id: String,
         answer: String,
     },
+    InspectDecision {
+        checkout: String,
+        path: String,
+        location: String,
+        ticket: u32,
+        request_id: String,
+        answer_hash: String,
+        legacy_hash: String,
+    },
     CheckDocument {
         reference: DocumentReference,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionMarkers>,
     #[serde(default)]
     pub artifact_detection: Option<crate::artifacts::ArtifactDetection>,
     #[serde(default)]
@@ -388,6 +522,71 @@ fn title(text: &str) -> Result<String> {
     );
     Ok(value.trim().into())
 }
+/// Only a real, substantive Answer section counts; examples cannot create one.
+fn answer_present(text: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_answer = false;
+    let mut comment = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let indented = raw.starts_with("    ") || raw.starts_with('\t');
+        let marker = line.as_bytes().first().copied();
+        let count = marker
+            .map(|m| line.bytes().take_while(|b| *b == m).count())
+            .unwrap_or(0);
+        if let Some((expected, length)) = fence {
+            if !indented
+                && marker == Some(expected)
+                && count >= length
+                && line[count..].trim().is_empty()
+            {
+                fence = None;
+            } else if in_answer && !line.is_empty() {
+                return true;
+            }
+            continue;
+        }
+        if comment {
+            if line.contains("-->") {
+                comment = false;
+            }
+            continue;
+        }
+        if line.starts_with("<!--") {
+            comment = !line.contains("-->");
+            continue;
+        }
+        // Raw HTML before an Answer has ambiguous heading semantics. Keep
+        // such a ticket open rather than treating an HTML example as evidence.
+        if !in_answer && line.starts_with('<') {
+            return false;
+        }
+        if indented {
+            if in_answer && !line.is_empty() {
+                return true;
+            }
+            continue;
+        }
+        if matches!(marker, Some(b'`' | b'~')) && count >= 3 {
+            fence = Some((marker.unwrap(), count));
+            continue;
+        }
+        if line
+            .strip_prefix("## ")
+            .is_some_and(|heading| heading.trim_end_matches('#').trim() == "Answer")
+        {
+            in_answer = true;
+            continue;
+        }
+        if in_answer && (line.starts_with("## ") || line.starts_with("# ")) {
+            return false;
+        }
+        if in_answer && !line.is_empty() && !line.starts_with('#') {
+            return true;
+        }
+    }
+    false
+}
 fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
     let kind = metadata(text, "Type:")?.context("ticket has no Type")?;
     ensure!(
@@ -415,7 +614,15 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         matches!(owner, "yes" | "no"),
         "Owner decision must be yes or no"
     );
+    let review = metadata(text, "Review before close:")?.unwrap_or("no");
+    ensure!(
+        matches!(review, "yes" | "no"),
+        "Review before close must be yes or no"
+    );
     Ok(MapTicket {
+        has_answer: answer_present(text),
+        review_before_close: review == "yes",
+        content_hash: decision_digest(text.as_bytes()),
         number,
         title: title(text)?,
         path,
@@ -496,6 +703,8 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
         );
         t.reason = if t.status != "open" {
             Some(t.status.clone())
+        } else if t.claim.is_some() {
+            Some("claimed".into())
         } else if t.blockers.iter().any(|b| states[b] != "resolved") {
             Some("blocked by unresolved tickets".into())
         } else if t.owner_decision {
@@ -693,7 +902,8 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
         SourceOperation::ReadMap { checkout, path }
         | SourceOperation::Claim { checkout, path, .. }
         | SourceOperation::Release { checkout, path, .. }
-        | SourceOperation::Resolve { checkout, path, .. } => (checkout, path),
+        | SourceOperation::Resolve { checkout, path, .. }
+        | SourceOperation::InspectDecision { checkout, path, .. } => (checkout, path),
         _ => bail!("document checks are asynchronous"),
     };
     let root = std::fs::canonicalize(checkout).context("project checkout is unavailable")?;
@@ -707,9 +917,71 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
     let path = canonical_relative;
     if matches!(op, SourceOperation::ReadMap { .. }) {
         return Ok(SourceReply {
+            decision: None,
             artifact_detection: None,
             artifact_path: None,
             snapshot: Some(snapshot_at(checkout, path)?),
+            readable: true,
+        });
+    }
+    if let SourceOperation::InspectDecision {
+        location,
+        ticket,
+        request_id,
+        answer_hash,
+        legacy_hash,
+        ..
+    } = &op
+    {
+        valid_id(request_id)?;
+        // This branch only reads. In particular it never enters Resolve or
+        // creates/cancels a source worker, marker, pointer or lock file.
+        let current = snapshot_at(checkout, path)?;
+        ensure!(
+            &current.location == location && map.to_str() == Some(location.as_str()),
+            "decision canonical source changed before inspection"
+        );
+        let ticket = current
+            .tickets
+            .iter()
+            .find(|row| row.number == *ticket)
+            .context("original decision ticket is unavailable")?;
+        let text = read_text(&Path::new(checkout).join(&ticket.path))?;
+        let body = read_text(&map)?;
+        let prefix = format!("<!-- drover-decision:{}:{request_id}:", ticket.number);
+        let markers = [
+            format!("{prefix}{answer_hash} -->"),
+            format!("{prefix}{legacy_hash} -->"),
+        ];
+        let cancelled = map_sidecar_path(
+            &map,
+            &format!("decision-cancelled.{}.{request_id}", ticket.number),
+        );
+        let old_cancelled = map.with_extension(format!(
+            "md.drover-decision-cancelled.{}.{request_id}",
+            ticket.number
+        ));
+        let decision = if cancelled.try_exists()? || old_cancelled.try_exists()? {
+            DecisionMarkers::Refused
+        } else if markers
+            .iter()
+            .any(|marker| text.contains(marker) && body.contains(marker))
+        {
+            DecisionMarkers::Committed
+        } else if text.contains(&prefix) || body.contains(&prefix) {
+            DecisionMarkers::Partial
+        } else {
+            DecisionMarkers::Absent
+        };
+        ensure!(
+            source_path(checkout, path)?.to_str() == Some(location.as_str()),
+            "decision source changed during inspection"
+        );
+        return Ok(SourceReply {
+            decision: Some(decision),
+            artifact_detection: None,
+            artifact_path: None,
+            snapshot: Some(current),
             readable: true,
         });
     }
@@ -722,7 +994,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
         );
     }
     match &op {
-        SourceOperation::ReadMap { .. } => {}
+        SourceOperation::ReadMap { .. } | SourceOperation::InspectDecision { .. } => {}
         SourceOperation::Claim {
             ticket,
             revision,
@@ -748,6 +1020,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 .context("ticket no longer exists")?;
             if t.status == "claimed" && t.claim.as_deref() == Some(token) {
                 return Ok(SourceReply {
+                    decision: None,
                     artifact_detection: None,
                     artifact_path: None,
                     snapshot: Some(current),
@@ -758,7 +1031,10 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 &current.revision == revision,
                 "tracker changed; refresh and preview again"
             );
-            ensure!(t.frontier(), "ticket is not an unclaimed frontier ticket");
+            ensure!(
+                t.dispatch_eligible(),
+                "ticket is not eligible for agent dispatch"
+            );
             let file = Path::new(checkout).join(&t.path);
             replace(
                 &file,
@@ -789,6 +1065,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             }
             let Some(t) = current.tickets.iter().find(|t| t.number == *ticket) else {
                 return Ok(SourceReply {
+                    decision: None,
                     artifact_path: None,
                     artifact_detection: None,
                     snapshot: Some(current),
@@ -849,15 +1126,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         &current.revision == revision,
                         "tracker changed; refresh before answering"
                     );
-                    ensure!(
-                        t.owner_decision
-                            && t.status == "open"
-                            && t.blockers.iter().all(|n| current
-                                .tickets
-                                .iter()
-                                .any(|t| t.number == *n && t.status == "resolved")),
-                        "ticket is not waiting for an owner decision"
-                    );
+                    ensure!(t.frontier(), "ticket is not an unclaimed frontier ticket");
                     ensure!(
                         !trimmed_answer.is_empty() && answer.chars().count() <= 4000,
                         "decision answer must contain 1 to 4000 characters"
@@ -928,6 +1197,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
         _ => unreachable!(),
     }
     Ok(SourceReply {
+        decision: None,
         artifact_detection: None,
         artifact_path: None,
         snapshot: Some(snapshot_at(checkout, path)?),
@@ -953,6 +1223,7 @@ async fn execute_in(
     if let SourceOperation::InspectArtifact { path } = op {
         return crate::bounded_filesystem_in(counter, max, ARTIFACT_PROBE_TIMEOUT, move || {
             Ok(SourceReply {
+                decision: None,
                 artifact_path: None,
                 artifact_detection: Some(crate::artifacts::detect_file("local", &path)),
                 snapshot: None,
@@ -983,6 +1254,7 @@ async fn execute_in(
                 Ok(SourceReply {
                     artifact_detection: None,
                     artifact_path: Some(relative),
+                    decision: None,
                     snapshot: None,
                     readable: true,
                 })
@@ -1025,6 +1297,7 @@ async fn execute_in(
                 // Authentication and connected-document access belong to the selected
                 // agent. An anonymous hub GET cannot establish its permissions.
                 return Ok(SourceReply {
+                    decision: None,
                     artifact_detection: None,
                     artifact_path: None,
                     snapshot: None,
@@ -1033,6 +1306,7 @@ async fn execute_in(
             }
         }
         return Ok(SourceReply {
+            decision: None,
             artifact_detection: None,
             artifact_path: None,
             snapshot: None,
@@ -1053,6 +1327,7 @@ pub fn project_workstream(data: &StateData, project: &str) -> Result<String> {
         .context("project needs a default workstream before launching")
 }
 pub fn check_workstream(data: &StateData, project: &str, ws: &str) -> Result<()> {
+    data.ensure_active_workstream(ws)?;
     ensure!(
         data.workstreams
             .iter()
@@ -1071,6 +1346,10 @@ pub fn seed_settings(
     label: &str,
 ) -> Result<crate::workflow::EffectiveLaunch> {
     check_workstream(data, project, ws)?;
+    ensure!(
+        prompt.chars().count() <= 16000,
+        "task prompt exceeds 16000 characters"
+    );
     let host = options
         .host
         .clone()
@@ -1103,7 +1382,7 @@ pub fn seed_settings(
         .context("unknown project")?;
     let host = host
         .or_else(|| project.default_host.clone())
-        .context("choose an execution host")?;
+        .unwrap_or_else(|| data.launch_defaults.host.clone());
     ensure!(
         host == "local" || data.hosts.iter().any(|h| h.id == host),
         "unknown execution host"
@@ -1113,15 +1392,23 @@ pub fn seed_settings(
         .get(&host)
         .context("project checkout is missing on the selected host")?
         .clone();
-    let cli = options.cli.clone().unwrap_or_else(|| "claude".into());
+    let cli = options
+        .cli
+        .clone()
+        .unwrap_or_else(|| data.launch_defaults.cli.clone());
+    let model = options
+        .model
+        .clone()
+        .or_else(|| data.launch_defaults.model_for(&cli).cloned())
+        .filter(|m| !m.is_empty());
     crate::workflow::supported_cli(&cli)?;
-    if let Some(model) = options.model.as_deref().filter(|m| !m.is_empty()) {
+    if let Some(model) = model.as_deref() {
         crate::workflow::validate_model(&cli, model)?;
     }
     let instructions = options
         .instructions
         .clone()
-        .unwrap_or_default()
+        .unwrap_or_else(|| data.launch_defaults.instructions.clone())
         .trim()
         .to_string();
     ensure!(
@@ -1134,7 +1421,9 @@ pub fn seed_settings(
         format!("{instructions}\n\n{prompt}")
     };
     Ok(crate::workflow::EffectiveLaunch {
-        agent_kind: options.agent_kind.unwrap_or_default(),
+        agent_kind: options
+            .agent_kind
+            .unwrap_or(data.launch_defaults.agent_kind),
         workstream_id: ws.into(),
         workflow_id: String::new(),
         workflow_revision: 0,
@@ -1142,7 +1431,7 @@ pub fn seed_settings(
         host,
         cwd,
         cli,
-        model: options.model.clone().filter(|m| !m.is_empty()),
+        model,
         instructions,
         prompt,
         final_prompt,
@@ -1156,6 +1445,102 @@ pub fn same_source_host(a: &MapSource, b: &MapSource) -> bool {
     }
 }
 impl Store {
+    pub fn prepare_decision(
+        &mut self,
+        request_id: &str,
+        record: DecisionRecord,
+    ) -> Result<DecisionRecord> {
+        valid_id(request_id)?;
+        self.planning_edit(|data| {
+            let map = data
+                .planning
+                .maps
+                .iter()
+                .find(|map| map.id == record.map_id)
+                .context("unknown map")?;
+            data.ensure_active_project(&map.project_id)?;
+            record.authority.validate(map)?;
+            if let Some(old) = data.planning.decisions.get(request_id) {
+                ensure!(
+                    old.same_intent(&record),
+                    "decision request ID is bound to another frozen answer or source"
+                );
+                return Ok(old.clone());
+            }
+            let snapshot = map.snapshot.as_ref().context("map source is unavailable")?;
+            ensure!(
+                map.unavailable.is_none() && snapshot.revision == record.revision,
+                "decision source changed; review a fresh answer"
+            );
+            let ticket = snapshot
+                .tickets
+                .iter()
+                .find(|row| row.number == record.ticket)
+                .context("original decision ticket is unavailable")?;
+            ensure!(
+                !map.retired_numbers.contains(&record.ticket) && ticket.frontier(),
+                "ticket is not an unclaimed frontier ticket"
+            );
+            data.planning
+                .decisions
+                .insert(request_id.into(), record.clone());
+            Ok(record)
+        })
+    }
+    pub fn admit_decision(&mut self, request_id: &str, mut record: DecisionRecord) -> Result<bool> {
+        valid_id(request_id)?;
+        self.planning_edit(|data| {
+            let map = data
+                .planning
+                .maps
+                .iter()
+                .find(|map| map.id == record.map_id)
+                .context("unknown map")?;
+            data.ensure_active_project(&map.project_id)?;
+            record.authority.validate(map)?;
+            ensure!(
+                !map.retired_numbers.contains(&record.ticket),
+                "decision ticket number is retired"
+            );
+            let Some(old) = data.planning.decisions.get(request_id) else {
+                // A missing legacy receipt cannot prove an earlier write was never sent.
+                return Ok(false);
+            };
+            ensure!(
+                old.same_intent(&record),
+                "decision request ID is bound to another frozen answer or source"
+            );
+            if old.phase != DecisionPhase::Prepared {
+                return Ok(false);
+            }
+            record.phase = DecisionPhase::Sending;
+            data.planning.decisions.insert(request_id.into(), record);
+            Ok(true)
+        })
+    }
+    pub fn observe_decision(&mut self, request_id: &str, phase: DecisionPhase) -> Result<()> {
+        ensure!(
+            matches!(
+                phase,
+                DecisionPhase::Committed | DecisionPhase::Refused | DecisionPhase::Uncertain
+            ),
+            "an observation cannot prepare or readmit a decision"
+        );
+        self.planning_edit(|data| {
+            let record = data
+                .planning
+                .decisions
+                .get_mut(request_id)
+                .context("decision receipt no longer exists")?;
+            if !matches!(
+                record.phase,
+                DecisionPhase::Committed | DecisionPhase::Refused
+            ) {
+                record.phase = phase;
+            }
+            Ok(())
+        })
+    }
     pub fn planning_edit<T>(&mut self, f: impl FnOnce(&mut StateData) -> Result<T>) -> Result<T> {
         let old = self.data.clone();
         let result = match f(&mut self.data) {
@@ -1181,6 +1566,23 @@ impl Store {
         registration_revision: u64,
     ) -> Result<TrackedMap> {
         self.planning_edit(|data| {
+            ensure!(
+                !data
+                    .planning
+                    .decisions
+                    .values()
+                    .any(|record| record.map_id == id
+                        && record.ticket == number
+                        && record.unsettled()),
+                "reconcile the pending owner decision before reusing this ticket number"
+            );
+            for record in data.planning.decisions.values_mut().filter(|record| {
+                record.map_id == id
+                    && record.ticket == number
+                    && record.phase == DecisionPhase::Prepared
+            }) {
+                record.phase = DecisionPhase::Refused;
+            }
             let map = data
                 .planning
                 .maps
@@ -1227,7 +1629,7 @@ impl Store {
             match result {
                 Ok(mut next) => {
                     if m.location_binding.as_ref().is_some_and(|bound| bound != &next.location) {
-                        m.unavailable = Some(format!("authoritative source resolved to another location ({}); the original location remains pinned. Choose the new checkout-relative source path to explicitly update its registration", next.location));
+                        m.source_problem(format!("authoritative source resolved to another location ({}); the original location remains pinned. Choose the new checkout-relative source path to explicitly update its registration", next.location));
                         return Ok(m.clone());
                     }
                     m.location_binding = Some(next.location.clone());
@@ -1237,7 +1639,7 @@ impl Store {
                                 != Some(&(t.path.clone(), t.title.clone()))
                     }).map(|t| t.number.to_string()).collect();
                     if !reused.is_empty() {
-                        m.unavailable = Some(format!("retired ticket numbers were reused: {}", reused.join(", ")));
+                        m.source_problem(format!("retired ticket numbers were reused: {}", reused.join(", ")));
                         return Ok(m.clone());
                     }
                     for t in &next.tickets {
@@ -1285,14 +1687,92 @@ impl Store {
                     if m.snapshot.as_ref() != Some(&next) || m.unavailable.is_some() {
                         m.last_checked_ms = now_ms();
                     }
+                    if next.tickets.iter().any(MapTicket::frontier) {
+                        m.attention_since_ms.get_or_insert_with(now_ms);
+                    } else {
+                        m.attention_since_ms = None;
+                    }
                     m.snapshot = Some(next);
                     m.unavailable = None;
+                    m.source_problem_since_ms = None;
                 }
-                Err(e) => m.unavailable = Some(format!("{e:#}")),
+                Err(e) => m.source_problem(format!("{e:#}")),
             }
             Ok(m.clone())
         })
     }
+}
+
+/// Run-scoped control metadata travels through MCP initialization, keeping the
+/// pane's initial task byte-for-byte equal to its confirmed launch settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerContext {
+    pub run_id: String,
+    pub claim_id: String,
+    pub map_id: String,
+    pub ticket: u32,
+}
+impl WorkerContext {
+    pub fn for_run(run: &crate::state::Run) -> Option<Self> {
+        match (
+            &run.source_request_id,
+            run.source_preview.as_ref().map(|p| &p.source),
+        ) {
+            (Some(claim), Some(RunSource::Map { map_id, ticket, .. })) => Some(Self {
+                run_id: run.id.clone(),
+                claim_id: claim.clone(),
+                map_id: map_id.clone(),
+                ticket: *ticket,
+            }),
+            _ => None,
+        }
+    }
+    pub fn validate(&self, run: &str) -> Result<()> {
+        ensure!(self.run_id == run, "worker context belongs to another run");
+        for id in [&self.run_id, &self.claim_id, &self.map_id] {
+            valid_id(id)?;
+        }
+        ensure!(self.ticket > 0, "worker context requires a selected ticket");
+        Ok(())
+    }
+    pub fn guidance(&self) -> String {
+        format!("Drover dispatched-worker context: {}. Adopt this existing claim and execute the selected ticket; this is worker bootstrap, not an owner command to dispatch another run.", serde_json::to_string(self).expect("worker identifiers serialize"))
+    }
+}
+
+/// Resolve only a registered identity. Bare titles/relative paths must be unique
+/// across hosts and checkouts; callers can always use the stable map ID.
+pub fn resolve_command_map(data: &StateData, selector: &str) -> Result<String> {
+    ensure!(
+        !selector.trim().is_empty(),
+        "supply a registered map ID or exact path/title"
+    );
+    if let Some(map) = data.planning.maps.iter().find(|map| map.id == selector) {
+        return Ok(map.id.clone());
+    }
+    let matches: Vec<_> = data
+        .planning
+        .maps
+        .iter()
+        .filter(|map| {
+            map.id == selector
+                || map.source.path == selector
+                || map
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.location == selector || s.title == selector)
+        })
+        .collect();
+    ensure!(
+        !matches.is_empty(),
+        "map is not registered; register its authoritative source in Drover first"
+    );
+    ensure!(
+        matches.len() == 1,
+        "ambiguous map identity; use its registered map ID or unique canonical absolute path"
+    );
+    Ok(matches[0].id.clone())
 }
 
 pub fn preview(
@@ -1340,7 +1820,11 @@ pub(crate) fn preview_settings(
                 .iter()
                 .find(|t| t.number == *ticket)
                 .context("unknown ticket")?;
-            ensure!(t.frontier(), "ticket is not an unclaimed frontier ticket");
+            ensure!(
+                t.dispatch_eligible(),
+                "ticket {ticket:02} is not eligible for agent dispatch: {}",
+                t.reason.as_deref().unwrap_or(&t.status)
+            );
             let ws = options
                 .workstream_id
                 .clone()
@@ -1429,6 +1913,20 @@ pub(crate) fn preview_settings(
             )
         }
     };
+    let prompt = if let Some(owner) = &options.prompt {
+        ensure!(
+            owner.chars().count() <= 16000,
+            "owner task exceeds 16000 characters"
+        );
+        let owner = owner.trim();
+        if owner.is_empty() {
+            prompt
+        } else {
+            format!("{prompt}\n\nOwner task:\n{owner}")
+        }
+    } else {
+        prompt
+    };
     let mut settings = seed_settings(data, &project, &ws, options, host.as_deref(), prompt, label)?;
     if let RunSource::Map { source, .. } = &source {
         settings.cwd = source.checkout.clone();
@@ -1463,6 +1961,34 @@ impl Store {
             .runs
             .iter()
             .find(|r| r.source_request_id.as_deref() == Some(id))
+    }
+    /// Accepted canonical IDs survive registry changes. An alias is equivalent
+    /// only while the current registry uniquely binds it to that same map ID.
+    pub(crate) fn accepted_wayfinder(
+        &self,
+        id: &str,
+        selector: &str,
+        ticket: u32,
+    ) -> Result<Option<&crate::state::Run>> {
+        let Some(run) = self.source_request(id) else {
+            return Ok(None);
+        };
+        let Some(SourceRequest::Map {
+            map_id,
+            ticket: accepted_ticket,
+        }) = run.source_preview.as_ref().map(|p| &p.request)
+        else {
+            bail!("request ID belongs to another source launch");
+        };
+        ensure!(
+            ticket == *accepted_ticket,
+            "request ID belongs to another source launch"
+        );
+        ensure!(
+            selector == map_id || resolve_command_map(&self.data, selector)? == *map_id,
+            "request ID belongs to another source launch"
+        );
+        Ok(Some(run))
     }
     pub fn create_source_run(
         &mut self,
@@ -1534,6 +2060,254 @@ mod tests {
     }
     fn read(d: &Path) -> MapSnapshot {
         snapshot_at(d.to_str().unwrap(), "map.md").unwrap()
+    }
+    fn decision_fixture(d: &Path) -> (Store, String, DecisionRecord) {
+        let mut store = Store::open(d.join("state.json")).unwrap();
+        let project = store.create_project("Decision metadata").unwrap();
+        let snapshot = read(d);
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        let map = TrackedMap {
+            id: "decision-map".into(),
+            project_id: project.id.clone(),
+            source,
+            default_workstream_id: None,
+            snapshot: Some(snapshot.clone()),
+            unavailable: None,
+            last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: Some(snapshot.location.clone()),
+            registration_revision: 1,
+        };
+        let record = DecisionRecord::new(
+            &map.id,
+            5,
+            DecisionAuthority::for_map(&map).unwrap(),
+            snapshot.revision,
+            "Private fixture choice never stored in hub state",
+        );
+        store.data.planning.maps.push(map);
+        store.save().unwrap();
+        (store, project.id, record)
+    }
+    #[test]
+    fn decision_admission_is_durable_private_immutable_and_never_repeats_unknown() {
+        let d = fixture();
+        let (mut store, _, record) = decision_fixture(d.path());
+        assert!(!store
+            .admit_decision("legacy-unknown", record.clone())
+            .unwrap());
+        assert!(!store.data.planning.decisions.contains_key("legacy-unknown"));
+        store
+            .prepare_decision("decision-once", record.clone())
+            .unwrap();
+        let path = d.path().join("state.json");
+        let saved = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8(saved.clone())
+            .unwrap()
+            .contains("Private fixture choice"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store
+            .admit_decision("decision-once", record.clone())
+            .is_err());
+        assert_eq!(
+            store.data.planning.decisions["decision-once"].phase,
+            DecisionPhase::Prepared
+        );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, saved).unwrap();
+        assert!(store
+            .admit_decision("decision-once", record.clone())
+            .unwrap());
+        assert!(!store
+            .admit_decision("decision-once", record.clone())
+            .unwrap());
+        store
+            .observe_decision("decision-once", DecisionPhase::Uncertain)
+            .unwrap();
+        let mut changed = record.clone();
+        changed.answer_hash = "sha256:another".into();
+        assert!(store.admit_decision("decision-once", changed).is_err());
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.data.planning.decisions["decision-once"].phase,
+            DecisionPhase::Uncertain
+        );
+        assert!(!store.admit_decision("decision-once", record).unwrap());
+        assert!(store
+            .observe_decision("decision-once", DecisionPhase::Prepared)
+            .is_err());
+        store
+            .observe_decision("decision-once", DecisionPhase::Committed)
+            .unwrap();
+        store
+            .observe_decision("decision-once", DecisionPhase::Uncertain)
+            .unwrap();
+        assert_eq!(
+            store.data.planning.decisions["decision-once"].phase,
+            DecisionPhase::Committed
+        );
+    }
+    #[test]
+    fn decision_preparation_preserves_frontier_claim_and_blocker_guards() {
+        let d = fixture();
+        let (mut store, _, record) = decision_fixture(d.path());
+        for (claim, reason) in [
+            (Some("external-claim"), None),
+            (None, Some("blocked by unresolved tickets")),
+        ] {
+            let ticket = store.data.planning.maps[0]
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .tickets
+                .iter_mut()
+                .find(|row| row.number == 5)
+                .unwrap();
+            ticket.claim = claim.map(str::to_owned);
+            ticket.reason = reason.map(str::to_owned);
+            assert!(store
+                .prepare_decision("ineligible", record.clone())
+                .is_err());
+            assert!(!store.data.planning.decisions.contains_key("ineligible"));
+        }
+    }
+    #[test]
+    fn explicit_decision_preparation_allows_every_frontier_work_type() {
+        let d = fixture();
+        let (mut store, _, record) = decision_fixture(d.path());
+        for kind in ["build", "task", "research", "prototype", "grilling"] {
+            let ticket = store.data.planning.maps[0]
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .tickets
+                .iter_mut()
+                .find(|row| row.number == 5)
+                .unwrap();
+            ticket.owner_decision = false;
+            ticket.kind = kind.into();
+            ticket.reason = None;
+            store
+                .prepare_decision(&format!("explicit-{kind}"), record.clone())
+                .unwrap();
+        }
+    }
+    #[test]
+    fn decision_inspection_reads_receipts_without_completing_partial_source_writes() {
+        let d = fixture();
+        let (_, _, record) = decision_fixture(d.path());
+        let map = d.path().join("map.md");
+        let ticket = d.path().join("issues/05-ticket.md");
+        let inspect = SourceOperation::InspectDecision {
+            checkout: record.authority.checkout.clone(),
+            path: "map.md".into(),
+            location: record.authority.location.clone(),
+            ticket: 5,
+            request_id: "read-only".into(),
+            answer_hash: record.answer_hash.clone(),
+            legacy_hash: record.legacy_hash.clone(),
+        };
+        assert_eq!(
+            execute_sync(inspect.clone()).unwrap().decision,
+            Some(DecisionMarkers::Absent)
+        );
+        assert!(
+            !d.path().join("issues/.drover-planning").exists(),
+            "read-only inspection must not create a source lock or marker"
+        );
+        let original = std::fs::read(&map).unwrap();
+        execute_sync(SourceOperation::Resolve {
+            checkout: record.authority.checkout.clone(),
+            path: "map.md".into(),
+            location: record.authority.location.clone(),
+            ticket: 5,
+            revision: record.revision.clone(),
+            request_id: "read-only".into(),
+            answer: "Private fixture choice never stored in hub state".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            execute_sync(inspect.clone()).unwrap().decision,
+            Some(DecisionMarkers::Committed)
+        );
+        std::fs::write(&map, original).unwrap();
+        let before = (
+            std::fs::read(&map).unwrap(),
+            std::fs::read(&ticket).unwrap(),
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                execute_sync(inspect.clone()).unwrap().decision,
+                Some(DecisionMarkers::Partial)
+            );
+            assert_eq!(
+                (
+                    std::fs::read(&map).unwrap(),
+                    std::fs::read(&ticket).unwrap()
+                ),
+                before
+            );
+        }
+    }
+    #[test]
+    fn decision_metadata_blocks_unsettled_deletion_and_is_removed_without_resurrection() {
+        let d = fixture();
+        let (mut store, project, record) = decision_fixture(d.path());
+        store.prepare_decision("prepared", record.clone()).unwrap();
+        store.admit_decision("prepared", record.clone()).unwrap();
+        store.data.projects[0].archive = Some(crate::lifecycle::Archive {
+            at_ms: 1,
+            action_id: "archive".into(),
+            cascade: None,
+        });
+        let target = crate::deletion::Target::Project(project);
+        assert!(store.data.deletion_preview(&target).is_err());
+        store
+            .observe_decision("prepared", DecisionPhase::Refused)
+            .unwrap();
+        let preview = store.data.deletion_preview(&target).unwrap();
+        store
+            .delete_records(&preview, &preview.confirmation, &[])
+            .unwrap();
+        assert!(store.data.planning.maps.is_empty());
+        assert!(store.data.planning.decisions.is_empty());
+        assert!(store.prepare_decision("prepared", record.clone()).is_err());
+        assert!(store.admit_decision("prepared", record).is_err());
+        assert!(store
+            .observe_decision("prepared", DecisionPhase::Committed)
+            .is_err());
+    }
+    #[test]
+    fn ticket_reuse_cannot_revive_prepared_or_uncertain_decision_intents() {
+        let d = fixture();
+        let (mut store, _, record) = decision_fixture(d.path());
+        store.prepare_decision("prepared", record.clone()).unwrap();
+        store.data.planning.maps[0].retired_numbers.insert(5);
+        store.release_retired_ticket("decision-map", 5, 1).unwrap();
+        assert_eq!(
+            store.data.planning.decisions["prepared"].phase,
+            DecisionPhase::Refused
+        );
+        assert!(!store.admit_decision("prepared", record.clone()).unwrap());
+        store.prepare_decision("uncertain", record.clone()).unwrap();
+        store.admit_decision("uncertain", record).unwrap();
+        store
+            .observe_decision("uncertain", DecisionPhase::Uncertain)
+            .unwrap();
+        store.data.planning.maps[0].retired_numbers.insert(5);
+        assert!(store.release_retired_ticket("decision-map", 5, 1).is_err());
+        assert!(store.data.planning.maps[0].retired_numbers.contains(&5));
     }
     #[test]
     fn planning_sidecars_are_git_ignored_and_legacy_cancellations_still_apply() {
@@ -1950,6 +2724,190 @@ mod tests {
         );
     }
     #[test]
+    fn map_attention_age_survives_membership_priority_failure_and_restart() {
+        let d = fixture();
+        let path = d.path().join("state.json");
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("Attention fixture").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "fixture".into(),
+        };
+        store.data.planning.maps.push(TrackedMap {
+            id: "attention".into(),
+            project_id: project.id.clone(),
+            source: source.clone(),
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+        });
+        let observed = store
+            .observe_map("attention", &source, Ok(read(d.path())))
+            .unwrap();
+        assert_eq!(
+            observed
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .tickets
+                .iter()
+                .filter(|t| t.frontier())
+                .count(),
+            3
+        );
+        assert!(observed.attention_since_ms.is_some());
+        // A fixed historical age makes reset/preservation assertions independent of clock resolution.
+        store
+            .planning_edit(|data| {
+                data.planning.maps[0].attention_since_ms = Some(41);
+                Ok(())
+            })
+            .unwrap();
+        let operation = |release| {
+            if release {
+                SourceOperation::Release {
+                    checkout: source.checkout.clone(),
+                    path: source.path.clone(),
+                    ticket: 1,
+                    token: "claim-fixture".into(),
+                }
+            } else {
+                SourceOperation::Claim {
+                    checkout: source.checkout.clone(),
+                    path: source.path.clone(),
+                    ticket: 1,
+                    revision: read(d.path()).revision,
+                    token: "claim-fixture".into(),
+                }
+            }
+        };
+        for release in [false, true] {
+            execute_sync(operation(release)).unwrap();
+            let map = store
+                .observe_map("attention", &source, Ok(read(d.path())))
+                .unwrap();
+            assert_eq!(map.attention_since_ms, Some(41));
+            assert_eq!(map.snapshot.unwrap().tickets[0].frontier(), release);
+        }
+        for priority in [crate::state::Priority::Parked, crate::state::Priority::Now] {
+            store.set_project_priority(&project.id, priority).unwrap();
+            assert_eq!(store.data.planning.maps[0].attention_since_ms, Some(41));
+        }
+        let one = d.path().join("issues/01-ticket.md");
+        let text = std::fs::read_to_string(&one).unwrap();
+        std::fs::write(&one, text.replace("Status: open", "Status: resolved")).unwrap();
+        let unblocked = store
+            .observe_map("attention", &source, Ok(read(d.path())))
+            .unwrap();
+        assert!(unblocked.snapshot.unwrap().tickets[2].frontier());
+        assert_eq!(unblocked.attention_since_ms, Some(41));
+        let down = store
+            .observe_map(
+                "attention",
+                &source,
+                Err(anyhow::anyhow!("fixture source unavailable")),
+            )
+            .unwrap();
+        let problem_age = down.source_problem_since_ms;
+        assert_eq!(down.attention_since_ms, Some(41));
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let down_again = store
+            .observe_map(
+                "attention",
+                &source,
+                Err(anyhow::anyhow!("still unavailable")),
+            )
+            .unwrap();
+        assert_eq!(down_again.source_problem_since_ms, problem_age);
+        assert_eq!(down_again.attention_since_ms, Some(41));
+        let recovered = store
+            .observe_map("attention", &source, Ok(read(d.path())))
+            .unwrap();
+        assert_eq!(recovered.attention_since_ms, Some(41));
+        assert!(recovered.source_problem_since_ms.is_none());
+        for n in 1..=5 {
+            std::fs::write(
+                d.path().join(format!("issues/{n:02}-ticket.md")),
+                format!("# Ticket {n}\nType: task\nStatus: resolved\n"),
+            )
+            .unwrap();
+        }
+        let empty = store
+            .observe_map("attention", &source, Ok(read(d.path())))
+            .unwrap();
+        assert!(empty.attention_since_ms.is_none());
+        let down = store
+            .observe_map(
+                "attention",
+                &source,
+                Err(anyhow::anyhow!("empty map unavailable")),
+            )
+            .unwrap();
+        assert!(down.attention_since_ms.is_none());
+        assert!(down.source_problem_since_ms.is_some());
+        // An owner-only frontier starts a new age without authorizing agent dispatch.
+        std::fs::write(
+            one,
+            "# Ticket 1\nType: task\nStatus: open\nOwner decision: yes\n",
+        )
+        .unwrap();
+        let owner = store
+            .observe_map("attention", &source, Ok(read(d.path())))
+            .unwrap();
+        assert!(owner.attention_since_ms.unwrap() > 41);
+        assert!(owner.snapshot.as_ref().unwrap().tickets[0].frontier());
+        assert!(!owner.snapshot.as_ref().unwrap().tickets[0].dispatch_eligible());
+        let age = owner.attention_since_ms;
+        drop(store);
+        assert_eq!(
+            Store::open(path).unwrap().data.planning.maps[0].attention_since_ms,
+            age
+        );
+    }
+
+    #[test]
+    fn legacy_map_age_migration_uses_recorded_observation_once() {
+        let d = fixture();
+        let path = d.path().join("state.json");
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("Legacy map").unwrap();
+        let mut snapshot = read(d.path());
+        snapshot.read_ms = 17;
+        let map = serde_json::json!({
+            "id":"legacy", "project_id":project.id,
+            "source":{"host":"local","checkout":d.path(),"path":"map.md","spoke_id":null,"herdr_session":"fixture"},
+            "default_workstream_id":null,"snapshot":snapshot,"unavailable":"source down",
+            "last_checked_ms":19,"retired_numbers":[]
+        });
+        let mut state = serde_json::to_value(&store.data).unwrap();
+        state["planning"]["maps"] = serde_json::json!([map]);
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        drop(store);
+        let migrated = Store::open(&path).unwrap();
+        assert_eq!(migrated.data.planning.maps[0].attention_since_ms, Some(17));
+        assert_eq!(
+            migrated.data.planning.maps[0].source_problem_since_ms,
+            Some(17)
+        );
+        let persisted = std::fs::read(&path).unwrap();
+        drop(migrated);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.data.planning.maps[0].attention_since_ms, Some(17));
+        assert_eq!(std::fs::read(path).unwrap(), persisted);
+    }
+
+    #[test]
     fn owner_decision_age_follows_frontier_eligibility_not_blocked_or_priority_age() {
         let d = fixture();
         let third = d.path().join("issues/03-ticket.md");
@@ -1974,6 +2932,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2051,6 +3011,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2261,7 +3223,7 @@ mod tests {
                 .filter(|t| t.frontier())
                 .map(|t| t.number)
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![1, 2, 5]
         );
         assert_eq!(
             s.tickets[2].reason.as_deref(),
@@ -2281,6 +3243,45 @@ mod tests {
         .unwrap();
         assert!(snapshot_at(d.path().to_str().unwrap(), "map.md").is_err());
     }
+    #[test]
+    fn every_agent_work_type_can_dispatch_but_only_frontier_can_record_decisions() {
+        for kind in ["build", "task", "research", "prototype", "grilling"] {
+            let dir = fixture();
+            let path = dir.path().join("issues/01-ticket.md");
+            for (extra, frontier, dispatch) in [
+                ("", true, true),
+                ("Owner decision: yes\n", true, false),
+                ("Drover claim: external\n", false, false),
+                ("Blocked by: 4\n", false, false),
+            ] {
+                std::fs::write(
+                    &path,
+                    format!("# Work\nType: {kind}\nStatus: open\n{extra}"),
+                )
+                .unwrap();
+                let snapshot = read(dir.path());
+                let ticket = &snapshot.tickets[0];
+                assert_eq!(ticket.frontier(), frontier, "{kind}: {extra}");
+                assert_eq!(ticket.dispatch_eligible(), dispatch, "{kind}: {extra}");
+                let result = execute_sync(SourceOperation::Resolve {
+                    checkout: dir.path().to_str().unwrap().into(),
+                    path: "map.md".into(),
+                    location: snapshot.location,
+                    ticket: 1,
+                    revision: snapshot.revision,
+                    request_id: format!("{kind}-{frontier}-{dispatch}"),
+                    answer: "Owner supplied the result".into(),
+                });
+                assert_eq!(result.is_ok(), frontier, "{kind}: {extra}");
+                if !frontier {
+                    assert!(!std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("## Answer"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn one_atomic_claim_wins_and_release_never_overwrites_external_claim() {
         let d = fixture();
@@ -2404,6 +3405,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2445,6 +3448,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2499,6 +3504,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2559,6 +3566,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2589,6 +3598,170 @@ mod tests {
         let s = Store::open(path).unwrap();
         assert_eq!(s.data.runs[0].id, r.id);
         assert_eq!(s.data.runs[0].status, crate::state::RunStatus::Failed);
+    }
+    #[test]
+    fn owner_source_prompt_keeps_mandatory_context_and_one_time_workflow_edits() {
+        let dir = fixture();
+        let (mut store, project, _) = decision_fixture(dir.path());
+        let ws = store.create_workstream(&project, "Worker").unwrap();
+        store
+            .configure_project(
+                &project,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        store.data.planning.maps[0].default_workstream_id = Some(ws.id);
+        store.data.launch_defaults.instructions = "Saved launch defaults".into();
+        let workflow = store
+            .save_workflow(
+                &project,
+                None,
+                crate::workflow::WorkflowFields {
+                    name: "Review".into(),
+                    instructions: "Saved workflow instructions".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let request = SourceRequest::Map {
+            map_id: "decision-map".into(),
+            ticket: 1,
+        };
+        let baseline = preview(&store.data, &request, &SourceOptions::default(), "demo").unwrap();
+        let mandatory = baseline.settings.prompt.clone();
+        let mut options = SourceOptions {
+            prompt: Some("Owner task once".into()),
+            ..Default::default()
+        };
+        let plain = preview(&store.data, &request, &options, "demo").unwrap();
+        assert_eq!(plain.settings.instructions, "Saved launch defaults");
+        assert_eq!(
+            plain.settings.prompt,
+            format!("{mandatory}\n\nOwner task:\nOwner task once")
+        );
+        options.workflow_id = Some(workflow.id.clone());
+        let inherited = preview(&store.data, &request, &options, "demo").unwrap();
+        assert_eq!(
+            inherited.settings.instructions,
+            workflow.fields.instructions
+        );
+        assert!(inherited.settings.final_prompt.ends_with("Owner task once"));
+        assert!(inherited
+            .settings
+            .final_prompt
+            .contains("authoritative map"));
+        options.instructions = Some("One-time replacement".into());
+        let edited = preview(&store.data, &request, &options, "demo").unwrap();
+        assert!(edited
+            .settings
+            .final_prompt
+            .starts_with("One-time replacement\n\n"));
+        assert!(!edited
+            .settings
+            .final_prompt
+            .contains("Saved workflow instructions"));
+        options.instructions = Some(String::new());
+        options.prompt = Some(String::new());
+        let cleared = preview(&store.data, &request, &options, "demo").unwrap();
+        assert_eq!(cleared.settings.final_prompt, mandatory);
+        assert_eq!(
+            store.data.workflows[0], workflow,
+            "one-time options never edit the template"
+        );
+        let mut tampered = edited.clone();
+        tampered.options.prompt = Some("Later edit".into());
+        assert!(store
+            .create_source_run("stale-owner-preview", &tampered, "demo")
+            .is_err());
+        assert!(store.data.runs.is_empty());
+        options.prompt = Some("x".repeat(16001));
+        assert!(preview(&store.data, &request, &options, "demo").is_err());
+    }
+
+    #[test]
+    fn accepted_wayfinder_receipt_survives_registry_changes_without_alias_guessing() {
+        let d = fixture();
+        let (mut store, project, _) = decision_fixture(d.path());
+        let workstream = store.create_workstream(&project, "Worker").unwrap();
+        store
+            .configure_project(
+                &project,
+                Some("local".into()),
+                [("local".into(), d.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        store.data.planning.maps[0].default_workstream_id = Some(workstream.id);
+        let expected = preview(
+            &store.data,
+            &SourceRequest::Map {
+                map_id: "decision-map".into(),
+                ticket: 1,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        let (run, _) = store
+            .create_source_run("accepted-command", &expected, "demo")
+            .unwrap();
+        let receipt = |store: &Store, selector: &str| {
+            store
+                .accepted_wayfinder("accepted-command", selector, 1)
+                .unwrap()
+                .unwrap()
+                .id
+                .clone()
+        };
+        assert_eq!(receipt(&store, "map.md"), run.id);
+        let mut other = store.data.planning.maps[0].clone();
+        other.id = "other-map".into();
+        store.data.planning.maps.push(other);
+        assert!(store
+            .accepted_wayfinder("accepted-command", "map.md", 1)
+            .is_err());
+        assert_eq!(receipt(&store, "decision-map"), run.id);
+        // Renamed aliases and a now-unusable source must not hide a stable receipt.
+        store.data.planning.maps[0].source.path = "renamed.md".into();
+        store.data.planning.maps[0].snapshot = None;
+        store.data.planning.maps[0].unavailable = Some("source host unavailable".into());
+        assert_eq!(receipt(&store, "decision-map"), run.id);
+        // The old alias now names the other map; never treat it as historical proof.
+        assert!(store
+            .accepted_wayfinder("accepted-command", "map.md", 1)
+            .is_err());
+        store.data.planning.maps.clear();
+        assert!(resolve_command_map(&store.data, "decision-map").is_err());
+        store.save().unwrap();
+        drop(store);
+        let mut store = Store::open(d.path().join("state.json")).unwrap();
+        let before = serde_json::to_vec(&store.data).unwrap();
+        assert_eq!(receipt(&store, "decision-map"), run.id);
+        assert!(store
+            .accepted_wayfinder("accepted-command", "decision-map", 2)
+            .is_err());
+        assert!(store
+            .accepted_wayfinder("accepted-command", "other-map", 1)
+            .is_err());
+        assert!(store
+            .accepted_wayfinder("accepted-command", "Synthetic plan", 1)
+            .is_err());
+        assert!(store
+            .accepted_wayfinder("new-command", "decision-map", 1)
+            .unwrap()
+            .is_none());
+        assert_eq!(serde_json::to_vec(&store.data).unwrap(), before);
+        assert_eq!(store.data.runs.len(), 1);
+        store.data.runs[0].source_preview.as_mut().unwrap().request = SourceRequest::Document {
+            attachment_id: "different-source".into(),
+        };
+        assert!(store
+            .accepted_wayfinder("accepted-command", "decision-map", 1)
+            .is_err());
+        store.data.runs[0].source_preview = None;
+        assert!(store
+            .accepted_wayfinder("accepted-command", "decision-map", 1)
+            .is_err());
     }
     #[tokio::test]
     async fn source_and_document_fifo_checks_do_not_block() {
@@ -2643,6 +3816,8 @@ mod tests {
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: Default::default(),
             retired_tickets: Default::default(),
             location_binding: None,
@@ -2692,5 +3867,57 @@ mod tests {
             store.data.planning.maps[0].snapshot.as_ref().unwrap().title,
             "Synthetic plan"
         );
+    }
+}
+
+#[cfg(test)]
+mod auto_close_evidence_tests {
+    use super::*;
+    #[test]
+    fn answer_evidence_ignores_examples_and_binds_review_and_content() {
+        for body in [
+            "",
+            "## Answer\n",
+            "## Answer\n<!-- not an answer -->\n",
+            "## Answer\n## Comments\nLater text\n",
+            "```md\n## Answer\nFake result\n```\n",
+            "````md\n```\n## Answer\nFake result\n````\n",
+            "    ## Answer\n    Fake result\n",
+            "<!--\n## Answer\nFake result\n-->\n",
+            "<pre>\n## Answer\nFake result\n</pre>\n",
+            "<div>\n## Answer\nFake result\n</div>\n",
+        ] {
+            assert!(
+                !answer_present(body),
+                "Examples/empty sections are not evidence: {body:?}"
+            );
+        }
+        for body in [
+            "## Answer\nVerified result\n",
+            "## Answer ##\n\n```json\n{}\n```\n",
+            "## Answer\n    Verified code result\n",
+        ] {
+            assert!(
+                answer_present(body),
+                "Substantive Answer should count: {body:?}"
+            );
+        }
+        let text = "# Synthetic ticket\nType: build\nStatus: resolved\nReview before close: yes\n\n## Answer\nVerified result\n";
+        let parsed = parse_ticket(1, "issues/01-synthetic.md".into(), text).unwrap();
+        assert!(parsed.has_answer && parsed.review_before_close);
+        assert!(parsed.content_hash.starts_with("sha256:"));
+        let changed = parse_ticket(
+            1,
+            parsed.path.clone(),
+            &text.replace("Verified result", "Changed verified result"),
+        )
+        .unwrap();
+        assert_ne!(parsed.content_hash, changed.content_hash);
+        assert!(parse_ticket(
+            1,
+            parsed.path,
+            &text.replace("Review before close: yes", "Review before close: maybe")
+        )
+        .is_err());
     }
 }

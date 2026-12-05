@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {clickStable} from './actions.mjs';
 // End-to-end owner controls with synthetic panes and real Chrome.
 import puppeteer from 'puppeteer-core';

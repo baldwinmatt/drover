@@ -9,6 +9,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_close: Option<crate::auto_close::Decision>,
     #[serde(default)]
     pub push: Option<PushProvenance>,
     pub id: String,
@@ -70,6 +72,7 @@ fn event(
         .or_else(|| w.map(|w| w.project_id.as_str()))
         .and_then(|id| data.projects.iter().find(|p| p.id == id));
     LedgerEvent {
+        auto_close: None,
         push: None,
         id: format!("event_{}", crate::random_hex(12)),
         at_ms: now_ms(),
@@ -118,6 +121,71 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
     }
+    // Deletion history retains identifiers and fixed labels, never deleted private payloads.
+    for r in old
+        .runs
+        .iter()
+        .filter(|r| !new.runs.iter().any(|n| n.id == r.id))
+    {
+        let w = old.workstreams.iter().find(|w| w.id == r.workstream_id);
+        let mut e = event(
+            new,
+            "run_deleted",
+            "owner",
+            EventContext {
+                ws: Some(&r.workstream_id),
+                project: w.map(|w| w.project_id.as_str()),
+                run: Some(&r.id),
+                artifact: None,
+            },
+            None,
+        );
+        e.workstream_id = Some(r.workstream_id.clone());
+        e.project_id = w.map(|w| w.project_id.clone());
+        out.push(e);
+    }
+    for w in old
+        .workstreams
+        .iter()
+        .filter(|w| !new.workstreams.iter().any(|n| n.id == w.id))
+    {
+        let mut e = event(
+            new,
+            "workstream_deleted",
+            "owner",
+            EventContext {
+                ws: None,
+                project: Some(&w.project_id),
+                run: None,
+                artifact: None,
+            },
+            None,
+        );
+        e.workstream_id = Some(w.id.clone());
+        e.project_id = Some(w.project_id.clone());
+        out.push(e);
+    }
+    for p in old
+        .projects
+        .iter()
+        .filter(|p| !new.projects.iter().any(|n| n.id == p.id))
+    {
+        let mut e = event(
+            new,
+            "project_deleted",
+            "owner",
+            EventContext {
+                ws: None,
+                project: None,
+                run: None,
+                artifact: None,
+            },
+            None,
+        );
+        e.project_id = Some(p.id.clone());
+        out.push(e);
+    }
+
     for p in &new.projects {
         match old.projects.iter().find(|o| o.id == p.id) {
             None => out.push(event(
@@ -147,7 +215,55 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             _ => {}
         }
     }
+    for p in &new.projects {
+        if old
+            .projects
+            .iter()
+            .find(|o| o.id == p.id)
+            .is_some_and(|o| o.archive != p.archive)
+        {
+            out.push(event(
+                new,
+                if p.archive.is_some() {
+                    "project_archived"
+                } else {
+                    "project_restored"
+                },
+                "owner",
+                EventContext {
+                    ws: None,
+                    project: Some(&p.id),
+                    run: None,
+                    artifact: None,
+                },
+                p.archive.as_ref().map(|a| a.action_id.clone()),
+            ));
+        }
+    }
     for w in &new.workstreams {
+        if old
+            .workstreams
+            .iter()
+            .find(|o| o.id == w.id)
+            .is_some_and(|o| o.archive != w.archive)
+        {
+            out.push(event(
+                new,
+                if w.archive.is_some() {
+                    "workstream_archived"
+                } else {
+                    "workstream_restored"
+                },
+                "owner",
+                EventContext {
+                    ws: Some(&w.id),
+                    project: None,
+                    run: None,
+                    artifact: None,
+                },
+                w.archive.as_ref().map(|a| a.action_id.clone()),
+            ));
+        }
         match old.workstreams.iter().find(|o| o.id == w.id) {
             None => out.push(event(
                 new,
@@ -227,6 +343,24 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
     }
     for r in &new.runs {
         let old = old.runs.iter().find(|o| o.id == r.id);
+        let old_decisions = old.map(|r| r.auto_close.decisions.len()).unwrap_or(0);
+        for decision in r.auto_close.decisions.iter().skip(old_decisions) {
+            let mut entry = event(
+                new,
+                "auto_close",
+                "drover",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                Some(format!("{:?}", decision.phase).to_lowercase()),
+            );
+            entry.at_ms = decision.at_ms;
+            entry.auto_close = Some(decision.clone());
+            out.push(entry);
+        }
         if old.is_none() {
             out.push(event(
                 new,
@@ -243,6 +377,43 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                     artifact: None,
                 },
                 Some(format!("{:?}", r.status).to_lowercase()),
+            ));
+        }
+        if old.is_some_and(|o| o.continuations.len() < r.continuations.len()) {
+            out.push(event(
+                new,
+                "run_continuation",
+                "owner",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                r.continuations.last().map(|a| {
+                    match a.preview.action {
+                        crate::continuation::Action::Resume => "resume",
+                        crate::continuation::Action::LaunchAgain => "launch_again",
+                    }
+                    .into()
+                }),
+            ));
+        }
+        if old.is_some_and(|o| o.status != crate::state::RunStatus::Running)
+            && r.status == crate::state::RunStatus::Running
+            && crate::continuation::witness_matches(r)
+        {
+            out.push(event(
+                new,
+                "run_resumed",
+                "drover",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                None,
             ));
         }
         if old.is_some_and(|o| o.agent_kind != r.agent_kind || o.custom_name != r.custom_name) {
@@ -392,6 +563,57 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                     artifact: None,
                 },
                 Some("acknowledged; delivery remains unknown".into()),
+            ));
+        }
+        if r.exited_approval_dismissed_ms.is_some()
+            && old.is_some_and(|o| o.exited_approval_dismissed_ms != r.exited_approval_dismissed_ms)
+        {
+            out.push(event(
+                new,
+                "exited_approval_dismissed",
+                "owner",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                None,
+            ));
+        }
+        for attempt in &r.control_actions {
+            if old.and_then(|o| {
+                o.control_actions
+                    .iter()
+                    .find(|a| a.request_id == attempt.request_id)
+            }) != Some(attempt)
+            {
+                out.push(event(
+                    new,
+                    "run_control",
+                    "owner",
+                    EventContext {
+                        ws: Some(&r.workstream_id),
+                        project: None,
+                        run: Some(&r.id),
+                        artifact: None,
+                    },
+                    Some(format!("{:?}:{:?}", attempt.action, attempt.outcome).to_lowercase()),
+                ));
+            }
+        }
+        if r.exited_ms.is_some() && old.is_some_and(|o| o.exited_ms.is_none()) {
+            out.push(event(
+                new,
+                "agent_exited",
+                "hub",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                None,
             ));
         }
         if r.trust_decision.is_some()

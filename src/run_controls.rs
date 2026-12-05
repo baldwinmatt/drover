@@ -1,0 +1,913 @@
+//! Verified conversation controls with durable, immutable input attempts.
+use crate::herdr::{HerdrTarget, Pane};
+use crate::state::{Run, RunStatus, Store};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Interrupt,
+    Exit,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Sending,
+    Submitted,
+    Uncertain,
+    Confirmed,
+    NotSent,
+}
+impl Outcome {
+    pub fn unsettled(self) -> bool {
+        matches!(self, Self::Sending | Self::Submitted | Self::Uncertain)
+    }
+}
+/// A fresh native observation has no authority over execution-endpoint identity.
+/// Callers validate the recorded endpoint under the final state lock before
+/// applying it. Unknown/replaced snapshots retain earlier native requests.
+#[derive(Default)]
+pub(crate) struct Observation {
+    pub verified: bool,
+    approval: Option<bool>,
+    absent: bool,
+    idle: bool,
+}
+impl Observation {
+    pub fn of(run: &Run, panes: &[Pane], session: &str) -> Self {
+        let instance = crate::verify::matching_instance(run, panes, session);
+        let verified = crate::verify::verify(run, panes, session).state
+            == crate::verify::VerificationState::Verified;
+        let pane = instance.as_ref().ok().filter(|_| verified);
+        let idle = pane.is_some_and(|p| matches!(p.agent_status.as_deref(), Some("idle" | "done")));
+        let approval = pane.and_then(|p| match p.agent_status.as_deref() {
+            Some("blocked") => Some(true),
+            Some("idle" | "done") => Some(false),
+            _ => None,
+        });
+        let absent = run.status == RunStatus::Running
+            && run.agent_session.is_some()
+            && (matches!(&instance, Err(v) if v.state == crate::verify::VerificationState::Gone)
+                || crate::verify::cli_absent_in_recorded_terminal(run, panes, session));
+        Self {
+            verified,
+            approval,
+            absent,
+            idle,
+        }
+    }
+    pub fn reconcile(&self, run: &mut Run) {
+        run.observe_native_approval(self.approval);
+        if self.absent && run.exited_ms.is_none() {
+            run.exited_ms = Some(crate::state::now_ms());
+        }
+        let pinned = Identity::of(run, String::new());
+        for attempt in &mut run.control_actions {
+            let mut expected = pinned.clone();
+            expected.cli_version = attempt.identity.cli_version.clone();
+            expected.process = attempt.identity.process.clone();
+            if !attempt.unsettled() || attempt.identity != expected {
+                continue;
+            }
+            if attempt.action == Action::Interrupt && self.absent {
+                attempt.observed_absent_ms = run.exited_ms;
+                attempt.outcome = Outcome::Uncertain;
+                attempt.detail = "Observed the same pinned native instance absent. Interrupt delivery remains unconfirmed; this request will never be resent".into();
+                continue;
+            }
+            let detail = if attempt.action == Action::Exit && self.absent {
+                Some("Observed agent absence; pending questions and claims retained")
+            } else if attempt.action == Action::Interrupt && self.idle {
+                Some("Observed the same conversation idle after interrupt")
+            } else {
+                None
+            };
+            if let Some(detail) = detail {
+                attempt.outcome = Outcome::Confirmed;
+                attempt.detail = detail.into();
+            }
+        }
+    }
+    pub fn native_blocked(&self) -> bool {
+        self.approval == Some(true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Identity {
+    pub host: String,
+    pub spoke_id: Option<String>,
+    pub target: Option<HerdrTarget>,
+    pub pane_id: Option<String>,
+    pub terminal_id: Option<String>,
+    pub conversation: Option<String>,
+    pub cli: String,
+    pub cli_version: String,
+    #[serde(default)]
+    pub process: Option<crate::process_identity::ProcessIdentity>,
+}
+impl Identity {
+    pub fn with_process(
+        mut self,
+        process: Option<crate::process_identity::ProcessIdentity>,
+    ) -> Self {
+        self.process = process;
+        self
+    }
+
+    pub fn of(run: &Run, version: String) -> Self {
+        Self {
+            host: run.host.clone(),
+            spoke_id: run.spoke_id.clone(),
+            target: run.herdr_target.clone(),
+            pane_id: run.pane_id.clone(),
+            terminal_id: run.terminal_id.clone(),
+            conversation: run.agent_session.clone(),
+            cli: run.cli.clone(),
+            cli_version: version,
+            process: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+impl ClientInfo {
+    pub fn verified_version(&self, cli: &str) -> Option<&'static str> {
+        match (cli, self.name.as_str(), self.version.as_str()) {
+            ("claude", "claude-code", "2.1.336") => Some("2.1.336 (Claude Code)"),
+            ("codex", "codex-mcp-client", "0.173.0") => Some("codex-cli 0.173.0"),
+            ("opencode", "opencode", "2.4.2") => Some("opencode v2.4.2"),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub run_id: String,
+    pub client: ClientInfo,
+    pub bridge: crate::process_identity::ProcessIdentity,
+    pub native: crate::process_identity::ProcessIdentity,
+    pub pane_id: String,
+}
+#[derive(Debug, Clone)]
+pub struct VersionProof {
+    run_id: String,
+    identity: Identity,
+    client: ClientInfo,
+    bridge_executable: String,
+}
+// The input methods were measured on macOS only. Process introspection on
+// another OS is useful evidence, but cannot authorize an unmeasured method.
+// Production always supplies the compile-time host OS; callers cannot override it.
+fn measured_platform(os: &str) -> bool {
+    os == "macos"
+}
+impl VersionProof {
+    pub fn bind(
+        hello: ClientHello,
+        run: &Run,
+        peer_pid: u32,
+        peer_uid: u32,
+        bridge_executable: &str,
+    ) -> Result<Self> {
+        ensure!(
+            measured_platform(std::env::consts::OS),
+            "Native controls have not been live-verified on this operating system"
+        );
+        ensure!(
+            run.host == crate::state::LOCAL_HOST
+                && !run.adopted
+                && run.exited_ms.is_none()
+                && run.archived_ms.is_none(),
+            "No current launched local native instance"
+        );
+        ensure!(
+            hello.run_id == run.id
+                && Some(&hello.pane_id) == run.pane_id.as_ref()
+                && run.agent_session.is_some(),
+            "MCP client has no verified association with the pinned native conversation"
+        );
+        ensure!(
+            hello.bridge.pid == peer_pid
+                && hello.bridge.uid == peer_uid
+                && hello.native.uid == peer_uid
+                && hello.bridge.parent == hello.native.pid,
+            "MCP peer does not belong to this native process"
+        );
+        ensure!(
+            hello.bridge.executable == bridge_executable,
+            "MCP metadata did not come from this Drover bridge executable"
+        );
+        hello.bridge.ensure_current()?;
+        let hub = crate::process_identity::ProcessIdentity::current()?;
+        ensure!(
+            hello.bridge.image.same_file(&hub.image),
+            "MCP metadata came from a different Drover executable image"
+        );
+        ensure!(
+            hello.native.native_kind() == Some(run.cli.as_str()),
+            "MCP parent is not the recorded native CLI"
+        );
+        hello.native.ensure_foreground(bridge_executable)?;
+        let version = hello
+            .client
+            .verified_version(&run.cli)
+            .context("Native MCP client name/version has not been live-verified")?;
+        Ok(Self {
+            run_id: run.id.clone(),
+            identity: Identity::of(run, version.into()).with_process(Some(hello.native)),
+            client: hello.client,
+            bridge_executable: bridge_executable.into(),
+        })
+    }
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    pub fn valid_for(&self, run: &Run) -> Result<()> {
+        let process = self
+            .identity
+            .process
+            .as_ref()
+            .context("No native process proof")?;
+        ensure!(
+            self.identity
+                == Identity::of(run, self.identity.cli_version.clone())
+                    .with_process(Some(process.clone())),
+            "Native conversation, terminal or target changed"
+        );
+        ensure!(
+            run.host == crate::state::LOCAL_HOST
+                && !run.adopted
+                && run.exited_ms.is_none()
+                && run.archived_ms.is_none(),
+            "No current launched local native instance"
+        );
+        process.ensure_foreground(&self.bridge_executable)
+    }
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.identity.process == other.identity.process && self.client != other.client
+    }
+}
+#[derive(Default)]
+pub struct VersionRegistry {
+    proofs: std::collections::HashMap<String, VersionProof>,
+    conflicts: std::collections::HashSet<crate::process_identity::ProcessIdentity>,
+}
+impl VersionRegistry {
+    pub fn observe(&mut self, proof: VersionProof) {
+        let id = proof.identity.process.as_ref().expect("bound process");
+        if self.conflicts.contains(id) {
+            return;
+        }
+        if self
+            .proofs
+            .get(&proof.run_id.clone())
+            .is_some_and(|old| old.conflicts_with(&proof))
+        {
+            self.conflicts.insert(id.clone());
+            self.proofs.remove(&proof.run_id.clone());
+            return;
+        }
+        self.proofs.insert(proof.run_id.clone(), proof);
+    }
+    pub fn get(&self, run: &Run) -> Option<VersionProof> {
+        self.proofs
+            .get(&run.id)
+            .filter(|proof| proof.valid_for(run).is_ok())
+            .cloned()
+    }
+    pub fn retain_runs(&mut self, runs: &[Run]) {
+        self.proofs.retain(|id, _| runs.iter().any(|r| r.id == *id));
+        self.conflicts.retain(|process| {
+            crate::process_identity::ProcessIdentity::read(process.pid)
+                .is_ok_and(|live| live == *process)
+        });
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attempt {
+    pub request_id: String,
+    pub action: Action,
+    pub identity: Identity,
+    pub method: String,
+    pub outcome: Outcome,
+    pub at_ms: u64,
+    pub detail: String,
+    #[serde(default)]
+    pub owner_confirmed_running_ms: Option<u64>,
+    #[serde(default)]
+    pub observed_absent_ms: Option<u64>,
+}
+impl Attempt {
+    pub fn unsettled(&self) -> bool {
+        self.outcome.unsettled()
+            && self.owner_confirmed_running_ms.is_none()
+            && self.observed_absent_ms.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Capability {
+    pub enabled: bool,
+    pub method: Option<String>,
+    pub reason: String,
+}
+impl Capability {
+    fn disabled(reason: impl Into<String>) -> Self {
+        Self {
+            enabled: false,
+            method: None,
+            reason: reason.into(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct View {
+    pub auto_close: crate::auto_close::State,
+    pub identity: Identity,
+    pub interrupt: Capability,
+    pub exit: Capability,
+    pub attempts: Vec<Attempt>,
+    pub exited_ms: Option<u64>,
+    pub claimed_work: bool,
+    pub exited_approval_pending: bool,
+    pub native_request_pending: bool,
+}
+
+/// Exact native versions are enabled only after the recorded live verification.
+/// Unknown versions and remote transport cells never inherit local evidence.
+pub fn capability(
+    run: &Run,
+    pane: Option<&Pane>,
+    proof: Option<&VersionProof>,
+    action: Action,
+) -> Capability {
+    capability_on_platform(run, pane, proof, action, std::env::consts::OS)
+}
+
+fn capability_on_platform(
+    run: &Run,
+    pane: Option<&Pane>,
+    proof: Option<&VersionProof>,
+    action: Action,
+    os: &str,
+) -> Capability {
+    if !measured_platform(os) {
+        return Capability::disabled(
+            "Native controls have not been live-verified on this operating system. Open the pane",
+        );
+    }
+    if run.host != crate::state::LOCAL_HOST {
+        return Capability::disabled(
+            "Remote CLI control has not been live-verified over this spoke; open the pane",
+        );
+    }
+    if run.archived_ms.is_some() {
+        return Capability::disabled("Restore this archived run first");
+    }
+    if run.exited_ms.is_some() {
+        return Capability::disabled("Agent exited; resume explicitly when supported");
+    }
+    if run.status != RunStatus::Running || run.agent_session.as_deref().is_none_or(str::is_empty) {
+        return Capability::disabled("A running, pinned conversation is required");
+    }
+    if run.controls_unsettled() || !run.uncertain_input_ids().is_empty() {
+        return Capability::disabled("Reconcile uncertain input before another control action");
+    }
+    let Some(pane) = pane else {
+        return Capability::disabled("No freshly verified agent pane");
+    };
+    if run.adopted {
+        return Capability::disabled("Running CLI version could not be verified for this adopted conversation. Open the pane");
+    }
+    let Some(proof) = proof else {
+        return Capability::disabled(
+            "Running CLI version could not be verified for this conversation. Open the pane",
+        );
+    };
+    let version = proof.identity.cli_version.as_str();
+    if action == Action::Interrupt {
+        if matches!((run.cli.as_str(), version), ("codex", "codex-cli 0.173.0")) {
+            if pane.agent_status.as_deref() == Some("working") {
+                return Capability {
+                    enabled: true,
+                    method: Some("Send Escape to interrupt the current turn".into()),
+                    reason: "Native Escape interruption live-verified while the test conversation was working"
+                        .into(),
+                };
+            }
+            return Capability::disabled("Interrupt requires the pinned conversation to be working; native approvals must be handled in the pane");
+        }
+        return Capability::disabled(
+            "Interrupt has not been live-verified for this CLI/version; open the pane",
+        );
+    }
+    if !matches!(pane.agent_status.as_deref(), Some("idle" | "done"))
+        || run.awaiting_owner.is_some()
+    {
+        return Capability::disabled("Exit requires a verified idle agent with no native approval; interrupt first in the pane");
+    }
+    let verified = matches!(
+        (run.cli.as_str(), version),
+        ("codex", "codex-cli 0.173.0")
+            | ("claude", "2.1.336 (Claude Code)")
+            | ("opencode", "opencode v2.4.2")
+    );
+    if !verified {
+        return Capability::disabled(format!(
+            "Exit has not been live-verified for {} {}; open the pane",
+            run.cli, version
+        ));
+    }
+    Capability {
+        enabled: true,
+        method: Some("Send /exit through the CLI's own prompt".into()),
+        reason: "Verified idle CLI exit; history, pending questions and ticket claims remain"
+            .into(),
+    }
+}
+
+/// Cached source state can clear the reminder only after a trustworthy read.
+/// An unavailable source keeps the exited dispatch visible for reconciliation.
+pub fn claim_needs_attention(data: &crate::state::StateData, run: &Run) -> bool {
+    if run.exited_ms.is_none() {
+        return false;
+    }
+    let Some(crate::planning::SourcePreview {
+        source: crate::planning::RunSource::Map { map_id, ticket, .. },
+        ..
+    }) = &run.source_preview
+    else {
+        return false;
+    };
+    let Some(map) = data.planning.maps.iter().find(|m| m.id == *map_id) else {
+        return true;
+    };
+    if map.unavailable.is_some() {
+        return true;
+    }
+    let Some(snapshot) = &map.snapshot else {
+        return true;
+    };
+    if snapshot.read_ms < run.created_ms {
+        return true;
+    }
+    snapshot
+        .tickets
+        .iter()
+        .find(|t| t.number == *ticket)
+        .is_none_or(|t| {
+            t.status == "claimed" && (t.claim.is_none() || t.claim == run.source_request_id)
+        })
+}
+
+impl Store {
+    pub fn begin_control(&mut self, run_id: &str, attempt: Attempt) -> Result<Attempt> {
+        ensure!(
+            !attempt.request_id.is_empty()
+                && attempt.request_id.len() <= 200
+                && attempt
+                    .request_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)),
+            "invalid control request ID"
+        );
+        if let Some((run, existing)) = self.data.runs.iter().find_map(|r| {
+            r.control_actions
+                .iter()
+                .find(|a| a.request_id == attempt.request_id)
+                .map(|a| (r, a))
+        }) {
+            ensure!(
+                run.id == run_id
+                    && existing.action == attempt.action
+                    && existing.identity == attempt.identity
+                    && existing.method == attempt.method,
+                "control request ID is bound to a different payload"
+            );
+            return Ok(existing.clone());
+        }
+        let index = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == run_id)
+            .context("unknown run")?;
+        let run = &self.data.runs[index];
+        self.data.ensure_active_workstream(&run.workstream_id)?;
+        ensure!(
+            run.archived_ms.is_none() && run.exited_ms.is_none(),
+            "archived or exited run cannot receive input"
+        );
+        ensure!(
+            !run.controls_unsettled(),
+            "reconcile the prior action first"
+        );
+        ensure!(
+            Identity::of(run, attempt.identity.cli_version.clone())
+                .with_process(attempt.identity.process.clone())
+                == attempt.identity,
+            "run identity changed"
+        );
+        let previous = self.data.clone();
+        self.data.runs[index].control_actions.push(attempt.clone());
+        if let Err(e) = self.save() {
+            self.data = previous;
+            return Err(e);
+        }
+        Ok(attempt)
+    }
+    pub fn confirm_control_running(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        expected: &Identity,
+    ) -> Result<()> {
+        let previous = self.data.clone();
+        let run = self
+            .data
+            .runs
+            .iter_mut()
+            .find(|r| r.id == run_id)
+            .context("unknown run")?;
+        ensure!(
+            Identity::of(run, expected.cli_version.clone()).with_process(expected.process.clone())
+                == *expected,
+            "Run identity changed"
+        );
+        let attempt = run
+            .control_actions
+            .iter_mut()
+            .find(|a| a.request_id == request_id)
+            .context("unknown control request")?;
+        ensure!(
+            attempt.identity == *expected
+                && attempt.outcome.unsettled()
+                && attempt.observed_absent_ms.is_none(),
+            "Control outcome changed; refresh first"
+        );
+        attempt.owner_confirmed_running_ms = Some(crate::state::now_ms());
+        attempt.detail = "Owner inspected and confirmed the same conversation still running. Original delivery remains unconfirmed; this request will never be resent".into();
+        if let Err(e) = self.save() {
+            self.data = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn dismiss_exited_approval(&mut self, id: &str, expected_exited_ms: u64) -> Result<()> {
+        let previous = self.data.clone();
+        let run = self
+            .data
+            .runs
+            .iter_mut()
+            .find(|r| r.id == id)
+            .context("unknown run")?;
+        ensure!(
+            run.exited_ms == Some(expected_exited_ms) && run.pending_exited_approval(),
+            "Exited native request changed; refresh first"
+        );
+        run.exited_approval_dismissed_ms = Some(crate::state::now_ms());
+        if let Err(error) = self.save() {
+            self.data = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn settle_control(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        outcome: Outcome,
+        detail: &str,
+    ) -> Result<()> {
+        let previous = self.data.clone();
+        let run = self
+            .data
+            .runs
+            .iter_mut()
+            .find(|r| r.id == run_id)
+            .context("unknown run")?;
+        let attempt = run
+            .control_actions
+            .iter_mut()
+            .find(|a| a.request_id == request_id)
+            .context("unknown control request")?;
+        // A late transport reply cannot erase a newer, durable absence
+        // observation or turn unconfirmed interrupt delivery into success.
+        if attempt.observed_absent_ms.is_some() {
+            return Ok(());
+        }
+        if !matches!(attempt.outcome, Outcome::Confirmed | Outcome::NotSent) {
+            attempt.outcome = outcome;
+            attempt.detail = detail.into();
+            if outcome == Outcome::Confirmed && attempt.action == Action::Exit {
+                run.exited_ms = Some(crate::state::now_ms());
+            }
+        }
+        if let Err(e) = self.save() {
+            self.data = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn attempt(run: &Run, id: &str) -> Attempt {
+        Attempt {
+            request_id: id.into(),
+            action: Action::Exit,
+            identity: Identity::of(run, "codex-cli 0.173.0".into()),
+            method: "Send /exit through the CLI's own prompt".into(),
+            outcome: Outcome::Sending,
+            at_ms: 1,
+            detail: "Intent".into(),
+            owner_confirmed_running_ms: None,
+            observed_absent_ms: None,
+        }
+    }
+    #[test]
+    fn input_intent_is_atomic_immutable_and_restart_cannot_resend() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+        let value = attempt(&run, "same-request");
+        let before = store.data.clone();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(store.begin_control(&run.id, value.clone()).is_err());
+        assert_eq!(store.data, before);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        store.begin_control(&run.id, value.clone()).unwrap();
+        assert_eq!(store.begin_control(&run.id, value.clone()).unwrap(), value);
+        let mut different = value;
+        different.action = Action::Interrupt;
+        assert!(store.begin_control(&run.id, different).is_err());
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let saved = &store.data.runs[0].control_actions[0];
+        assert_eq!(saved.request_id, "same-request");
+        assert_eq!(saved.outcome, Outcome::Uncertain);
+        let request = attempt(&store.data.runs[0], "new-request");
+        assert!(store.begin_control(&run.id, request).is_err());
+        let identity = store.data.runs[0].control_actions[0].identity.clone();
+        store
+            .confirm_control_running(&run.id, "same-request", &identity)
+            .unwrap();
+        assert_eq!(
+            store.data.runs[0].control_actions[0].outcome,
+            Outcome::Uncertain
+        );
+        assert!(!store.data.runs[0].control_actions[0].unsettled());
+    }
+    #[test]
+    fn interrupt_absence_after_restart_reconciles_cleanup_without_claiming_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run(&workstream.id, "codex", "/tmp", "demo")
+            .unwrap();
+        let run = store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.pane_id = Some("w1:p1".into());
+                r.terminal_id = Some("original".into());
+                r.agent_session = Some("native".into());
+            })
+            .unwrap();
+        let mut input = attempt(&run, "interrupt-unknown");
+        input.action = Action::Interrupt;
+        input.method = "Send Escape to interrupt the current turn".into();
+        store.begin_control(&run.id, input.clone()).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.data.runs[0].control_actions[0].outcome,
+            Outcome::Uncertain
+        );
+        // Legacy attempts have no absence evidence and remain unresolved.
+        let mut legacy = serde_json::to_value(&input).unwrap();
+        legacy.as_object_mut().unwrap().remove("observed_absent_ms");
+        assert!(serde_json::from_value::<Attempt>(legacy)
+            .unwrap()
+            .unsettled());
+        let shell: Pane = serde_json::from_value(
+            serde_json::json!({"pane_id":"w1:p1","terminal_id":"replacement","focused":false}),
+        )
+        .unwrap();
+        let mut current = store.data.runs[0].clone();
+        Observation::of(&current, std::slice::from_ref(&shell), "demo").reconcile(&mut current);
+        assert!(
+            current.controls_unsettled(),
+            "Reused terminal cannot close uncertainty"
+        );
+        Observation::of(&current, &[], "other").reconcile(&mut current);
+        assert!(
+            current.controls_unsettled(),
+            "Wrong target cannot close uncertainty"
+        );
+        let mut shell = shell;
+        shell.terminal_id = Some("original".into());
+        Observation::of(&current, &[shell], "demo").reconcile(&mut current);
+        store.update_run(&run.id, |r| *r = current).unwrap();
+        let observed = store.data.runs[0].control_actions[0].clone();
+        assert!(store.data.runs[0].exited_ms.is_some());
+        assert!(observed.observed_absent_ms.is_some());
+        assert_eq!(observed.outcome, Outcome::Uncertain);
+        assert!(!observed.unsettled());
+        assert!(observed.detail.contains("delivery remains unconfirmed"));
+        store
+            .settle_control(&run.id, &input.request_id, Outcome::Confirmed, "Late reply")
+            .unwrap();
+        assert_eq!(
+            store.data.runs[0].control_actions[0], observed,
+            "Late reply preserves absence evidence and uncertainty"
+        );
+        assert_eq!(
+            store.begin_control(&run.id, input).unwrap(),
+            observed,
+            "Duplicate retrieves; never resends"
+        );
+        assert!(store
+            .begin_control(&run.id, attempt(&run, "another-request"))
+            .is_err());
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            !store.data.runs[0].controls_unsettled(),
+            "Reconciliation survives another restart"
+        );
+        store.set_run_archived(&run.id, true, true).unwrap();
+        let target = crate::deletion::Target::Run(run.id.clone());
+        let preview = store.data.deletion_preview(&target).unwrap();
+        let checked = store.data.deletion_runs(&target).unwrap();
+        store
+            .delete_records(&preview, &preview.confirmation, &checked)
+            .unwrap();
+        assert!(
+            store.data.runs.is_empty(),
+            "Verified absence no longer permanently blocks cleanup"
+        );
+    }
+
+    fn policy_proof(run: &Run, version: &str) -> VersionProof {
+        VersionProof {
+            run_id: run.id.clone(),
+            identity: Identity::of(run, version.into()).with_process(Some(
+                crate::process_identity::ProcessIdentity {
+                    pid: 42,
+                    parent: 1,
+                    started: [1, 2],
+                    group: 42,
+                    terminal: 123,
+                    executable: "/synthetic/codex".into(),
+                    uid: 501,
+                    image: crate::process_identity::ImageIdentity {
+                        device: 1,
+                        inode: 2,
+                        address: 3,
+                        modified: [4, 5],
+                        changed: [6, 7],
+                        size: 8,
+                    },
+                },
+            )),
+            client: ClientInfo {
+                name: "codex-mcp-client".into(),
+                version: "0.173.0".into(),
+            },
+            bridge_executable: "/synthetic/drover".into(),
+        }
+    }
+    #[test]
+    fn unmeasured_operating_systems_cannot_admit_native_control_proof() {
+        assert!(measured_platform("macos"));
+        for os in ["linux", "windows", "freebsd", "unknown"] {
+            assert!(!measured_platform(os), "No method evidence exists for {os}");
+        }
+        // On Linux CI exercise the production entry point as well: even known
+        // native metadata cannot bypass the compiled host-platform refusal.
+        if !cfg!(target_os = "macos") {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path().join("state.json")).unwrap();
+            let project = store.create_project("P").unwrap();
+            let workstream = store.create_workstream(&project.id, "W").unwrap();
+            let run = store
+                .create_run(&workstream.id, "codex", "/tmp", "demo")
+                .unwrap();
+            let proof = policy_proof(&run, "codex-cli 0.173.0");
+            let capability = capability(&run, None, Some(&proof), Action::Exit);
+            assert!(!capability.enabled);
+            assert!(capability.reason.contains("operating system"));
+            let native = proof.identity.process.unwrap();
+            let hello = ClientHello {
+                run_id: run.id.clone(),
+                client: proof.client,
+                bridge: native.clone(),
+                native,
+                pane_id: "w1:p1".into(),
+            };
+            let error = VersionProof::bind(hello, &run, 42, 501, "/synthetic/drover").unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("not been live-verified on this operating system"));
+        }
+    }
+
+    #[test]
+    fn unverified_cells_approval_and_busy_exit_stay_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let mut run = store.create_run(&w.id, "codex", "/tmp", "demo").unwrap();
+        run.status = RunStatus::Running;
+        run.agent_session = Some("native".into());
+        let mut pane = Pane {
+            pane_id: "p".into(),
+            workspace_id: None,
+            tab_id: None,
+            terminal_id: Some("t".into()),
+            focused: false,
+            agent_status: Some("idle".into()),
+            agent: Some("codex".into()),
+            agent_session: Some("native".into()),
+            cwd: None,
+        };
+        assert!(
+            !capability_on_platform(&run, Some(&pane), None, Action::Exit, "macos").enabled,
+            "An installed PATH executable cannot replace actual native process evidence"
+        );
+        let proof = policy_proof(&run, "codex-cli 0.173.0");
+        let unknown = policy_proof(&run, "codex-cli future");
+        assert!(
+            capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
+        );
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&unknown), Action::Exit, "macos")
+                .enabled
+        );
+        pane.agent_status = Some("working".into());
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
+        );
+        assert!(
+            capability_on_platform(&run, Some(&pane), Some(&proof), Action::Interrupt, "macos")
+                .enabled
+        );
+        pane.agent_status = Some("blocked".into());
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Interrupt, "macos")
+                .enabled
+        );
+        run.host = "remote".into();
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
+        );
+    }
+    #[test]
+    fn exited_request_dismissal_is_bound_transactional_and_retains_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(&path).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let r = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        store
+            .update_run(&r.id, |r| {
+                r.status = RunStatus::Running;
+                r.exited_ms = Some(42);
+                r.observe_native_approval(Some(true));
+            })
+            .unwrap();
+        assert!(store.dismiss_exited_approval(&r.id, 43).is_err());
+        let before = store.data.clone();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(store.dismiss_exited_approval(&r.id, 42).is_err());
+        assert_eq!(store.data, before);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        store.dismiss_exited_approval(&r.id, 42).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let run = &mut store.data.runs[0];
+        assert!(run.native_approval_pending);
+        assert!(run.exited_approval_dismissed_ms.is_some());
+        assert!(!run.pending_native_approval());
+        run.observe_native_approval(Some(false));
+        run.observe_native_approval(Some(true));
+        assert!(run.pending_native_approval());
+        assert!(run.exited_approval_dismissed_ms.is_none());
+    }
+}

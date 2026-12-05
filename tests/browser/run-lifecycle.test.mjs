@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // Real hub, MCP and Chrome; controlled Herdr snapshots exercise lifecycle safety.
 import puppeteer from 'puppeteer-core';
 import {activate} from './actions.mjs';
@@ -15,7 +17,7 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-const snapshot=(live=true)=>writeFileSync(panes,JSON.stringify({panes:live?[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:'blocked'}]:[]}));snapshot();
+const snapshot=(live=true,status='blocked')=>writeFileSync(panes,JSON.stringify({panes:live?[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:status}]:[]}));snapshot();
 const runs=['finished','unfinished','unknown','pending','failed'].map((id,i)=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:id==='unknown'?'unknown':id==='failed'?'failed':'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:i+1,source_request_id:'preserved-claim-'+id}));
 writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Run archive demo'}],runs}));
 let hub,browser,page;const bridges=[];
@@ -33,6 +35,9 @@ try {
  await navigate('run:finished');assert.match(await page.$eval('[data-archive-blocker]',e=>e.innerText),/live pane|pending/i);
  assert.equal((await api('/runs/finished/archive',{})).ok,false,'completion cannot override live pane/native approval');
  assert((await rpc({op:'ask_question',run_id:'pending',text:'Owner choice?',choices:[]})).ok);
+ // Resolve the native request in the same verified conversation before it exits.
+ // Ticket 19 retains unresolved native requests after disappearance.
+ snapshot(true,'idle');await api('/run-summaries/v1');assert.equal(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.some(r=>r.native_approval_pending),false,'same-conversation idle durably resolves native requests before disappearance');
  snapshot(false);await navigate('run:finished');await page.waitForSelector('[data-archive-run="finished"]');
  // The authoritative server refuses even if a client retained an enabled control.
  writeFileSync(outage,'down');assert.equal((await api('/runs/finished/archive',{})).ok,false);await navigate('run:finished');assert.match(await page.$eval('[data-archive-blocker]',e=>e.innerText),/unknown/i);rmSync(outage);

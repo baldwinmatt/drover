@@ -23,12 +23,13 @@ const MAX_WAIT_SECS: u64 = 3600;
 pub const SERVER_NAME: &str = "drover";
 
 /// Guidance appended to the agent's system prompt at launch.
-pub const AGENT_GUIDANCE: &str = "This session is tracked by Drover. Use the drover_report_status tool to report what you are doing; set completed=true when your task is finished. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later.";
+pub const AGENT_GUIDANCE: &str = r#"This session is tracked by Drover. Use the drover_report_status tool to report what you are doing; set completed=true when your task is finished. For successful auto-close eligibility also set completion_outcome="succeeded" only after all required work/checks succeeded with no blocker or failure; use "blocked", "failed" or "unknown" otherwise. Further progress clears that attestation. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later. For several questions, call drover_ask_question_batch with a stable request_id and optional explicit recommendations, then retrieve answers and notes with drover_get_question_batch using batch_id."#;
 
 struct Bridge {
     socket: PathBuf,
     run: String,
     token: Option<String>,
+    worker_context: Option<crate::planning::WorkerContext>,
 }
 
 fn tools() -> Value {
@@ -61,8 +62,9 @@ fn tools() -> Value {
             "description": "Report your current status to the owner in Drover.",
             "inputSchema": {"type": "object", "properties": {
                 "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."},
-                "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion."},
-                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":reference,"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
+                "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion and its outcome attestation."},
+                "completion_outcome": {"enum":["succeeded","blocked","failed","unknown"],"description":"Explicit current-phase outcome. Attest succeeded only when all required work/checks succeeded with no failure or blocker. Omitted/unknown evidence never enables auto-close; completed:true alone remains a legacy finished marker."},
+                "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
             }, "required": ["message"]}
         },
         {
@@ -73,6 +75,21 @@ fn tools() -> Value {
                 "choices": {"type": "array", "items": {"type": "string"}, "description": "Optional. When given, the owner picks one of these."},
                 "wait_seconds": {"type": "integer", "description": format!("How long to wait for the answer. Default {DEFAULT_WAIT_SECS}, at most {MAX_WAIT_SECS}.")}
             }, "required": ["question"]}
+        },
+        {
+            "name": "drover_ask_question_batch",
+            "description": "Submit 1–20 related questions together. Reuse request_id only for an exact retry. Recommendations are optional and require owner review. Retrieve with drover_get_question_batch; unanswered questions remain pending.",
+            "inputSchema": {"type":"object","properties":{
+                "request_id":{"type":"string"},
+                "questions":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{
+                    "text":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"recommendation":{"type":"string"}
+                },"required":["text"]}}
+            },"required":["request_id","questions"]}
+        },
+        {
+            "name":"drover_get_question_batch",
+            "description":"Retrieve every question and saved answer, individual note and shared note for this run's batch. Unanswered questions remain pending. Saved answers are acknowledged only after this result reaches the agent.",
+            "inputSchema":{"type":"object","properties":{"batch_id":{"type":"string"}},"required":["batch_id"]}
         },
         {
             "name": "drover_get_answer",
@@ -98,6 +115,12 @@ fn optional_argument<T: serde::de::DeserializeOwned>(
 }
 
 impl Bridge {
+    fn instructions(&self) -> String {
+        match &self.worker_context {
+            Some(context) => format!("{AGENT_GUIDANCE}\n\n{}", context.guidance()),
+            None => AGENT_GUIDANCE.into(),
+        }
+    }
     async fn daemon(&self, req: Request) -> Result<Value> {
         let v = if let Some(token) = &self.token {
             call(
@@ -183,7 +206,7 @@ impl Bridge {
 
     /// Run a tool. The returned question, when present, carries an answer that
     /// must be acknowledged after the result reaches the agent.
-    async fn tool(&self, name: &str, args: &Value) -> Result<(String, Option<Question>)> {
+    async fn tool(&self, name: &str, args: &Value) -> Result<(String, Option<Vec<Question>>)> {
         let str_arg = |k: &str| {
             args.get(k)
                 .and_then(Value::as_str)
@@ -254,6 +277,13 @@ impl Bridge {
                     .unwrap_or_default();
                 let result = self
                     .daemon(Request::ReportStatus {
+                        completion_outcome: args
+                            .get("completion_outcome")
+                            .map(|value| {
+                                serde_json::from_value(value.clone())
+                                    .context("invalid completion_outcome")
+                            })
+                            .transpose()?,
                         run_id: self.run.clone(),
                         message: str_arg("message"),
                         completed: args
@@ -322,12 +352,56 @@ impl Bridge {
                     .await?;
                 self.wait_for(&q.id, seconds).await
             }
+            "drover_ask_question_batch" => {
+                let questions = serde_json::from_value(
+                    args.get("questions")
+                        .cloned()
+                        .context("questions required")?,
+                )?;
+                let result = self
+                    .daemon(Request::AskQuestionBatch {
+                        run_id: self.run.clone(),
+                        request_id: str_arg("request_id"),
+                        questions,
+                    })
+                    .await?;
+                let view: crate::state::QuestionBatchView =
+                    serde_json::from_value(result["view"].clone())?;
+                let delivered = view
+                    .questions
+                    .iter()
+                    .filter(|q| q.answer.is_some())
+                    .cloned()
+                    .collect();
+                Ok((serde_json::to_string(&result)?, Some(delivered)))
+            }
+            "drover_get_question_batch" => {
+                let result = self
+                    .daemon(Request::GetQuestionBatch {
+                        run_id: self.run.clone(),
+                        batch_id: str_arg("batch_id"),
+                    })
+                    .await?;
+                let view: crate::state::QuestionBatchView =
+                    serde_json::from_value(result["view"].clone())?;
+                let delivered = view
+                    .questions
+                    .iter()
+                    .filter(|q| q.answer.is_some())
+                    .cloned()
+                    .collect();
+                Ok((serde_json::to_string(&view)?, Some(delivered)))
+            }
             "drover_get_answer" => self.wait_for(&str_arg("question_id"), wait(0)?).await,
             other => anyhow::bail!("unknown tool {other}"),
         }
     }
 
-    async fn wait_for(&self, question_id: &str, secs: u64) -> Result<(String, Option<Question>)> {
+    async fn wait_for(
+        &self,
+        question_id: &str,
+        secs: u64,
+    ) -> Result<(String, Option<Vec<Question>>)> {
         let q = self
             .question(Request::WaitAnswer {
                 run_id: self.run.clone(),
@@ -348,8 +422,8 @@ impl Bridge {
                 None,
             ),
             (_, Some(a)) => (
-                format!("The owner answered question {}: {a}", q.id),
-                Some(q.clone()),
+                format!("The owner answered question {}: {a}\n{}", q.id, serde_json::to_string(&q)?),
+                Some(vec![q.clone()]),
             ),
         })
     }
@@ -383,7 +457,7 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool)
             "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": AGENT_GUIDANCE
+            "instructions": bridge.instructions()
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -398,7 +472,7 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool)
                 "content": [{"type": "text", "text": text}], "isError": is_error}});
             // Confirm delivery only once the result is on its way to the agent.
             if send(&out, &reply, Some(sending)).await.is_ok() {
-                if let Some(q) = delivered {
+                for q in delivered.unwrap_or_default() {
                     let _ = bridge
                         .daemon(Request::AckDelivery {
                             run_id: bridge.run.clone(),
@@ -429,17 +503,60 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool)
     .await;
 }
 
+struct ClientReporter(Option<tokio::task::JoinHandle<()>>);
+impl Drop for ClientReporter {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Capture the bridge's OS ancestry and inherited pane before reading stdin.
+/// Client-provided fields can never select a different process or pane.
+fn client_startup() -> Option<(
+    crate::process_identity::ProcessIdentity,
+    crate::process_identity::ProcessIdentity,
+    String,
+)> {
+    let bridge = crate::process_identity::ProcessIdentity::current().ok()?;
+    let native = crate::process_identity::ProcessIdentity::read(bridge.parent).ok()?;
+    native.native_kind()?;
+    let pane = std::env::var("HERDR_PANE_ID")
+        .ok()
+        .filter(|v| !v.is_empty() && v.len() <= 200)?;
+    Some((bridge, native, pane))
+}
+
 /// Serve one run's MCP session on stdin and stdout until stdin closes.
 pub async fn serve(socket: &Path, run: &str) -> Result<()> {
     serve_scoped(socket, run, None).await
 }
 
 pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Result<()> {
+    serve_scoped_with_context(socket, run, token, None).await
+}
+
+pub async fn serve_scoped_with_context(
+    socket: &Path,
+    run: &str,
+    token: Option<String>,
+    context: Option<String>,
+) -> Result<()> {
+    let worker_context: Option<crate::planning::WorkerContext> = context
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?;
+    if let Some(context) = &worker_context {
+        context.validate(run)?;
+    }
     let bridge = Arc::new(Bridge {
         socket: socket.to_path_buf(),
         run: run.to_string(),
         token,
+        worker_context,
     });
+    let startup = bridge.token.is_none().then(client_startup).flatten();
+    let mut reporter = ClientReporter(None);
     let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let inflight: InFlight = Arc::default();
     let mut input = BufReader::new(tokio::io::stdin());
@@ -453,6 +570,47 @@ pub async fn serve_scoped(socket: &Path, run: &str, token: Option<String>) -> Re
             let _ = send(&out, &rpc_error(&Value::Null, -32700, "parse error"), None).await;
             continue;
         };
+        if reporter.0.is_none() && msg.get("method").and_then(Value::as_str) == Some("initialize") {
+            if let (Some((bridge_process, native, pane)), Ok(client)) = (
+                startup.clone(),
+                serde_json::from_value::<crate::run_controls::ClientInfo>(
+                    msg.pointer("/params/clientInfo")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                ),
+            ) {
+                if native
+                    .native_kind()
+                    .is_some_and(|cli| client.verified_version(cli).is_some())
+                {
+                    let b = bridge.clone();
+                    reporter.0 = Some(tokio::spawn(async move {
+                        let hello = crate::run_controls::ClientHello {
+                            run_id: b.run.clone(),
+                            client,
+                            bridge: bridge_process,
+                            native,
+                            pane_id: pane,
+                        };
+                        loop {
+                            if hello.native.ensure_current().is_err() {
+                                break;
+                            }
+                            // Metadata registration retries are read-only native observations,
+                            // never a control retry. A hub restart requires a fresh association.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(6),
+                                b.daemon(Request::ObserveMcpClient {
+                                    hello: hello.clone(),
+                                }),
+                            )
+                            .await;
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                    }));
+                }
+            }
+        }
         if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
             // A cancelled call must not consume an answer the agent will not see.
             if let Some(rid) = msg.pointer("/params/requestId") {
@@ -542,20 +700,22 @@ pub(crate) fn launch_args_scoped(
     run_id: &str,
     token: Option<&str>,
 ) -> Result<Vec<String>> {
-    let (exe, socket) = mcp_paths(exe, socket)?;
+    launch_args_with_context(dir, exe, socket, run_id, token, None)
+}
+
+pub(crate) fn launch_args_with_context(
+    dir: &Path,
+    exe: &Path,
+    socket: &Path,
+    run_id: &str,
+    token: Option<&str>,
+    context: Option<&crate::planning::WorkerContext>,
+) -> Result<Vec<String>> {
+    let (exe, _) = mcp_paths(exe, socket)?;
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{run_id}.json"));
     let config_path = path.to_str().context("MCP config path is not UTF-8")?;
-    std::fs::create_dir_all(dir)?;
-    let mut args = vec![
-        json!("mcp"),
-        json!("--socket"),
-        json!(socket),
-        json!("--run"),
-        json!(run_id),
-    ];
-    if let Some(token) = token {
-        args.extend([json!("--spoke-token"), json!(token)]);
-    }
+    let args = command_args(socket, run_id, token, context)?;
     let cfg = json!({"mcpServers": {SERVER_NAME: {
         "command": exe,
         "args": args,
@@ -580,6 +740,33 @@ pub(crate) fn launch_args_scoped(
     ])
 }
 
+fn command_args(
+    socket: &Path,
+    run_id: &str,
+    token: Option<&str>,
+    context: Option<&crate::planning::WorkerContext>,
+) -> Result<Vec<Value>> {
+    let socket = socket.to_str().context("MCP socket path is not UTF-8")?;
+    let mut args = vec![
+        json!("mcp"),
+        json!("--socket"),
+        json!(socket),
+        json!("--run"),
+        json!(run_id),
+    ];
+    if let Some(token) = token {
+        args.extend([json!("--spoke-token"), json!(token)]);
+    }
+    if let Some(context) = context {
+        context.validate(run_id)?;
+        args.extend([
+            json!("--worker-context"),
+            json!(serde_json::to_string(context)?),
+        ]);
+    }
+    Ok(args)
+}
+
 /// Per-invocation configuration. No shared CLI or checkout configuration is edited.
 pub fn launch_setup(
     dir: &Path,
@@ -588,17 +775,49 @@ pub fn launch_setup(
     run_id: &str,
     cli: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    if cli == "claude" {
-        return Ok((launch_args(dir, exe, socket, run_id)?, vec![]));
-    }
-    let (exe, socket) = mcp_paths(exe, socket)?;
-    let command_args = json!(["mcp", "--socket", socket, "--run", run_id]);
+    launch_setup_with_context(dir, exe, socket, run_id, cli, None)
+}
+
+/// Prepare MCP with immutable dispatch metadata from this run. The initial task stays unchanged.
+pub fn launch_setup_for_run(
+    dir: &Path,
+    exe: &Path,
+    socket: &Path,
+    run: &crate::state::Run,
+) -> Result<(Vec<String>, Vec<String>)> {
+    launch_setup_with_context(
+        dir,
+        exe,
+        socket,
+        &run.id,
+        &run.cli,
+        crate::planning::WorkerContext::for_run(run).as_ref(),
+    )
+}
+
+fn launch_setup_with_context(
+    dir: &Path,
+    exe: &Path,
+    socket: &Path,
+    run_id: &str,
+    cli: &str,
+    context: Option<&crate::planning::WorkerContext>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (exe_text, _) = mcp_paths(exe, socket)?;
+    let command_args = json!(command_args(socket, run_id, None, context)?);
     match cli {
+        "claude" => Ok((
+            launch_args_with_context(dir, exe, socket, run_id, None, context)?,
+            vec![],
+        )),
         "codex" => {
             // TOML needs DEL escaped in addition to JSON's usual escapes.
             let quote_for_toml = |value: Value| value.to_string().replace('\x7f', "\\u007f");
             let settings = [
-                format!("mcp_servers.drover.command={}", quote_for_toml(json!(exe))),
+                format!(
+                    "mcp_servers.drover.command={}",
+                    quote_for_toml(json!(exe_text))
+                ),
                 format!("mcp_servers.drover.args={}", quote_for_toml(command_args)),
                 "mcp_servers.drover.tool_timeout_sec=3700".into(),
                 "mcp_servers.drover.default_tools_approval_mode=\"auto\"".into(),
@@ -660,6 +879,7 @@ mod tests {
             socket: "/nonexistent-mcp-test.sock".into(),
             run: "r".into(),
             token: None,
+            worker_context: None,
         };
         let error = bridge.tool("drover_report_status", &json!({
             "message":"Done", "completed":true, "artifacts":[
@@ -702,6 +922,7 @@ mod tests {
             socket: "/nonexistent-mcp-test.sock".into(),
             run: "r".into(),
             token: None,
+            worker_context: None,
         };
         for reference in [json!({"kind":"file"}), json!({"kind":"url"})] {
             assert!(bridge
@@ -716,6 +937,7 @@ mod tests {
             socket: "/nonexistent-mcp-test.sock".into(),
             run: "r".into(),
             token: None,
+            worker_context: None,
         };
         let request = bridge
             .artifact_request(&json!({
@@ -766,6 +988,7 @@ mod tests {
             socket: "/nonexistent-mcp-test.sock".into(),
             run: "run".into(),
             token: None,
+            worker_context: None,
         };
         for (tool, field, value) in [
             ("drover_ask_question", "wait_seconds", json!("30")),
@@ -786,6 +1009,7 @@ mod tests {
             socket: "/nonexistent-mcp-test.sock".into(),
             run: "run".into(),
             token: None,
+            worker_context: None,
         };
         for handoff in [json!("true"), json!(1), json!([]), json!({})] {
             let error=bridge.artifact(&json!({"report_id":"r","reference":{"kind":"url","url":"https://github.com/o/r/pull/1"},"handoff":handoff})).await.unwrap_err();
@@ -864,6 +1088,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_close_completion_attestation_is_optional_typed_and_forwarded() {
+        let schema = tools();
+        let status = schema
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "drover_report_status")
+            .unwrap();
+        assert!(
+            status["inputSchema"]["properties"]["completion_outcome"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("succeeded"))
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bridge.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for expected in [Some("succeeded"), Some("failed"), None] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["completion_outcome"].as_str(), expected);
+                assert_eq!(request["completed"], true);
+                write.write_all(b"{\"ok\":true}\n").await.unwrap();
+            }
+        });
+        let bridge = Bridge {
+            token: None,
+            socket,
+            run: "fixture".into(),
+            worker_context: None,
+        };
+        for outcome in [Some("succeeded"), Some("failed"), None] {
+            let mut args = json!({"message":"Implementation finished; required checks have an explicit outcome", "completed":true});
+            if let Some(outcome) = outcome {
+                args["completion_outcome"] = json!(outcome);
+            }
+            bridge.tool("drover_report_status", &args).await.unwrap();
+        }
+        assert!(bridge
+            .tool(
+                "drover_report_status",
+                &json!({"message":"Invalid", "completion_outcome":"probably_ok"})
+            )
+            .await
+            .is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn queued_artifact_push_and_status_tools_do_not_claim_hub_application() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("bridge.sock");
@@ -886,6 +1166,7 @@ mod tests {
             token: None,
             socket,
             run: "run_fixture".into(),
+            worker_context: None,
         };
         let artifact = json!({"report_id":"artifact","reference":{"kind":"url","url":"https://example.test/doc"}});
         for (name, args) in [

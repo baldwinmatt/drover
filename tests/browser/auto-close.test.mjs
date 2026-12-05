@@ -1,0 +1,125 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
+// Actual Chrome/hub/MCP and synthetic native PTY; controlled Herdr exercises auto-close policy, not upstream capability parity.
+import puppeteer from 'puppeteer-core';
+import {activate,clickStable} from './actions.mjs';
+import {loginWhenReady} from './login.mjs';
+import {spawn,execFileSync} from 'node:child_process';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync,chmodSync,copyFileSync,renameSync} from 'node:fs';
+import {join,resolve,dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const dir=mkdtempSync(join(realpathSync(tmpdir()),'d27-')),state=join(dir,'state'),panes=join(dir,'panes'),outage=join(dir,'outage'),log=join(dir,'calls');mkdirSync(state);
+const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const targets={off:['w1:p1','term_off'],keep:['w1:p2','term_keep'],close_now:['w1:p3','term_now'],timed:['w1:p4','term_timed'],late:['w1:p5','term_late'],replaced:['w1:p6','term_replaced'],uncertain:['w1:p7','term_uncertain'],restart:['w1:p8','term_restart'],disabled_override:['w1:p10','term_override'],late_at_send:['w1:p11','term_late_send']};
+const snapshot=(status='idle',terminal)=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>({pane_id,terminal_id:terminal??recorded,agent:'codex',agent_session:'sess-1',agent_status:status}))}));snapshot();
+const setPane=pane=>{const live=JSON.parse(readFileSync(panes,'utf8'));live.panes=live.panes.filter(p=>p.pane_id!==pane.pane_id);live.panes.push(pane);writeFileSync(panes,JSON.stringify(live));};
+const runs=Object.keys(targets).map((id,i)=>({id,workstream_id:id==='off'?'w_poff':id==='disabled_override'?'w_off':'w',cli:'codex',cwd:dir,status:'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:targets[id][0],terminal_id:targets[id][1],agent_session:'sess-1',created_ms:i+1,adopted:id==='adopted'}));
+writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Auto-close'},{id:'p_off',name:'Default off'}],workstreams:[{id:'w',project_id:'p',name:'Auto-close demo'},{id:'w_off',project_id:'p',name:'Explicit override off'},{id:'w_poff',project_id:'p_off',name:'Default project off'}],runs}));
+const raceEnable=join(dir,'race-enable'),raceEntered=join(dir,'race-entered'),raceRelease=join(dir,'race-release');
+const bin=join(dir,'bin'),lost=join(dir,'lost'),hold=join(dir,'hold'),wrapper=join(dir,'herdr.py');mkdirSync(bin);
+writeFileSync(join(bin,'codex'),'#!/bin/sh\necho "codex-cli 0.173.0"\n');chmodSync(join(bin,'codex'),0o755);
+writeFileSync(wrapper,`#!/usr/bin/env python3
+import os,sys,json,subprocess,time
+from pathlib import Path
+args=sys.argv[1:]
+if args[2:4]==['api','snapshot'] and Path(os.environ['AUTO_RACE_ENABLE']).exists():
+ data=json.loads(Path(os.environ['AUTO_RACE_STATE']).read_text())
+ if any(r['id']=='late_at_send' and any(a['outcome']=='sending' for a in r.get('control_actions',[])) for r in data['runs']):
+  Path(os.environ['AUTO_RACE_ENTERED']).write_text('1')
+  for _ in range(200):
+   if Path(os.environ['AUTO_RACE_RELEASE']).exists(): break
+   time.sleep(0.01)
+result=subprocess.run([${JSON.stringify(join(root,'tests/fixtures/fake-herdr.sh'))}]+args)
+if args[2:4] in [['agent','prompt'],['agent','send-keys']] and not Path(os.environ['CONTROL_HOLD']).exists():
+ if Path(os.environ['CONTROL_LOST']).exists():
+  Path(os.environ['FAKE_HERDR_OUTAGE']).write_text('down')
+  sys.exit(1)
+ data=json.loads(Path(os.environ['FAKE_HERDR_PANES']).read_text())
+ target=next(p for p in data['panes'] if p['pane_id']==args[4])
+ if args[2:4]==['agent','prompt'] and args[-1]=='/exit':
+  target.pop('agent',None)
+  target['agent_status']='unknown'
+ else: target['agent_status']='idle'
+ Path(os.environ['FAKE_HERDR_PANES']).write_text(json.dumps(data))
+sys.exit(result.returncode)
+`);chmodSync(wrapper,0o755);
+let hub,browser,page;const bridges=[],nativeClients=[];
+// A real PTY, native parent and Unix MCP transport exercise process admission.
+// The native client is explicitly synthetic; measured upstream evidence is separate.
+const nativeBin=join(dir,'native');mkdirSync(nativeBin);
+execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
+const startNative=async(ids,pane='w1:p1')=>{
+ const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),join(state,'hub.sock'),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
+ return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n'))resolve(JSON.parse(line.split('\n')[0]).pid);});});
+};
+const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:join(state,'state.json'),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
+const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(state,'hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
+const navigate=async id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
+const click=selector=>activate(page,selector);
+try {
+ await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(20000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();page.on('dialog',d=>d.accept());
+ const detail=async id=>(await api('/runs/'+id+'/detail/v1')).run;
+ const phase=async(id,wanted)=>{for(let i=0;i<200;i++){const run=await detail(id);if(run.auto_close?.phase===wanted)return run;assert(i<199,JSON.stringify({id,wanted,state:run.auto_close}));await pause(100);}};
+ const complete=id=>mcp(id,{message:'Completed synthetic auto-close fixture',completed:true,completion_outcome:'succeeded'});
+ const settings=(await api('/settings')).settings,config=structuredClone(settings.stored);config.project_auto_close??={};config.project_auto_close.p=true;config.workstream_auto_close??={};config.workstream_auto_close.w_off=false;assert((await api('/settings',{revision:settings.revision,config})).ok);
+ const exitCalls=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(line=>line.includes('agent prompt')&&line.includes('/exit')):[];
+ for(const [id,[pane]] of Object.entries(targets))await startNative([id],pane);
+ await complete('off');await complete('disabled_override');await pause(2500);assert.match((await detail('off')).auto_close.reason,/off/);assert.match((await detail('disabled_override')).auto_close.reason,/off/);assert.equal(exitCalls().length,0);
+ if(process.platform!=='darwin'){
+  await complete('close_now');await pause(2500);const run=await detail('close_now');assert.equal(run.auto_close.phase,'not_closed');assert.match(run.auto_close.reason,/operating system|verified/i);assert.equal(exitCalls().length,0);assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',platform:process.platform,checks:['off/default overrides','unmeasured native method stays not closed','no native input'],limitation:'No macOS positive method parity claimed on this OS'}));
+ } else {
+  const attested=async id=>{for(let i=0;i<200;i++){const view=(await api('/runs/'+id+'/controls')).controls;if(view.identity.process&&view.exit.enabled)return view;assert(i<199,JSON.stringify(view));await pause(100);}};
+  await attested('keep');
+  const blockedOutcome=async(message,outcome)=>{
+   await mcp('keep',{message,completed:true,...(outcome?{completion_outcome:outcome}:{})});
+   for(let i=0;;i++){const run=await detail('keep');if(run.auto_close.phase==='not_closed'&&run.auto_close.evaluation?.rules.some(r=>r.name==='completion_result'&&!r.passed))break;assert(i<100,JSON.stringify(run.auto_close));await pause(100);}
+   assert.equal(exitCalls().length,0,'Failed, blocked and unverified outcomes never dispatch Exit');
+  };
+  for(const [message,outcome] of [['The task failed: required tests are red','failed'],['Implementation finished; required tests failed','blocked']]){
+   await blockedOutcome(message,outcome);await navigate('run:keep');await page.waitForSelector(`[data-completion-outcome="${outcome}"]`);
+   assert(await page.evaluate(()=>runNeedsAttention(runOf('keep'))&&!finishedRun(runOf('keep'))&&needs().some(n=>n.id==='t:keep'&&n.kind==='reported')),'Explicit completed failure remains active and uses existing attention admission');
+  }
+  assert((await api('/workstreams/w/priority',{priority:'later'})).ok);await navigate('run:keep');assert(await page.evaluate(()=>allNeeds().some(n=>n.id==='t:keep')&&!needs().some(n=>n.id==='t:keep')),'Below-next priority hides reported outcome using existing admission');
+  assert((await api('/workstreams/w/priority',{priority:'next'})).ok);
+  for(const message of ['The task failed: required tests are red','Implementation finished; required tests failed','Finished'])await blockedOutcome(message);
+  await blockedOutcome('Finished with outcome unknown','unknown');
+  await complete('keep');const beforeFailure=await phase('keep','grace');await blockedOutcome('Required tests failed after completion','failed');assert(!(await api('/runs/keep/auto-close/close-now',{expected_started_ms:beforeFailure.auto_close.started_ms})).ok,'Explicit failure revokes existing grace');await complete('keep');const priorProgress=await phase('keep','grace');await mcp('keep',{message:'More required work started',completed:false});await phase('keep','not_closed');const progressed=await detail('keep');assert.equal(progressed.completion_outcome,null);assert.equal(progressed.completion_identity,null);assert(!(await api('/runs/keep/auto-close/close-now',{expected_started_ms:priorProgress.auto_close.started_ms})).ok,'New progress revokes old success');
+  await complete('keep');let kept=await phase('keep','grace');assert.equal(kept.auto_close.deadline_ms-kept.auto_close.started_ms,60000);
+  await navigate('run:keep');await page.waitForSelector('[data-auto-close-phase="grace"]');assert.match(await page.$eval('[data-auto-close]',e=>e.innerText),/Exit method:/);if(evidence)await page.screenshot({path:join(evidence,'auto-close-grace.png'),fullPage:true});await click('[data-auto-close-keep="keep"]');await phase('keep','kept_open');assert.equal(exitCalls().length,0);
+  await complete('close_now');const now=await phase('close_now','grace');await navigate('run:close_now');await page.waitForSelector('[data-auto-close-now="close_now"]:not(:disabled)');await click('[data-auto-close-now="close_now"]');const closed=await phase('close_now','closed');assert(closed.exited_ms);await navigate('run:close_now');await page.waitForFunction(()=>controlViews.get('close_now')?.exited_ms);assert.equal(await page.$$eval('[data-control-still-running="close_now"]',e=>e.length),0,'Closed auto-close invalidates stale manual controls');assert(!closed.archived_ms);assert.equal(closed.id,'close_now');assert.equal(closed.agent_session,'sess-1');assert.equal(closed.control_actions.length,1);assert.equal(exitCalls().length,1);assert(!(await api('/runs/close_now/auto-close/close-now',{expected_started_ms:now.auto_close.started_ms})).ok);assert.equal(exitCalls().length,1,'Duplicate owner confirmation never resends');
+  await complete('late');const late=await phase('late','grace');const q=await rpc({op:'ask_question',run_id:'late',text:'Synthetic late owner follow-up?',choices:[]});assert(q.ok);await phase('late','not_closed');assert(!(await api('/runs/late/auto-close/close-now',{expected_started_ms:late.auto_close.started_ms})).ok);assert.equal(exitCalls().length,1,'Late question cancels close');
+  await complete('late_at_send');await phase('late_at_send','grace');writeFileSync(raceEnable,'1');await navigate('run:late_at_send');await page.waitForSelector('[data-auto-close-now="late_at_send"]');const beforeRace=exitCalls().length;await click('[data-auto-close-now="late_at_send"]');
+  for(let i=0;i<100&&!existsSync(raceEntered);i++)await pause(10);assert(existsSync(raceEntered),'Final native snapshot was held after durable Exit intent');const racedQuestion=await rpc({op:'ask_question',run_id:'late_at_send',text:'Synthetic question arriving after Exit intent?',choices:[]});assert(racedQuestion.ok);writeFileSync(raceRelease,'1');rmSync(raceEnable);const raced=await phase('late_at_send','not_closed');assert.equal(raced.control_actions.at(-1).outcome,'not_sent');assert.equal(raced.auto_close.decisions.findLast(d=>d.phase==='not_closed').evaluation.rules.find(r=>r.name==='questions').passed,false,'Not-sent decision records the final failed question rule');assert.equal(exitCalls().length,beforeRace,'Latest question is checked after final snapshot and before input');
+  await complete('replaced');const replaced=await phase('replaced','grace');setPane({pane_id:targets.replaced[0],terminal_id:'replacement',agent:'codex',agent_session:'sess-1',agent_status:'idle'});await phase('replaced','not_closed');assert(!(await api('/runs/replaced/auto-close/close-now',{expected_started_ms:replaced.auto_close.started_ms})).ok);assert.equal(exitCalls().length,1,'Replacement never receives input');
+  // Real source registration/dispatch exercises fresh Markdown evidence and leaves claims/files untouched.
+  const checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));writeFileSync(join(checkout,'map.md'),'# Auto-close source fixture\n');const ticket=join(checkout,'issues/01-fixture.md');writeFileSync(ticket,'# Synthetic source task\nType: build\nStatus: open\n');
+  assert((await api('/projects/p/execution',{default_host:'local',checkouts:{local:checkout}})).ok);const registration=await api('/projects/p/maps',{host:'local',path:'map.md',workstream_id:'w'});assert(registration.ok,JSON.stringify(registration));
+  setPane({pane_id:'w1:p9',terminal_id:'term_new',workspace_id:'w1',agent:'codex',agent_session:'map-native',agent_status:'idle'});
+  const preview=await api('/source-launches/preview',{request:{kind:'map',map_id:registration.map.id,ticket:1},options:{cli:'codex'}});assert(preview.ok,JSON.stringify(preview));const launched=await api('/source-launches',{request_id:'auto-close-source',expected:preview.source_preview});assert(launched.ok,JSON.stringify(launched));const dispatched=launched.run.id;
+  for(let i=0;i<100;i++){const run=await detail(dispatched);if(run.status==='running'&&run.launch_prompt_outcome==='submitted')break;assert(i<99,JSON.stringify(run));await pause(100);}await startNative([dispatched],'w1:p9');await attested(dispatched);await complete(dispatched);
+  for(let i=0;i<100;i++){const run=await detail(dispatched);if(run.auto_close.reason.includes('Ticket still'))break;assert(i<99,JSON.stringify(run.auto_close));await pause(100);}assert.equal(exitCalls().length,1,'Claimed unresolved source stays open');
+  const claim=readFileSync(ticket,'utf8');writeFileSync(ticket,claim.replace('Status: claimed','Status: resolved')+'\n## Answer\nSynthetic verified result.\n');let sourceGrace=await phase(dispatched,'grace');assert(sourceGrace.auto_close.evaluation.ticket.content_hash.startsWith('sha256:'));
+  writeFileSync(ticket,readFileSync(ticket,'utf8').replace('Synthetic verified result.','Changed verified result.'));for(let i=0;i<100;i++){const run=await detail(dispatched);if(run.auto_close.decisions.some(d=>d.reason.includes('cancelled')))break;assert(i<99,JSON.stringify(run.auto_close));await pause(100);}assert(!(await api('/runs/'+dispatched+'/auto-close/close-now',{expected_started_ms:sourceGrace.auto_close.started_ms})).ok,'Changed source rejects stale close');
+  sourceGrace=await phase(dispatched,'grace');assert(sourceGrace.auto_close.started_ms!==sourceGrace.auto_close.decisions.find(d=>d.phase==='grace').at_ms,'Changed source starts a full new grace');
+  writeFileSync(ticket,readFileSync(ticket,'utf8').replace('Status: resolved','Status: resolved\nReview before close: yes'));const reviewBlocked=await phase(dispatched,'not_closed');assert.equal(reviewBlocked.auto_close.evaluation.rules.find(r=>r.name==='ticket_review').passed,false);assert.equal(exitCalls().length,1,'Required review excludes auto-close');writeFileSync(ticket,readFileSync(ticket,'utf8').replace('Review before close: yes\n',''));sourceGrace=await phase(dispatched,'grace');
+  const sourceBytesAfterOwnerEdits=readFileSync(ticket,'utf8');renameSync(ticket,ticket+'.offline');await phase(dispatched,'not_closed');assert(!(await api('/runs/'+dispatched+'/auto-close/close-now',{expected_started_ms:sourceGrace.auto_close.started_ms})).ok);assert.equal(exitCalls().length,1,'Unavailable source cancels closing, no fallback');
+  // Lost native transport reply is sticky across poll and hub restart.
+  await complete('uncertain');await phase('uncertain','grace');writeFileSync(lost,'1');await navigate('run:uncertain');await page.waitForSelector('[data-auto-close-now="uncertain"]');await click('[data-auto-close-now="uncertain"]');await phase('uncertain','uncertain');const uncertainCalls=exitCalls().length;rmSync(lost);rmSync(outage);await pause(2500);assert.equal(exitCalls().length,uncertainCalls);
+  await complete('restart');const beforeRestart=await phase('restart','grace');const restartedAt=Date.now();await stop();await start();await login();const afterRestart=await phase('restart','grace');assert(afterRestart.auto_close.started_ms>=restartedAt);assert.equal(afterRestart.auto_close.deadline_ms-afterRestart.auto_close.started_ms,60000);assert(afterRestart.auto_close.decisions.some(d=>d.reason.includes('hub restart')));assert.equal((await detail('keep')).auto_close.phase,'kept_open');assert.equal((await detail('uncertain')).auto_close.phase,'uncertain');assert.equal(exitCalls().length,uncertainCalls,'Restart never repeats uncertain Exit');
+  await navigate('run:restart');await page.waitForSelector('[data-auto-close-keep="restart"]');await click('[data-auto-close-keep="restart"]');await phase('restart','kept_open');assert(!(await api('/runs/restart/auto-close/close-now',{expected_started_ms:beforeRestart.auto_close.started_ms})).ok);
+  await complete('timed');const timed=await phase('timed','grace'),beforeTimed=exitCalls().length;if(process.argv.includes('--timed')){await pause(Math.max(0,timed.auto_close.deadline_ms-Date.now()-5000));assert.equal(exitCalls().length,beforeTimed,'No automatic Exit before the full grace');}else{assert.equal(exitCalls().length,beforeTimed);await navigate('run:timed');await page.waitForSelector('[data-auto-close-now=\"timed\"]');await click('[data-auto-close-now=\"timed\"]');}const automatic=await phase('timed','closed');assert.equal(automatic.control_actions.length,1);if(process.argv.includes('--timed'))assert(automatic.control_actions[0].at_ms>=timed.auto_close.deadline_ms,'Automatic input waits for the full recorded grace');assert.equal(exitCalls().length,beforeTimed+1);assert(!automatic.archived_ms);assert.equal(readFileSync(ticket+'.offline','utf8'),sourceBytesAfterOwnerEdits,'Auto-close never releases or rewrites the source claim or bytes');assert.match(sourceBytesAfterOwnerEdits,/Drover claim:/);
+  await page.setViewport({width:390,height:844});await navigate('run:uncertain');await page.waitForSelector('[data-auto-close-phase="uncertain"]');if(evidence)await page.screenshot({path:join(evidence,'auto-close-phone.png'),fullPage:true});assert.deepEqual(errors,[]);
+  console.log(JSON.stringify({result:'passed',browser:await browser.version(),mode:'Controlled Herdr + actual Chrome/Unix MCP/native PTY fixture (not upstream capability proof)',timed:process.argv.includes('--timed'),checks:['explicit success attestation and legacy unknown refusal','non-prefix failed/blocked completed reports remain needs-attention','existing priority admission for reported outcomes','progress cancels attested success','closed controls cache refresh','default/project/workstream opt-in',process.argv.includes('--timed')?'actual sixty-second timed grace':'grace deadline and explicit Close now (timed path not run)','visible native Exit method','durable Keep open','explicit Close now','immutable duplicate confirmation','late question','question after durable Exit intent before input','pane replacement','fresh resolved Answer/hash','source change/new full grace','required review','source outage','restart cancellation/new full grace','lost reply no repeat','identity/history/claims/files retained','phone']}));
+ }
+} finally {for(const manager of nativeClients){if(manager.exitCode===null){const done=new Promise(r=>manager.once('exit',r));manager.kill();await done;}}for(const b of bridges)b.kill();await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}

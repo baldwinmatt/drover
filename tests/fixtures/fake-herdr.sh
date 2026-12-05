@@ -126,6 +126,10 @@ PYSTART
   echo '{"result":{"type":"keys_sent"}}'
 ;;
 "agent prompt")
+  if [ -n "$FAKE_HERDR_PROMPT_CAPTURE" ]; then
+    # Preserve the actual argument bytes once, including an unknown-delivery attempt.
+    (set -C; printf '%s' "$4" > "$FAKE_HERDR_PROMPT_CAPTURE") || exit 1
+  fi
   if [ "$FAKE_HERDR_PROMPT_FAIL" = 1 ]; then echo 'lost acknowledgment' >&2; exit 1; fi
   echo '{"result":{"type":"prompt_submitted"}}'
 ;;

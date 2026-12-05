@@ -1,0 +1,1688 @@
+//! CLI-owned authentication observations and explicit launch admission.
+//! Raw CLI output and account/credential fields never cross this module.
+use crate::herdr::HerdrTarget;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+const FRESH_MS: u64 = 240_000;
+const MAX_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Selection {
+    pub cli: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    /// Resume retains its process-attested absolute executable and arguments.
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub executable_image: Option<crate::process_identity::ImageIdentity>,
+    pub arguments: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    SignedIn,
+    SignedOut,
+    Missing,
+    UnableToDetermine,
+    Unsupported,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Observation {
+    pub status: Status,
+    pub cli: String,
+    pub host: String,
+    pub target: HerdrTarget,
+    pub context: String,
+    /// Opaque identity, never a digest of credentials exposed to the owner.
+    pub context_id: String,
+    pub executable: Option<String>,
+    pub observed_ms: u64,
+    pub method: String,
+    pub reason: String,
+    pub login_command: String,
+    pub alternative: bool,
+}
+impl Observation {
+    pub fn blocks(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Missing | Status::SignedOut | Status::Unsupported
+        )
+    }
+    pub fn fresh(&self, now: u64) -> bool {
+        now >= self.observed_ms && now - self.observed_ms < FRESH_MS
+    }
+    /// The selected CLI-owned preflight is an admission constraint, not an
+    /// attestation of a future native pane's environment or successful access.
+    /// Genuine scope mismatches are already Unable in Cache; a definitive
+    /// negative from this selected probe must never become a bypass warning.
+    pub fn for_native_launch(mut self) -> Self {
+        match self.status {
+            Status::SignedOut => {
+                self.reason.push_str(". This definitive result in the selected probe context blocks launch; the native pane environment/profile is not established.");
+            }
+            Status::SignedIn => {
+                self.status = Status::UnableToDetermine;
+                self.reason="The CLI reported signed in for its named probe context. The selected native pane environment/profile is unverified, so authentication for this launch is unable to determine".into();
+            }
+            _ => {}
+        }
+        self
+    }
+    pub fn diagnostic_check(&self) -> crate::doctor::Check {
+        let outcome = match self.status {
+            Status::SignedIn if !self.alternative => crate::doctor::Outcome::Pass,
+            Status::SignedIn => crate::doctor::Outcome::Warn,
+            Status::SignedOut | Status::Missing => crate::doctor::Outcome::Fail,
+            Status::UnableToDetermine | Status::Unsupported => {
+                crate::doctor::Outcome::UnableToDetermine
+            }
+        };
+        crate::doctor::Check{check:format!("{} authentication",self.cli),outcome,ok:outcome==crate::doctor::Outcome::Pass,detail:self.reason.clone(),remedy:(!self.login_command.is_empty()).then(||self.login_command.clone()),guidance:Some("Run the login command explicitly on this host if needed, then Re-check. CLI status describes this named process/checkout context; native pane environment parity and successful model access are not established.".into()),host:self.host.clone(),target:Some(self.target.clone()),context:self.context.clone(),method:self.method.clone(),observed_ms:self.observed_ms}
+    }
+}
+
+static CONTEXT_WORKERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+pub struct Cache {
+    state: Mutex<CacheState>,
+    context_workers: Arc<tokio::sync::Semaphore>,
+}
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            context_workers: CONTEXT_WORKERS
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                .clone(),
+        }
+    }
+}
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<u64, CacheEntry>,
+    generation: u64,
+}
+struct ObservationAttempt {
+    generation: u64,
+    resolved: Mutex<Option<(u64, Observation)>>,
+}
+struct CacheEntry {
+    value: Observation,
+    created: tokio::time::Instant,
+}
+impl CacheEntry {
+    fn fresh(&self, now: u64) -> bool {
+        self.created.elapsed() < Duration::from_millis(FRESH_MS) && self.value.fresh(now)
+    }
+}
+impl Cache {
+    pub async fn observe(
+        &self,
+        selection: &Selection,
+        host: &str,
+        target: &HerdrTarget,
+        path: Option<&str>,
+        force: bool,
+    ) -> Observation {
+        self.observe_with_budget(selection, host, target, path, force, Duration::from_secs(5))
+            .await
+    }
+    async fn observe_with_budget(
+        &self,
+        selection: &Selection,
+        host: &str,
+        target: &HerdrTarget,
+        path: Option<&str>,
+        force: bool,
+        budget: Duration,
+    ) -> Observation {
+        let fallback=unavailable(selection,host,target,"Authentication refresh exceeded its five-second overall bound, including context resolution; no usable executable or authentication was established");
+        let deadline = tokio::time::Instant::now() + budget;
+        let attempt = ObservationAttempt {
+            generation: self.begin_observation(selection, host, target, force),
+            resolved: Mutex::new(None),
+        };
+        match tokio::time::timeout_at(
+            deadline,
+            self.observe_bounded(selection, host, target, path, force, &attempt),
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                let snapshot = attempt.resolved.lock().unwrap().take();
+                match snapshot {
+                    Some((key, mut value)) => {
+                        value.status = Status::UnableToDetermine;
+                        value.observed_ms = crate::state::now_ms();
+                        value.reason="Authentication compatibility/status work exceeded the overall refresh bound after executable/context resolution; authentication remains unable to determine".into();
+                        self.remember(key, value.clone(), attempt.generation);
+                        value
+                    }
+                    None => fallback,
+                }
+            }
+        }
+    }
+    async fn observe_bounded(
+        &self,
+        selection: &Selection,
+        host: &str,
+        target: &HerdrTarget,
+        path: Option<&str>,
+        force: bool,
+        attempt: &ObservationAttempt,
+    ) -> Observation {
+        if !matches!(selection.cli.as_str(), "claude" | "codex" | "opencode")
+            || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
+        {
+            let mut result = unavailable(selection, host, target, "Not supported on this host");
+            result.status = Status::Unsupported;
+            return result;
+        }
+        let path = path
+            .map(str::to_owned)
+            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+        // A stalled filesystem can outlive cancellation; only two metadata
+        // workers can exist in this process, and they never execute a CLI. The outer
+        // deadline also covers waiting for this permit and joining the worker.
+        let permit = match self.context_workers.clone().acquire_owned().await {
+            Ok(v) => v,
+            Err(_) => {
+                return unavailable(
+                    selection,
+                    host,
+                    target,
+                    "Authentication context worker is unavailable",
+                )
+            }
+        };
+        let owned_selection = selection.clone();
+        let owned_host = host.to_owned();
+        let owned_target = target.clone();
+        let owned_path = path.clone();
+        let context = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            resolve_context(&owned_selection, &owned_host, &owned_target, &owned_path)
+        })
+        .await;
+        let (key, executable, alternative, profile_scope) = match context {
+            Ok(v) => v,
+            Err(_) => {
+                return unavailable(
+                    selection,
+                    host,
+                    target,
+                    "Authentication context could not be resolved",
+                )
+            }
+        };
+        let now = crate::state::now_ms();
+        if !force {
+            if let Some(value) = self
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&key)
+                .filter(|v| v.fresh(now))
+                .map(|v| v.value.clone())
+            {
+                return value;
+            }
+        }
+        let mut result = Observation {
+            status: Status::UnableToDetermine,
+            cli: selection.cli.clone(),
+            host: host.into(),
+            target: target.clone(),
+            context: format!(
+                "CLI-owned status in selected checkout {}; invoking process environment{}",
+                selection.cwd,
+                if alternative {
+                    "; verified executable outside captured PATH"
+                } else {
+                    ""
+                }
+            ),
+            context_id: crate::random_hex(16),
+            executable: executable
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            observed_ms: now,
+            method: method(&selection.cli).into(),
+            reason: String::new(),
+            login_command: login(&selection.cli, None),
+            alternative,
+        };
+        *attempt.resolved.lock().unwrap() = Some((key, result.clone()));
+        if !matches!(selection.cli.as_str(), "claude" | "codex" | "opencode")
+            || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
+        {
+            result.status = Status::Unsupported;
+            result.reason = "Not supported on this host".into();
+        } else if let Some(executable) = executable {
+            match probe(&executable, selection, &path).await {
+                Ok((code, stdout, stderr)) => {
+                    let (mut status, mut reason) = classify(&selection.cli, code, &stdout, &stderr);
+                    if selection.cli == "codex"
+                        && ["OPENAI_API_KEY", "CODEX_API_KEY"]
+                            .iter()
+                            .any(|k| std::env::var_os(k).is_some())
+                    {
+                        status = Status::UnableToDetermine;
+                        reason="Codex status does not establish the environment-key authentication path selected for this launch";
+                    }
+                    if !selection.arguments.is_empty()
+                        || selection.model.is_some()
+                        || !profile_scope
+                    {
+                        status = Status::UnableToDetermine;
+                        reason="CLI-owned status does not establish authentication with the selected launch/resume/model/profile arguments or incomplete configuration metadata scope";
+                    }
+                    result.status = status;
+                    result.reason = reason.into();
+                }
+                Err((status, reason)) => {
+                    result.status = status;
+                    result.reason = reason.into();
+                }
+            }
+        } else {
+            result.status = Status::Missing;
+            result.reason="No usable executable was found in the selected execution PATH or verified standard alternative. Launch is blocked.".into();
+        }
+        result.observed_ms = crate::state::now_ms();
+        self.remember(key, result.clone(), attempt.generation);
+        result
+    }
+    fn begin_observation(
+        &self,
+        selection: &Selection,
+        host: &str,
+        target: &HerdrTarget,
+        force: bool,
+    ) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        if force {
+            state.generation = state.generation.wrapping_add(1);
+            // Re-check commonly runs in the Diagnostics checkout, while a
+            // launch uses a different checkout. Invalidate that CLI's sibling
+            // contexts, without reusing the Diagnostics result as their proof.
+            state.entries.retain(|_, entry| {
+                entry.value.host != host
+                    || &entry.value.target != target
+                    || entry.value.cli != selection.cli
+            });
+        }
+        state.generation
+    }
+    fn remember(&self, key: u64, value: Observation, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        // Work started before Re-check cannot put a stale negative back after
+        // invalidation. Dropping other-scope in-flight writes is conservative;
+        // their existing entries remain valid and future probes stay bounded.
+        if state.generation != generation {
+            return;
+        }
+        let entries = &mut state.entries;
+        entries.retain(|_, v| v.fresh(value.observed_ms));
+        if entries.len() >= MAX_ENTRIES {
+            entries.clear();
+        }
+        entries.insert(
+            key,
+            CacheEntry {
+                value,
+                created: tokio::time::Instant::now(),
+            },
+        );
+    }
+}
+
+fn unavailable(
+    selection: &Selection,
+    host: &str,
+    target: &HerdrTarget,
+    reason: &str,
+) -> Observation {
+    Observation {
+        status: Status::UnableToDetermine,
+        cli: selection.cli.clone(),
+        host: host.into(),
+        target: target.clone(),
+        context: format!(
+            "Selected checkout {}; process context not established",
+            selection.cwd
+        ),
+        context_id: crate::random_hex(16),
+        executable: None,
+        observed_ms: crate::state::now_ms(),
+        method: method(&selection.cli).into(),
+        reason: reason.into(),
+        login_command: login(&selection.cli, None),
+        alternative: false,
+    }
+}
+fn resolve_context(
+    selection: &Selection,
+    host: &str,
+    target: &HerdrTarget,
+    path: &str,
+) -> (u64, Option<PathBuf>, bool, bool) {
+    let (executable, alternative) = resolve(selection, path);
+    // Values are hashed in process only. They are never persisted, returned,
+    // logged, or used as the public context ID. All inherited variables are
+    // covered because CLI profiles/providers may depend on arbitrary keys.
+    let mut env = std::env::vars_os().collect::<Vec<_>>();
+    env.sort();
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    env.hash(&mut key);
+    path.hash(&mut key);
+    host.hash(&mut key);
+    serde_json::to_vec(selection).unwrap().hash(&mut key);
+    serde_json::to_vec(target).unwrap().hash(&mut key);
+    if let Some(exe) = &executable {
+        exe.hash(&mut key);
+        if let Ok(m) = std::fs::metadata(exe) {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mode(),
+            )
+                .hash(&mut key);
+        }
+    }
+    let profile_scope = profile_metadata(selection, &mut key);
+    (key.finish(), executable, alternative, profile_scope)
+}
+fn profile_metadata(selection: &Selection, key: &mut impl Hasher) -> bool {
+    let ancestors = Path::new(&selection.cwd)
+        .ancestors()
+        .take(65)
+        .collect::<Vec<_>>();
+    let mut complete = ancestors.len() <= 64;
+    let mut paths = Vec::new();
+    for directory in ancestors.into_iter().take(64) {
+        for relative in [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".codex/config.toml",
+            "opencode.json",
+            "opencode.jsonc",
+            ".opencode/opencode.json",
+            ".opencode/opencode.jsonc",
+        ] {
+            paths.push(directory.join(relative));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        paths.extend([
+            home.join(".claude/settings.json"),
+            home.join(".codex/config.toml"),
+            home.join(".config/opencode/opencode.json"),
+            home.join(".config/opencode/opencode.jsonc"),
+        ]);
+    }
+    for (variable, files) in [
+        ("CLAUDE_CONFIG_DIR", &["settings.json"][..]),
+        ("CODEX_HOME", &["config.toml"][..]),
+        (
+            "OPENCODE_CONFIG_DIR",
+            &["opencode.json", "opencode.jsonc"][..],
+        ),
+        (
+            "XDG_CONFIG_HOME",
+            &["opencode/opencode.json", "opencode/opencode.jsonc"][..],
+        ),
+    ] {
+        if let Some(dir) = std::env::var_os(variable) {
+            for file in files {
+                paths.push(PathBuf::from(&dir).join(file));
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("OPENCODE_CONFIG") {
+        paths.push(PathBuf::from(path));
+    }
+    // Metadata only, never credential files or configuration contents. Cloud,
+    // MDM, embedded and server-selected policies cannot be enumerated here;
+    // native admission remains explicitly unverified regardless of these stamps.
+    for path in [
+        "/Library/Application Support/ClaudeCode/managed-settings.json",
+        "/etc/claude-code/managed-settings.json",
+        "/Library/Application Support/opencode/opencode.json",
+        "/Library/Application Support/opencode/opencode.jsonc",
+        "/etc/opencode/opencode.json",
+        "/etc/opencode/opencode.jsonc",
+    ] {
+        paths.push(PathBuf::from(path));
+    }
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        path.hash(key);
+        match std::fs::metadata(path) {
+            Ok(m) => Some((
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ))
+            .hash(key),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    complete = false;
+                }
+                None::<(u64, u64, u64, i64, i64, i64, i64)>.hash(key)
+            }
+        }
+    }
+    complete.hash(key);
+    complete
+}
+
+fn usable(path: &Path) -> Option<PathBuf> {
+    let p = path.canonicalize().ok()?;
+    let m = std::fs::metadata(&p).ok()?;
+    (m.is_file() && m.mode() & 0o111 != 0).then_some(p)
+}
+fn resolve(selection: &Selection, path: &str) -> (Option<PathBuf>, bool) {
+    if let Some(exe) = &selection.executable {
+        let usable = usable(Path::new(exe)).filter(|path| {
+            selection.executable_image.as_ref().is_none_or(|image| {
+                std::fs::metadata(path).is_ok_and(|m| {
+                    m.dev() == image.device
+                        && m.ino() == image.inode
+                        && m.len() == image.size
+                        && [m.mtime(), m.mtime_nsec()] == image.modified
+                        && [m.ctime(), m.ctime_nsec()] == image.changed
+                })
+            })
+        });
+        return (usable, false);
+    }
+    if !matches!(selection.cli.as_str(), "claude" | "codex" | "opencode") {
+        return (None, false);
+    }
+    for dir in std::env::split_paths(path) {
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            Path::new(&selection.cwd).join(dir)
+        };
+        if let Some(p) = usable(&dir.join(&selection.cli)) {
+            return (Some(p), false);
+        }
+    }
+    // Do not source profiles or search credential/configuration directories.
+    let mut alternatives = vec![
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        alternatives.push(PathBuf::from(home).join(".local/bin"));
+    }
+    for dir in alternatives {
+        if let Some(p) = usable(&dir.join(&selection.cli)) {
+            return (Some(p), true);
+        }
+    }
+    (None, false)
+}
+fn method(cli: &str) -> &str {
+    match cli {
+        "claude" => "claude auth status (bounded JSON)",
+        "codex" => "codex login status (bounded stderr)",
+        "opencode" => "opencode auth list (provider evidence only)",
+        _ => "Not supported on this host",
+    }
+}
+pub fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+pub fn login(cli: &str, ssh: Option<(&str, &str)>) -> String {
+    let cmd = match cli {
+        "claude" => "claude auth login",
+        "codex" => "codex login",
+        "opencode" => "opencode auth login",
+        _ => return String::new(),
+    };
+    ssh.map(|(executable, host)| {
+        let executable = if executable == "ssh" {
+            executable.into()
+        } else {
+            quote(executable)
+        };
+        format!("{executable} {} {}", quote(host), quote(cmd))
+    })
+    .unwrap_or_else(|| cmd.into())
+}
+async fn read(stream: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let mut value = Vec::new();
+    stream
+        .take(limit as u64 + 1)
+        .read_to_end(&mut value)
+        .await
+        .map_err(|_| "CLI status output could not be read")?;
+    if value.len() > limit {
+        Err("CLI status output exceeded its bounded limit")
+    } else {
+        Ok(value)
+    }
+}
+/// The unreaped Child anchors both PID and its private session/group. No
+/// caller may wait/try_wait until the one group signal has been disarmed.
+enum GroupTermination {
+    Complete,
+    LeaderExitPending,
+}
+struct ProcessGroup {
+    child: tokio::process::Child,
+    pid: u32,
+    signal_bound: bool,
+}
+impl ProcessGroup {
+    fn new(child: tokio::process::Child) -> Result<Self, &'static str> {
+        let pid = child.id().ok_or("CLI process identity unavailable")?;
+        Ok(Self {
+            child,
+            pid,
+            signal_bound: true,
+        })
+    }
+    fn waitable(&mut self) -> Result<bool, &'static str> {
+        let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        // WNOWAIT is essential: an exited leader still reserves its PID/session
+        // through our signal. We never infer ownership from a recycled raw PID.
+        let observed = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut information,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if observed != 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            self.signal_bound = false;
+            return Err(
+                "CLI child wait ownership could not be established; no group signal attempted",
+            );
+        }
+        Ok(unsafe { information.si_pid() } == self.pid as libc::pid_t)
+    }
+    async fn observe_exit(&mut self) -> Result<(), &'static str> {
+        loop {
+            if self.waitable()? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    fn terminate_before_reap(&mut self) -> Result<GroupTermination, &'static str> {
+        if !self.signal_bound {
+            return Ok(GroupTermination::Complete);
+        }
+        let exited = self.waitable()?;
+        // Disarm BEFORE signalling or awaiting a reap. Drop can never signal
+        // this numeric PGID again after Child::wait releases the leader PID.
+        self.signal_bound = false;
+        if unsafe { libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error().raw_os_error();
+            if error == Some(libc::ESRCH) {
+                return Ok(GroupTermination::Complete);
+            }
+            // Darwin returns EPERM when only the exited, unreaped leader
+            // remains. Its disappearance from getpgid is insufficient: live
+            // children can still occupy that same private group.
+            if error == Some(libc::EPERM)
+                && crate::process_identity::private_group_contains_only_leader(self.pid)
+                    .map_err(|_| "Owned CLI private-group membership could not be verified")?
+            {
+                return Ok(if exited || self.waitable()? {
+                    GroupTermination::Complete
+                } else {
+                    GroupTermination::LeaderExitPending
+                });
+            }
+            return Err("Owned CLI process group could not be terminated");
+        }
+        Ok(GroupTermination::Complete)
+    }
+}
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = self.terminate_before_reap();
+    }
+}
+fn private_session(command: &mut tokio::process::Command) {
+    // SAFETY: setsid is the only pre-exec operation and is async-signal-safe.
+    // Successful spawn confirms the child owns its new session/group.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+fn advertised(cli: &str, output: &[u8], group: Option<&str>, wanted: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(output) else {
+        return false;
+    };
+    // Colour is disabled for these fixed help/status subprocesses. Unexpected
+    // control sequences are inconclusive rather than interpreted as commands.
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return false;
+    }
+    let mut commands = false;
+    let mut compact = false;
+    for line in text.lines() {
+        let heading = line.trim();
+        if heading == "Commands:" {
+            commands = true;
+            compact = false;
+            continue;
+        }
+        if cli == "opencode"
+            && heading
+                .strip_suffix(':')
+                .unwrap_or(heading)
+                .eq_ignore_ascii_case("subcommands")
+        {
+            commands = true;
+            compact = true;
+            continue;
+        }
+        if commands && !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+            commands = false;
+        }
+        if !commands {
+            continue;
+        }
+        let tokens = line.split_whitespace().collect::<Vec<_>>();
+        let prefix = if cli == "opencode" && !compact {
+            let mut p = vec!["opencode"];
+            if let Some(group) = group {
+                p.push(group);
+            }
+            p.push(wanted);
+            p
+        } else {
+            vec![wanted]
+        };
+        if tokens.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+fn numeric_version(output: &[u8]) -> bool {
+    std::str::from_utf8(output).ok().is_some_and(|text| {
+        text.split_whitespace().any(|word| {
+            let word = word
+                .trim_start_matches('v')
+                .split(['-', '+'])
+                .next()
+                .unwrap_or_default();
+            let parts = word.split('.').collect::<Vec<_>>();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+async fn probe(
+    executable: &Path,
+    selection: &Selection,
+    path: &str,
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), (Status, &'static str)> {
+    let (group, status) = match selection.cli.as_str() {
+        "claude" => ("auth", "status"),
+        "codex" => ("login", "status"),
+        "opencode" => ("auth", "list"),
+        _ => return Err((Status::Unsupported, "Unsupported status interface")),
+    };
+    let work = async {
+        let version = command_output(executable, selection, path, &["--version"]).await?;
+        if version.0 != Some(0) || !numeric_version(&version.1) {
+            return Err((Status::UnableToDetermine,"Installed CLI version/interface could not be verified; no positional authentication command was attempted"));
+        }
+        let root = command_output(executable, selection, path, &["--help"]).await?;
+        if root.0 != Some(0) || !advertised(&selection.cli, &root.1, None, group) {
+            return Err((Status::UnableToDetermine,"Installed CLI does not unambiguously advertise the authentication command; no positional status or prompt was attempted"));
+        }
+        let nested = command_output(executable, selection, path, &[group, "--help"]).await?;
+        if nested.0 != Some(0) || !advertised(&selection.cli, &nested.1, Some(group), status) {
+            return Err((Status::UnableToDetermine,"Installed CLI does not unambiguously advertise the required status subcommand; no status or prompt was attempted"));
+        }
+        command_output(executable, selection, path, &[group, status]).await
+    };
+    tokio::time::timeout(Duration::from_secs(4),work).await.unwrap_or(Err((Status::UnableToDetermine,"CLI compatibility and authentication probe exceeded its four-second work bound within the five-second refresh budget; no status established")))
+}
+async fn command_output(
+    executable: &Path,
+    selection: &Selection,
+    path: &str,
+    args: &[&str],
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), (Status, &'static str)> {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(args)
+        .current_dir(&selection.cwd)
+        .env("PATH", path)
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env_remove("HERDR_SESSION")
+        .env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_MACHINE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    private_session(&mut command);
+    let child = command
+        .spawn()
+        .map_err(|error|if matches!(error.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::PermissionDenied){(Status::Missing,"The selected CLI executable is unavailable or cannot be executed; launch is blocked")}else{(Status::UnableToDetermine,"CLI status command could not start in this execution context")})?;
+    let mut group =
+        ProcessGroup::new(child).map_err(|reason| (Status::UnableToDetermine, reason))?;
+    let stdout = group
+        .child
+        .stdout
+        .take()
+        .ok_or((Status::UnableToDetermine, "CLI status stdout unavailable"))?;
+    let stderr = group
+        .child
+        .stderr
+        .take()
+        .ok_or((Status::UnableToDetermine, "CLI status stderr unavailable"))?;
+    let output = async {
+        let (stdout, stderr, ()) = tokio::try_join!(
+            read(stdout, 32768),
+            read(stderr, 4096),
+            group.observe_exit()
+        )?;
+        Ok::<_, &'static str>((stdout, stderr))
+    }
+    .await;
+    let terminated = match group.terminate_before_reap() {
+        Ok(GroupTermination::LeaderExitPending) => {
+            // Darwin can reject SIGKILL during the sole leader's exit before
+            // waitid exposes its status. This is not success: retain the Child
+            // and wait without reaping under the existing probe deadline, then
+            // require the same exact private group before accepting its exit.
+            group.observe_exit().await.and_then(|()| {
+                crate::process_identity::private_group_contains_only_leader(group.pid)
+                    .map_err(|_| "Owned CLI private-group membership could not be verified")
+                    .and_then(|only| {
+                        if only {
+                            Ok(())
+                        } else {
+                            Err("Owned CLI private group retained other members")
+                        }
+                    })
+            })
+        }
+        Ok(GroupTermination::Complete) => Ok(()),
+        Err(reason) => Err(reason),
+    };
+    // No group signal remains armed while wait() may release/reuse this PID.
+    let status = group
+        .child
+        .wait()
+        .await
+        .map_err(|_| (Status::UnableToDetermine, "CLI child could not be reaped"))?;
+    terminated.map_err(|reason| (Status::UnableToDetermine, reason))?;
+    let (stdout, stderr) = output.map_err(|reason| (Status::UnableToDetermine, reason))?;
+    Ok((status.code(), stdout, stderr))
+}
+/// Deliberately returns fixed strings only. Unknown fields and raw replies,
+/// including masked API keys and account identifiers, are discarded.
+fn classify(cli: &str, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> (Status, &'static str) {
+    let unknown = (
+        Status::UnableToDetermine,
+        "CLI-owned status did not establish authentication for this launch context",
+    );
+    let (Ok(out), Ok(err)) = (std::str::from_utf8(stdout), std::str::from_utf8(stderr)) else {
+        return unknown;
+    };
+    match cli {
+        "claude"=>{
+            let Ok(value)=serde_json::from_str::<serde_json::Value>(out)else{return unknown};
+            match (code,value.get("loggedIn").and_then(|v|v.as_bool()),value.get("authMethod").and_then(|v|v.as_str())) {
+                (Some(0),Some(true),Some("claude.ai"|"oauth_token"))=>(Status::SignedIn,"Claude reports signed in for this CLI-owned status context"),
+                (Some(1),Some(false),Some("none"))=>(Status::SignedOut,"Claude reports signed out; login is required before launch"),
+                _=>unknown,
+            }
+        }
+        "codex"=>{
+            let status=err.trim();
+            if code==Some(1)&&status=="Not logged in" {(Status::SignedOut,"Codex reports signed out; login is required before launch")}
+            else if code==Some(0)&&status=="Logged in using ChatGPT" {(Status::SignedIn,"Codex reports signed in using ChatGPT for this CLI-owned status context")}
+            else {unknown}
+        }
+        "opencode"=>(Status::UnableToDetermine,"OpenCode provider/account listing alone does not verify authentication for the selected launch"),
+        _=>(Status::Unsupported,"Not supported on this host"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn owned_claude_status_script(body: &str) -> String {
+    format!("#!/bin/sh\ncase \"$#:$1:$2\" in\n 1:--version:) printf '2.1.336\\n'; exit 0;;\n 1:--help:) printf 'Commands:\\n  auth  Manage authentication\\n'; exit 0;;\n 2:auth:--help) printf 'Commands:\\n  status  Authentication status\\n'; exit 0;;\n 2:auth:status) {body};;\n *) exit 93;;\nesac\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parser_never_promotes_provider_lists_errors_or_configured_keys() {
+        assert_eq!(
+            classify("opencode", Some(0), br#"{"providers":["anthropic"]}"#, b"").0,
+            Status::UnableToDetermine
+        );
+        assert_eq!(
+            classify(
+                "codex",
+                Some(0),
+                b"",
+                b"API key configured: sk-synthetic\nAuthentication checked on request"
+            )
+            .0,
+            Status::UnableToDetermine
+        );
+        assert_eq!(
+            classify("codex", Some(1), b"", b"Error loading auth").0,
+            Status::UnableToDetermine
+        );
+        assert_eq!(
+            classify("codex", Some(1), b"", b"Not logged in\n").0,
+            Status::SignedOut
+        );
+        assert_eq!(
+            classify(
+                "claude",
+                Some(0),
+                br#"{"loggedIn":true,"authMethod":"api_key","email":"private@example.invalid"}"#,
+                b""
+            )
+            .0,
+            Status::UnableToDetermine
+        );
+        assert_eq!(
+            classify(
+                "claude",
+                Some(0),
+                br#"{"loggedIn":true,"authMethod":"claude.ai","unknown":"secret"}"#,
+                b""
+            )
+            .0,
+            Status::SignedIn
+        );
+        assert_eq!(
+            classify(
+                "claude",
+                Some(1),
+                br#"{"loggedIn":false,"authMethod":"none"}"#,
+                b""
+            )
+            .0,
+            Status::SignedOut
+        );
+        assert_eq!(
+            classify("claude", Some(0), b"invalid", b"").0,
+            Status::UnableToDetermine
+        );
+    }
+    #[test]
+    fn freshness_is_strict_and_clock_reversal_never_fresh() {
+        let o = Observation {
+            status: Status::SignedIn,
+            cli: "claude".into(),
+            host: "local".into(),
+            target: HerdrTarget::tui("test"),
+            context: "test".into(),
+            context_id: "opaque".into(),
+            executable: None,
+            observed_ms: 10,
+            method: "test".into(),
+            reason: "test".into(),
+            login_command: "claude auth login".into(),
+            alternative: false,
+        };
+        assert!(o.fresh(10 + FRESH_MS - 1));
+        assert!(!o.fresh(10 + FRESH_MS));
+        assert!(!o.fresh(9));
+        let mut signed_out = o.clone();
+        signed_out.status = Status::SignedOut;
+        assert!(
+            signed_out.blocks(),
+            "matching-context definitive signed-out blocks"
+        );
+        let native = signed_out.for_native_launch();
+        assert_eq!(native.status, Status::SignedOut);
+        assert!(
+            native.blocks(),
+            "a definitive selected preflight negative is never bypassable"
+        );
+        assert!(native.reason.contains("probe context"));
+    }
+    #[test]
+    fn remote_login_quotes_entire_command() {
+        assert_eq!(
+            login("claude", Some(("ssh", "owner@host"))),
+            "ssh 'owner@host' 'claude auth login'"
+        );
+    }
+    #[test]
+    fn remote_login_preserves_configured_wrapper_and_quotes_every_argument() {
+        assert_eq!(
+            login(
+                "claude",
+                Some(("/owned tool's/ssh wrapper", "owner's@host"))
+            ),
+            "'/owned tool'\\''s/ssh wrapper' 'owner'\\''s@host' 'claude auth login'"
+        );
+        assert_eq!(login("claude", None), "claude auth login");
+        assert_eq!(login("codex", None), "codex login");
+        assert_eq!(login("opencode", None), "opencode auth login");
+    }
+    #[tokio::test]
+    async fn owned_status_cache_is_context_bound_redacted_and_rechecked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude");
+        let count = dir.path().join("calls");
+        std::fs::write(&exe,owned_claude_status_script(&format!("printf x >> {}; printf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"PRIVATE_ACCOUNT_MARKER\",\"token\":\"PRIVATE_CREDENTIAL_MARKER\"}}'\n",quote(count.to_str().unwrap())))).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let target = HerdrTarget::tui("owned");
+        let cache = Cache::default();
+        let first = cache
+            .observe(&selection, "local", &target, Some("/usr/bin:/bin"), false)
+            .await;
+        assert_eq!(first.status, Status::SignedIn);
+        let second = cache
+            .observe(&selection, "local", &target, Some("/usr/bin:/bin"), false)
+            .await;
+        assert_eq!(first.context_id, second.context_id);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        let serialized = serde_json::to_string(&first).unwrap();
+        assert!(!serialized.contains("PRIVATE_"));
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".claude/settings.json"), "{}").unwrap();
+        let changed = cache
+            .observe(&selection, "local", &target, Some("/usr/bin:/bin"), false)
+            .await;
+        assert_ne!(first.context_id, changed.context_id);
+        let refreshed = cache
+            .observe(&selection, "local", &target, Some("/usr/bin:/bin"), true)
+            .await;
+        assert_ne!(changed.context_id, refreshed.context_id);
+        let mut model = selection.clone();
+        model.model = Some("opus".into());
+        assert_ne!(
+            refreshed.context_id,
+            cache
+                .observe(&model, "local", &target, Some("/usr/bin:/bin"), false)
+                .await
+                .context_id
+        );
+        assert_ne!(
+            refreshed.context_id,
+            cache
+                .observe(
+                    &selection,
+                    "local",
+                    &HerdrTarget::tui("replacement"),
+                    Some("/usr/bin:/bin"),
+                    false
+                )
+                .await
+                .context_id
+        );
+        assert_ne!(
+            refreshed.context_id,
+            cache
+                .observe(&selection, "local", &target, Some("/bin"), false)
+                .await
+                .context_id
+        );
+    }
+    #[tokio::test]
+    async fn expired_cache_cannot_be_reused_after_clock_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::default();
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            model: None,
+            executable: Some(dir.path().join("missing").to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let target = HerdrTarget::tui("owned");
+        let first = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(first.status, Status::Missing);
+        for entry in cache.state.lock().unwrap().entries.values_mut() {
+            entry.created = tokio::time::Instant::now() - Duration::from_millis(FRESH_MS);
+        }
+        let second = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_ne!(first.context_id, second.context_id);
+    }
+    #[tokio::test]
+    async fn owned_timeout_and_oversized_output_remain_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude");
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        std::fs::write(&exe, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = tokio::time::Instant::now();
+        let result = Cache::default()
+            .observe(
+                &selection,
+                "local",
+                &HerdrTarget::tui("owned"),
+                Some("/bin"),
+                false,
+            )
+            .await;
+        assert_eq!(result.status, Status::UnableToDetermine);
+        assert!(result.reason.contains("bound"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(result.executable.is_some());
+        std::fs::write(
+            &exe,
+            format!("#!/bin/sh\nprintf '%s' '{}'\n", "x".repeat(32769)),
+        )
+        .unwrap();
+        let result = Cache::default()
+            .observe(
+                &selection,
+                "local",
+                &HerdrTarget::tui("owned"),
+                Some("/bin"),
+                false,
+            )
+            .await;
+        assert_eq!(result.status, Status::UnableToDetermine);
+        assert!(result.reason.contains("limit"));
+    }
+    #[tokio::test]
+    async fn recheck_does_not_recache_an_in_flight_old_signed_out_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("diagnostics");
+        let b = root.join("launch");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let mode = dir.path().join("mode");
+        let started = dir.path().join("old-probe-started");
+        let release = dir.path().join("release-old-probe");
+        let exe = dir.path().join("claude");
+        std::fs::write(&mode, "signed-out").unwrap();
+        let body = format!(
+            "kind=$(/bin/cat {})\nif [ \"$PWD\" = {} ] && [ \"$kind\" = signed-out ]; then : > {}; while [ ! -e {} ]; do /bin/sleep 0.01; done; fi\nif [ \"$kind\" = signed-out ]; then printf '%s\\n' '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'; exit 1; fi\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
+            quote(mode.to_str().unwrap()),
+            quote(b.to_str().unwrap()),
+            quote(started.to_str().unwrap()),
+            quote(release.to_str().unwrap())
+        );
+        std::fs::write(&exe, owned_claude_status_script(&body)).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let b_selection = Selection {
+            cli: "claude".into(),
+            cwd: b.to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let cache = Arc::new(Cache::default());
+        let target = HerdrTarget::tui("owned-recheck-race");
+        let old = tokio::spawn({
+            let cache = cache.clone();
+            let selection = b_selection.clone();
+            let target = target.clone();
+            async move {
+                cache
+                    .observe(&selection, "local", &target, Some("/bin"), false)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(&mode, "signed-in").unwrap();
+        let a_selection = Selection {
+            cwd: a.to_string_lossy().into(),
+            ..b_selection.clone()
+        };
+        let checked = cache
+            .observe(&a_selection, "local", &target, Some("/bin"), true)
+            .await;
+        // Release before assertions so even a failed check drains the old CLI.
+        std::fs::write(&release, "release").unwrap();
+        let old = old.await.unwrap();
+        assert_eq!(old.status, Status::SignedOut);
+        assert_eq!(checked.status, Status::SignedIn);
+        let current = cache
+            .observe(&b_selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(
+            current.status,
+            Status::SignedIn,
+            "an older in-flight probe must not restore the block after Re-check"
+        );
+        assert_ne!(current.context_id, old.context_id);
+    }
+    #[tokio::test]
+    async fn explicit_recheck_refreshes_signed_out_sibling_checkout_without_image_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("diagnostics-checkout");
+        let b = dir.path().join("launch-checkout");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let mode = dir.path().join("status-mode");
+        let calls = dir.path().join("status-calls");
+        let exe = dir.path().join("claude");
+        std::fs::write(&mode, "signed-out").unwrap();
+        let body = format!(
+            "printf '%s\\n' \"$PWD\" >> {}\nif [ \"$(/bin/cat {})\" = signed-out ]; then printf '%s\\n' '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'; exit 1; fi\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
+            quote(calls.to_str().unwrap()),
+            quote(mode.to_str().unwrap())
+        );
+        std::fs::write(&exe, owned_claude_status_script(&body)).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image_before = std::fs::metadata(&exe).unwrap();
+        let mut selection = Selection {
+            cli: "claude".into(),
+            cwd: b.to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let cache = Cache::default();
+        let target = HerdrTarget::tui("owned-recheck");
+        let old = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(old.status, Status::SignedOut);
+        // This owned mode file is read only by the synthetic CLI. It is not
+        // executable/profile metadata, and does not change the cache identity.
+        std::fs::write(&mode, "signed-in").unwrap();
+        selection.cwd = a.to_string_lossy().into();
+        let checked = cache
+            .observe(&selection, "local", &target, Some("/bin"), true)
+            .await;
+        assert_eq!(checked.status, Status::SignedIn);
+        selection.cwd = b.to_string_lossy().into();
+        let current = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(
+            current.status,
+            Status::SignedIn,
+            "Re-check at diagnostics A must release the cached signed-out block at launch B"
+        );
+        assert_ne!(current.context_id, old.context_id);
+        let image_after = std::fs::metadata(&exe).unwrap();
+        assert_eq!(
+            (
+                image_before.ino(),
+                image_before.len(),
+                image_before.mtime(),
+                image_before.mtime_nsec()
+            ),
+            (
+                image_after.ino(),
+                image_after.len(),
+                image_after.mtime(),
+                image_after.mtime_nsec()
+            )
+        );
+        assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 3);
+    }
+    #[tokio::test]
+    async fn overall_refresh_deadline_covers_context_worker_wait_without_starting_a_probe() {
+        let cache = Cache {
+            state: Mutex::default(),
+            context_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+        };
+        let _workers = cache
+            .context_workers
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: "/owned-context-not-read".into(),
+            model: None,
+            executable: Some("/owned-probe-must-not-start".into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let result = cache
+            .observe_with_budget(
+                &selection,
+                "local",
+                &HerdrTarget::tui("owned"),
+                Some("/not-read"),
+                false,
+                Duration::from_millis(20),
+            )
+            .await;
+        assert_eq!(result.status, Status::UnableToDetermine);
+        assert!(result.executable.is_none());
+        assert!(result.reason.contains("including context resolution"));
+        assert!(cache.state.lock().unwrap().entries.is_empty());
+    }
+    #[test]
+    fn compatibility_requires_exact_advertised_commands_not_prose_or_prefixes() {
+        assert!(advertised(
+            "claude",
+            b"Commands:\n  auth  Manage authentication\n",
+            None,
+            "auth"
+        ));
+        assert!(!advertised(
+            "claude",
+            b"Use auth to authenticate\n",
+            None,
+            "auth"
+        ));
+        assert!(!advertised(
+            "claude",
+            b"Commands:\n  authentication  Other command\n",
+            None,
+            "auth"
+        ));
+        assert!(!advertised(
+            "claude",
+            b"Commands:\n  login  Login only\n",
+            Some("auth"),
+            "status"
+        ));
+        assert!(advertised(
+            "opencode",
+            b"Commands:\n  opencode auth list  List credentials\n",
+            Some("auth"),
+            "list"
+        ));
+        assert!(!advertised(
+            "opencode",
+            b"Commands:\n  opencode auth login  Login\n",
+            Some("auth"),
+            "list"
+        ));
+    }
+    #[test]
+    fn opencode_compact_root_help_advertises_auth() {
+        assert!(advertised(
+            "opencode",
+            b"SUBCOMMANDS\n  auth  Synthetic authentication command\nFLAGS\n  --help  Help\n",
+            None,
+            "auth"
+        ));
+    }
+    #[test]
+    fn opencode_compact_auth_help_advertises_list() {
+        assert!(advertised(
+            "opencode",
+            b"Subcommands:\n  list  Synthetic provider list\nUSAGE\n  opencode auth [command]\n",
+            Some("auth"),
+            "list"
+        ));
+    }
+    #[test]
+    fn opencode_compact_help_rejects_other_sections_prefixes_and_controls() {
+        for help in [
+            "Use auth to authenticate\n",
+            "SUBCOMMANDS\n  authentication  Other command\n",
+            "SUBCOMMANDS\n  authx  Other command\n",
+            "SUBCOMMANDS\nauth  Not an indented command row\n",
+            "SUBCOMMANDS\n  run  Run\nFLAGS\n  auth  A prose example\n",
+            "USAGE\n  auth  A prose example\n",
+            "Commands:\n  auth  Not the existing qualified form\n",
+            "\u{1b}[0mSUBCOMMANDS\n  auth  Control bytes are untrusted\n",
+        ] {
+            assert!(!advertised("opencode", help.as_bytes(), None, "auth"));
+        }
+        for help in [
+            "Subcommands:\n  login  Login only\n",
+            "Subcommands:\n  list-all  Another command\n",
+            "SUBCOMMANDS\n  login  Login\nUSAGE\n  opencode auth list\n",
+            "SUBCOMMANDS\n  list\u{7}  Unexpected control byte\n",
+        ] {
+            assert!(!advertised(
+                "opencode",
+                help.as_bytes(),
+                Some("auth"),
+                "list"
+            ));
+        }
+        assert!(!advertised(
+            "claude",
+            b"SUBCOMMANDS\n  auth  Not a verified Claude interface\n",
+            None,
+            "auth"
+        ));
+    }
+    #[tokio::test]
+    async fn unsupported_root_or_subcommand_help_never_invokes_status_or_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        for (root, nested) in [
+            (
+                "Auth mentioned only in prose",
+                "Commands:\n  status  Status",
+            ),
+            (
+                "Commands:\n  auth  Authentication",
+                "Status mentioned only in prose",
+            ),
+            ("Commands:\n  authx  Other", "Commands:\n  status  Status"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("claude");
+            let marker = dir.path().join("must-not-run");
+            let script=format!("#!/bin/sh\ncase \"$#:$1:$2\" in\n 1:--version:) printf '2.1.336\\n';;\n 1:--help:) printf '%s\\n' {};;\n 2:auth:--help) printf '%s\\n' {};;\n *) printf forbidden >> {}; exit 93;;\nesac\n",quote(root),quote(nested),quote(marker.to_str().unwrap()));
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let selection = Selection {
+                cli: "claude".into(),
+                cwd: dir.path().to_string_lossy().into(),
+                model: None,
+                executable: Some(exe.to_string_lossy().into()),
+                executable_image: None,
+                arguments: vec![],
+            };
+            let result = Cache::default()
+                .observe(
+                    &selection,
+                    "local",
+                    &HerdrTarget::tui("owned"),
+                    Some("/bin"),
+                    false,
+                )
+                .await;
+            assert_eq!(result.status, Status::UnableToDetermine);
+            assert!(
+                !marker.exists(),
+                "no unsupported positional status or prompt invocation"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn status_timeout_after_slow_context_retains_verified_snapshot_for_explicit_confirmation()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude");
+        let marker = dir.path().join("status-started");
+        std::fs::write(
+            &exe,
+            owned_claude_status_script(&format!(
+                "printf status >> {}; exec /bin/sleep 10\n",
+                quote(marker.to_str().unwrap())
+            )),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cache = Arc::new(Cache {
+            state: Mutex::default(),
+            context_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+        });
+        let held = cache
+            .context_workers
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let target = HerdrTarget::tui("owned");
+        let pending = {
+            let cache = cache.clone();
+            let selection = selection.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                cache
+                    .observe_with_budget(
+                        &selection,
+                        "local",
+                        &target,
+                        Some("/bin"),
+                        false,
+                        Duration::from_millis(500),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(held);
+        let result = pending.await.unwrap();
+        assert!(
+            marker.exists(),
+            "metadata and compatibility completed before timeout"
+        );
+        assert_eq!(result.status, Status::UnableToDetermine);
+        assert!(result.executable.is_some());
+        assert!(result
+            .reason
+            .contains("after executable/context resolution"));
+        let cached = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(cached.context_id, result.context_id);
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "status",
+            "confirmation uses the same unknown snapshot without another status attempt"
+        );
+    }
+    async fn assert_owned_descendant_absent(
+        pid: u32,
+        born: &crate::process_identity::ProcessIdentity,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match crate::process_identity::ProcessIdentity::read(pid) {
+                    Ok(current) if current.started != born.started => break,
+                    _ => {
+                        let absent = unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                        if absent {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the exact owned descendant birth must be gone; a reused PID is never signalled");
+    }
+    #[tokio::test]
+    async fn group_signal_precedes_reap_and_cannot_rearm_after_leader_exit() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "exit 7"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(false);
+        private_session(&mut command);
+        let mut group = ProcessGroup::new(command.spawn().unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), group.observe_exit())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(group.signal_bound);
+        assert!(
+            group.waitable().unwrap(),
+            "WNOWAIT retains the exited leader before the group signal"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(crate::process_identity::private_group_contains_only_leader(group.pid).unwrap());
+        group.terminate_before_reap().unwrap();
+        assert!(!group.signal_bound);
+        let status = group.child.wait().await.unwrap();
+        assert_eq!(status.code(), Some(7));
+        group.terminate_before_reap().unwrap();
+        assert!(
+            !group.signal_bound,
+            "after reap termination is a no-op, never a raw PGID signal"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("owned-child");
+        let script = format!(
+            "/bin/sleep 30 >/dev/null 2>&1 & printf '%s' \"$!\" > {}; exit 7",
+            quote(marker.to_str().unwrap())
+        );
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(false);
+        private_session(&mut command);
+        let mut group = ProcessGroup::new(command.spawn().unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), group.observe_exit())
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = std::fs::read_to_string(marker)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let born = crate::process_identity::ProcessIdentity::read(pid).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(
+            !crate::process_identity::private_group_contains_only_leader(group.pid).unwrap(),
+            "An exited leader cannot hide a live member of its private group"
+        );
+        group.terminate_before_reap().unwrap();
+        assert!(!group.signal_bound);
+        assert_eq!(group.child.wait().await.unwrap().code(), Some(7));
+        assert_owned_descendant_absent(pid, &born).await;
+    }
+    #[tokio::test]
+    async fn timeout_terminates_owned_descendants_before_the_unreaped_leader_is_released() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("claude");
+        let marker = dir.path().join("owned-descendant");
+        let body = format!(
+            "/bin/sleep 30 &\nprintf '%s' \"$!\" > {}\nwait\n",
+            quote(marker.to_str().unwrap())
+        );
+        std::fs::write(&executable, owned_claude_status_script(&body)).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            model: None,
+            executable: Some(executable.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let pending = tokio::spawn(async move {
+            Cache::default()
+                .observe_with_budget(
+                    &selection,
+                    "local",
+                    &HerdrTarget::tui("owned"),
+                    Some("/bin"),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        // The parent writes $! after fork, before the child necessarily finishes
+        // exec. Bind its mapped identity only once the expected image is ready.
+        let expected = std::fs::canonicalize("/bin/sleep").unwrap();
+        let mut last_observation = String::from("PID marker not ready");
+        let (pid, born) = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&marker)
+                    .unwrap_or_default()
+                    .parse::<u32>()
+                {
+                    match crate::process_identity::ProcessIdentity::read(pid) {
+                        Ok(identity) if std::path::Path::new(&identity.executable) == expected => {
+                            break (pid, identity);
+                        }
+                        Ok(identity) => last_observation = identity.executable,
+                        Err(error) => last_observation = error.to_string(),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("owned sleep image not ready: {last_observation}"));
+        let result = pending.await.unwrap();
+        assert_eq!(result.status, Status::UnableToDetermine);
+        assert_owned_descendant_absent(pid, &born).await;
+    }
+}

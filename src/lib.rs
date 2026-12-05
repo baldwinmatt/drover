@@ -2,13 +2,18 @@
 //! loopback HTTP service that talks to the daemon over that socket.
 
 pub mod artifacts;
+pub mod auto_close;
+pub mod browser_login;
+pub mod continuation;
 pub mod daemon;
+pub mod deletion;
 pub mod github;
 pub mod herdr;
 pub mod history;
 pub mod host;
 pub mod http;
 pub mod ledger;
+pub mod lifecycle;
 pub mod mcp;
 pub mod provenance;
 pub mod spoke;
@@ -268,3 +273,13 @@ mod filesystem_worker_tests {
         panic!("permits were never returned");
     }
 }
+pub mod run_controls;
+pub mod settings;
+
+pub mod process_identity;
+pub mod service;
+pub mod startup;
+
+pub mod cli_auth;
+
+pub mod cli_launch;

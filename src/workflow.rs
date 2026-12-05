@@ -163,6 +163,7 @@ pub(crate) fn resolve_settings(
     workstream_id: &str,
     options: &LaunchOptions,
 ) -> Result<EffectiveLaunch> {
+    data.ensure_active_workstream(workstream_id)?;
     let workstream = data
         .workstreams
         .iter()
@@ -183,7 +184,7 @@ pub(crate) fn resolve_settings(
         .as_deref()
         .or(workflow.fields.host.as_deref())
         .or(project.default_host.as_deref())
-        .context("choose an execution host")?;
+        .unwrap_or(&data.launch_defaults.host);
     if host != "local" && !data.hosts.iter().any(|h| h.id == host) {
         bail!("host {host:?} is unavailable; register its spoke or choose another host");
     }
@@ -198,7 +199,7 @@ pub(crate) fn resolve_settings(
         .cli
         .as_deref()
         .or(workflow.fields.cli.as_deref())
-        .unwrap_or("claude");
+        .unwrap_or(&data.launch_defaults.cli);
     supported_cli(cli)?;
     if options.model.is_none()
         && workflow
@@ -214,15 +215,21 @@ pub(crate) fn resolve_settings(
         .model
         .as_ref()
         .or(workflow.fields.model.as_ref())
+        .or_else(|| data.launch_defaults.model_for(cli))
         .filter(|m| !m.is_empty())
         .cloned();
     if let Some(model) = &model {
         validate_model(cli, model)?;
     }
-    let instructions = options
-        .instructions
-        .as_ref()
-        .unwrap_or(&workflow.fields.instructions);
+    let instructions =
+        options
+            .instructions
+            .as_ref()
+            .unwrap_or(if workflow.fields.instructions.is_empty() {
+                &data.launch_defaults.instructions
+            } else {
+                &workflow.fields.instructions
+            });
     validate_prompt_text(instructions, "workflow instructions")?;
     validate_prompt_text(&options.prompt, "task prompt")?;
     let instructions = instructions.trim().to_owned();
@@ -239,7 +246,7 @@ pub(crate) fn resolve_settings(
         agent_kind: options
             .agent_kind
             .or(workflow.fields.agent_kind)
-            .unwrap_or_default(),
+            .unwrap_or(data.launch_defaults.agent_kind),
         workstream_id: workstream.id.clone(),
         workflow_id: workflow.id.clone(),
         workflow_revision: workflow.revision,
@@ -465,7 +472,7 @@ mod tests {
         assert_eq!(s.data.workflows[0].revision, 2);
     }
     #[test]
-    fn missing_host_and_checkout_are_errors_without_launch() {
+    fn defaults_select_local_but_missing_checkout_and_unknown_hosts_refuse_launch() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path().join("state.json")).unwrap();
         let p = s.create_project("P").unwrap();
@@ -488,7 +495,12 @@ mod tests {
         assert!(resolve(&s.data, &w.id, &o)
             .unwrap_err()
             .to_string()
-            .contains("choose an execution host"));
+            .contains("checkout is missing"));
+        o.host = Some("unconfigured".into());
+        assert!(resolve(&s.data, &w.id, &o)
+            .unwrap_err()
+            .to_string()
+            .contains("unavailable"));
         o.host = Some("local".into());
         assert!(resolve(&s.data, &w.id, &o)
             .unwrap_err()

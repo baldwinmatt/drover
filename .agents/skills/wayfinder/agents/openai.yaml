@@ -1,0 +1,5 @@
+interface:
+  display_name: "Wayfinder"
+  short_description: "Dispatch one map ticket or author a planning map"
+policy:
+  allow_implicit_invocation: false

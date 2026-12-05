@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // Two owner tabs must not erase each other's uncertain workflow confirmation.
 import puppeteer from 'puppeteer-core';
 import {activate,setValue} from './actions.mjs';

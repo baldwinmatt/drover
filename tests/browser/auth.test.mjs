@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // Real hub + Chrome: hold initial session discovery at the actual startup seam.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';

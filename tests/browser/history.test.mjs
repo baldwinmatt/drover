@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // Real Chrome, real hub/MCP, synthetic Herdr: workstream ledger history.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
@@ -40,9 +42,12 @@ try{
  // the full view refresh. A pressed original run link must keep its identity.
  const pressedLink=section+` [data-sel="run:${adopted}"]`;
  await page.waitForSelector(pressedLink,{timeout:15000});await page.$eval(pressedLink,e=>e.scrollIntoView({block:'center'}));
- const pressedPoint=await page.$eval(pressedLink,e=>{e.dataset.pressWitness='original';const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
+ const pressedPoint=await page.$eval(pressedLink,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
  assert.equal(await page.evaluate(({x,y})=>document.elementFromPoint(x,y)?.closest('[data-sel]')?.dataset.sel,pressedPoint),'run:'+adopted);
- await page.mouse.move(pressedPoint.x,pressedPoint.y);await page.mouse.down();
+ // Observe the node actually pressed; a legitimate pre-press poll can replace
+ // the earlier queried node before the gesture begins.
+ await page.evaluate(selector=>document.addEventListener('pointerdown',event=>{const link=event.target.closest(selector);if(link)link.dataset.pressWitness='original';},{capture:true,once:true}),pressedLink);
+ await page.mouse.move(pressedPoint.x,pressedPoint.y);await page.mouse.down();assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','the actual pressed link must be witnessed before refresh');
  appendFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'pressed-history-report',at_ms:Date.now(),kind:'status_reported',actor:'agent',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:run,artifact_id:null,reference:null,outcome:null})+'\n');
  await page.evaluate(()=>refreshHistory());await page.waitForFunction(()=>historyView.history?.entries.some(e=>e.report_count===6),{timeout:15000});assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','history replaced the pressed link');
  await page.mouse.up();await page.waitForSelector('#detail [data-status="running"]');assert.equal(await page.$eval('#detail [data-run-id]',e=>e.textContent),adopted);assert.equal(await page.evaluate(()=>sel),'run:'+adopted);

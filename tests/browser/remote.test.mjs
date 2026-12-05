@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {clickStable} from './actions.mjs';
 // Drives the host view, the grouped host warning and a remote launch in
 // headless Chrome: a real hub, a real spoke, the SSH relay through a fake ssh,

@@ -89,6 +89,7 @@ impl HerdrTarget {
 pub struct HerdrClient {
     pub bin: String,
     pub session: String,
+    path: Option<String>,
     pub timeout: Duration,
     #[cfg(test)]
     run_fixture_via_shell: bool,
@@ -99,6 +100,7 @@ impl HerdrClient {
         Self {
             bin: bin.into(),
             session: session.into(),
+            path: None,
             timeout: Duration::from_secs(5),
             #[cfg(test)]
             run_fixture_via_shell: false,
@@ -110,6 +112,16 @@ impl HerdrClient {
         let mut client = Self::new(path.to_str().unwrap(), session);
         client.run_fixture_via_shell = true;
         client
+    }
+
+    /// A service uses its captured PATH without mutating the hub's environment.
+    pub fn with_path(mut self, path: String) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    pub(crate) fn environment_path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 
     pub fn target(&self) -> HerdrTarget {
@@ -232,6 +244,61 @@ impl HerdrClient {
             .map(|_| ())
     }
 
+    /// Resume only in the freshly created, same terminal at its measured zsh prompt.
+    /// Absolute invocation avoids both startup PATH rewrites and CLI-name lookup.
+    pub async fn resume_native(
+        &self,
+        tab: &NewTab,
+        native: &crate::continuation::NativeSession,
+        session: &str,
+        args: &[String],
+    ) -> Result<(), HerdrError> {
+        let check = async {
+            anyhow::ensure!(
+                tab.terminal_id.as_ref().is_some_and(|id| !id.is_empty()),
+                "No fresh terminal identity was reported; Resume not sent"
+            );
+            let panes = self.panes().await.map_err(|e| anyhow::anyhow!(e.message))?;
+            let pane = panes
+                .iter()
+                .find(|p| p.pane_id == tab.pane_id && p.terminal_id == tab.terminal_id)
+                .ok_or_else(|| anyhow::anyhow!("Fresh resume terminal changed"))?;
+            anyhow::ensure!(
+                pane.agent.is_none(),
+                "Fresh resume pane already contains an agent"
+            );
+            let bytes = self
+                .exec(
+                    &["pane", "process-info", "--pane", &tab.pane_id],
+                    self.timeout,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            let value: Value = serde_json::from_slice(&bytes)?;
+            let info = &value["result"]["process_info"];
+            let pid = info["shell_pid"]
+                .as_u64()
+                .filter(|p| *p > 0 && *p <= i32::MAX as u64)
+                .ok_or_else(|| anyhow::anyhow!("No shell process identity"))?
+                as u32;
+            let process = crate::process_identity::ProcessIdentity::read(pid)?;
+            anyhow::ensure!(
+                process.executable == "/bin/zsh"
+                    && info["foreground_process_group_id"].as_u64() == Some(process.group as u64),
+                "Native resume is measured only at a foreground /bin/zsh prompt"
+            );
+            process.ensure_foreground_owner()?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        check.map_err(|e| HerdrError::new("resume_refused", format!("Resume not sent: {e:#}")))?;
+        let command = crate::continuation::resume_command(native, session, args)
+            .map_err(|e| HerdrError::new("resume_refused", format!("Resume not sent: {e:#}")))?;
+        self.exec(&["pane", "run", &tab.pane_id, &command], self.timeout)
+            .await
+            .map(|_| ())
+    }
+
     /// The visible terminal text of the agent in `pane`.
     pub async fn read_agent(&self, pane: &str) -> Result<String, HerdrError> {
         let out = self.exec(&["agent", "read", pane], self.timeout).await?;
@@ -268,6 +335,9 @@ impl HerdrClient {
         if self.run_fixture_via_shell {
             cmd = Command::new("/bin/sh");
             cmd.arg(&self.bin);
+        }
+        if let Some(path) = &self.path {
+            cmd.env("PATH", path);
         }
         cmd.args(["--session", &self.session])
             .args(args)

@@ -5,8 +5,11 @@ use crate::{
     host::{Link, RemoteConfig},
 };
 use clap::Args;
-use serde::Serialize;
-use std::{path::PathBuf, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -39,140 +42,498 @@ pub struct Options {
     pub remote_drover: String,
     #[arg(long)]
     pub spoke_socket: Option<String>,
+    /// Inspect an installed service environment without starting or changing it.
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
 }
-#[derive(Serialize)]
+/// The diagnostic outcome is authoritative. `ok` is a conservative legacy
+/// projection retained for existing JSON-array consumers: only Pass is true.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    Fail,
+    Warn,
+    UnableToDetermine,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Check {
     pub check: String,
+    pub outcome: Outcome,
     pub ok: bool,
     pub detail: String,
+    /// Executable shell command only; explanatory prose belongs in guidance.
+    pub remedy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+    pub host: String,
+    pub target: Option<crate::herdr::HerdrTarget>,
+    pub context: String,
+    pub method: String,
+    pub observed_ms: u64,
 }
-fn check(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Check {
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Totals {
+    pub pass: usize,
+    pub fail: usize,
+    pub warn: usize,
+    pub unable_to_determine: usize,
+}
+impl Totals {
+    pub fn of(checks: &[Check]) -> Self {
+        let mut totals = Self::default();
+        for c in checks {
+            match c.outcome {
+                Outcome::Pass => totals.pass += 1,
+                Outcome::Fail => totals.fail += 1,
+                Outcome::Warn => totals.warn += 1,
+                Outcome::UnableToDetermine => totals.unable_to_determine += 1,
+            }
+        }
+        totals
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub checks: Vec<Check>,
+    pub totals: Totals,
+    pub observed_ms: u64,
+}
+impl Report {
+    pub fn new(mut checks: Vec<Check>) -> Self {
+        if checks.len() > 64 {
+            let host = checks[0].host.clone();
+            let target = checks[0].target.clone();
+            checks.truncate(63);
+            let mut omitted=result("diagnostic limit",Outcome::UnableToDetermine,"More than 64 checks were requested; remaining observations were not included. Narrow the explicit CLI scope.","Bounded report construction",None);
+            omitted.host = host;
+            omitted.target = target;
+            checks.push(omitted);
+        }
+        for check in &mut checks {
+            check.ok = check.outcome == Outcome::Pass;
+            check.check = bounded_text(&check.check, 300);
+            check.detail = redact(&check.detail, 1200);
+            check.method = bounded_text(&check.method, 300);
+            check.context = bounded_text(&check.context, 200);
+            check.host = bounded_text(&check.host, 200);
+            // A command is executable code: clipping or stripping characters
+            // can change its meaning or leave quotes unbalanced. Omit it whole.
+            if check
+                .remedy
+                .as_ref()
+                .is_some_and(|r| r.chars().count() > 600 || r.chars().any(char::is_control))
+            {
+                check.remedy = None;
+                check.guidance = Some(format!("Command omitted: it exceeds the 600-character display limit or contains control characters. Use the exact configured executable and host; no shortened command is safe to copy. {}", check.guidance.as_deref().unwrap_or_default()));
+            }
+            check.guidance = check.guidance.as_ref().map(|g| redact(g, 1200));
+        }
+        let observed_ms = checks
+            .iter()
+            .map(|c| c.observed_ms)
+            .max()
+            .unwrap_or_else(crate::state::now_ms);
+        Self {
+            totals: Totals::of(&checks),
+            checks,
+            observed_ms,
+        }
+    }
+}
+fn bounded_text(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
+}
+/// Drop an entire sensitive line rather than risking a partial token. Raw
+/// command output is never a remedy, and terminal controls never reach the UI.
+fn redact(value: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for line in value.lines() {
+        let lower = line.to_ascii_lowercase();
+        let sensitive = [
+            "token",
+            "password",
+            "secret",
+            "authorization",
+            "bearer ",
+            "api_key",
+            "api-key",
+            "private key",
+            "cookie",
+            "sk-",
+            "ghp_",
+            "github_pat_",
+        ]
+        .iter()
+        .any(|key| lower.contains(key));
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if sensitive {
+            out.push_str("[sensitive output redacted]");
+        } else {
+            out.extend(line.chars().filter(|c| !c.is_control()));
+        }
+        if out.chars().count() > limit {
+            break;
+        }
+    }
+    out.chars().take(limit).collect()
+}
+fn result(
+    name: impl Into<String>,
+    outcome: Outcome,
+    detail: impl Into<String>,
+    method: impl Into<String>,
+    remedy: Option<String>,
+) -> Check {
     Check {
         check: name.into(),
-        ok,
-        detail: detail.into(),
+        ok: outcome == Outcome::Pass,
+        outcome,
+        detail: redact(&detail.into(), 1200),
+        remedy,
+        guidance: None,
+        host: "local".into(),
+        target: None,
+        context: "execution host".into(),
+        method: method.into(),
+        observed_ms: crate::state::now_ms(),
     }
+}
+fn check(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Check {
+    let name = name.into();
+    let detail = detail.into();
+    let outcome = if ok {
+        Outcome::Pass
+    } else if matches!(
+        name.as_str(),
+        "MCP hub socket"
+            | "MCP run scope"
+            | "MCP run report evidence"
+            | "run target verification"
+            | "SSH spoke connection"
+    ) {
+        Outcome::UnableToDetermine
+    } else {
+        Outcome::Fail
+    };
+    let method = match name.as_str() {
+        "MCP hub socket" => "Read-only hub Overview request",
+        "MCP stdio protocol" => "MCP initialize and tools/list only",
+        "MCP run scope"
+        | "MCP run report evidence"
+        | "run target verification"
+        | "run Herdr target" => "Read-only RunSummaryV1; no agent tool invoked",
+        "SSH spoke connection" | "remote herdr target" => {
+            "Strict-host-key SSH relay and spoke Hello; no saved binding"
+        }
+        _ if name.starts_with("hub Herdr target") => "Read-only Hosts request",
+        _ => "Read-only diagnostic observation",
+    };
+    result(name, outcome, detail, method, None)
+}
+/// Bind returned host observations to the caller's exact stored route, never
+/// to a browser-supplied target. Command remedies use validated SSH aliases.
+pub fn bind(
+    mut checks: Vec<Check>,
+    host: &str,
+    target: Option<&crate::herdr::HerdrTarget>,
+    ssh_target: Option<&str>,
+) -> Vec<Check> {
+    for check in &mut checks {
+        check.host = host.into();
+        if check.target.is_none() {
+            check.target = target.cloned();
+        }
+        if let (Some(remote), Some(remedy)) = (ssh_target, check.remedy.as_ref()) {
+            check.remedy = Some(ssh_command(remote, remedy));
+        }
+    }
+    checks
+}
+fn ssh_command(remote: &str, command: &str) -> String {
+    format!("ssh {} {}", shell_quote(remote), shell_quote(command))
+}
+pub(crate) fn remote_version_remedy(remote: &str, program: &str) -> String {
+    ssh_command(remote, &format!("{} --version", shell_quote(program)))
+}
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 fn stored_target_check(name: impl Into<String>, value: Option<&serde_json::Value>) -> Check {
-    match value
-        .and_then(|value| serde_json::from_value::<crate::herdr::HerdrTarget>(value.clone()).ok())
+    let mut observed = match value
+        .and_then(|v| serde_json::from_value::<crate::herdr::HerdrTarget>(v.clone()).ok())
     {
         Some(target) => {
-            let result = target.ensure_supported();
-            let detail = format!("Stored target: {}. {}", serde_json::to_string(&target).unwrap(),
-                result.as_ref().map(|_| "Supported backend and nonempty session; live endpoint matching is checked separately".to_string())
-                    .unwrap_or_else(|error| format!("{error:#}")));
-            check(name, result.is_ok(), detail)
+            let status = target.ensure_supported();
+            let detail=format!("Stored target: {}. {}",serde_json::to_string(&target).unwrap(),status.as_ref().map(|_|"Supported backend and nonempty session; live endpoint matching is checked separately".to_string()).unwrap_or_else(|e|format!("{e:#}")));
+            let mut observed = check(name, status.is_ok(), detail);
+            observed.target = Some(target);
+            observed
         }
-        None => check(
+        None => result(
             name,
-            false,
+            Outcome::UnableToDetermine,
             "Stored target unavailable or unverified; no standalone probe target was substituted",
+            "Read-only stored target metadata",
+            None,
         ),
-    }
+    };
+    observed.context = "stored target identity; separate from standalone probe".into();
+    observed
 }
 
-/// Bound subprocess output as well as elapsed time; never show raw settings.
-async fn output(bin: &str, args: &[&str]) -> anyhow::Result<String> {
+#[derive(Debug)]
+enum Inconclusive {
+    Timeout,
+    OutputLimit,
+    InvalidOutput,
+}
+impl std::fmt::Display for Inconclusive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "dependency command timed out",
+            Self::OutputLimit => "dependency output exceeds diagnostic limit",
+            Self::InvalidOutput => "dependency output is empty or unparseable",
+        })
+    }
+}
+impl std::error::Error for Inconclusive {}
+fn probe_failure(name: &str, error: anyhow::Error, method: &str, remedy: Option<String>) -> Check {
+    let outcome = if error.downcast_ref::<Inconclusive>().is_some() {
+        Outcome::UnableToDetermine
+    } else {
+        Outcome::Fail
+    };
+    result(name, outcome, format!("{error:#}"), method, remedy)
+}
+/// Bound both pipes and elapsed time; stderr is private except on failure,
+/// when a bounded redacted cause is retained. No shell or auth command runs.
+async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
+    pipe: R,
+    limit: u64,
+) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    pipe.take(limit + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > limit {
+        return Err(Inconclusive::OutputLimit.into());
+    }
+    Ok(bytes)
+}
+async fn output_in(bin: &str, args: &[&str], path: Option<&str>) -> anyhow::Result<String> {
     use anyhow::{ensure, Context};
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(args)
         .env_remove("HERDR_SESSION")
         .env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_MACHINE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("Install {bin} and put it on PATH"))?;
+    let stdout = child.stdout.take().context("diagnostic stdout missing")?;
+    let stderr = child.stderr.take().context("diagnostic stderr missing")?;
     let result = tokio::time::timeout(Duration::from_secs(5), async {
-        use tokio::io::AsyncReadExt;
-        let mut bytes = vec![];
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .take(65537)
-            .read_to_end(&mut bytes)
-            .await?;
+        let (stdout, stderr, status) = tokio::try_join!(
+            read_limited(stdout, 65536),
+            read_limited(stderr, 4096),
+            async { Ok::<_, anyhow::Error>(child.wait().await?) }
+        )?;
         ensure!(
-            bytes.len() <= 65536,
-            "dependency output exceeds diagnostic limit"
+            status.success(),
+            "dependency command failed ({status}): {}",
+            redact(&String::from_utf8_lossy(&stderr), 500)
         );
-        let status = child.wait().await?;
-        ensure!(status.success(), "dependency command failed ({status})");
-        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&bytes).into_owned())
+        let value = String::from_utf8(stdout).map_err(|_| Inconclusive::InvalidOutput)?;
+        if value.trim().is_empty() {
+            return Err(Inconclusive::InvalidOutput.into());
+        }
+        Ok::<_, anyhow::Error>(value)
     })
-    .await
-    .context("dependency command timed out")?;
+    .await;
     let _ = child.kill().await;
-    result
+    result.map_err(|_| anyhow::Error::new(Inconclusive::Timeout))?
 }
-pub async fn diagnose(o: Options) -> Vec<Check> {
-    let mut checks = vec![check(
-        "standalone TUI probe target",
-        true,
-        format!(
-            "Explicit standalone probe selection: tui · session {} · socket selected by session · machine local to execution host. This does not identify or retarget a stored hub/run target",
-            o.herdr_session
-        ),
-    )];
-    checks.push(match output(&o.herdr_bin, &["--version"]).await {
-        Ok(v) => check("herdr version", true, v.trim()),
-        Err(error) => check(
-            "herdr version",
-            false,
-            format!(
-                "{error:#}. Install Herdr separately, or select its executable with --herdr-bin"
-            ),
-        ),
-    });
-    let clients = if o.cli.is_empty() {
-        vec!["claude".into(), "codex".into(), "opencode".into()]
-    } else {
-        o.cli
+async fn snapshot(client: &HerdrClient) -> anyhow::Result<()> {
+    let value = output_in(
+        &client.bin,
+        &["--session", &client.session, "api", "snapshot"],
+        client.environment_path(),
+    )
+    .await?;
+    crate::herdr::parse_snapshot(value.as_bytes())
+        .map(|_| ())
+        .map_err(|e| {
+            if e.kind == "bad_output" {
+                anyhow::Error::new(Inconclusive::InvalidOutput)
+            } else {
+                anyhow::anyhow!("{}", e.message)
+            }
+        })
+}
+fn version_number(value: &str) -> Option<String> {
+    value.split_ascii_whitespace().find_map(|token| {
+        let token = token
+            .trim_matches(|c| matches!(c, '(' | ')' | ',' | ';'))
+            .trim_start_matches('v');
+        let base = token.split(['-', '+']).next()?;
+        let pieces = base.split('.').collect::<Vec<_>>();
+        (pieces.len() == 3
+            && pieces
+                .iter()
+                .all(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit())))
+        .then(|| base.to_owned())
+    })
+}
+fn dependency(name: &str, observed: anyhow::Result<String>, method: &str, program: &str) -> Check {
+    let mut check = match observed {
+        Ok(value) => match version_number(&value) {
+            Some(version) => result(name, Outcome::Pass, format!("Version {version}; non-version output was discarded"), method, None),
+            None => result(name, Outcome::UnableToDetermine, "Command succeeded but its version could not be determined; raw output was discarded", method, None),
+        },
+        Err(error) => probe_failure(name, error, method, None),
     };
-    let integrations = match output(&o.herdr_bin, &["integration", "status"]).await {
-        Ok(status) => Some(status),
-        Err(error) => {
-            checks.push(check(
-                "Herdr integration status",
-                false,
-                format!("{error:#}. Check Herdr before diagnosing individual CLI integrations"),
-            ));
-            None
+    if check.outcome != Outcome::Pass {
+        // Official standalone installers for the Unix execution hosts supported
+        // by Drover. These are displayed options, never diagnostic subprocesses.
+        let installer = match program {
+            "claude" => Some("curl -fsSL https://claude.ai/install.sh | bash"),
+            "codex" => Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
+            "opencode" => Some("curl -fsSL https://opencode.ai/v2/install | bash"),
+            _ => None,
+        };
+        if let Some(command) = installer {
+            check.remedy = Some(command.into());
+            check.guidance = Some(format!("Check the execution PATH and reported failure first. If {program} is missing, this optional vendor installer requires curl and the indicated shell on this host. Review the vendor's platform and version choices before installing. Installation does not update an already installed service's captured PATH or establish authentication.{}", if program == "opencode" { " This installer selects OpenCode v2." } else { "" }));
+        } else {
+            let quoted = shell_quote(program);
+            check.remedy = Some(if program.contains('/') {
+                format!("test -x {quoted} && {quoted} --version")
+            } else {
+                format!("command -v {quoted} && {quoted} --version")
+            });
+            check.guidance = Some("Verify this exact configured executable on the execution host. Restore the intended executable or select its correct absolute path (Herdr: Settings or --herdr-bin); no installer is assumed for a custom path or Herdr.".into());
         }
-    };
-    for cli in clients {
-        checks.push(match output(&cli, &["--version"]).await {
-            Ok(v) => check(
-                format!("{cli} version"),
-                true,
-                v.trim().chars().take(200).collect::<String>(),
-            ),
-            Err(error) => check(
-                format!("{cli} version"),
-                false,
-                format!("{error:#}. Install {cli} separately and sign in before launching"),
-            ),
-        });
-        if integrations.is_none() {
-            continue;
-        }
-        let status = integrations
-            .as_ref()
-            .and_then(|s| s.lines().find(|l| l.starts_with(&format!("{cli}:"))));
-        let installed = status.is_some_and(|s| s.contains(": current ("));
-        checks.push(check(format!("{cli} session integration"), installed,
-            if installed { "Herdr integration is current; runtime session identity is still checked for each control".into() }
-            else { format!("Run `{} integration install {cli}` on this execution host, then launch a fresh agent. Missing/stale integration prevents verified wake", o.herdr_bin) }));
     }
-    checks.push(match HerdrClient::new(&o.herdr_bin, &o.herdr_session).panes().await {
-        Ok(_) => check("herdr connection", true, "Selected session responds (read-only snapshot)"),
-        Err(error) => check("herdr connection", false, format!("{}. Check the selected Herdr instance and --herdr-session. No fallback was attempted",error.message)),
+    check
+}
+/// One execution host only. Inputs are configured by the hub/spoke, not raw
+/// executable names from an HTTP request. Each child is bounded to five seconds.
+pub async fn inspect_host(
+    client: &HerdrClient,
+    clients: Vec<String>,
+    checkouts: Vec<PathBuf>,
+) -> Vec<Check> {
+    let authentication = async {
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".into());
+        let cache = crate::cli_auth::Cache::default();
+        let mut observed = Vec::new();
+        for cli in &clients {
+            let selection = crate::cli_auth::Selection {
+                cli: cli.clone(),
+                cwd: cwd.clone(),
+                model: None,
+                executable: None,
+                executable_image: None,
+                arguments: Vec::new(),
+            };
+            observed.push(
+                cache
+                    .observe(
+                        &selection,
+                        "local",
+                        &client.target(),
+                        client.environment_path(),
+                        true,
+                    )
+                    .await
+                    .diagnostic_check(),
+            );
+        }
+        observed
+    };
+    let versions = async {
+        let mut values = Vec::new();
+        for cli in &clients {
+            values.push(dependency(
+                &format!("{cli} version"),
+                output_in(cli, &["--version"], client.environment_path()).await,
+                "CLI --version (authentication not checked)",
+                cli,
+            ));
+        }
+        values
+    };
+    let (version, integration, connection, mut checks, mcp, authentication) = tokio::join!(
+        output_in(&client.bin, &["--version"], client.environment_path()),
+        output_in(
+            &client.bin,
+            &["integration", "status"],
+            client.environment_path()
+        ),
+        snapshot(client),
+        versions,
+        mcp_probe(),
+        authentication
+    );
+    checks.extend(authentication);
+    checks.insert(
+        0,
+        dependency("herdr version", version, "Herdr --version", &client.bin),
+    );
+    match integration {
+        Ok(status) => {
+            for cli in clients {
+                let current = status
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{cli}:")))
+                    .is_some_and(|line| line.contains(": current ("));
+                checks.push(result(format!("{cli} session integration"),if current{Outcome::Pass}else{Outcome::Fail},if current{"Herdr integration is current; per-control runtime identity still requires verification"}else{"Herdr integration is missing or stale"},"Herdr integration status",(!current).then(||format!("{} integration install {}",shell_quote(&client.bin),shell_quote(&cli)))));
+            }
+        }
+        Err(error) => checks.push(probe_failure(
+            "Herdr integration status",
+            error,
+            "Herdr integration status",
+            Some(format!("{} integration status", shell_quote(&client.bin))),
+        )),
+    }
+    checks.push(match connection {
+        Ok(())=>result("herdr connection",Outcome::Pass,"Selected session responds (read-only bounded snapshot)","Herdr --session <configured session> api snapshot",None),
+        Err(error)=>{let mut observed=probe_failure("herdr connection",error,"Bounded snapshot of exact configured TUI session",Some(format!("{} --session {} pane list",shell_quote(&client.bin),shell_quote(&client.session))));observed.detail.push_str(". Check the selected Herdr instance and --herdr-session. No fallback was attempted");observed}
     });
-    for path in o.checkout {
-        let result = (|| -> anyhow::Result<()> {
+    let observed = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || checkout_checks(checkouts)),
+    )
+    .await;
+    match observed {Ok(Ok(values))=>checks.extend(values),_=>checks.push(result("checkout metadata",Outcome::UnableToDetermine,"Checkout metadata could not be observed within five seconds; no directory contents were read","Bounded filesystem metadata worker",None))}
+    let mut mcp=match mcp {Ok(())=>check("MCP stdio protocol",true,"Read-only initialize/tools-list prerequisite probe only; this does not establish any agent client connection"),Err(error)=>probe_failure("MCP stdio protocol",error,"MCP initialize and tools/list only",None)};
+    mcp.context = "execution-host MCP prerequisite".into();
+    checks.push(mcp);
+    bind(checks, "local", Some(&client.target()), None)
+}
+fn checkout_checks(checkouts: Vec<PathBuf>) -> Vec<Check> {
+    let omitted = checkouts.len() > 32;
+    let mut checks = Vec::new();
+    for path in checkouts.into_iter().take(32) {
+        let observed = (|| -> anyhow::Result<()> {
             anyhow::ensure!(path.is_absolute(), "checkout must be an absolute path");
             anyhow::ensure!(
                 std::fs::metadata(&path)?.is_dir(),
@@ -182,14 +543,210 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             std::fs::metadata(path.join("."))?;
             Ok(())
         })();
-        checks.push(check(
+        checks.push(result(
             format!("checkout {}", path.display()),
-            result.is_ok(),
-            match result {
-                Ok(()) => "Readable and traversable absolute directory".into(),
-                Err(error) => format!("{error:#}. Create/fix the checkout on its execution host"),
+            if observed.is_ok() {
+                Outcome::Pass
+            } else {
+                Outcome::Fail
             },
+            observed
+                .err()
+                .map(|e| format!("{e:#}. Create/fix the checkout on its execution host"))
+                .unwrap_or_else(|| "Readable and traversable absolute directory".into()),
+            "Directory metadata/read permission; contents not read",
+            Some(format!(
+                "ls -ld -- {}",
+                shell_quote(&path.to_string_lossy())
+            )),
         ));
+    }
+    if omitted {
+        checks.push(result("checkout limit",Outcome::UnableToDetermine,"Additional checkout paths were not observed because the 32-path bound was reached; narrow the requested scope","Bounded checkout selection",None));
+    }
+    checks
+}
+fn resolve_executable(program: &str, path: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let usable = |candidate: PathBuf| {
+        std::fs::metadata(&candidate)
+            .ok()
+            .filter(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .and_then(|_| std::fs::canonicalize(candidate).ok())
+    };
+    if program.contains('/') {
+        return Path::new(program)
+            .is_absolute()
+            .then(|| usable(PathBuf::from(program)))
+            .flatten();
+    }
+    std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .find_map(|p| usable(p.join(program)))
+}
+fn service_path_check(program: &str, captured: &str, invoking: &str, dir: &Path) -> Check {
+    let service = resolve_executable(program, captured);
+    let current = resolve_executable(program, invoking);
+    let (outcome, detail) = if let Some(path) = service {
+        (
+            Outcome::Pass,
+            format!(
+                "Executable available in captured service context: {}",
+                path.display()
+            ),
+        )
+    } else if let Some(path) = current {
+        (Outcome::Warn,format!("Missing from captured service PATH; verified executable in this invoking process PATH: {}. This does not prove the owner's interactive shell context",path.display()))
+    } else {
+        (Outcome::Warn,"Missing from captured service PATH; no verified alternative in this invoking process. No shell profiles were read".into())
+    };
+    let mut check = result(
+        format!("service PATH: {program}"),
+        outcome,
+        detail,
+        "Executable metadata in captured service PATH versus invoking process PATH",
+        (outcome != Outcome::Pass).then(|| {
+            format!(
+                "drover service status --state-dir {}",
+                shell_quote(&dir.to_string_lossy())
+            )
+        }),
+    );
+    if outcome != Outcome::Pass {
+        check.guidance = Some("Inspect this exact installation's captured PATH with the status command. An executable available to another process does not change the service environment. If changing the installation, use the intended environment and preserve this state directory; doctor makes no service changes.".into());
+    }
+    check
+}
+/// Filesystem-only comparison. Never starts/queries a native manager, sources
+/// a shell profile, or assumes an interactive login's environment is available.
+pub async fn inspect_service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
+    let dir = dir.to_owned();
+    let configured = configured_herdr.to_owned();
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || service_environment(&dir, &configured)),
+    )
+    .await
+    {
+        Ok(Ok(checks)) => checks,
+        _ => vec![result(
+            "service environment",
+            Outcome::UnableToDetermine,
+            "Service metadata could not be observed within five seconds",
+            "Bounded filesystem metadata worker",
+            None,
+        )],
+    }
+}
+fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
+    let canonical = match std::fs::canonicalize(dir) {
+        Ok(path) => path,
+        Err(error) => {
+            return vec![result(
+                "service environment",
+                Outcome::UnableToDetermine,
+                format!("Selected state directory is unavailable: {error}"),
+                "Read-only selected state directory metadata",
+                Some(format!("ls -ld -- {}", shell_quote(&dir.to_string_lossy()))),
+            )]
+        }
+    };
+    let dir = canonical.as_path();
+    let mut checks = Vec::new();
+    match crate::service::installation(dir) {
+        Ok(None)=>checks.push(result("service environment",Outcome::Pass,"No native service installation for this state; dependency checks use this execution process PATH","Read-only installation manifest lookup",None)),
+        Err(error)=>checks.push(result("service environment",Outcome::UnableToDetermine,format!("Installation identity could not be verified: {error:#}"),"Validate selected installation metadata and definition bytes",Some(format!("drover service status --state-dir {}",shell_quote(&dir.to_string_lossy()))))),
+        Ok(Some(installed))=>{
+            let captured=crate::service::captured_path(&installed);
+            let invoking=std::env::var("PATH").unwrap_or_default();
+            let selected=crate::service::runtime_herdr(&installed,configured_herdr);
+            for program in [selected.as_str(),"claude","codex","opencode"] {
+                checks.push(service_path_check(program,captured,&invoking,dir));
+            }
+        }
+    }
+    for c in &mut checks {
+        c.context = "selected native hub service environment".into();
+    }
+    checks
+}
+pub(crate) fn connection_observation(remote: bool) -> Check {
+    let mut observed = if remote {
+        check("SSH spoke connection",true,"Exact configured SSH relay, spoke pin and target verified. Diagnostic copy saved no binding or SSH trust change")
+    } else {
+        check("MCP hub socket",true,"Read-only owner diagnostics reached this hub Unix socket. This is a transport prerequisite, not proof of any agent client attachment")
+    };
+    observed.context = if remote {
+        "managed host transport"
+    } else {
+        "hub MCP transport prerequisite"
+    }
+    .into();
+    observed
+}
+pub fn unavailable(
+    host: &str,
+    target: Option<&crate::herdr::HerdrTarget>,
+    detail: &str,
+    remedy: Option<String>,
+) -> Report {
+    let mut check = result(
+        "host diagnostics",
+        if target.is_some_and(|t| t.ensure_supported().is_err()) {
+            Outcome::Fail
+        } else {
+            Outcome::UnableToDetermine
+        },
+        detail,
+        "Existing configured host route; no fallback or setup change",
+        remedy,
+    );
+    check.guidance = Some("Review the stored target and execution host in Settings; no fallback or setup change was attempted. Any command shown checks only the configured transport executable, not target support or authentication.".into());
+    Report::new(bind(vec![check], host, target, None))
+}
+pub async fn diagnose(o: Options) -> Vec<Check> {
+    // Validate remote selection before any standalone or remote subprocess.
+    // Invalid remote options must not look like a Local diagnostic result.
+    let remote_config = o.host.as_ref().map(|target| RemoteConfig {
+        id: "doctor".into(),
+        target: target.clone(),
+        ssh_bin: o.ssh_bin.clone(),
+        remote_drover: o.remote_drover.clone(),
+        spoke_socket: o.spoke_socket.clone(),
+    });
+    if let Some(cfg) = remote_config.as_ref() {
+        if let Err(error) = cfg.validate() {
+            let mut invalid = result("SSH spoke connection", Outcome::Fail,
+                format!("{error:#}. Check the SSH target and remote executable; no Local or SSH probe was attempted and doctor does not change SSH trust"),
+                "Validate supplied remote configuration without executing commands", None);
+            invalid.context = "remote configuration validation; Herdr target unverified".into();
+            return Report::new(bind(vec![invalid], &cfg.target, None, None)).checks;
+        }
+    }
+    let mut checks = vec![check(
+        "standalone TUI probe target",
+        true,
+        format!(
+            "Explicit standalone probe selection: tui · session {} · socket selected by session · machine local to execution host. This does not identify or retarget a stored hub/run target",
+            o.herdr_session
+        ),
+    )];
+    let standalone = crate::herdr::HerdrTarget::tui(&o.herdr_session);
+    let clients = if o.cli.is_empty() {
+        vec!["claude".into(), "codex".into(), "opencode".into()]
+    } else {
+        o.cli
+    };
+    checks.extend(
+        inspect_host(
+            &HerdrClient::new(&o.herdr_bin, &o.herdr_session),
+            clients,
+            o.checkout,
+        )
+        .await,
+    );
+    if let Some(dir) = o.state_dir.as_deref() {
+        checks.extend(inspect_service_environment(dir, &o.herdr_bin).await);
     }
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(
@@ -225,19 +782,20 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             match hosts {
                 Ok(Ok(value)) if value["ok"] == true && value["hosts"].is_array() => {
                     for host in value["hosts"].as_array().unwrap() {
-                        checks.push(stored_target_check(
-                            format!(
-                                "hub Herdr target: {}",
-                                host["id"].as_str().unwrap_or("unknown host")
-                            ),
+                        let id = host["id"].as_str().unwrap_or("unknown host");
+                        let mut observed = stored_target_check(
+                            format!("hub Herdr target: {id}"),
                             host.get("herdr_target"),
-                        ));
+                        );
+                        observed.host = id.into();
+                        checks.push(observed);
                     }
                 }
                 _ => checks.push(stored_target_check("hub Herdr target", None)),
             }
         }
         if let Some(id) = o.run {
+            let first_run_check = checks.len();
             let summary = match tokio::time::timeout(
                 Duration::from_secs(5),
                 daemon::call(
@@ -275,35 +833,62 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             checks.push(check("MCP run report evidence", reported.is_some(),
                 reported.map(|at| format!("Run reported through its scoped MCP at Unix ms {at}. This is last-known communication; current CLI attachment remains unverified"))
                     .unwrap_or_else(|| "MCP connectivity is unverified: no usable run-scoped report evidence. Check the generated per-run MCP configuration and ask this agent to call drover_report_status; a generic catalog probe does not prove client connectivity".into())));
-        }
-    }
-    // Check the actual installed binary's stdio handshake/catalog without
-    // invoking any tool or writing a run. Connection is checked above separately.
-    checks.push(match mcp_probe().await {
-        Ok(())=>check("MCP stdio protocol",true,"Read-only initialize/tools-list prerequisite probe only; this does not establish any agent client connection"),
-        Err(error)=>check("MCP stdio protocol",false,format!("{error:#}. Read-only initialize/tools-list prerequisite probe failed")),
-    });
-    if let Some(target) = o.host {
-        let cfg = RemoteConfig {
-            id: "doctor".into(),
-            target,
-            ssh_bin: o.ssh_bin,
-            remote_drover: o.remote_drover,
-            spoke_socket: o.spoke_socket,
-        };
-        match cfg.validate() {
-            Err(error)=>checks.push(check("SSH spoke connection",false,format!("{error:#}. Check the SSH target and remote executable; doctor does not change SSH trust"))),
-            Ok(())=> {
-                let link=Link::diagnostic(cfg);let ok=link.ping().await;
-                let target = link.status().herdr_target;
-                checks.push(check("remote herdr target", target.is_some(),
-                    target.map(|target| serde_json::to_string(&target).unwrap())
-                        .unwrap_or_else(|| "Target unavailable; controls cannot be verified".into())));
-                checks.push(check("SSH spoke connection",ok,if ok {"SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID".into()} else {format!("{}. Check BatchMode SSH, host keys, remote Drover executable and running spoke/socket. Doctor does not change SSH trust",link.status().detail)}));
+            let host = run.and_then(|r| r["host"].as_str()).unwrap_or("unknown");
+            let target = run
+                .and_then(|r| r.get("herdr_target"))
+                .and_then(|v| serde_json::from_value::<crate::herdr::HerdrTarget>(v.clone()).ok());
+            for check in &mut checks[first_run_check..] {
+                check.host = host.into();
+                if check.target.is_none() {
+                    check.target = target.clone();
+                }
+                check.context =
+                    "hub-recorded run-scoped observation; live client attachment is unverified"
+                        .into();
             }
         }
     }
-    checks
+    if let Some(cfg) = remote_config {
+        let remote = cfg.target.clone();
+        let remote_binary = cfg.remote_drover.clone();
+        let link = Link::diagnostic(cfg);
+        let ok = link.ping().await;
+        let target = link.status().herdr_target;
+        let target_check = stored_target_check(
+            "remote herdr target",
+            target
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .unwrap()
+                .as_ref(),
+        );
+        let connection = check(
+            "SSH spoke connection",
+            ok,
+            if ok {
+                "SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID".into()
+            } else {
+                format!("{}. Check BatchMode SSH, host keys, remote Drover executable and running spoke/socket. Doctor does not change SSH trust",link.status().detail)
+            },
+        );
+        checks.extend(bind(
+            vec![target_check, connection],
+            &remote,
+            target.as_ref(),
+            None,
+        ));
+        if ok {
+            if let Some(target) = target {
+                match link.diagnostics(&target,Vec::new()).await {
+                        Ok(remote_checks)=>checks.extend(bind(remote_checks,&remote,Some(&target),Some(&remote))),
+                        Err(error)=>checks.extend(unavailable(&remote,Some(&target),&format!("Remote host checks unavailable: {}. No Local probe was substituted",error.message),Some(remote_version_remedy(&remote, &remote_binary))).checks),
+                    }
+            }
+        }
+    }
+    checks[0].target = Some(standalone);
+    Report::new(checks).checks
 }
 fn validate_probe_responses(responses: &[serde_json::Value]) -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
@@ -346,7 +931,7 @@ fn validate_probe_responses(responses: &[serde_json::Value]) -> anyhow::Result<(
     Ok(())
 }
 async fn mcp_probe() -> anyhow::Result<()> {
-    use anyhow::{ensure, Context};
+    use anyhow::ensure;
     let mut child = Command::new(std::env::current_exe()?)
         .args([
             "mcp",
@@ -374,7 +959,7 @@ async fn mcp_probe() -> anyhow::Result<()> {
             responses.push(v);
         }
         validate_probe_responses(&responses)
-    }).await.context("MCP probe timed out")?;
+    }).await.map_err(|_|anyhow::Error::new(Inconclusive::Timeout))?;
     let _ = child.kill().await;
     result
 }
@@ -382,6 +967,391 @@ async fn mcp_probe() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn versions_discard_unrelated_output_and_unknown_formats_stay_unknown() {
+        for (output, version) in [
+            ("herdr 0.9.5", "0.9.5"),
+            ("codex-cli 0.134.0", "0.134.0"),
+            ("2.1.334 (Claude Code)", "2.1.334"),
+            ("v1.2.3-beta+build", "1.2.3"),
+        ] {
+            assert_eq!(version_number(output).as_deref(), Some(version));
+        }
+        let checked = dependency(
+            "herdr version",
+            Ok("herdr 0.9.5\nUNLABELED_SYNTHETIC_PRIVATE_VALUE".into()),
+            "--version",
+            "herdr",
+        );
+        assert!(!checked.detail.contains("UNLABELED"));
+        let checked = dependency(
+            "herdr version",
+            Ok("arbitrary command output".into()),
+            "--version",
+            "herdr",
+        );
+        assert_eq!(checked.outcome, Outcome::UnableToDetermine);
+        assert!(!checked.ok);
+    }
+    #[test]
+    fn four_outcomes_have_separate_totals_and_conservative_legacy_projection() {
+        let checks = [
+            Outcome::Pass,
+            Outcome::Fail,
+            Outcome::Warn,
+            Outcome::UnableToDetermine,
+        ]
+        .into_iter()
+        .map(|outcome| {
+            result(
+                "fixture",
+                outcome,
+                "bounded reason",
+                "synthetic observation",
+                None,
+            )
+        })
+        .collect();
+        let report = Report::new(checks);
+        assert_eq!(
+            report.totals,
+            Totals {
+                pass: 1,
+                fail: 1,
+                warn: 1,
+                unable_to_determine: 1
+            }
+        );
+        assert!(report.checks[0].ok);
+        assert!(report.checks[1..].iter().all(|c| !c.ok));
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["checks"][3]["outcome"], "unable_to_determine");
+    }
+    #[test]
+    fn dependency_remedies_are_commands_bound_to_the_exact_execution_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        // Owned recorder only: no real SSH, installer, curl or shell pipeline
+        // is run on the host named in the displayed command.
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" \"$2\" > \"$REMEDY_ARGS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let args = dir.path().join("arguments");
+        for (program, expected) in [
+            ("claude", "curl -fsSL https://claude.ai/install.sh | bash"),
+            (
+                "codex",
+                "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            ),
+            (
+                "opencode",
+                "curl -fsSL https://opencode.ai/v2/install | bash",
+            ),
+        ] {
+            let check = dependency(
+                program,
+                Err(anyhow::anyhow!("executable unavailable")),
+                "--version",
+                program,
+            );
+            assert_eq!(check.outcome, Outcome::Fail);
+            assert!(!check.ok);
+            assert_eq!(check.remedy.as_deref(), Some(expected));
+            assert!(check.guidance.as_deref().unwrap().contains("captured PATH"));
+            // Parse only: never download or execute an installation remedy.
+            assert!(std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", expected])
+                .status()
+                .unwrap()
+                .success());
+            let local = bind(vec![check.clone()], "local", None, None).remove(0);
+            assert_eq!(local.remedy.as_deref(), Some(expected));
+            let remote = bind(vec![check], "build-host", None, Some("configured-alias")).remove(0);
+            assert_eq!(remote.host, "build-host");
+            let command = remote.remedy.as_deref().unwrap();
+            assert_eq!(command, format!("ssh 'configured-alias' '{expected}'"));
+            assert!(std::process::Command::new("/bin/sh")
+                .args(["-c", command])
+                .env_clear()
+                .env("PATH", dir.path())
+                .env("REMEDY_ARGS", &args)
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(
+                std::fs::read_to_string(&args).unwrap(),
+                format!("2\nconfigured-alias\n{expected}\n"),
+                "the complete installer pipeline is one remote argument, never a local pipeline"
+            );
+            assert_eq!(
+                remote.guidance, local.guidance,
+                "explanations are never SSH commands"
+            );
+        }
+    }
+    #[test]
+    fn custom_dependency_remedy_preserves_literal_executable_and_never_installs() {
+        let program = "/opt/custom tools/herdr's $binary";
+        let check = dependency(
+            "herdr version",
+            Err(anyhow::anyhow!("not found")),
+            "--version",
+            program,
+        );
+        let expected = "test -x '/opt/custom tools/herdr'\\''s $binary' && '/opt/custom tools/herdr'\\''s $binary' --version";
+        assert_eq!(check.remedy.as_deref(), Some(expected));
+        assert!(!check.remedy.as_deref().unwrap().contains("curl"));
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", expected])
+            .status()
+            .unwrap()
+            .success());
+        let remote = bind(vec![check], "remote", None, Some("configured-alias")).remove(0);
+        assert_eq!(
+            remote.remedy.as_deref(),
+            Some(format!("ssh 'configured-alias' {}", shell_quote(expected)).as_str())
+        );
+        let default_herdr = dependency(
+            "herdr version",
+            Err(anyhow::anyhow!("not found")),
+            "--version",
+            "herdr",
+        );
+        assert_eq!(
+            default_herdr.remedy.as_deref(),
+            Some("command -v 'herdr' && 'herdr' --version")
+        );
+        let unsupported = unavailable("local", None, "Stored target unverified", None);
+        assert!(unsupported.checks[0].remedy.is_none());
+        assert!(unsupported.checks[0].guidance.is_some());
+        let mut old = serde_json::to_value(&unsupported.checks[0]).unwrap();
+        old.as_object_mut().unwrap().remove("guidance");
+        assert!(serde_json::from_value::<Check>(old)
+            .unwrap()
+            .guidance
+            .is_none());
+    }
+    #[test]
+    fn public_report_omits_oversized_commands_instead_of_clipping_quoted_paths() {
+        // Valid path components, total path length well below Unix PATH_MAX.
+        let program = format!("/opt/{}/{}'s executable", "a".repeat(200), "b".repeat(200));
+        let check = dependency(
+            "herdr version",
+            Err(anyhow::anyhow!("not found")),
+            "--version",
+            &program,
+        );
+        let complete = check.remedy.as_deref().unwrap();
+        assert!(complete.chars().count() > 600);
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", complete])
+            .status()
+            .unwrap()
+            .success());
+        for checks in [
+            bind(vec![check.clone()], "local", None, None),
+            bind(vec![check], "remote", None, Some("alias")),
+        ] {
+            let report = Report::new(checks);
+            let json = serde_json::to_value(&report).unwrap();
+            assert!(
+                json["checks"][0]["remedy"].is_null(),
+                "never publish a truncated shell command"
+            );
+            assert!(json["checks"][0]["guidance"]
+                .as_str()
+                .unwrap()
+                .starts_with("Command omitted:"));
+            assert_eq!(report.totals.fail, 1);
+            assert!(!report.checks[0].ok);
+        }
+        let boundary = "x".repeat(600);
+        let report = Report::new(vec![result(
+            "boundary",
+            Outcome::Fail,
+            "",
+            "",
+            Some(boundary.clone()),
+        )]);
+        assert_eq!(report.checks[0].remedy.as_deref(), Some(boundary.as_str()));
+    }
+    #[test]
+    fn unavailable_remote_version_command_preserves_custom_executable_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" \"$2\" > \"$REMEDY_ARGS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let args = dir.path().join("arguments");
+        let program = "/opt/vendor's dir/drover";
+        let report = unavailable(
+            "stored-host",
+            None,
+            "unavailable",
+            Some(remote_version_remedy("configured-alias", program)),
+        );
+        let command = report.checks[0].remedy.as_deref().unwrap();
+        // The owned SSH recorder never executes its remote command argument.
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .env_clear()
+            .env("PATH", dir.path())
+            .env("REMEDY_ARGS", &args)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap(),
+            "2\nconfigured-alias\n'/opt/vendor'\\''s dir/drover' --version\n"
+        );
+        let remote_command = shell_quote(program) + " --version";
+        assert!(std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", &remote_command])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(report.checks[0].host, "stored-host");
+    }
+    #[test]
+    fn bounded_report_redacts_sensitive_output_without_altering_route_identity() {
+        let mut check = result(
+            "test",
+            Outcome::Fail,
+            "version 1\nAuthorization: Bearer SYNTHETIC_CREDENTIAL\nplain safe detail",
+            "--version",
+            Some("ssh 'token-tools' 'herdr integration status'".into()),
+        );
+        check.host = "token-tools".into();
+        check.detail.push_str(&"x".repeat(5000));
+        let report = Report::new(vec![check]);
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains("SYNTHETIC_CREDENTIAL"));
+        assert!(encoded.contains("[sensitive output redacted]"));
+        assert_eq!(report.checks[0].host, "token-tools");
+        assert!(report.checks[0]
+            .remedy
+            .as_ref()
+            .unwrap()
+            .contains("ssh 'token-tools'"));
+        assert!(report.checks[0].detail.chars().count() <= 1200);
+        let many = Report::new(
+            (0..70)
+                .map(|_| result("extra", Outcome::Pass, "safe", "metadata", None))
+                .collect(),
+        );
+        assert_eq!(many.checks.len(), 64);
+        assert_eq!(many.totals.unable_to_determine, 1);
+    }
+    #[test]
+    fn service_path_discrepancy_uses_only_verified_metadata_in_each_context() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured");
+        let invoking = dir.path().join("invoking");
+        std::fs::create_dir(&captured).unwrap();
+        std::fs::create_dir(&invoking).unwrap();
+        let program = invoking.join("claude");
+        std::fs::write(&program, "not executed").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let warning = service_path_check(
+            "claude",
+            captured.to_str().unwrap(),
+            invoking.to_str().unwrap(),
+            dir.path(),
+        );
+        assert_eq!(warning.outcome, Outcome::Warn);
+        let expected = format!(
+            "drover service status --state-dir {}",
+            shell_quote(&dir.path().to_string_lossy())
+        );
+        assert_eq!(warning.remedy.as_deref(), Some(expected.as_str()));
+        assert!(warning
+            .guidance
+            .as_deref()
+            .unwrap()
+            .contains("captured PATH"));
+        let remote = bind(
+            vec![warning.clone()],
+            "selected-host",
+            None,
+            Some("service-alias"),
+        )
+        .remove(0);
+        assert_eq!(
+            remote.remedy.as_deref(),
+            Some(format!("ssh 'service-alias' {}", shell_quote(&expected)).as_str())
+        );
+        assert_eq!(remote.guidance, warning.guidance);
+        assert!(!warning.ok);
+        assert!(warning.detail.contains("verified executable"));
+        assert!(warning.detail.contains("does not prove"));
+        let missing = service_path_check(
+            "claude",
+            captured.to_str().unwrap(),
+            captured.to_str().unwrap(),
+            dir.path(),
+        );
+        assert_eq!(missing.outcome, Outcome::Warn);
+        assert!(missing.detail.contains("no verified alternative"));
+        let available = service_path_check(
+            "claude",
+            invoking.to_str().unwrap(),
+            captured.to_str().unwrap(),
+            dir.path(),
+        );
+        assert_eq!(available.outcome, Outcome::Pass);
+        assert_eq!(std::fs::read_to_string(program).unwrap(), "not executed");
+    }
+    #[tokio::test]
+    async fn bounded_probe_timeout_output_limit_and_missing_executable_are_distinct() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let huge = make("huge", "printf '%065537d' 1");
+        let error = output_in(huge.to_str().unwrap(), &[], None)
+            .await
+            .unwrap_err();
+        let observed = probe_failure("limit", error, "--version", None);
+        assert_eq!(observed.outcome, Outcome::UnableToDetermine);
+        assert!(observed.detail.contains("limit"));
+        let slow = make("slow", "exec /bin/sleep 10");
+        let start = std::time::Instant::now();
+        let error = output_in(slow.to_str().unwrap(), &[], None)
+            .await
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(7));
+        let observed = probe_failure("timeout", error, "--version", None);
+        assert_eq!(observed.outcome, Outcome::UnableToDetermine);
+        assert!(!observed.ok);
+        let error = output_in(
+            dir.path()
+                .join("unavailable-named-but-missing")
+                .to_str()
+                .unwrap(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            probe_failure("missing", error, "--version", None).outcome,
+            Outcome::Fail,
+            "names do not classify error outcomes"
+        );
+    }
     #[test]
     fn mcp_probe_requires_matching_ids_and_the_actual_tool_catalog_in_either_order() {
         use serde_json::json;
@@ -401,6 +1371,55 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn invalid_remote_options_report_requested_host_without_any_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("unexpected-probe");
+        let executable = dir.path().join("must-not-run");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf probe >> {}\nexit 93\n",
+                shell_quote(marker.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (host, remote_drover) in [("-invalid-target", "drover"), ("example", "-bad")] {
+            let checks = diagnose(Options {
+                herdr_bin: executable.to_str().unwrap().into(),
+                herdr_session: "not-selected".into(),
+                cli: vec![executable.to_str().unwrap().into()],
+                checkout: vec![],
+                socket: None,
+                run: None,
+                host: Some(host.into()),
+                ssh_bin: executable.to_str().unwrap().into(),
+                remote_drover: remote_drover.into(),
+                spoke_socket: None,
+                state_dir: None,
+            })
+            .await;
+            assert_eq!(
+                checks.len(),
+                1,
+                "invalid remote input must not probe Local prerequisites"
+            );
+            let row = &checks[0];
+            assert_eq!(row.host, host);
+            assert!(
+                row.target.is_none(),
+                "never substitute the standalone Herdr target"
+            );
+            assert_eq!(row.outcome, Outcome::Fail);
+            assert!(!row.ok);
+            assert!(row.context.contains("remote configuration validation"));
+            assert!(row.method.contains("without executing commands"));
+            assert!(row.observed_ms > 0);
+            assert!(!marker.exists(), "neither Local executable nor SSH may run");
+        }
+    }
+    #[tokio::test]
     async fn dependency_failures_preserve_causes_without_misdiagnosing_every_cli_integration() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -414,10 +1433,11 @@ mod tests {
             checkout: vec![],
             socket: None,
             run: None,
-            host: Some("-invalid-target".into()),
+            host: None,
             ssh_bin: "unused".into(),
             remote_drover: "drover".into(),
             spoke_socket: None,
+            state_dir: None,
         })
         .await;
         let detail = |name: &str| {
@@ -445,6 +1465,5 @@ mod tests {
                 .any(|c| c.check.ends_with("session integration")),
             "failed status command is not proof of a missing CLI integration"
         );
-        assert!(detail("SSH spoke connection").contains("invalid"));
     }
 }

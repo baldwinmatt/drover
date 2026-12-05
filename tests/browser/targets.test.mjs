@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // A real Chrome/hub boundary; set DROVER_LIVE_HERDR_SESSION to an isolated
 // running Herdr session with a workspace to repeat against the actual TUI.
 import puppeteer from 'puppeteer-core';

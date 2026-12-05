@@ -58,6 +58,21 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
     }
 }
 
+/// A shell observation is bound to the recorded execution endpoint and terminal,
+/// and never substitutes for missing or replaced conversation identity.
+pub fn cli_absent_in_recorded_terminal(run: &Run, panes: &[Pane], session: &str) -> bool {
+    run.status == RunStatus::Running
+        && run.herdr_session == session
+        && run.herdr_target.as_ref() == Some(&crate::herdr::HerdrTarget::tui(session))
+        && run.agent_session.is_some()
+        && run.terminal_id.is_some()
+        && panes.iter().any(|p| {
+            Some(&p.pane_id) == run.pane_id.as_ref()
+                && p.terminal_id == run.terminal_id
+                && p.agent.is_none()
+        })
+}
+
 /// Instance identity is independent of readiness. A launched CLI may report
 /// through MCP before Herdr's readiness wait finishes; that does not grant UI controls.
 pub fn matching_instance<'a>(
@@ -131,6 +146,17 @@ mod tests {
 
     fn run() -> Run {
         Run {
+            native_session: None,
+            predecessor_run_id: None,
+            continuations: Vec::new(),
+            completion_outcome: None,
+            completion_identity: None,
+            auto_close: Default::default(),
+            native_approval_pending: false,
+            exited_approval_dismissed_ms: None,
+            archive_cascade: None,
+            control_actions: Vec::new(),
+            exited_ms: None,
             archived_ms: None,
             completed_ms: None,
             no_herdr_launch_attempt: false,

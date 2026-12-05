@@ -1,0 +1,156 @@
+//! Selected-state startup coordination. Locks outlive startup and settings are
+//! read only after the hub owns its directory. No port probing implies trust.
+use anyhow::{bail, Context, Result};
+use std::{
+    fs::File,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+pub fn directory(dir: &Path) -> Result<PathBuf> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let metadata = std::fs::metadata(dir)?;
+    // SAFETY: geteuid reads the current effective user ID.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+        "state directory must be owned by the current user and writable only by its owner: {}",
+        dir.display()
+    );
+    Ok(std::fs::canonicalize(dir)?)
+}
+fn try_lock(dir: &Path, name: &str) -> Result<Option<File>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(name))?;
+    // SAFETY: flock operates on the descriptor held by `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(error.into())
+    }
+}
+pub fn lock_hub(dir: &Path) -> Result<File> {
+    crate::daemon::lock_state_directory(dir, "hub.lock", "hub daemon")
+}
+
+/// Serializes selected-state startup and native service ownership changes.
+pub async fn lock_operation(dir: &Path) -> Result<File> {
+    for _ in 0..300 {
+        if let Some(lock) = try_lock(dir, "open.lock")? {
+            return Ok(lock);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("another selected-state startup/service operation is still in progress; retry shortly")
+}
+
+pub async fn open(dir: &Path) -> Result<String> {
+    let dir = directory(dir)?;
+    let _open_lock = lock_operation(&dir).await?;
+    if let Some(url) = crate::service::open_installed(&dir).await? {
+        return Ok(url);
+    }
+    if let Ok(url) = crate::browser_login::mint(&dir).await {
+        return Ok(url);
+    }
+    let mut child = if let Some(lock) = try_lock(&dir, "hub.lock")? {
+        // Release before the child claims it. A racing foreground hub is safe:
+        // only one hub can own state; discovery still uses selected-state auth.
+        drop(lock);
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join("hub-startup.log"))?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("hub")
+            .arg("--state-dir")
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log);
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no Rust state between
+        // fork and exec. The background hub must survive the opening terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Some(command.spawn().context("starting selected hub")?)
+    } else {
+        None
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(url) = crate::browser_login::mint(&dir).await {
+            return Ok(url);
+        }
+        if let Some(process) = child.as_mut() {
+            if let Some(status) = process.try_wait()? {
+                // A separately started hub may have won the state lock.
+                if let Ok(url) = crate::browser_login::mint(&dir).await {
+                    return Ok(url);
+                }
+                if try_lock(&dir, "hub.lock")?.is_none() {
+                    // The winner may still be binding its listeners. Keep the
+                    // startup deadline instead of failing a valid race.
+                    child = None;
+                } else {
+                    bail!("selected hub failed to start ({status}); inspect {}. An occupied listen port must be freed or changed in this directory's settings", dir.join("hub-startup.log").display());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("selected hub did not expose authenticated local login; inspect {}. If this hub predates drover open, restart it explicitly. No other hub or occupied port was used", dir.join("hub-startup.log").display())
+}
+
+pub fn headless() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+        || (cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none())
+}
+pub fn browser(url: &str) -> Result<()> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let status = Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        bail!("browser launcher exited with {status}");
+    }
+    Ok(())
+}

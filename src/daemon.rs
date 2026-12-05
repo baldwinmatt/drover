@@ -31,6 +31,40 @@ struct LaunchSelection<'a> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    AuthenticationStatus {
+        host_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    ConfirmAuthentication {
+        confirmation_id: String,
+    },
+    AuthenticationConfirmationStatus {
+        confirmation_id: String,
+    },
+    Diagnostics {
+        host_id: String,
+    },
+    Continuations {
+        run_id: String,
+    },
+    PreviewContinuation {
+        run_id: String,
+        action: crate::continuation::Action,
+    },
+    ContinueRun {
+        request_id: String,
+        expected: Box<crate::continuation::Preview>,
+    },
+    ContinuationStatus {
+        request_id: String,
+    },
+    /// Owner-directed single-ticket bridge; the run-scoped MCP exposes no such tool.
+    Wayfinder {
+        map: String,
+        ticket: u32,
+        request_id: String,
+    },
     Planning,
     SetDefaultWorkstream {
         project_id: String,
@@ -50,6 +84,19 @@ pub enum Request {
     },
     RefreshMap {
         map_id: String,
+    },
+    PrepareMapDecision {
+        map_id: String,
+        ticket: u32,
+        authority: crate::planning::DecisionAuthority,
+        revision: String,
+        request_id: String,
+        answer: String,
+    },
+    MapDecisionStatus {
+        map_id: String,
+        ticket: u32,
+        request_id: String,
     },
     ResolveMapDecision {
         map_id: String,
@@ -204,13 +251,57 @@ pub enum Request {
     /// Launch a Claude Code run into a workstream.
     LaunchRun {
         #[serde(default)]
-        agent_kind: crate::state::AgentKind,
+        agent_kind: Option<crate::state::AgentKind>,
         workstream_id: String,
         cwd: String,
-        #[serde(default = "default_cli")]
-        cli: String,
+        #[serde(default)]
+        cli: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
         #[serde(default)]
         host: Option<String>,
+    },
+    PreviewDeletion {
+        target: crate::deletion::Target,
+    },
+    DeleteRecords {
+        expected: Box<crate::deletion::Preview>,
+        confirmation: String,
+    },
+    SetScopeArchived {
+        scope: crate::lifecycle::Scope,
+        archived: bool,
+        #[serde(default)]
+        anyway: bool,
+    },
+    ObserveMcpClient {
+        hello: crate::run_controls::ClientHello,
+    },
+    DismissExitedApproval {
+        run_id: String,
+        expected_exited_ms: u64,
+    },
+    ConfirmControlRunning {
+        run_id: String,
+        request_id: String,
+        expected: crate::run_controls::Identity,
+    },
+    RunControls {
+        run_id: String,
+    },
+    KeepAutoCloseOpen {
+        run_id: String,
+        expected_started_ms: u64,
+    },
+    CloseAutoCloseNow {
+        run_id: String,
+        expected_started_ms: u64,
+    },
+    ControlRun {
+        run_id: String,
+        request_id: String,
+        action: crate::run_controls::Action,
+        expected: crate::run_controls::Identity,
     },
     ArchiveRun {
         run_id: String,
@@ -249,7 +340,7 @@ pub enum Request {
     /// Adopt an already running Claude Code pane into a workstream.
     AdoptPane {
         #[serde(default)]
-        agent_kind: crate::state::AgentKind,
+        agent_kind: Option<crate::state::AgentKind>,
         workstream_id: String,
         pane_id: String,
     },
@@ -259,6 +350,8 @@ pub enum Request {
     },
     /// Agent, via its run-scoped MCP server: report status.
     ReportStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion_outcome: Option<crate::state::CompletionOutcome>,
         #[serde(default)]
         completed: bool,
         run_id: String,
@@ -270,6 +363,19 @@ pub enum Request {
         text: String,
         #[serde(default)]
         choices: Vec<String>,
+    },
+    AskQuestionBatch {
+        run_id: String,
+        request_id: String,
+        questions: Vec<crate::state::BatchQuestionInput>,
+    },
+    GetQuestionBatch {
+        run_id: String,
+        batch_id: String,
+    },
+    AnswerQuestionBatch {
+        batch_id: String,
+        submission: crate::state::BatchSubmission,
     },
     /// Agent: wait up to `wait_ms` for the owner's answer, then report the
     /// question as it stands.
@@ -295,6 +401,11 @@ pub enum Request {
         question_id: String,
     },
     /// Owner: every host and its state.
+    Settings,
+    SaveSettings {
+        revision: u64,
+        config: crate::settings::Config,
+    },
     Hosts,
     /// Owner: dismiss a host's warning for its current outage.
     DismissHost {
@@ -331,6 +442,10 @@ pub struct HostView {
 /// A run with its live verification, as shown to the owner.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunView {
+    /// Time a detail snapshot verified this run's native presence or absence.
+    /// Compact cursor records omit this per-observation metadata.
+    pub observation_ms: Option<u64>,
+    pub exit_claim_attention: bool,
     #[serde(flatten)]
     pub run: Run,
     pub verification: Verification,
@@ -342,6 +457,51 @@ pub struct RunView {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    AuthenticationStatus {
+        ok: bool,
+        authentication: Vec<crate::cli_auth::Observation>,
+    },
+    AuthenticationRequired {
+        ok: bool,
+        error: String,
+        authentication: crate::cli_auth::Observation,
+        preview: crate::workflow::EffectiveLaunch,
+        operation: String,
+        confirmation_id: Option<String>,
+    },
+    AuthenticationConfirmationStatus {
+        ok: bool,
+        authentication: crate::cli_auth::Observation,
+        preview: crate::workflow::EffectiveLaunch,
+        remaining_seconds: u64,
+        operation: String,
+        result: Option<serde_json::Value>,
+        in_flight: bool,
+    },
+    AuthenticationResult {
+        ok: bool,
+        result: serde_json::Value,
+    },
+    Diagnostics {
+        ok: bool,
+        diagnostics: crate::doctor::Report,
+    },
+    Continuations {
+        ok: bool,
+        continuation: crate::continuation::View,
+    },
+    ContinuationPreview {
+        ok: bool,
+        continuation_preview: crate::continuation::Preview,
+    },
+    Settings {
+        ok: bool,
+        settings: crate::settings::View,
+    },
+    RunControls {
+        ok: bool,
+        controls: crate::run_controls::View,
+    },
     Planning {
         ok: bool,
         planning: crate::planning::PlanningData,
@@ -349,6 +509,10 @@ pub enum Response {
     Map {
         ok: bool,
         map: crate::planning::TrackedMap,
+    },
+    DecisionStatus {
+        ok: bool,
+        decision: crate::planning::DecisionStatus,
     },
     MapDecision {
         ok: bool,
@@ -379,6 +543,20 @@ pub enum Response {
     Artifact {
         ok: bool,
         artifact: crate::artifacts::Artifact,
+    },
+    DeletionBlocked {
+        ok: bool,
+        error: String,
+        blockers: Vec<crate::deletion::Blocker>,
+    },
+    DeletionPreview {
+        ok: bool,
+        deletion_preview: crate::deletion::Preview,
+    },
+    ScopeLifecycle {
+        ok: bool,
+        blockers: Vec<crate::lifecycle::ArchiveBlocker>,
+        error: Option<String>,
     },
     Done {
         ok: bool,
@@ -459,8 +637,13 @@ pub enum Response {
         ok: bool,
         question: Question,
     },
+    QuestionBatch {
+        ok: bool,
+        view: crate::state::QuestionBatchView,
+    },
     Questions {
         ok: bool,
+        batches: Vec<crate::state::QuestionBatch>,
         questions: Vec<Question>,
     },
     Hosts {
@@ -501,11 +684,37 @@ enum SourceSweep {
 }
 
 type PaneSnapshot = Result<Vec<Pane>, HerdrError>;
+struct AuthenticationConfirmation {
+    request: serde_json::Value,
+    observation: crate::cli_auth::Observation,
+    settings: crate::workflow::EffectiveLaunch,
+    configuration_revision: u64,
+    created: tokio::time::Instant,
+    in_flight: bool,
+    result: Option<serde_json::Value>,
+}
+
+struct AuthenticationAdmissionGuard<'a> {
+    admissions: &'a Mutex<HashMap<String, crate::cli_auth::Observation>>,
+    key: String,
+}
+impl Drop for AuthenticationAdmissionGuard<'_> {
+    fn drop(&mut self) {
+        self.admissions.lock().unwrap().remove(&self.key);
+    }
+}
 
 struct Hub {
+    authentication: crate::cli_auth::Cache,
+    authentication_admissions: Mutex<HashMap<String, crate::cli_auth::Observation>>,
+    authentication_confirmations: Mutex<HashMap<String, AuthenticationConfirmation>>,
     store: Arc<Mutex<Store>>,
+    client_versions: Mutex<crate::run_controls::VersionRegistry>,
+    /// Runtime-only minimum grace: wall-clock corrections cannot cause early input.
+    auto_close_graces: Mutex<HashMap<String, (u64, tokio::time::Instant)>>,
     herdr: HerdrClient,
-    remotes: BTreeMap<String, Arc<Link>>,
+    remotes: Mutex<BTreeMap<String, Arc<Link>>>,
+    settings: Mutex<crate::settings::Settings>,
     mcp: McpSetup,
     /// Woken whenever an owner saves an answer.
     answered: tokio::sync::Notify,
@@ -645,6 +854,27 @@ async fn local_trust_keys(screen: &str, cwd: &str, allow: bool) -> Option<Vec<&'
     trust_keys(screen, resolved.to_str()?, allow)
 }
 
+struct ControlDelivery<'a> {
+    store: &'a Mutex<Store>,
+    run_id: &'a str,
+    request_id: &'a str,
+    armed: bool,
+}
+impl Drop for ControlDelivery<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut store) = self.store.lock() {
+                let _ = store.settle_control(
+                    self.run_id,
+                    self.request_id,
+                    crate::run_controls::Outcome::Uncertain,
+                    "Control request was interrupted; reconcile without resending",
+                );
+            }
+        }
+    }
+}
+
 fn trust_id(run: &Run, screen: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -692,21 +922,778 @@ fn reconciled_session(run: &Run, tab: &NewTab, start: &Outcome, panes: &[Pane]) 
         .then(|| expected.clone())
 }
 
-fn default_cli() -> String {
-    "claude".into()
-}
-
 impl Hub {
     /// Report why a remote host cannot be used before its Herdr target is
     /// consulted: a host that has never completed a Hello has no target, and
     /// the owner needs the connectivity reason, not "unverified".
     fn ensure_host_connected(&self, host: &str, refusal: &str) -> Result<()> {
-        if let Some(link) = self.remotes.get(host) {
+        if let Some(link) = self.remotes.lock().unwrap().get(host) {
             if !link.is_connected() {
                 anyhow::bail!("{refusal}: {}", link.status().detail);
             }
         }
         Ok(())
+    }
+
+    fn authentication_operation(req: &Request) -> &'static str {
+        match req {
+            Request::ContinueRun { expected, .. }
+                if expected.action == crate::continuation::Action::Resume =>
+            {
+                "Resume this recorded conversation; no initial task is resent"
+            }
+            Request::ContinueRun { .. } => "Start a new conversation linked to the previous run",
+            Request::LaunchSource { .. } => "Start a source-seeded conversation",
+            Request::LaunchWorkflow { .. } => "Start a workflow conversation",
+            _ => "Start a new direct conversation",
+        }
+    }
+    fn authentication_scope(req: &Request) -> Option<String> {
+        match req {
+            Request::LaunchRun { workstream_id, .. } => Some(format!("direct:{workstream_id}")),
+            Request::LaunchWorkflow { request_id, .. } => Some(format!("workflow:{request_id}")),
+            Request::LaunchSource { request_id, .. } => Some(format!("source:{request_id}")),
+            Request::ContinueRun { request_id, .. } => Some(format!("continuation:{request_id}")),
+            _ => None,
+        }
+    }
+    fn authentication_key(scope: &str, settings: &crate::workflow::EffectiveLaunch) -> String {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        serde_json::to_vec(settings).unwrap().hash(&mut hasher);
+        format!("{scope}:{:016x}", hasher.finish())
+    }
+    fn take_authentication_admission(
+        &self,
+        scope: &str,
+        settings: &crate::workflow::EffectiveLaunch,
+    ) -> Result<()> {
+        let key = Self::authentication_key(scope, settings);
+        let admitted = self
+            .authentication_admissions
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .context(
+                "Authentication confirmation is required for this exact launch; preview it first",
+            )?;
+        anyhow::ensure!(
+            admitted.fresh(crate::state::now_ms())
+                && !admitted.blocks()
+                && admitted.executable.is_some(),
+            "Authentication expired or no usable executable was verified; check and preview again"
+        );
+        anyhow::ensure!(
+            self.herdr_for(&settings.host)?.target().as_ref() == Some(&admitted.target),
+            "Execution target changed after authentication confirmation; nothing launched"
+        );
+        if settings.host == LOCAL_HOST {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(admitted.executable.as_ref().unwrap())
+                .context("Verified CLI executable is unavailable")?;
+            anyhow::ensure!(
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+                "Verified CLI executable is not usable; nothing launched"
+            );
+        }
+        Ok(())
+    }
+
+    fn authentication_launch(
+        &self,
+        req: &Request,
+    ) -> Result<Option<crate::workflow::EffectiveLaunch>> {
+        match req {
+            Request::LaunchRun {
+                agent_kind,
+                workstream_id,
+                cwd,
+                cli,
+                prompt,
+                host,
+            } => self
+                .direct_launch(
+                    workstream_id,
+                    cwd,
+                    cli.as_deref(),
+                    prompt.as_deref(),
+                    host.as_deref(),
+                    *agent_kind,
+                )
+                .map(Some),
+            Request::LaunchWorkflow {
+                request_id,
+                expected,
+                ..
+            } => {
+                if self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .workflow_request(request_id)
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                Ok(Some(expected.as_ref().clone()))
+            }
+            Request::LaunchSource {
+                request_id,
+                expected,
+            } => {
+                if self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .source_request(request_id)
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                Ok(Some(expected.settings.clone()))
+            }
+            Request::ContinueRun {
+                request_id,
+                expected,
+            } => {
+                if self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .accepted_continuation(request_id, expected)?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                Ok(Some(expected.settings.clone()))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn direct_launch(
+        &self,
+        workstream_id: &str,
+        cwd: &str,
+        cli: Option<&str>,
+        prompt: Option<&str>,
+        host: Option<&str>,
+        agent_kind: Option<crate::state::AgentKind>,
+    ) -> Result<crate::workflow::EffectiveLaunch> {
+        let store = self.store.lock().unwrap();
+        store.data.ensure_active_workstream(workstream_id)?;
+        let defaults = &store.data.launch_defaults;
+        let cli = cli.unwrap_or(&defaults.cli);
+        crate::workflow::supported_cli(cli)?;
+        let prompt = prompt.unwrap_or_default().trim().to_string();
+        anyhow::ensure!(
+            prompt.chars().count() <= 16000,
+            "task exceeds16000 characters"
+        );
+        let final_prompt = if prompt.is_empty() {
+            String::new()
+        } else if defaults.instructions.is_empty() {
+            prompt.clone()
+        } else {
+            format!("{}\n\n{prompt}", defaults.instructions)
+        };
+        Ok(crate::workflow::EffectiveLaunch {
+            agent_kind: agent_kind.unwrap_or(defaults.agent_kind),
+            workstream_id: workstream_id.into(),
+            workflow_id: String::new(),
+            workflow_revision: 0,
+            workflow_name: "Direct launch".into(),
+            host: host.unwrap_or(&defaults.host).into(),
+            cwd: cwd.into(),
+            cli: cli.into(),
+            model: defaults.model_for(cli).cloned(),
+            instructions: defaults.instructions.clone(),
+            prompt,
+            final_prompt,
+        })
+    }
+    async fn authentication_observation(
+        &self,
+        settings: &crate::workflow::EffectiveLaunch,
+        req: Option<&Request>,
+        force: bool,
+    ) -> Result<crate::cli_auth::Observation> {
+        anyhow::ensure!(
+            Path::new(&settings.cwd).is_absolute(),
+            "working directory must be an absolute path"
+        );
+        anyhow::ensure!(
+            settings.cwd.len() <= 4096,
+            "Authentication checkout exceeds the 4096-byte path limit"
+        );
+        crate::workflow::supported_cli(&settings.cli)?;
+        let endpoint = self.herdr_for(&settings.host)?;
+        let target = endpoint
+            .target()
+            .context("Selected Herdr target is unavailable")?;
+        let mut selection = crate::cli_auth::Selection {
+            cli: settings.cli.clone(),
+            cwd: settings.cwd.clone(),
+            model: settings.model.clone(),
+            executable: None,
+            executable_image: None,
+            arguments: Vec::new(),
+        };
+        if let Some(Request::ContinueRun { expected, .. }) = req {
+            if expected.action == crate::continuation::Action::Resume {
+                let recorded = self.recorded_run(&expected.run_id)?;
+                anyhow::ensure!(
+                    recorded.native_session == expected.native_session,
+                    "Resume witness changed; preview again"
+                );
+                let native = recorded
+                    .native_session
+                    .as_ref()
+                    .context("Resume executable is unverified")?;
+                let process = native
+                    .identity
+                    .process
+                    .as_ref()
+                    .context("Resume process image is unverified")?;
+                anyhow::ensure!(
+                    process.uid == unsafe { libc::geteuid() }
+                        && process.native_kind() == Some("claude"),
+                    "Resume execution user or native CLI changed"
+                );
+                selection.executable = Some(process.executable.clone());
+                selection.executable_image = Some(process.image.clone());
+                selection.arguments = vec![
+                    "--resume".into(),
+                    expected
+                        .native_session
+                        .as_ref()
+                        .and_then(|n| n.identity.conversation.clone())
+                        .unwrap_or_default(),
+                ];
+            }
+        }
+        let observation = match endpoint {
+            Herdr::Local(client) => {
+                self.authentication
+                    .observe(
+                        &selection,
+                        &settings.host,
+                        &target,
+                        client.environment_path(),
+                        force,
+                    )
+                    .await
+            }
+            Herdr::Remote(link) => {
+                let unsupported = settings.cli != "claude";
+                let fallback = || crate::cli_auth::Observation {
+                    status: if unsupported {
+                        crate::cli_auth::Status::Unsupported
+                    } else {
+                        crate::cli_auth::Status::UnableToDetermine
+                    },
+                    cli: settings.cli.clone(),
+                    host: settings.host.clone(),
+                    target: target.clone(),
+                    context: format!(
+                        "Configured remote route; selected checkout {}",
+                        settings.cwd
+                    ),
+                    context_id: crate::random_hex(16),
+                    executable: None,
+                    observed_ms: crate::state::now_ms(),
+                    method: if unsupported {
+                        "Not supported on this host".into()
+                    } else {
+                        "CLI-owned remote Claude status over the selected existing spoke route; no Local fallback".into()
+                    },
+                    reason: if unsupported {
+                        "Not supported on this host".into()
+                    } else {
+                        "Remote CLI authentication status could not be established within its bounded configured route. No usable executable was verified and nothing was launched".into()
+                    },
+                    login_command: if unsupported {
+                        String::new()
+                    } else {
+                        crate::cli_auth::login(
+                            &settings.cli,
+                            Some((&link.cfg.ssh_bin, &link.cfg.target)),
+                        )
+                    },
+                    alternative: false,
+                };
+                if unsupported {
+                    return Ok(fallback());
+                }
+                if !link.is_connected() {
+                    let mut observation = fallback();
+                    observation.reason = format!(
+                        "host {} is not connected, so nothing was launched; reconnect this host before checking CLI authentication",
+                        settings.host
+                    );
+                    return Ok(observation);
+                }
+                let mut observed = match link
+                    .diagnostic_copy()
+                    .authentication(&target, selection, force)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(_) => return Ok(fallback()),
+                };
+                observed.host = settings.host.clone();
+                observed.login_command = crate::cli_auth::login(
+                    &settings.cli,
+                    Some((&link.cfg.ssh_bin, &link.cfg.target)),
+                );
+                observed
+            }
+        };
+        Ok(if req.is_some() {
+            observation.for_native_launch()
+        } else {
+            observation
+        })
+    }
+    async fn authentication_status(
+        &self,
+        host: &str,
+        force: bool,
+    ) -> Result<Vec<crate::cli_auth::Observation>> {
+        let cwd = if host == LOCAL_HOST {
+            std::env::current_dir()?.to_string_lossy().into_owned()
+        } else {
+            self.store
+                .lock()
+                .unwrap()
+                .data
+                .projects
+                .iter()
+                .find_map(|p| p.checkouts.get(host).cloned())
+                .unwrap_or_else(|| "/".into())
+        };
+        let mut results = Vec::new();
+        for cli in ["claude", "codex", "opencode"] {
+            let settings = crate::workflow::EffectiveLaunch {
+                agent_kind: Default::default(),
+                workstream_id: String::new(),
+                workflow_id: String::new(),
+                workflow_revision: 0,
+                workflow_name: String::new(),
+                host: host.into(),
+                cwd: cwd.clone(),
+                cli: cli.into(),
+                model: None,
+                instructions: String::new(),
+                prompt: String::new(),
+                final_prompt: String::new(),
+            };
+            results.push(
+                self.authentication_observation(&settings, None, force)
+                    .await?,
+            );
+        }
+        Ok(results)
+    }
+    /// Authentication admission precedes every mutation launch family. Durable
+    /// receipts are resolved by dispatch before any new probe or confirmation.
+    async fn handle(self: &Arc<Self>, req: Request) -> Response {
+        let error = |e: anyhow::Error| Response::Err {
+            ok: false,
+            error: e.to_string(),
+        };
+        let req = match req {
+            Request::Wayfinder {
+                map,
+                ticket,
+                request_id,
+            } => {
+                if let Err(e) = crate::planning::valid_id(&request_id) {
+                    return error(e);
+                }
+                // Canonical accepted IDs reconcile before today's registry,
+                // source, endpoint or authentication can hide their receipt.
+                let accepted = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .accepted_wayfinder(&request_id, &map, ticket)
+                    .map(|run| run.cloned());
+                match accepted {
+                    Ok(Some(run)) => return Response::Run { ok: true, run },
+                    Err(e) => return error(e),
+                    Ok(None) => {}
+                }
+                let expected = match self.wayfinder_preview(&map, ticket).await {
+                    Ok(preview) => preview,
+                    Err(e) => return error(e),
+                };
+                // Store this exact source request in the existing one-use
+                // confirmation, never rerun a selector or rebuild it on consent.
+                Request::LaunchSource {
+                    request_id,
+                    expected: Box::new(expected),
+                }
+            }
+            other => other,
+        };
+        if let Request::ConfirmAuthentication { confirmation_id } = req {
+            let pending = {
+                let mut all = self.authentication_confirmations.lock().unwrap();
+                let Some(value) = all.get_mut(&confirmation_id) else {
+                    return error(anyhow::anyhow!(
+                        "Authentication confirmation expired; preview the launch again"
+                    ));
+                };
+                if let Some(result) = &value.result {
+                    return Response::AuthenticationResult {
+                        ok: result["ok"] == true,
+                        result: result.clone(),
+                    };
+                }
+                if value.in_flight {
+                    return error(anyhow::anyhow!("Launch confirmation is in progress; reconcile its accepted request, never resend"));
+                }
+                if value.created.elapsed() >= Duration::from_secs(240) {
+                    return error(anyhow::anyhow!(
+                        "Authentication confirmation expired; preview the launch again"
+                    ));
+                }
+                value.in_flight = true;
+                (
+                    value.request.clone(),
+                    value.observation.clone(),
+                    value.settings.clone(),
+                    value.configuration_revision,
+                )
+            };
+            let original: Request = match serde_json::from_value(pending.0) {
+                Ok(v) => v,
+                Err(_) => return error(anyhow::anyhow!("Invalid stored launch preview")),
+            };
+            let settings = match self.authentication_launch(&original) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    let result = self.dispatch(original, Some(pending.2)).await;
+                    return self.finish_authentication(&confirmation_id, result);
+                }
+                Err(e) => return self.finish_authentication(&confirmation_id, error(e)),
+            };
+            let observed = match self
+                .authentication_observation(&settings, Some(&original), false)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return self.finish_authentication(&confirmation_id, error(e)),
+            };
+            if self.settings.lock().unwrap().document.revision != pending.3
+                || settings != pending.2
+                || observed.context_id != pending.1.context_id
+                || observed.executable != pending.1.executable
+                || observed.target != pending.1.target
+                || !observed.fresh(crate::state::now_ms())
+                || observed.blocks()
+            {
+                return self.finish_authentication(&confirmation_id,error(anyhow::anyhow!("Authentication or execution context changed; preview and check again. Nothing launched")));
+            }
+            let Some(scope) = Self::authentication_scope(&original) else {
+                return self.finish_authentication(
+                    &confirmation_id,
+                    error(anyhow::anyhow!("Invalid launch admission scope")),
+                );
+            };
+            let key = Self::authentication_key(&scope, &settings);
+            self.authentication_admissions
+                .lock()
+                .unwrap()
+                .insert(key.clone(), observed);
+            let _admission = AuthenticationAdmissionGuard {
+                admissions: &self.authentication_admissions,
+                key,
+            };
+            let result = self.dispatch(original, Some(pending.2)).await;
+            return self.finish_authentication(&confirmation_id, result);
+        }
+        if let Request::AuthenticationConfirmationStatus { confirmation_id } = req {
+            let values = self.authentication_confirmations.lock().unwrap();
+            return match values.get(&confirmation_id){Some(v)=>Response::AuthenticationConfirmationStatus{ok:true,authentication:v.observation.clone(),preview:v.settings.clone(),remaining_seconds:Duration::from_secs(240).saturating_sub(v.created.elapsed()).as_secs(),operation:serde_json::from_value::<Request>(v.request.clone()).map(|req|Self::authentication_operation(&req).to_owned()).unwrap_or_else(|_|"Launch preview unavailable".into()),result:v.result.clone(),in_flight:v.in_flight},None=>error(anyhow::anyhow!("Confirmation no longer exists in this hub. Inspect the Runs view and original accepted request; nothing will be repeated"))};
+        }
+        let settings = match self.authentication_launch(&req) {
+            Ok(v) => v,
+            Err(e) => return error(e),
+        };
+        if let Some(settings) = settings {
+            let configuration_revision = self.settings.lock().unwrap().document.revision;
+            let observation = match self
+                .authentication_observation(&settings, Some(&req), false)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return error(e),
+            };
+            if self.settings.lock().unwrap().document.revision != configuration_revision {
+                return error(anyhow::anyhow!("Execution configuration changed while checking authentication; preview again. Nothing launched"));
+            }
+            if observation.blocks() || observation.executable.is_none() {
+                return Response::AuthenticationRequired {
+                    ok: false,
+                    error: observation.reason.clone(),
+                    authentication: observation,
+                    preview: settings,
+                    operation: Self::authentication_operation(&req).into(),
+                    confirmation_id: None,
+                };
+            }
+            // A CLI-owned observation cannot establish the environment of an
+            // independently running Herdr pane. Do not silently claim parity.
+            let id = crate::random_hex(16);
+            let mut confirmations = self.authentication_confirmations.lock().unwrap();
+            confirmations.retain(|_, v| v.created.elapsed() < Duration::from_secs(240));
+            if confirmations.len() >= 128 {
+                return error(anyhow::anyhow!(
+                    "Too many pending authentication previews; cancel or wait for expiry"
+                ));
+            }
+            confirmations.insert(
+                id.clone(),
+                AuthenticationConfirmation {
+                    request: serde_json::to_value(&req).unwrap(),
+                    observation: observation.clone(),
+                    settings: settings.clone(),
+                    configuration_revision,
+                    created: tokio::time::Instant::now(),
+                    in_flight: false,
+                    result: None,
+                },
+            );
+            return Response::AuthenticationRequired{ok:false,error:format!("{}. The native pane execution environment is not verified against this CLI-owned probe. Review this exact launch and explicitly choose Launch anyway",observation.reason),authentication:observation,preview:settings,operation:Self::authentication_operation(&req).into(),confirmation_id:Some(id)};
+        }
+        self.dispatch(req, None).await
+    }
+    fn finish_authentication(&self, id: &str, result: Response) -> Response {
+        let result = serde_json::to_value(result).unwrap();
+        if let Some(value) = self
+            .authentication_confirmations
+            .lock()
+            .unwrap()
+            .get_mut(id)
+        {
+            value.result = Some(result.clone());
+            value.in_flight = false;
+        }
+        Response::AuthenticationResult {
+            ok: result["ok"] == true,
+            result,
+        }
+    }
+
+    fn settings_view(&self) -> crate::settings::View {
+        let settings = self.settings.lock().unwrap();
+        let store = self.store.lock().unwrap();
+        settings.view_scoped(&store.data)
+    }
+    fn diagnostic_inputs(
+        &self,
+        host: &str,
+    ) -> Result<(Option<crate::herdr::HerdrTarget>, Vec<String>)> {
+        let store = self.store.lock().unwrap();
+        let target = if host == LOCAL_HOST {
+            store.data.local_herdr_target.clone()
+        } else {
+            store
+                .data
+                .hosts
+                .iter()
+                .find(|h| h.id == host)
+                .with_context(|| format!("unknown host {host}"))?
+                .herdr_target
+                .clone()
+        };
+        let paths = store
+            .data
+            .projects
+            .iter()
+            .filter(|p| p.archive.is_none())
+            .filter_map(|p| p.checkouts.get(host).cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(33)
+            .collect::<Vec<_>>();
+        Ok((target, paths))
+    }
+    async fn diagnostics_with_timeout(
+        &self,
+        host: &str,
+        budget: Duration,
+    ) -> Result<crate::doctor::Report> {
+        // Capture before polling the operation. A later settings edit must not
+        // relabel a timed-out request with a target it never started checking.
+        let revision = self.settings.lock().unwrap().document.revision;
+        let (target, checkouts) = self.diagnostic_inputs(host)?;
+        match tokio::time::timeout(
+            budget,
+            self.diagnostics(host, target.clone(), checkouts, revision),
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(_) => {
+                let mut report = crate::doctor::unavailable(host, target.as_ref(), "Diagnostic request timed out within the 30-second host-route bound; no setup or agent input was attempted. Re-check explicitly.", None);
+                for check in &mut report.checks {
+                    check.context = "configured host route; request-start target snapshot".into();
+                }
+                Ok(report)
+            }
+        }
+    }
+    async fn diagnostics(
+        &self,
+        host: &str,
+        target: Option<crate::herdr::HerdrTarget>,
+        checkouts: Vec<String>,
+        revision: u64,
+    ) -> Result<crate::doctor::Report> {
+        use crate::doctor::{bind, inspect_host, inspect_service_environment, unavailable, Report};
+        let link = if host == LOCAL_HOST {
+            None
+        } else {
+            Some(
+                self.remotes
+                    .lock()
+                    .unwrap()
+                    .get(host)
+                    .with_context(|| format!("unknown host {host}"))?
+                    .clone(),
+            )
+        };
+        let remedy = link
+            .as_ref()
+            .map(|l| crate::doctor::remote_version_remedy(&l.cfg.target, &l.cfg.remote_drover));
+        let Some(selected) = target.as_ref() else {
+            return Ok(unavailable(host,None,"Stored target is unverified; doctor did not select a different session or Local host",remedy));
+        };
+        if let Err(error) = selected.ensure_supported() {
+            return Ok(unavailable(
+                host,
+                Some(selected),
+                &format!("{error:#}"),
+                remedy,
+            ));
+        }
+        let checks = if let Some(link) = &link {
+            match link.diagnostic_copy().diagnostics(selected,checkouts.clone()).await {
+                Ok(mut checks)=>{checks.push(crate::doctor::connection_observation(true));bind(checks,host,Some(selected),Some(&link.cfg.target))},
+                Err(error)=>return Ok(unavailable(host,Some(selected),&format!("{}; remote diagnostics were not established. Older spokes may lack this read-only operation; no Local probe or authentication command was substituted",error.message),remedy)),
+            }
+        } else {
+            if self.herdr.target() != *selected {
+                return Ok(unavailable(host,Some(selected),"Configured target differs from this running endpoint; no fallback was attempted",remedy));
+            }
+            let mut checks = inspect_host(
+                &self.herdr,
+                vec!["claude".into(), "codex".into(), "opencode".into()],
+                checkouts
+                    .clone()
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .collect(),
+            )
+            .await;
+            checks.push(crate::doctor::connection_observation(false));
+            let dir = self.settings.lock().unwrap().state_dir.clone();
+            checks.extend(inspect_service_environment(&dir, &self.herdr.bin).await);
+            bind(checks, host, Some(selected), None)
+        };
+        let unchanged = self.diagnostic_inputs(host)? == (target.clone(), checkouts)
+            && self.settings.lock().unwrap().document.revision == revision
+            && link.as_ref().is_none_or(|original| {
+                self.remotes
+                    .lock()
+                    .unwrap()
+                    .get(host)
+                    .is_some_and(|current| Arc::ptr_eq(original, current))
+            });
+        if !unchanged {
+            return Ok(unavailable(host,target.as_ref(),"Host configuration changed during diagnostics; these observations were discarded. Re-check the selected host.",None));
+        }
+        Ok(Report::new(checks))
+    }
+
+    async fn save_settings(
+        &self,
+        revision: u64,
+        config: crate::settings::Config,
+    ) -> Result<crate::settings::View> {
+        let _admission = self.interactions.lock().await;
+        let mut settings = self.settings.lock().unwrap();
+        {
+            let store = self.store.lock().unwrap();
+            anyhow::ensure!(
+                config.project_auto_close.keys().all(|id| store
+                    .data
+                    .projects
+                    .iter()
+                    .any(|p| &p.id == id)),
+                "auto-close project is unknown"
+            );
+            anyhow::ensure!(
+                config.workstream_auto_close.keys().all(|id| store
+                    .data
+                    .workstreams
+                    .iter()
+                    .any(|w| &w.id == id)),
+                "auto-close workstream is unknown"
+            );
+        }
+        let previous = settings.effective();
+        settings.save(revision, config)?;
+        let effective = settings.effective();
+        // Restart-only paths never affect the running links. Config persistence
+        // is the commit point; applying this validated in-memory selection cannot fail.
+        let mut live = effective.clone();
+        live.restart = settings.active_restart.clone();
+        let mut links = self.remotes.lock().unwrap().clone();
+        let removed: Vec<_> = links
+            .keys()
+            .filter(|id| !live.hosts.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in removed {
+            if let Some(link) = links.remove(&id) {
+                link.retire();
+            }
+            self.store
+                .lock()
+                .unwrap()
+                .data
+                .remote_config_epochs
+                .remove(&id);
+        }
+        for (id, host) in &live.hosts {
+            if previous.hosts.get(id) == Some(host) && links.contains_key(id) {
+                continue;
+            }
+            if let Some(old) = links.remove(id) {
+                old.retire();
+            }
+            let cfg = live.remote(id, host);
+            links.insert(
+                id.clone(),
+                configured_link(&self.store, cfg, host.herdr_target.clone()),
+            );
+        }
+        *self.remotes.lock().unwrap() = links;
+        let mut store = self.store.lock().unwrap();
+        store.data.launch_defaults = live.defaults.clone();
+        if previous.local_target != live.local_target
+            || previous.local_target_selected != live.local_target_selected
+        {
+            store.data.local_herdr_target = Some(
+                live.local_target
+                    .clone()
+                    .unwrap_or_else(|| self.herdr.target()),
+            );
+        }
+        Ok(settings.view_scoped(&store.data))
     }
 
     fn herdr_for(&self, host: &str) -> Result<Herdr> {
@@ -715,6 +1702,8 @@ impl Hub {
         } else {
             Herdr::Remote(
                 self.remotes
+                    .lock()
+                    .unwrap()
                     .get(host)
                     .with_context(|| format!("unknown host {host}"))?
                     .clone(),
@@ -795,6 +1784,302 @@ impl Hub {
         };
         self.store.lock().unwrap().apply_github(sync)
     }
+    async fn continuation_preview(
+        &self,
+        id: &str,
+        action: crate::continuation::Action,
+    ) -> Result<crate::continuation::Preview> {
+        let run = self.recorded_run(id)?;
+        let panes = self.host_panes(&run.host).await;
+        let run = self.record_run_observation(&run, &panes)?;
+        self.verify_archive_absence(&run).await?;
+        let store = self.store.lock().unwrap();
+        self.validate_recorded_endpoint(&store.data, &run)?;
+        crate::continuation::preview(&store.data, &run, action)
+    }
+    async fn confirm_resume_binding(&self, id: &str) -> Result<bool> {
+        let run = self.recorded_run(id)?;
+        let Some(attempt) = run
+            .continuations
+            .last()
+            .filter(|a| a.preview.action == crate::continuation::Action::Resume)
+        else {
+            return Ok(false);
+        };
+        if run.status == RunStatus::Running {
+            return Ok(true);
+        }
+        anyhow::ensure!(
+            matches!(run.status, RunStatus::Launching | RunStatus::Unknown),
+            "Resume phase changed"
+        );
+        let Some(proof) = self.control_proof(&run) else {
+            return Ok(false);
+        };
+        let old = attempt
+            .preview
+            .native_session
+            .as_ref()
+            .and_then(|w| w.identity.process.as_ref())
+            .context("No original native image")?;
+        let process = proof
+            .identity()
+            .process
+            .as_ref()
+            .context("No current native image")?;
+        anyhow::ensure!(
+            proof.identity().cli_version
+                == attempt
+                    .preview
+                    .native_session
+                    .as_ref()
+                    .unwrap()
+                    .identity
+                    .cli_version
+                && process.image.same_file(&old.image),
+            "Resumed native image/version changed"
+        );
+        let endpoint = self.endpoint_for_run(&run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let frame = crate::continuation::presence_frame(&run, &panes);
+        if matching_instance(&run, &frame, &endpoint.session()).is_err() {
+            return Ok(false);
+        }
+        let mut store = self.store.lock().unwrap();
+        self.validate_recorded_endpoint(&store.data, &run)?;
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run.id)
+            .context("Unknown resumed run")?;
+        anyhow::ensure!(
+            current.status == run.status
+                && current.continuations.last().map(|a| &a.request_id) == Some(&attempt.request_id),
+            "Resume phase changed while binding"
+        );
+        proof.valid_for(current)?;
+        let previous = store.data.clone();
+        let at = crate::state::now_ms();
+        if let Err(error) = store.update_run(id, |r| {
+            r.status = RunStatus::Running;
+            r.detail = "Continues the original native conversation; initial task was not repeated. Native readiness remains unknown".into();
+            r.awaiting_owner = None;
+            r.confirm_resumed(at);
+        }) {
+            store.data = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+    async fn reconcile_closed_resume(&self, run: &Run) -> Result<bool> {
+        let Some(attempt) = run
+            .continuations
+            .last()
+            .filter(|a| a.preview.action == crate::continuation::Action::Resume)
+        else {
+            return Ok(false);
+        };
+        if run.status != RunStatus::Unknown
+            || run.pane_id.is_none()
+            || crate::continuation::process_may_be_alive(run)
+        {
+            return Ok(false);
+        }
+        let endpoint = self.endpoint_for_run(run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        if panes
+            .iter()
+            .any(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+        {
+            return Ok(false);
+        }
+        let mut original = run.clone();
+        original.status = RunStatus::Running;
+        original.pane_id = attempt.previous_pane.clone();
+        original.terminal_id = attempt.previous_terminal.clone();
+        original.exited_ms = attempt.preview.exited_ms;
+        original.native_session = attempt.preview.native_session.clone();
+        self.verify_archive_absence(&original).await?;
+        crate::continuation::native_not_running(
+            attempt
+                .preview
+                .native_session
+                .as_ref()
+                .context("No original native witness")?,
+        )?;
+        anyhow::ensure!(
+            endpoint.target() == run.herdr_target,
+            "Resume endpoint changed"
+        );
+        let mut store = self.store.lock().unwrap();
+        self.validate_recorded_endpoint(&store.data, run)?;
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run.id)
+            .context("Unknown resumed run")?;
+        anyhow::ensure!(
+            current == run,
+            "Resume changed during absence reconciliation"
+        );
+        store.update_run(&run.id,|r|{r.status=RunStatus::Running;r.pane_id=original.pane_id.clone();r.terminal_id=original.terminal_id.clone();r.exited_ms=original.exited_ms;r.native_session=original.native_session.clone();r.completed_ms=attempt.previous_completed_ms;r.completion_outcome=None;r.completion_identity=None;r.reported_status=attempt.previous_reported_status.clone();r.reported_ms=attempt.previous_reported_ms;r.awaiting_owner=None;r.continuations.last_mut().unwrap().observed_closed_ms=Some(crate::state::now_ms());r.detail="Resume delivery remains unconfirmed; its provisional pane is gone and the original stopped record is retained. Nothing was repeated".into();})?;
+        Ok(true)
+    }
+    async fn continuation_status(&self, request: &str) -> Result<Option<Run>> {
+        let _guard = self.interactions.lock().await;
+        let saved = {
+            let store = self.store.lock().unwrap();
+            store
+                .data
+                .continuation_receipts
+                .get(request)
+                .and_then(|a| store.data.runs.iter().find(|r| r.id == a.result_run_id))
+                .cloned()
+        };
+        let Some(mut run) = saved else {
+            return Ok(None);
+        };
+        if run.status == RunStatus::Unknown
+            && run
+                .continuations
+                .last()
+                .is_some_and(|a| a.preview.action == crate::continuation::Action::Resume)
+        {
+            if !self.confirm_resume_binding(&run.id).await? {
+                self.reconcile_closed_resume(&run).await?;
+            }
+            return Ok(Some(self.recorded_run(&run.id)?));
+        }
+        if run.status == RunStatus::Unknown && run.agent_session.is_some() {
+            let endpoint = self.endpoint_for_run(&run)?;
+            let panes = self
+                .host_panes(&run.host)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            if run.pane_id.is_none() {
+                if let Some(tab) = endpoint
+                    .find_tab_pane(&continuation_label(&run))
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message))?
+                {
+                    run.pane_id = Some(tab.pane_id);
+                    run.terminal_id = tab.terminal_id;
+                }
+            }
+            if matching_instance(&run, &panes, &endpoint.session()).is_ok() {
+                let mut store = self.store.lock().unwrap();
+                self.validate_recorded_endpoint(&store.data, &run)?;
+                let current = store
+                    .data
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run.id)
+                    .context("Unknown continuation")?;
+                anyhow::ensure!(
+                    current.status == RunStatus::Unknown
+                        && current.agent_session == run.agent_session
+                        && current.herdr_target == run.herdr_target,
+                    "Continuation changed while reconciling"
+                );
+                store.update_run(&run.id, |r| {
+                    r.pane_id = run.pane_id.clone();
+                    r.terminal_id = run.terminal_id.clone();
+                    r.status = RunStatus::Running;
+                    r.detail =
+                        "Native continuation observed; no launch or task was repeated".into();
+                })?;
+                run = store
+                    .data
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run.id)
+                    .unwrap()
+                    .clone();
+            }
+        }
+        Ok(Some(run))
+    }
+    async fn continue_run(
+        self: &Arc<Self>,
+        request: &str,
+        expected: &crate::continuation::Preview,
+    ) -> Result<Run> {
+        let _guard = self.interactions.lock().await;
+        {
+            let store = self.store.lock().unwrap();
+            if let Some(run) = store.accepted_continuation(request, expected)? {
+                return Ok(run);
+            }
+        }
+        let fresh = self
+            .continuation_preview(&expected.run_id, expected.action)
+            .await?;
+        anyhow::ensure!(fresh == *expected, "Continuation changed; preview again");
+        self.verify_workflow_host(&expected.settings).await?;
+        // Directory/host preflight cannot turn an old exit observation into current absence.
+        self.verify_archive_absence(&self.recorded_run(&expected.run_id)?)
+            .await?;
+        self.take_authentication_admission(&format!("continuation:{request}"), &expected.settings)?;
+        let (run, created) = {
+            let mut store = self.store.lock().unwrap();
+            let previous = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == expected.run_id)
+                .context("Unknown predecessor")?;
+            self.validate_recorded_endpoint(&store.data, previous)?;
+            store.begin_continuation(request, expected)?
+        };
+        if created {
+            if expected.action == crate::continuation::Action::LaunchAgain {
+                self.spawn_recorded(run.clone());
+            } else {
+                let hub = self.clone();
+                let started = run.clone();
+                tokio::spawn(async move {
+                    let id = started.id.clone();
+                    let worker = hub.clone();
+                    if tokio::spawn(async move { worker.start_launch(started).await })
+                        .await
+                        .is_err()
+                    {
+                        hub.set(&id, |r| {
+                            r.status = RunStatus::Unknown;
+                            r.detail =
+                                "Resume outcome unknown; never repeated automatically".into();
+                        });
+                    }
+                    // A definite pre-start refusal retains the old stopped identity and history.
+                    hub.set(&id, |r| {
+                        if r.status == RunStatus::Failed {
+                            if let Some(a) = r.continuations.last() {
+                                r.pane_id = a.previous_pane.clone();
+                                r.terminal_id = a.previous_terminal.clone();
+                                r.exited_ms = a.preview.exited_ms;
+                                r.completed_ms = a.previous_completed_ms;
+                                r.completion_outcome = a.previous_completion_outcome;
+                                r.completion_identity = a.previous_completion_identity.clone();
+                                r.reported_status = a.previous_reported_status.clone();
+                                r.reported_ms = a.previous_reported_ms;
+                                r.status = RunStatus::Running;
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        Ok(run)
+    }
+
     /// Validate, record the run as `launching`, and finish the launch in the
     /// background so the owner sees progress.
     async fn launch_configured(
@@ -848,6 +2133,13 @@ impl Hub {
                 }
             }
         }
+        let launch_settings = settings
+            .as_ref()
+            .context("Launch settings are required for authentication admission")?;
+        let scope = confirmation
+            .map(|(id, _)| format!("workflow:{id}"))
+            .unwrap_or_else(|| format!("direct:{workstream_id}"));
+        self.take_authentication_admission(&scope, launch_settings)?;
         let server_session = herdr.session();
         let (run, created) = if let (Some((request_id, options)), Some(settings)) =
             (confirmation, settings.as_ref())
@@ -858,6 +2150,17 @@ impl Hub {
                 &server_session,
                 options,
             )?
+        } else if let Some(settings) = settings {
+            (
+                self.store.lock().unwrap().create_run_with_launch(
+                    workstream_id,
+                    cli,
+                    cwd,
+                    &server_session,
+                    Some(settings),
+                )?,
+                true,
+            )
         } else {
             (
                 self.store.lock().unwrap().create_named_run_on(
@@ -983,6 +2286,15 @@ impl Hub {
     }
 
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
+        // Summary/detail/background reads reconcile the same native evidence
+        // as controls; opening a control sheet is never required to see exit.
+        if let Ok(updated) = self.record_run_observation(&run, panes) {
+            run = updated;
+        }
+        let presence = panes
+            .as_ref()
+            .ok()
+            .map(|p| crate::continuation::presence_frame(&run, p));
         let endpoint = self.endpoint_for_run(&run);
         let verification = match &endpoint {
             Err(error) => Verification {
@@ -991,7 +2303,7 @@ impl Hub {
                 controls: Vec::new(),
             },
             Ok(endpoint) => match panes {
-                Ok(p) => verify(&run, p, &endpoint.session()),
+                Ok(_) => verify(&run, presence.as_ref().unwrap(), &endpoint.session()),
                 Err(e) => unchecked(&format!("Herdr unavailable: {}", e.message)),
             },
         };
@@ -1002,33 +2314,6 @@ impl Hub {
                         && p.agent_status.as_deref() == Some("blocked")
                 })
             });
-        let uncertain = !run.unacknowledged_input_ids().is_empty();
-        let active = uncertain
-            || (run.status == RunStatus::Launching
-                && run.awaiting_owner.is_some()
-                && verification.state == crate::verify::VerificationState::Verified)
-            || native_blocked;
-        if (active && run.attention_since_ms.is_none())
-            || (!active && panes.is_ok() && run.attention_since_ms.is_some())
-        {
-            let since = active.then(crate::state::now_ms);
-            let saved = self
-                .store
-                .lock()
-                .unwrap()
-                .update_run(&run.id, |r| r.attention_since_ms = since);
-            match saved {
-                Ok(updated) => run = updated,
-                Err(error) => {
-                    // Store::update_run keeps the in-memory change when the write
-                    // fails, so the flag stands and the next successful save of
-                    // any kind persists it; later observations do not re-save.
-                    // Report the state just observed.
-                    eprintln!("could not save attention state for {}: {error:#}", run.id);
-                    run.attention_since_ms = since;
-                }
-            }
-        }
         let trust_request_id = if run.host == LOCAL_HOST
             && run.cli == "claude"
             && run.awaiting_owner.as_deref() == Some("trust_folder")
@@ -1044,7 +2329,21 @@ impl Hub {
         } else {
             None
         };
+        let exit_claim_attention =
+            crate::run_controls::claim_needs_attention(&self.store.lock().unwrap().data, &run);
         RunView {
+            observation_ms: (panes.is_ok()
+                && endpoint.is_ok()
+                && matches!(
+                    verification.state,
+                    crate::verify::VerificationState::Verified
+                        | crate::verify::VerificationState::Gone
+                )
+                && run.pane_id.is_some()
+                && run.terminal_id.is_some()
+                && run.agent_session.is_some())
+            .then(crate::state::now_ms),
+            exit_claim_attention,
             run,
             verification,
             trust_request_id,
@@ -1052,51 +2351,78 @@ impl Hub {
         }
     }
 
-    fn record_attention_observation(&self, host: &str, panes: &Result<Vec<Pane>, HerdrError>) {
-        let Ok(endpoint) = self.herdr_for(host) else {
-            return;
-        };
-        let session = endpoint.session();
-        let pin = match endpoint {
-            Herdr::Local(_) => None,
-            Herdr::Remote(link) => Some(link.pinned()),
-        };
+    /// Reconcile only current, exact-target native evidence while the final
+    /// Store lock is held. Observation and durability share one transaction.
+    fn record_run_observation(
+        &self,
+        expected: &Run,
+        panes: &Result<Vec<Pane>, HerdrError>,
+    ) -> Result<Run> {
+        use crate::run_controls::Identity;
+        let endpoint = self.endpoint_for_run(expected).ok();
         let mut store = self.store.lock().unwrap();
-        let changes: Vec<_> = store
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == expected.id)
+            .context("unknown run")?
+            .clone();
+        anyhow::ensure!(
+            Identity::of(&current, String::new()) == Identity::of(expected, String::new()),
+            "Run identity changed during native observation"
+        );
+        let observation = endpoint
+            .filter(|_| {
+                self.validate_recorded_endpoint(&store.data, &current)
+                    .is_ok()
+            })
+            .and_then(|endpoint| {
+                panes
+                    .as_ref()
+                    .ok()
+                    .map(|live| crate::continuation::observe(&current, live, &endpoint.session()))
+            })
+            .unwrap_or_default();
+        let active = current.completion_needs_attention()
+            || !current.unacknowledged_input_ids().is_empty()
+            || (current.status == RunStatus::Launching
+                && current.awaiting_owner.is_some()
+                && observation.verified)
+            || observation.native_blocked();
+        let mut updated = current.clone();
+        observation.reconcile(&mut updated);
+        if active && updated.attention_since_ms.is_none() {
+            updated.attention_since_ms = Some(crate::state::now_ms());
+        } else if !active && panes.is_ok() {
+            updated.attention_since_ms = None;
+        }
+        if updated == current {
+            return Ok(current);
+        }
+        let previous = store.data.clone();
+        match store.update_run(&current.id, |r| *r = updated) {
+            Ok(run) => Ok(run),
+            Err(error) => {
+                store.data = previous;
+                Err(error)
+            }
+        }
+    }
+    fn record_attention_observation(&self, host: &str, panes: &Result<Vec<Pane>, HerdrError>) {
+        let runs: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
             .data
             .runs
             .iter()
             .filter(|run| run.host == host)
-            .filter_map(|run| {
-                let endpoint_valid = pin
-                    .as_ref()
-                    .is_none_or(|pin| run.spoke_id.is_some() && &run.spoke_id == pin);
-                let native = endpoint_valid
-                    && panes.as_ref().is_ok_and(|live| {
-                        verify(run, live, &session).state
-                            == crate::verify::VerificationState::Verified
-                            && live.iter().any(|p| {
-                                Some(&p.pane_id) == run.pane_id.as_ref()
-                                    && p.agent_status.as_deref() == Some("blocked")
-                            })
-                    });
-                let uncertain = !run.unacknowledged_input_ids().is_empty();
-                let waiting = run.status == RunStatus::Launching
-                    && run.awaiting_owner.is_some()
-                    && endpoint_valid
-                    && panes.as_ref().is_ok_and(|live| {
-                        verify(run, live, &session).state
-                            == crate::verify::VerificationState::Verified
-                    });
-                let active = uncertain || waiting || native;
-                ((active && run.attention_since_ms.is_none())
-                    || (!active && panes.is_ok() && run.attention_since_ms.is_some()))
-                .then(|| (run.id.clone(), active.then(crate::state::now_ms)))
-            })
+            .cloned()
             .collect();
-        for (id, since) in changes {
-            if let Err(error) = store.update_run(&id, |run| run.attention_since_ms = since) {
-                eprintln!("could not save observed native attention: {error:#}");
+        for run in runs {
+            if let Err(error) = self.record_run_observation(&run, panes) {
+                eprintln!("could not save observed native state: {error:#}");
             }
         }
     }
@@ -1208,6 +2534,8 @@ impl Hub {
     /// Marking before input gives at-most-once submission even after a restart.
     fn wake_eligible(&self, run: &Run) -> bool {
         run.archived_ms.is_none()
+            && run.exited_ms.is_none()
+            && !run.controls_unsettled()
             && run.host == LOCAL_HOST
             && self.endpoint_for_run(run).is_ok()
             && run.status == RunStatus::Running
@@ -1353,7 +2681,8 @@ impl Hub {
             affected_runs: affected(LOCAL_HOST, &self.herdr.session, &None),
             warning: false,
         }];
-        for (id, l) in &self.remotes {
+        let links = self.remotes.lock().unwrap().clone();
+        for (id, l) in &links {
             let st = l.status();
             let down = matches!(
                 st.state,
@@ -1389,6 +2718,707 @@ impl Hub {
             });
         }
         out
+    }
+
+    fn control_proof(&self, run: &Run) -> Option<crate::run_controls::VersionProof> {
+        self.client_versions.lock().unwrap().get(run)
+    }
+    async fn observe_mcp_client(
+        &self,
+        hello: crate::run_controls::ClientHello,
+        peer_pid: u32,
+        peer_uid: u32,
+    ) -> Result<()> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(&hello.run_id)?;
+        anyhow::ensure!(
+            run.host == LOCAL_HOST
+                && !run.adopted
+                && run.exited_ms.is_none()
+                && run.archived_ms.is_none(),
+            "No current launched local native instance"
+        );
+        let executable = self
+            .mcp
+            .exe
+            .to_str()
+            .context("Unparseable bridge executable path")?;
+        // Check actual OS ancestry/foreground before a delayed startup handshake
+        // may associate itself with the current native conversation.
+        anyhow::ensure!(
+            hello.bridge.pid == peer_pid
+                && hello.bridge.uid == peer_uid
+                && hello.bridge.parent == hello.native.pid
+                && hello.native.native_kind() == Some(run.cli.as_str()),
+            "Unverified native MCP peer"
+        );
+        hello.bridge.ensure_current()?;
+        hello.native.ensure_foreground(executable)?;
+        if run.agent_session.is_none() {
+            self.capture_reporting_session(&run.id).await;
+        }
+        let run = self.recorded_run(&run.id)?;
+        let endpoint = self.endpoint_for_run(&run)?;
+        let mut panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        crate::continuation::candidate_frame(&run, &hello, &mut panes)?;
+        matching_instance(&run, &panes, &endpoint.session())
+            .map_err(|e| anyhow::anyhow!(e.reason))?;
+        let mut store = self.store.lock().unwrap();
+        self.validate_recorded_endpoint(&store.data, &run)?;
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run.id)
+            .context("unknown run")?;
+        let proof = crate::run_controls::VersionProof::bind(
+            hello, current, peer_pid, peer_uid, executable,
+        )?;
+        let native = crate::continuation::NativeSession {
+            identity: proof.identity().clone(),
+        };
+        if current.native_session.as_ref() != Some(&native) {
+            store.update_run(&run.id, |r| r.native_session = Some(native))?;
+        }
+        let mut versions = self.client_versions.lock().unwrap();
+        versions.retain_runs(&store.data.runs);
+        versions.observe(proof);
+        Ok(())
+    }
+    async fn run_controls(&self, id: &str) -> Result<crate::run_controls::View> {
+        let _guard = self.interactions.lock().await;
+        self.run_controls_locked(id).await
+    }
+    async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
+        use crate::run_controls::{Action, Identity, View};
+        let run = self.recorded_run(id)?;
+        let panes = self.host_panes(&run.host).await;
+        let run = self.record_run_observation(&run, &panes)?;
+        let endpoint = self.endpoint_for_run(&run);
+        let pane = endpoint
+            .as_ref()
+            .ok()
+            .and_then(|endpoint| panes.as_ref().ok().map(|live| (endpoint, live)))
+            .and_then(|(endpoint, live)| matching_instance(&run, live, &endpoint.session()).ok());
+        // Recheck process/foreground after asynchronous pane observation. A
+        // backgrounded old CLI must not leave even an enabled preview behind.
+        let proof = self.control_proof(&run);
+        let identity = proof
+            .as_ref()
+            .map(|p| p.identity().clone())
+            .unwrap_or_else(|| Identity::of(&run, "unverified running process".into()));
+        let claimed_work =
+            crate::run_controls::claim_needs_attention(&self.store.lock().unwrap().data, &run);
+        let exited_approval_pending = run.pending_exited_approval();
+        let native_request_pending = run.pending_native_approval();
+        Ok(View {
+            identity,
+            interrupt: crate::run_controls::capability(
+                &run,
+                pane,
+                proof.as_ref(),
+                Action::Interrupt,
+            ),
+            exit: crate::run_controls::capability(&run, pane, proof.as_ref(), Action::Exit),
+            attempts: run.control_actions,
+            exited_ms: run.exited_ms,
+            claimed_work,
+            exited_approval_pending,
+            native_request_pending,
+            auto_close: run.auto_close,
+        })
+    }
+    async fn confirm_control_running(
+        &self,
+        id: &str,
+        request_id: &str,
+        expected: crate::run_controls::Identity,
+    ) -> Result<crate::run_controls::View> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(id)?;
+        anyhow::ensure!(run.exited_ms.is_none(), "The agent was observed exited");
+        let endpoint = self.endpoint_for_run(&run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        self.endpoint_for_run(&run)?;
+        matching_instance(&run, &panes, &endpoint.session())
+            .map_err(|v| anyhow::anyhow!(v.reason))?;
+        {
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &run)?;
+            anyhow::ensure!(
+                self.control_proof(&run).as_ref().map(|p| p.identity()) == Some(&expected),
+                "Running native process/version proof changed before confirmation"
+            );
+            store.confirm_control_running(id, request_id, &expected)?;
+        }
+        self.run_controls_locked(id).await
+    }
+    async fn control_run(
+        &self,
+        id: &str,
+        request_id: &str,
+        action: crate::run_controls::Action,
+        expected: crate::run_controls::Identity,
+    ) -> Result<crate::run_controls::View> {
+        let _guard = self.interactions.lock().await;
+        self.control_run_locked(id, request_id, action, expected, None)
+            .await
+    }
+    async fn control_run_locked(
+        &self,
+        id: &str,
+        request_id: &str,
+        action: crate::run_controls::Action,
+        expected: crate::run_controls::Identity,
+        auto_guard: Option<&crate::auto_close::Evaluation>,
+    ) -> Result<crate::run_controls::View> {
+        use crate::run_controls::{Action, Attempt, Identity, Outcome};
+        let run = self.recorded_run(id)?;
+        if let Some(previous) = run
+            .control_actions
+            .iter()
+            .find(|a| a.request_id == request_id)
+        {
+            anyhow::ensure!(
+                previous.action == action && previous.identity == expected,
+                "control request ID is bound to a different payload"
+            );
+            return self.run_controls_locked(id).await;
+        }
+        let preview = self.run_controls_locked(id).await?;
+        anyhow::ensure!(
+            preview.identity == expected,
+            "Run or CLI version changed; refresh before confirming"
+        );
+        let capability = match action {
+            Action::Interrupt => preview.interrupt,
+            Action::Exit => preview.exit,
+        };
+        anyhow::ensure!(capability.enabled, "{}", capability.reason);
+        let attempt = Attempt {
+            request_id: request_id.into(),
+            action,
+            identity: expected.clone(),
+            method: capability
+                .method
+                .clone()
+                .context("missing verified control method")?,
+            outcome: Outcome::Sending,
+            at_ms: crate::state::now_ms(),
+            detail: "Intent saved before native input".into(),
+            owner_confirmed_running_ms: None,
+            observed_absent_ms: None,
+        };
+        {
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &run)?;
+            store.begin_control(id, attempt)?;
+        }
+        if action == Action::Exit {
+            self.answered.notify_waiters();
+        }
+        let mut delivery = ControlDelivery {
+            store: &self.store,
+            run_id: id,
+            request_id,
+            armed: true,
+        };
+        // Final fresh identity/state check after durable intent, immediately before input.
+        let ready = async {
+            let current = self.recorded_run(id)?;
+            anyhow::ensure!(
+                Identity::of(&current, expected.cli_version.clone())
+                    .with_process(expected.process.clone())
+                    == expected,
+                "Run identity changed"
+            );
+            let auto_source = if auto_guard.is_some() {
+                Some(self.auto_close_ticket(&current).await)
+            } else {
+                None
+            };
+            let endpoint = self.endpoint_for_run(&current)?;
+            let panes = self
+                .host_panes(&current.host)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            self.endpoint_for_run(&current)?;
+            let pane = matching_instance(&current, &panes, &endpoint.session())
+                .map_err(|v| anyhow::anyhow!(v.reason))?;
+            anyhow::ensure!(
+                action != Action::Exit
+                    || (matches!(pane.agent_status.as_deref(), Some("idle" | "done"))
+                        && current.awaiting_owner.is_none()),
+                "Agent is busy or showing a native approval; interrupt first"
+            );
+            anyhow::ensure!(
+                action != Action::Interrupt || pane.agent_status.as_deref() == Some("working"),
+                "The conversation is no longer working; interrupt was not sent"
+            );
+            anyhow::ensure!(
+                self.control_proof(&current).as_ref().map(|p| p.identity()) == Some(&expected),
+                "Running native process/version proof changed before input"
+            );
+            let auto_config = auto_guard.map(|_| self.settings.lock().unwrap().effective());
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &current)?;
+            store
+                .data
+                .ensure_active_workstream(&current.workstream_id)?;
+            let latest = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .context("unknown run")?;
+            anyhow::ensure!(
+                Identity::of(latest, expected.cli_version.clone())
+                    .with_process(expected.process.clone())
+                    == expected
+                    && latest.archived_ms.is_none(),
+                "Run changed after native observation"
+            );
+            if let Some(guard) = auto_guard {
+                anyhow::ensure!(
+                    action == Action::Exit
+                        && !latest.auto_close.keep_open
+                        && latest.auto_close.phase == crate::auto_close::Phase::Closing
+                        && latest.auto_close.request_id.as_deref() == Some(request_id),
+                    "Auto-close was cancelled or changed"
+                );
+                let mut candidate = latest.clone();
+                candidate
+                    .control_actions
+                    .retain(|a| a.request_id != request_id);
+                let source = auto_source
+                    .context("Missing auto-close source check")?
+                    .and_then(|evidence| {
+                        anyhow::ensure!(
+                            evidence
+                                .as_ref()
+                                .is_none_or(|e| Self::auto_close_evidence_current(&store.data, e)),
+                            "Auto-close source changed before Exit"
+                        );
+                        Ok(evidence)
+                    })
+                    .map_err(|_| "Authoritative source unavailable or changed".into());
+                let fresh = crate::auto_close::evaluate(
+                    &store.data,
+                    &candidate,
+                    Self::auto_close_enabled(
+                        auto_config
+                            .as_ref()
+                            .context("Missing auto-close preferences")?,
+                        &store.data,
+                        &candidate,
+                    ),
+                    &capability,
+                    Some(expected.clone()),
+                    source,
+                    crate::state::now_ms(),
+                );
+                if !fresh.eligible() || !guard.same_context(&fresh) {
+                    // The subsequent NotSent outcome must retain the actual
+                    // final failed rules/source evidence, not an earlier pass.
+                    let mut state = latest.auto_close.clone();
+                    state.evaluation = Some(fresh);
+                    store.set_auto_close(id, state)?;
+                    anyhow::bail!("Auto-close rules, source or identity changed before Exit");
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = ready {
+            self.store.lock().unwrap().settle_control(
+                id,
+                request_id,
+                Outcome::NotSent,
+                &format!("Refused before sending: {error}"),
+            )?;
+            delivery.armed = false;
+            return self.run_controls_locked(id).await;
+        }
+        // Remote cells are deliberately disabled until native transport evidence exists.
+        let result = match action {
+            Action::Exit => {
+                self.herdr
+                    .prompt(
+                        expected.pane_id.as_deref().context("missing pane")?,
+                        "/exit",
+                    )
+                    .await
+            }
+            Action::Interrupt => {
+                self.herdr
+                    .send_keys(
+                        expected.pane_id.as_deref().context("missing pane")?,
+                        &["esc"],
+                    )
+                    .await
+            }
+        };
+        self.store.lock().unwrap().settle_control(
+            id,
+            request_id,
+            if result.is_ok() {
+                Outcome::Submitted
+            } else {
+                Outcome::Uncertain
+            },
+            if result.is_ok() {
+                "Native input submitted; receipt awaits observation"
+            } else {
+                "Native reply lost or refused after admission; never resend automatically"
+            },
+        )?;
+        delivery.armed = false;
+        self.run_controls_locked(id).await
+    }
+
+    /// Always reads the original registered authority; cached status alone never closes a run.
+    async fn auto_close_ticket(
+        &self,
+        run: &Run,
+    ) -> Result<Option<crate::auto_close::TicketEvidence>> {
+        use crate::planning::RunSource;
+        let Some(preview) = &run.source_preview else {
+            return Ok(None);
+        };
+        let RunSource::Map {
+            map_id,
+            ticket,
+            source,
+            registration,
+            ..
+        } = &preview.source
+        else {
+            return Ok(None);
+        };
+        let map = self.refresh_map(map_id).await?;
+        anyhow::ensure!(
+            map.unavailable.is_none() && map.source == **registration,
+            "Auto-close source registration is unavailable or changed"
+        );
+        let snapshot = map
+            .snapshot
+            .as_ref()
+            .context("Auto-close source has no fresh snapshot")?;
+        anyhow::ensure!(
+            snapshot.checkout == source.checkout
+                && Path::new(&snapshot.location) == Path::new(&source.checkout).join(&source.path),
+            "Auto-close canonical source changed"
+        );
+        let row = snapshot
+            .tickets
+            .iter()
+            .find(|row| row.number == *ticket)
+            .context("Auto-close ticket disappeared")?;
+        anyhow::ensure!(
+            !row.content_hash.is_empty(),
+            "Source host did not provide verified auto-close evidence"
+        );
+        Ok(Some(crate::auto_close::TicketEvidence {
+            map_id: map_id.clone(),
+            ticket: *ticket,
+            authority: crate::planning::DecisionAuthority::for_map(&map)?,
+            path: row.path.clone(),
+            revision: snapshot.revision.clone(),
+            content_hash: row.content_hash.clone(),
+            status: row.status.clone(),
+            has_answer: row.has_answer,
+            review_before_close: row.review_before_close,
+            observed_ms: crate::state::now_ms(),
+        }))
+    }
+    fn auto_close_enabled(
+        config: &crate::settings::Config,
+        data: &crate::state::StateData,
+        run: &Run,
+    ) -> bool {
+        data.workstreams
+            .iter()
+            .find(|w| w.id == run.workstream_id)
+            .is_some_and(|w| config.auto_close(&w.project_id, &w.id))
+    }
+    fn auto_close_evidence_current(
+        data: &crate::state::StateData,
+        evidence: &crate::auto_close::TicketEvidence,
+    ) -> bool {
+        data.planning
+            .maps
+            .iter()
+            .find(|m| m.id == evidence.map_id)
+            .is_some_and(|map| {
+                map.unavailable.is_none()
+                    && evidence.authority.validate(map).is_ok()
+                    && map.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.revision == evidence.revision
+                            && snapshot.tickets.iter().any(|row| {
+                                row.number == evidence.ticket
+                                    && row.path == evidence.path
+                                    && row.content_hash == evidence.content_hash
+                                    && row.status == evidence.status
+                                    && row.has_answer == evidence.has_answer
+                                    && row.review_before_close == evidence.review_before_close
+                            })
+                    })
+            })
+    }
+    fn auto_close_evaluation(
+        &self,
+        id: &str,
+        source: Result<Option<crate::auto_close::TicketEvidence>>,
+        controls: Option<&crate::run_controls::View>,
+    ) -> Result<crate::auto_close::Evaluation> {
+        let config = self.settings.lock().unwrap().effective();
+        let store = self.store.lock().unwrap();
+        let run = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown run")?;
+        let source = source
+            .and_then(|evidence| {
+                anyhow::ensure!(
+                    evidence
+                        .as_ref()
+                        .is_none_or(|e| Self::auto_close_evidence_current(&store.data, e)),
+                    "Auto-close source changed after reading"
+                );
+                Ok(evidence)
+            })
+            .map_err(|_| "Authoritative source unavailable or changed".into());
+        let unknown = crate::run_controls::Capability {
+            enabled: false,
+            method: None,
+            reason: "Native Exit has not been verified".into(),
+        };
+        Ok(crate::auto_close::evaluate(
+            &store.data,
+            run,
+            Self::auto_close_enabled(&config, &store.data, run),
+            controls.map(|c| &c.exit).unwrap_or(&unknown),
+            controls.map(|c| c.identity.clone()),
+            source,
+            crate::state::now_ms(),
+        ))
+    }
+    fn record_auto_close_evaluation(
+        &self,
+        id: &str,
+        evaluation: crate::auto_close::Evaluation,
+    ) -> Result<Run> {
+        let mut store = self.store.lock().unwrap();
+        let run = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown run")?
+            .clone();
+        let mut state = run.auto_close.clone();
+        if state.observe(evaluation, crate::state::now_ms()) {
+            store.set_auto_close(id, state)
+        } else {
+            Ok(run)
+        }
+    }
+    fn reconcile_auto_close_attempt(&self, id: &str) -> Result<Run> {
+        let mut store = self.store.lock().unwrap();
+        let run = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown run")?
+            .clone();
+        let mut state = run.auto_close.clone();
+        if let Some(attempt) = state.request_id.as_ref().and_then(|request| {
+            run.control_actions
+                .iter()
+                .find(|a| &a.request_id == request)
+        }) {
+            if state.observe_attempt(attempt, crate::state::now_ms()) {
+                return store.set_auto_close(id, state);
+            }
+        }
+        Ok(run)
+    }
+    async fn auto_close_tick(&self) {
+        let ids: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .filter(|run| {
+                run.archived_ms.is_none()
+                    && (run.completed_ms.is_some() || !run.auto_close.decisions.is_empty())
+            })
+            .map(|run| run.id.clone())
+            .collect();
+        self.auto_close_graces
+            .lock()
+            .unwrap()
+            .retain(|id, _| ids.contains(id));
+        for id in ids {
+            if let Err(error) = self.auto_close_observe(&id).await {
+                eprintln!("Auto-close observation could not be saved: {error:#}");
+            }
+        }
+    }
+    async fn auto_close_observe(&self, id: &str) -> Result<()> {
+        use crate::auto_close::Phase;
+        let run = self.reconcile_auto_close_attempt(id)?;
+        if run.auto_close.keep_open
+            || (run.auto_close.request_id.is_some()
+                && matches!(
+                    run.auto_close.phase,
+                    Phase::Closing | Phase::Closed | Phase::Uncertain | Phase::NotClosed
+                ))
+        {
+            return Ok(());
+        }
+        let preliminary = self.auto_close_evaluation(id, Ok(None), None)?;
+        let base_passes = preliminary
+            .rules
+            .iter()
+            .all(|r| r.passed || matches!(r.name.as_str(), "source_available" | "verified_exit"));
+        let source = if base_passes {
+            self.auto_close_ticket(&run).await
+        } else {
+            Ok(None)
+        };
+        let source =
+            source.map_err(|_| anyhow::anyhow!("Authoritative source unavailable or changed"));
+        let evaluated = self.auto_close_evaluation(
+            id,
+            source
+                .as_ref()
+                .map(Clone::clone)
+                .map_err(|_| anyhow::anyhow!("Authoritative source unavailable or changed")),
+            None,
+        )?;
+        let policy_passes = evaluated
+            .rules
+            .iter()
+            .all(|r| r.passed || r.name == "verified_exit");
+        let evaluation = if policy_passes {
+            let controls = self.run_controls(id).await?;
+            self.auto_close_evaluation(id, source, Some(&controls))?
+        } else {
+            evaluated
+        };
+        let run = self.record_auto_close_evaluation(id, evaluation)?;
+        if run.auto_close.phase == Phase::Grace && self.auto_close_grace_due(&run) {
+            self.auto_close_execute(
+                id,
+                run.auto_close
+                    .started_ms
+                    .context("missing auto-close grace")?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    fn auto_close_grace_due(&self, run: &Run) -> bool {
+        let Some(started) = run.auto_close.started_ms else {
+            return false;
+        };
+        let mut clocks = self.auto_close_graces.lock().unwrap();
+        let clock = clocks
+            .entry(run.id.clone())
+            .or_insert_with(|| (started, tokio::time::Instant::now()));
+        if clock.0 != started {
+            *clock = (started, tokio::time::Instant::now());
+        }
+        clock.1.elapsed() >= Duration::from_millis(crate::auto_close::GRACE_MS)
+    }
+    async fn keep_auto_close_open(&self, id: &str, expected_started_ms: u64) -> Result<Run> {
+        let _guard = self.interactions.lock().await;
+        let mut store = self.store.lock().unwrap();
+        let run = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown run")?;
+        let mut state = run.auto_close.clone();
+        state.keep_open(expected_started_ms, crate::state::now_ms())?;
+        store.set_auto_close(id, state)
+    }
+    async fn auto_close_execute(&self, id: &str, expected_started_ms: u64) -> Result<Run> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(id)?;
+        let source = self.auto_close_ticket(&run).await;
+        let controls = self.run_controls_locked(id).await?;
+        let evaluation = self.auto_close_evaluation(id, source, Some(&controls))?;
+        let prepared = {
+            let mut store = self.store.lock().unwrap();
+            let current = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .context("unknown run")?;
+            let mut state = current.auto_close.clone();
+            if let Err(error) =
+                state.begin_closing(expected_started_ms, &evaluation, crate::state::now_ms())
+            {
+                // A refused stale Close now also cancels an existing stale grace.
+                state.observe(evaluation.clone(), crate::state::now_ms());
+                store.set_auto_close(id, state)?;
+                return Err(error);
+            }
+            store.set_auto_close(id, state)?
+        };
+        let request = prepared
+            .auto_close
+            .request_id
+            .clone()
+            .context("missing auto-close request")?;
+        let identity = evaluation
+            .identity
+            .clone()
+            .context("missing verified auto-close identity")?;
+        let result = self
+            .control_run_locked(
+                id,
+                &request,
+                crate::run_controls::Action::Exit,
+                identity,
+                Some(&evaluation),
+            )
+            .await;
+        if result.is_err() {
+            // If admission stopped before recording a control intent, no input was sent.
+            let mut store = self.store.lock().unwrap();
+            let current = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .context("unknown run")?;
+            if !current
+                .control_actions
+                .iter()
+                .any(|a| a.request_id == request)
+            {
+                let mut state = current.auto_close.clone();
+                state.refused_before_intent(crate::state::now_ms());
+                store.set_auto_close(id, state)?;
+            }
+        }
+        self.reconcile_auto_close_attempt(id)
     }
 
     /// Only a fresh, verified absence permits archiving. Never sends pane input.
@@ -1538,6 +3568,213 @@ impl Hub {
         Ok(question)
     }
 
+    async fn verify_archive_absence(&self, run: &Run) -> Result<()> {
+        let endpoint = self.endpoint_for_run(run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("Archive refused: host state unknown: {}", e.message))?;
+        // A host rebind during the read cannot establish absence for the old spoke.
+        self.endpoint_for_run(run)?;
+        // Failed is durable proof that nothing started. Only an entirely absent
+        // pane identity qualifies; partial tab creation still needs reconciliation.
+        if run.status == RunStatus::Failed && run.pane_id.is_none() && run.terminal_id.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            run.status == RunStatus::Running,
+            "Archive refused: run state is unknown or not reconciled"
+        );
+        match matching_instance(run, &panes, &endpoint.session()) {
+            Ok(_) => anyhow::bail!("Archive refused: live pane. Open the pane to finish or exit it; archive never exits panes"),
+            Err(v) if v.state == crate::verify::VerificationState::Gone => Ok(()),
+            // Native /exit leaves a shell in the recorded terminal. A fresh,
+            // identity-bound absence of its CLI is sufficient after exit was observed.
+            Err(_) if run.exited_ms.is_some() && crate::verify::cli_absent_in_recorded_terminal(run,&panes,&endpoint.session()) => Ok(()),
+            Err(v) => anyhow::bail!("Archive refused: reconcile run identity first: {}", v.reason),
+        }
+    }
+
+    /// Called while the final Store lock is held, closing the gap between
+    /// asynchronous absence reads and the atomic archive transaction.
+    fn validate_recorded_endpoint(&self, data: &crate::state::StateData, run: &Run) -> Result<()> {
+        let configured = if run.host == LOCAL_HOST {
+            data.local_herdr_target.as_ref()
+        } else {
+            let record = data
+                .hosts
+                .iter()
+                .find(|h| h.id == run.host)
+                .context("archive host disappeared")?;
+            let link = self
+                .remotes
+                .lock()
+                .unwrap()
+                .get(&run.host)
+                .cloned()
+                .context("archive host unavailable")?;
+            anyhow::ensure!(
+                run.spoke_id.is_some()
+                    && record.spoke_id == run.spoke_id
+                    && link.pinned() == run.spoke_id
+                    && link.is_connected(),
+                "Run host identity or connection changed; reconcile first"
+            );
+            anyhow::ensure!(
+                link.status().herdr_target.as_ref() == run.herdr_target.as_ref(),
+                "Run live host target changed"
+            );
+            record.herdr_target.as_ref()
+        };
+        anyhow::ensure!(
+            configured.is_some() && configured == run.herdr_target.as_ref(),
+            "Run configured host target changed; reconcile first"
+        );
+        if run.host == LOCAL_HOST {
+            anyhow::ensure!(
+                configured == Some(&self.herdr.target()),
+                "Run local endpoint changed"
+            );
+        }
+        Ok(())
+    }
+
+    async fn set_scope_archived(
+        &self,
+        scope: &crate::lifecycle::Scope,
+        archived: bool,
+        anyway: bool,
+    ) -> Result<Vec<crate::lifecycle::ArchiveBlocker>> {
+        let _guard = self.interactions.lock().await;
+        let runs = {
+            let mut store = self.store.lock().unwrap();
+            // Repeated requests reconcile the recorded action without a fresh mutation.
+            if store.data.scope_archive(scope)?.is_some() == archived {
+                store.set_scope_archived(scope, archived, anyway, &[])?;
+                return Ok(Vec::new());
+            }
+            store.data.scope_runs(scope)?
+        };
+        let mut blockers = Vec::new();
+        if archived {
+            for run in &runs {
+                if let Err(error) = self.verify_archive_absence(run).await {
+                    blockers.push(crate::lifecycle::ArchiveBlocker {
+                        run_id: run.id.clone(),
+                        reason: error.to_string(),
+                    });
+                }
+            }
+        }
+        let mut store = self.store.lock().unwrap();
+        if archived {
+            blockers.extend(
+                store
+                    .data
+                    .archive_pending_blockers(&store.data.scope_runs(scope)?, anyway),
+            );
+            for run in &runs {
+                if let Err(error) = self.validate_recorded_endpoint(&store.data, run) {
+                    blockers.push(crate::lifecycle::ArchiveBlocker {
+                        run_id: run.id.clone(),
+                        reason: error.to_string(),
+                    });
+                }
+            }
+        }
+        if !blockers.is_empty() {
+            return Ok(blockers);
+        }
+        store.set_scope_archived(scope, archived, anyway, &runs)?;
+        Ok(Vec::new())
+    }
+
+    /// Collect every known native blocker before taking the final state lock.
+    async fn deletion_absence_blockers(&self, runs: &[Run]) -> Vec<crate::deletion::Blocker> {
+        let mut blockers = Vec::new();
+        for run in runs {
+            if let Err(error) = self.verify_archive_absence(run).await {
+                blockers.push(crate::deletion::Blocker::run(run, error));
+            }
+        }
+        blockers
+    }
+    fn validate_deletion_records(
+        &self,
+        data: &crate::state::StateData,
+        target: &crate::deletion::Target,
+        runs: &[Run],
+        mut blockers: Vec<crate::deletion::Blocker>,
+    ) -> Result<()> {
+        blockers.extend(data.deletion_blockers(target)?);
+        for run in runs {
+            if let Err(error) = self.validate_recorded_endpoint(data, run) {
+                blockers.push(crate::deletion::Blocker::run(run, error));
+            }
+        }
+        if data.deletion_runs(target)? != runs {
+            blockers.push(data.deletion_blocker(
+                target,
+                "Descendants changed during deletion checks; refresh and review again",
+            ));
+        }
+        crate::deletion::reject_blockers(blockers)
+    }
+    async fn preview_deletion(
+        &self,
+        target: &crate::deletion::Target,
+    ) -> Result<crate::deletion::Preview> {
+        let _guard = self.interactions.lock().await;
+        let runs = self.store.lock().unwrap().data.deletion_runs(target)?;
+        let blockers = self.deletion_absence_blockers(&runs).await;
+        let store = self.store.lock().unwrap();
+        self.validate_deletion_records(&store.data, target, &runs, blockers)?;
+        store.data.deletion_preview(target)
+    }
+    async fn delete_records(
+        &self,
+        expected: &crate::deletion::Preview,
+        confirmation: &str,
+    ) -> Result<()> {
+        let _guard = self.interactions.lock().await;
+        anyhow::ensure!(
+            confirmation == expected.confirmation,
+            "Type the current slug or run name exactly to confirm deletion"
+        );
+        let runs = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .deletion_runs(&expected.target)?;
+        let blockers = self.deletion_absence_blockers(&runs).await;
+        let mut store = self.store.lock().unwrap();
+        self.validate_deletion_records(&store.data, &expected.target, &runs, blockers)?;
+        store.delete_records(expected, confirmation, &runs)?;
+        self.client_versions
+            .lock()
+            .unwrap()
+            .retain_runs(&store.data.runs);
+        Ok(())
+    }
+    fn deletion_error(&self, error: anyhow::Error, target: &crate::deletion::Target) -> Response {
+        let blockers = if let Some(blocked) = error.downcast_ref::<crate::deletion::Blocked>() {
+            blocked.0.clone()
+        } else {
+            vec![self
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .deletion_blocker(target, error.to_string())]
+        };
+        Response::DeletionBlocked {
+            ok: false,
+            error: error.to_string(),
+            blockers,
+        }
+    }
+
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
     /// never receives the action.
     async fn focus(&self, run_id: &str) -> Result<RunView> {
@@ -1555,7 +3792,8 @@ impl Hub {
             .host_panes(&run.host)
             .await
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
-        let verification = verify(&run, &panes, &self.endpoint_for_run(&run)?.session());
+        let frame = crate::continuation::presence_frame(&run, &panes);
+        let verification = verify(&run, &frame, &self.endpoint_for_run(&run)?.session());
         if !verification.controls.iter().any(|c| c == "focus") {
             anyhow::bail!("refused: {} ({})", verification.reason, run.id);
         }
@@ -1596,9 +3834,18 @@ impl Hub {
         let Ok(run) = self.recorded_run(id) else {
             return;
         };
-        if run.archived_ms.is_some()
+        if run
+            .continuations
+            .iter()
+            .any(|a| a.preview.action == crate::continuation::Action::Resume)
+            || run.archived_ms.is_some()
+            || run.exited_ms.is_some()
+            || run.controls_unsettled()
             || run.status != RunStatus::Running
-            || run.launch.is_none()
+            || run
+                .launch
+                .as_ref()
+                .is_none_or(|l| l.final_prompt.is_empty())
             || run.launch_prompt_outcome.is_some()
         {
             return;
@@ -1660,7 +3907,12 @@ impl Hub {
             let Some(settings) = &run.launch else {
                 return;
             };
+            if settings.final_prompt.is_empty() {
+                return;
+            }
             if run.archived_ms.is_some()
+                || run.exited_ms.is_some()
+                || run.controls_unsettled()
                 || run.status != RunStatus::Running
                 || run.launch_prompt_outcome.is_some()
             {
@@ -1782,12 +4034,11 @@ impl Hub {
                 }
             }
         } else {
-            match crate::mcp::launch_setup(
+            match crate::mcp::launch_setup_for_run(
                 &self.mcp.dir,
                 &self.mcp.exe,
                 &self.mcp.socket,
-                &run.id,
-                &run.cli,
+                &run,
             ) {
                 Ok(setup) => setup,
                 Err(e) => return fail(format!("could not prepare MCP configuration: {e:#}"), true),
@@ -1810,7 +4061,7 @@ impl Hub {
                 }
             }
         }
-        let label = launch_tab_label(&run);
+        let label = continuation_label(&run);
         let tab = match herdr
             .create_tab(
                 crate::host::RequestIdentity {
@@ -1852,22 +4103,68 @@ impl Hub {
             r.terminal_id = tab.terminal_id.clone();
             r.detail = format!("Starting {}", cli_label(&run.cli));
         });
-        match herdr
-            .start_agent(
-                crate::host::RequestIdentity {
-                    id: &format!("{}:start", run.id),
-                    spoke: run.spoke_id.as_deref(),
-                    session: &run.herdr_session,
-                    target: run.herdr_target.as_ref(),
-                },
-                &run.id,
-                &run.cli,
-                &tab.pane_id,
-                &agent_args,
-                READY_TIMEOUT,
-            )
-            .await
-        {
+        let resume = run
+            .continuations
+            .last()
+            .filter(|a| a.preview.action == crate::continuation::Action::Resume);
+        let started = if let Some(attempt) = resume {
+            let native = match &attempt.preview.native_session {
+                Some(native) => native,
+                None => return fail("Missing native resume witness".into(), false),
+            };
+            herdr
+                .resume_native(
+                    crate::host::RequestIdentity {
+                        id: &format!("{}:resume:{}", run.id, attempt.request_id),
+                        spoke: run.spoke_id.as_deref(),
+                        session: &run.herdr_session,
+                        target: run.herdr_target.as_ref(),
+                    },
+                    &tab,
+                    native,
+                    run.agent_session.as_deref().unwrap_or_default(),
+                    &agent_args,
+                )
+                .await
+        } else {
+            herdr
+                .start_agent(
+                    crate::host::RequestIdentity {
+                        id: &format!("{}:start", run.id),
+                        spoke: run.spoke_id.as_deref(),
+                        session: &run.herdr_session,
+                        target: run.herdr_target.as_ref(),
+                    },
+                    &run.id,
+                    &run.cli,
+                    &tab.pane_id,
+                    &agent_args,
+                    READY_TIMEOUT,
+                )
+                .await
+        };
+        if resume.is_some() {
+            match started {
+                Ok(()) => {
+                    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+                    while tokio::time::Instant::now() < deadline {
+                        match self.confirm_resume_binding(&run.id).await {Ok(true)=>return,Ok(false)=>{},Err(error)=>return self.set(&run.id,|r|{r.status=RunStatus::Unknown;r.detail=format!("Resume identity remains unknown: {error:#}. Nothing will be repeated");})};
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    self.set(&run.id,|r|{r.status=RunStatus::Unknown;r.detail="Resume outcome unknown: no current process-bound original UUID. Inspect the provisional pane; nothing will be repeated".into();});
+                }
+                Err(error) if error.kind == "resume_refused" => return fail(error.message, false),
+                Err(error) => self.set(&run.id, |r| {
+                    r.status = RunStatus::Unknown;
+                    r.detail = format!(
+                        "Resume admission outcome unknown: {}. Nothing will be repeated",
+                        error.message
+                    );
+                }),
+            }
+            return;
+        }
+        match started {
             Ok(()) => {
                 let identity = herdr
                     .panes()
@@ -1881,6 +4178,14 @@ impl Hub {
                         })
                     })
                     .and_then(|p| p.agent_session);
+                if run
+                    .continuations
+                    .last()
+                    .is_some_and(|a| a.preview.action == crate::continuation::Action::Resume)
+                    && (identity.is_none() || identity != run.agent_session)
+                {
+                    return self.set(&run.id, |r| { r.status = RunStatus::Unknown; r.detail = "Resume outcome unknown: original native session was not observed; nothing will be resent".into(); });
+                }
                 self.set(&run.id, |r| {
                     r.status = RunStatus::Running;
                     r.detail = format!("{} is ready", cli_label(&run.cli));
@@ -1913,6 +4218,14 @@ impl Hub {
                     })
                 });
                 if let Some(live) = blocked {
+                    if run
+                        .continuations
+                        .last()
+                        .is_some_and(|a| a.preview.action == crate::continuation::Action::Resume)
+                        && (live.agent_session.is_none() || live.agent_session != run.agent_session)
+                    {
+                        return self.set(&run.id, |r| { r.status = RunStatus::Unknown; r.detail = "Resume outcome unknown: blocked CLI did not prove the same native session".into(); });
+                    }
                     return self.set(&run.id, |r| {
                         r.status = RunStatus::Running;
                         if !r.pin_session(live.agent_session) {
@@ -1975,6 +4288,13 @@ impl Hub {
                         })
                     });
                     if let Some(live) = live {
+                        if run.continuations.last().is_some_and(|a| {
+                            a.preview.action == crate::continuation::Action::Resume
+                        }) && (live.agent_session.is_none()
+                            || live.agent_session != run.agent_session)
+                        {
+                            return self.set(&run.id,|r|{r.status=RunStatus::Unknown;r.detail="Resume outcome unknown: original native session was not observed after trust".into();r.awaiting_owner=None;});
+                        }
                         return self.set(&run.id, |r| {
                             r.awaiting_owner = None;
                             r.status = RunStatus::Running;
@@ -2017,6 +4337,13 @@ impl Hub {
     /// The question, only if it belongs to `run_id`.
     fn scoped_question(&self, run_id: &str, question_id: &str) -> Result<Question> {
         let store = self.store.lock().unwrap();
+        let run = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .context("unknown run")?;
+        anyhow::ensure!(run.exited_ms.is_none() && !run.control_actions.iter().any(|a| a.action==crate::run_controls::Action::Exit && a.unsettled()), "Agent exited or exit remains uncertain; saved answers wait for explicit verified resume or owner reconciliation");
         match store.question(question_id) {
             Some(q) if q.run_id == run_id => Ok(q.clone()),
             _ => anyhow::bail!("run {run_id} has no question {question_id}"),
@@ -2058,12 +4385,113 @@ impl Hub {
         }
     }
 
-    async fn handle(self: &Arc<Self>, req: Request) -> Response {
+    async fn dispatch(
+        self: &Arc<Self>,
+        req: Request,
+        authenticated_settings: Option<crate::workflow::EffectiveLaunch>,
+    ) -> Response {
         let err = |e: anyhow::Error| Response::Err {
             ok: false,
             error: e.to_string(),
         };
+        let reporting_run = match &req {
+            Request::ReportStatus { run_id, .. }
+            | Request::AskQuestion { run_id, .. }
+            | Request::AskQuestionBatch { run_id, .. }
+            | Request::GetQuestionBatch { run_id, .. }
+            | Request::WaitAnswer { run_id, .. }
+            | Request::AckDelivery { run_id, .. }
+            | Request::ReportArtifact { run_id, .. }
+            | Request::ReportPush { run_id, .. } => Some(run_id),
+            _ => None,
+        };
+        if let Some(id) = reporting_run {
+            if self.recorded_run(id).is_ok_and(|r| {
+                r.continuations
+                    .last()
+                    .is_some_and(|a| a.preview.action == crate::continuation::Action::Resume)
+                    && r.exited_ms.is_none()
+                    && r.status != RunStatus::Running
+            }) {
+                return err(anyhow::anyhow!("Native resume identity is not yet verified; prior questions and reports remain private"));
+            }
+        }
         match req {
+            Request::ConfirmAuthentication { .. }
+            | Request::AuthenticationConfirmationStatus { .. } => err(anyhow::anyhow!(
+                "Authentication confirmation cannot be nested"
+            )),
+            Request::AuthenticationStatus { host_id, force } => {
+                match self.authentication_status(&host_id, force).await {
+                    Ok(authentication) => Response::AuthenticationStatus {
+                        ok: true,
+                        authentication,
+                    },
+                    Err(e) => err(e),
+                }
+            }
+            Request::Diagnostics { host_id } => match self
+                .diagnostics_with_timeout(&host_id, Duration::from_secs(30))
+                .await
+            {
+                Ok(diagnostics) => Response::Diagnostics {
+                    ok: true,
+                    diagnostics,
+                },
+                Err(error) => err(error),
+            },
+            Request::Continuations { run_id } => {
+                let observed = self.recorded_run(&run_id);
+                match observed {
+                    Ok(run) => {
+                        let panes = self.host_panes(&run.host).await;
+                        let run = match self.record_run_observation(&run, &panes) {
+                            Ok(run) => run,
+                            Err(e) => return err(e),
+                        };
+                        let absence = self.verify_archive_absence(&run).await.err();
+                        let store = self.store.lock().unwrap();
+                        let mut continuation = crate::continuation::view(&store.data, &run);
+                        if let Some(error) = absence {
+                            for capability in
+                                [&mut continuation.resume, &mut continuation.launch_again]
+                            {
+                                if capability.enabled {
+                                    capability.enabled = false;
+                                    capability.reason = error.to_string();
+                                }
+                            }
+                        }
+                        Response::Continuations {
+                            ok: true,
+                            continuation,
+                        }
+                    }
+                    Err(e) => err(e),
+                }
+            }
+            Request::PreviewContinuation { run_id, action } => {
+                match self.continuation_preview(&run_id, action).await {
+                    Ok(continuation_preview) => Response::ContinuationPreview {
+                        ok: true,
+                        continuation_preview,
+                    },
+                    Err(e) => err(e),
+                }
+            }
+            Request::ContinueRun {
+                request_id,
+                expected,
+            } => match self.continue_run(&request_id, &expected).await {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::ContinuationStatus { request_id } => {
+                match self.continuation_status(&request_id).await {
+                    Ok(run) => Response::WorkflowLaunchStatus { ok: true, run },
+                    Err(e) => err(e),
+                }
+            }
             Request::Planning => Response::Planning {
                 ok: true,
                 planning: self.store.lock().unwrap().data.planning.clone(),
@@ -2136,6 +4564,37 @@ impl Hub {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
             },
+            Request::PrepareMapDecision {
+                map_id,
+                ticket,
+                authority,
+                revision,
+                request_id,
+                answer,
+            } => {
+                match self
+                    .prepare_map_decision(
+                        &map_id,
+                        ticket,
+                        authority,
+                        revision,
+                        &request_id,
+                        &answer,
+                    )
+                    .await
+                {
+                    Ok(decision) => Response::DecisionStatus { ok: true, decision },
+                    Err(error) => err(error),
+                }
+            }
+            Request::MapDecisionStatus {
+                map_id,
+                ticket,
+                request_id,
+            } => match self.map_decision_status(&map_id, ticket, &request_id).await {
+                Ok(decision) => Response::DecisionStatus { ok: true, decision },
+                Err(error) => err(error),
+            },
             Request::ResolveMapDecision {
                 map_id,
                 ticket,
@@ -2166,6 +4625,9 @@ impl Hub {
                     },
                 },
             },
+            Request::Wayfinder { .. } => err(anyhow::anyhow!(
+                "Wayfinder must pass the shared source authentication admission"
+            )),
             Request::PreviewSource { request, options } => {
                 match self.source_preview(&request, &options).await {
                     Ok(source_preview) => Response::SourcePreview {
@@ -2688,8 +5150,25 @@ impl Hub {
                 cwd,
                 cli,
                 host,
+                prompt,
             } => {
-                let host = host.as_deref().unwrap_or(LOCAL_HOST);
+                let launch = match authenticated_settings.map(Ok).unwrap_or_else(|| {
+                    self.direct_launch(
+                        &workstream_id,
+                        &cwd,
+                        cli.as_deref(),
+                        prompt.as_deref(),
+                        host.as_deref(),
+                        agent_kind,
+                    )
+                }) {
+                    Ok(v) => v,
+                    Err(e) => return err(e),
+                };
+                let cli = launch.cli.clone();
+                let host = launch.host.clone();
+                let host = host.as_str();
+                let agent_kind = launch.agent_kind;
                 if host != LOCAL_HOST {
                     if let Err(e) = self.ensure_host_connected(
                         host,
@@ -2726,7 +5205,7 @@ impl Hub {
                             host,
                             agent_kind,
                         },
-                        None,
+                        Some(launch),
                         None,
                     )
                     .await
@@ -2735,31 +5214,134 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::Settings => Response::Settings {
+                ok: true,
+                settings: self.settings_view(),
+            },
+            Request::SaveSettings { revision, config } => {
+                match self.save_settings(revision, config).await {
+                    Ok(settings) => Response::Settings { ok: true, settings },
+                    Err(error) => err(error),
+                }
+            }
             Request::Hosts => Response::Hosts {
                 ok: true,
                 hosts: self.host_views(),
             },
-            Request::DismissHost { host_id, outage } => match self.remotes.get(&host_id) {
-                Some(l) => {
-                    if let Err(e) = l.dismiss(outage) {
-                        return err(e);
+            Request::DismissHost { host_id, outage } => {
+                let link = self.remotes.lock().unwrap().get(&host_id).cloned();
+                match link {
+                    Some(l) => {
+                        if let Err(e) = l.dismiss(outage) {
+                            return err(e);
+                        }
+                        Response::Hosts {
+                            ok: true,
+                            hosts: self.host_views(),
+                        }
                     }
-                    Response::Hosts {
-                        ok: true,
-                        hosts: self.host_views(),
-                    }
+                    None => err(anyhow::anyhow!("unknown host {host_id}")),
                 }
-                None => err(anyhow::anyhow!("unknown host {host_id}")),
-            },
-            Request::RebindHost { host_id, spoke_id } => match self.remotes.get(&host_id) {
-                Some(l) => match l.rebind(&spoke_id).await {
-                    Ok(()) => Response::Hosts {
-                        ok: true,
-                        hosts: self.host_views(),
+            }
+            Request::RebindHost { host_id, spoke_id } => {
+                let link = self.remotes.lock().unwrap().get(&host_id).cloned();
+                match link {
+                    Some(l) => match l.rebind(&spoke_id).await {
+                        Ok(()) => Response::Hosts {
+                            ok: true,
+                            hosts: self.host_views(),
+                        },
+                        Err(e) => err(e),
                     },
-                    Err(e) => err(e),
+                    None => err(anyhow::anyhow!("unknown host {host_id}")),
+                }
+            }
+            Request::PreviewDeletion { target } => match self.preview_deletion(&target).await {
+                Ok(deletion_preview) => Response::DeletionPreview {
+                    ok: true,
+                    deletion_preview,
                 },
-                None => err(anyhow::anyhow!("unknown host {host_id}")),
+                Err(e) => self.deletion_error(e, &target),
+            },
+            Request::DeleteRecords {
+                expected,
+                confirmation,
+            } => match self.delete_records(&expected, &confirmation).await {
+                Ok(()) => Response::Done { ok: true },
+                Err(e) => self.deletion_error(e, &expected.target),
+            },
+            Request::SetScopeArchived {
+                scope,
+                archived,
+                anyway,
+            } => match self.set_scope_archived(&scope, archived, anyway).await {
+                Ok(blockers) => Response::ScopeLifecycle {
+                    ok: blockers.is_empty(),
+                    error: (!blockers.is_empty()).then(|| {
+                        "Archive blocked; open the listed runs to resolve these items".into()
+                    }),
+                    blockers,
+                },
+                Err(e) => err(e),
+            },
+            Request::ObserveMcpClient { .. } => err(anyhow::anyhow!(
+                "Native client metadata requires its authenticated local bridge connection"
+            )),
+            Request::DismissExitedApproval {
+                run_id,
+                expected_exited_ms,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .dismiss_exited_approval(&run_id, expected_exited_ms)
+            {
+                Ok(()) => Response::Done { ok: true },
+                Err(e) => err(e),
+            },
+            Request::ConfirmControlRunning {
+                run_id,
+                request_id,
+                expected,
+            } => match self
+                .confirm_control_running(&run_id, &request_id, expected)
+                .await
+            {
+                Ok(controls) => Response::RunControls { ok: true, controls },
+                Err(e) => err(e),
+            },
+            Request::RunControls { run_id } => match self.run_controls(&run_id).await {
+                Ok(controls) => Response::RunControls { ok: true, controls },
+                Err(e) => err(e),
+            },
+            Request::KeepAutoCloseOpen {
+                run_id,
+                expected_started_ms,
+            } => match self
+                .keep_auto_close_open(&run_id, expected_started_ms)
+                .await
+            {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::CloseAutoCloseNow {
+                run_id,
+                expected_started_ms,
+            } => match self.auto_close_execute(&run_id, expected_started_ms).await {
+                Ok(run) => Response::Run { ok: true, run },
+                Err(e) => err(e),
+            },
+            Request::ControlRun {
+                run_id,
+                request_id,
+                action,
+                expected,
+            } => match self
+                .control_run(&run_id, &request_id, action, expected)
+                .await
+            {
+                Ok(controls) => Response::RunControls { ok: true, controls },
+                Err(e) => err(e),
             },
             Request::ArchiveRun { run_id, anyway } => match self.archive_run(&run_id, anyway).await
             {
@@ -2809,8 +5391,12 @@ impl Hub {
                             .iter()
                             .filter(|r| {
                                 pending.contains(r.id.as_str())
+                                    || r.completion_needs_attention()
                                     || r.attention_since_ms.is_some()
                                     || r.awaiting_owner.is_some()
+                                    || r.pending_exited_approval()
+                                    || r.controls_unsettled()
+                                    || crate::run_controls::claim_needs_attention(&store.data, r)
                                     || !r.unacknowledged_input_ids().is_empty()
                                     || (affected_by_outage(
                                         r,
@@ -2942,10 +5528,14 @@ impl Hub {
                 agent_kind,
                 workstream_id,
                 pane_id,
-            } => match self.adopt(&workstream_id, &pane_id, agent_kind).await {
-                Ok(run) => Response::Run { ok: true, run },
-                Err(e) => err(e),
-            },
+            } => {
+                let kind = agent_kind
+                    .unwrap_or_else(|| self.store.lock().unwrap().data.launch_defaults.agent_kind);
+                match self.adopt(&workstream_id, &pane_id, kind).await {
+                    Ok(run) => Response::Run { ok: true, run },
+                    Err(e) => err(e),
+                }
+            }
             Request::FocusRun { run_id } => match self.focus(&run_id).await {
                 Ok(v) => Response::RunView { ok: true, run: v },
                 Err(e) => err(e),
@@ -2954,14 +5544,15 @@ impl Hub {
                 run_id,
                 message,
                 completed,
+                completion_outcome,
             } => {
                 self.capture_reporting_session(&run_id).await;
-                match self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .report_completion(&run_id, &message, completed)
-                {
+                match self.store.lock().unwrap().report_completion_outcome(
+                    &run_id,
+                    &message,
+                    completed,
+                    completion_outcome,
+                ) {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),
                 }
@@ -2979,6 +5570,50 @@ impl Hub {
                     .ask_question(&run_id, &text, &choices)
                 {
                     Ok(question) => Response::Question { ok: true, question },
+                    Err(e) => err(e),
+                }
+            }
+            Request::AskQuestionBatch {
+                run_id,
+                request_id,
+                questions,
+            } => {
+                self.capture_reporting_session(&run_id).await;
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .ask_question_batch(&run_id, &request_id, questions)
+                {
+                    Ok(view) => Response::QuestionBatch { ok: true, view },
+                    Err(e) => err(e),
+                }
+            }
+            Request::GetQuestionBatch { run_id, batch_id } => {
+                match self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .question_batch(&run_id, &batch_id)
+                {
+                    Ok(view) => Response::QuestionBatch { ok: true, view },
+                    Err(e) => err(e),
+                }
+            }
+            Request::AnswerQuestionBatch {
+                batch_id,
+                submission,
+            } => {
+                let result = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .answer_question_batch(&batch_id, submission);
+                match result {
+                    Ok(view) => {
+                        self.answered.notify_waiters();
+                        Response::QuestionBatch { ok: true, view }
+                    }
                     Err(e) => err(e),
                 }
             }
@@ -3004,10 +5639,12 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Questions => {
-                let mut questions = self.store.lock().unwrap().data.questions.clone();
+                let store = self.store.lock().unwrap();
+                let mut questions = store.data.questions.clone();
                 questions.reverse();
                 Response::Questions {
                     ok: true,
+                    batches: store.data.question_batches.clone(),
                     questions,
                 }
             }
@@ -3149,40 +5786,62 @@ async fn monitor(hub: Arc<Hub>) {
             tokio::time::sleep(HOST_POLL).await;
         }
     });
-    for (id, link) in &hub.remotes {
-        let (id, link, hub) = (id.clone(), link.clone(), hub.clone());
-        tasks.spawn(async move {
-            loop {
-                let was_connected = link.is_connected();
-                if link.ping().await {
-                    if !was_connected {
-                        let ids: HashSet<_> = hub
-                            .store
-                            .lock()
-                            .unwrap()
-                            .data
-                            .runs
-                            .iter()
-                            .filter(|r| r.host == id)
-                            .map(|r| r.id.clone())
-                            .collect();
-                        hub.reconcile_retries
-                            .lock()
-                            .unwrap()
-                            .retain(|run, _| !ids.contains(run));
-                    }
-                    hub.sync_remote_host(&id, &link).await;
-                    hub.reconcile_host(&id, &link).await;
-                    let panes = hub.host_panes(&id).await;
-                    hub.record_attention_observation(&id, &panes);
-                }
-                tokio::time::sleep(HOST_POLL).await;
+    let mut monitored: BTreeMap<String, Arc<Link>> = BTreeMap::new();
+    loop {
+        let snapshot = hub.remotes.lock().unwrap().clone();
+        for (id, link) in snapshot {
+            if monitored
+                .get(&id)
+                .is_some_and(|old| Arc::ptr_eq(old, &link))
+            {
+                continue;
             }
-        });
-    }
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            std::panic::resume_unwind(error.into_panic());
+            monitored.insert(id.clone(), link.clone());
+            let (id, link, hub) = (id.clone(), link.clone(), hub.clone());
+            tasks.spawn(async move {
+                loop {
+                    if !hub
+                        .remotes
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &link))
+                    {
+                        break;
+                    }
+                    let was_connected = link.is_connected();
+                    if link.ping().await {
+                        if !was_connected {
+                            let ids: HashSet<_> = hub
+                                .store
+                                .lock()
+                                .unwrap()
+                                .data
+                                .runs
+                                .iter()
+                                .filter(|r| r.host == id)
+                                .map(|r| r.id.clone())
+                                .collect();
+                            hub.reconcile_retries
+                                .lock()
+                                .unwrap()
+                                .retain(|run, _| !ids.contains(run));
+                        }
+                        hub.sync_remote_host(&id, &link).await;
+                        hub.reconcile_host(&id, &link).await;
+                        let panes = hub.host_panes(&id).await;
+                        hub.record_attention_observation(&id, &panes);
+                    }
+                    tokio::time::sleep(HOST_POLL).await;
+                }
+            });
+        }
+        monitored.retain(|id, _| hub.remotes.lock().unwrap().contains_key(id));
+        tokio::time::sleep(HOST_POLL).await;
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                std::panic::resume_unwind(error.into_panic());
+            }
         }
     }
 }
@@ -3229,6 +5888,35 @@ impl Hub {
             session: &session,
             target: Some(&target),
         };
+        let retired: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .retired_runs
+            .iter()
+            .filter(|(_, r)| {
+                r.remote_pending
+                    && r.host == host
+                    && r.spoke_id.as_deref() == Some(spoke.as_str())
+                    && r.target.as_ref() == Some(&target)
+            })
+            .take(crate::remote_mcp::SYNC_ITEMS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !retired.is_empty() {
+            match link.retire_agents(&identity, retired.clone()).await {
+                Ok(()) => {
+                    if let Err(error) = self.store.lock().unwrap().complete_retirements(&retired) {
+                        eprintln!("Remote retirement acknowledgment pending: {error:#}");
+                    }
+                }
+                Err(error) => eprintln!(
+                    "Remote capability retirement pending for {host}: {}",
+                    error.message
+                ),
+            }
+        }
         let binding = format!("{spoke}:{session}");
         let (answers, after) = {
             let store = self.store.lock().unwrap();
@@ -3249,6 +5937,8 @@ impl Hub {
                 };
                 let run = store.data.runs.iter().find(|r| {
                     r.id == q.run_id
+                        && r.exited_ms.is_none()
+                        && r.control_actions.iter().all(|a| !a.unsettled())
                         && r.archived_ms.is_none()
                         && r.host == host
                         && r.spoke_id.as_deref() == Some(spoke.as_str())
@@ -3259,6 +5949,9 @@ impl Hub {
                 answers.push(crate::remote_mcp::RemoteAnswer {
                     run_id: run.id.clone(),
                     question_id: q.id.clone(),
+                    note: q.note.clone(),
+                    shared_note: q.shared_note.clone(),
+                    batch_id: q.batch_id.clone(),
                     answer,
                 });
                 if answers.len() > crate::remote_mcp::SYNC_ITEMS
@@ -3297,7 +5990,13 @@ impl Hub {
             let result =
                 {
                     let mut store = self.store.lock().unwrap();
-                    if store.data.runs.iter().any(|run| {
+                    if store.data.retired_runs.get(&event.run_id).is_some_and(|r| {
+                        r.host == host
+                            && r.spoke_id.as_deref() == Some(spoke.as_str())
+                            && r.target.as_ref() == Some(&target)
+                    }) {
+                        Ok(()) // Retired capability: acknowledge disposal, without importing payload.
+                    } else if store.data.runs.iter().any(|run| {
                         run.id == event.run_id && run.herdr_target.as_ref() == Some(&target)
                     }) {
                         store.apply_remote_event(host, &spoke, &session, &event)
@@ -3473,6 +6172,17 @@ impl Hub {
     }
 }
 
+fn continuation_label(run: &Run) -> String {
+    match run
+        .continuations
+        .last()
+        .filter(|a| a.preview.action == crate::continuation::Action::Resume)
+    {
+        Some(a) => format!("{} {} resume {}", run.cli, run.id, a.request_id),
+        None => format!("{} {}", run.cli, run.id),
+    }
+}
+
 /// Longest accepted request line, in bytes, including the newline.
 const MAX_LINE: u64 = 1 << 20;
 
@@ -3514,6 +6224,7 @@ async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
 }
 
 async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
+    let peer = stream.peer_cred().ok();
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
@@ -3532,6 +6243,26 @@ async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
             return Ok(());
         }
         let resp = match serde_json::from_slice::<Request>(&buf) {
+            // A client that hangs up mid-request (a cancelled agent call) must
+            // not leave its handler waiting, or consume an answer unseen.
+            Ok(Request::ObserveMcpClient { hello }) => {
+                let result = match peer
+                    .as_ref()
+                    .and_then(|p| p.pid().map(|pid| (pid, p.uid())))
+                {
+                    Some((pid, uid)) if pid > 0 && uid == unsafe { libc::geteuid() } => {
+                        hub.observe_mcp_client(hello, pid as u32, uid).await
+                    }
+                    _ => Err(anyhow::anyhow!("Native peer process identity unavailable")),
+                };
+                match result {
+                    Ok(()) => Response::Done { ok: true },
+                    Err(e) => Response::Err {
+                        ok: false,
+                        error: e.to_string(),
+                    },
+                }
+            }
             Ok(req @ (Request::WaitAnswer { .. } | Request::DecideTrust { .. })) => {
                 tokio::select! {
                     resp = hub.handle(req) => resp,
@@ -3548,6 +6279,60 @@ async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
     }
 }
 
+/// Each callback belongs to one configured route. Removed/replaced links can
+/// finish an observation, but cannot enroll or overwrite the current route.
+fn configured_link(
+    store: &Arc<Mutex<Store>>,
+    cfg: RemoteConfig,
+    target: Option<crate::herdr::HerdrTarget>,
+) -> Arc<Link> {
+    let epoch = crate::random_hex(12);
+    let (pinned, saved) = {
+        let mut store = store.lock().unwrap();
+        let host = if let Some(index) = store.data.hosts.iter().position(|h| h.id == cfg.id) {
+            &mut store.data.hosts[index]
+        } else {
+            store.data.hosts.push(crate::state::HostRecord {
+                id: cfg.id.clone(),
+                target: cfg.target.clone(),
+                spoke_id: None,
+                link_status: None,
+                herdr_target: None,
+            });
+            store.data.hosts.last_mut().unwrap()
+        };
+        host.target = cfg.target.clone();
+        if let Some(target) = target {
+            host.herdr_target = Some(target);
+        }
+        let values = (host.spoke_id.clone(), host.link_status.clone());
+        store
+            .data
+            .remote_config_epochs
+            .insert(cfg.id.clone(), epoch.clone());
+        values
+    };
+    let (st, id, key) = (store.clone(), cfg.id.clone(), epoch.clone());
+    let save_pin: crate::host::PinSaver = Box::new(move |pin| {
+        let mut store = st.lock().unwrap();
+        anyhow::ensure!(
+            store.data.remote_config_epochs.get(&id) == Some(&key),
+            "host route was replaced; obsolete enrollment refused"
+        );
+        store.set_host_pin(&id, pin)
+    });
+    let (st, id, key) = (store.clone(), cfg.id.clone(), epoch);
+    let save_status: crate::host::StatusSaver = Box::new(move |status| {
+        let mut store = st.lock().unwrap();
+        anyhow::ensure!(
+            store.data.remote_config_epochs.get(&id) == Some(&key),
+            "host route was replaced; obsolete observation refused"
+        );
+        store.set_host_status(&id, status)
+    });
+    Link::new(cfg, pinned, saved, save_pin, save_status)
+}
+
 /// Serve on an already-bound listener until the task is dropped.
 pub async fn run(
     listener: BoundSocket,
@@ -3556,46 +6341,67 @@ pub async fn run(
     mcp: McpSetup,
     remotes: Vec<RemoteConfig>,
 ) -> Result<()> {
+    let dir = mcp
+        .dir
+        .parent()
+        .context("MCP directory has no state parent")?;
+    let mut settings = crate::settings::Settings::open(dir, Default::default())?;
+    settings.active_restart.herdr_bin = herdr.bin.clone();
+    settings.active_restart.herdr_session = herdr.session.clone();
+    run_configured(listener, store, herdr, mcp, remotes, settings).await
+}
+
+pub async fn run_configured(
+    listener: BoundSocket,
+    store: Store,
+    herdr: HerdrClient,
+    mcp: McpSetup,
+    remotes: Vec<RemoteConfig>,
+    settings: crate::settings::Settings,
+) -> Result<()> {
     let mut store = store;
-    // Persist the explicitly configured local selector, never rewriting run pins.
-    if store
+    let config = settings.effective();
+    store.data.launch_defaults = config.defaults.clone();
+    // Config is authoritative once the owner has selected Local, including an
+    // explicit Automatic choice. Untouched legacy Core identity is preserved.
+    // Neither path rewrites a historical run's recorded target.
+    if config.local_target_selected || config.local_target.is_some() {
+        store.data.local_herdr_target = Some(
+            config
+                .local_target
+                .clone()
+                .unwrap_or_else(|| herdr.target()),
+        );
+    } else if store
         .data
         .local_herdr_target
         .as_ref()
         .is_none_or(|t| t.backend == crate::herdr::HerdrBackend::Tui)
     {
         store.data.local_herdr_target = Some(herdr.target());
-        store.save()?;
     }
+    store.save()?;
     let store = Arc::new(Mutex::new(store));
     let mut links = BTreeMap::new();
     for cfg in remotes {
-        let id = cfg.id.clone();
-        let (pinned, saved_status) = {
-            let mut s = store.lock().unwrap();
-            s.upsert_host(&id, &cfg.target)?;
-            let h = s.data.hosts.iter().find(|h| h.id == id).unwrap();
-            (h.spoke_id.clone(), h.link_status.clone())
-        };
-        let st = store.clone();
-        let hid = id.clone();
-        let save_pin: crate::host::PinSaver =
-            Box::new(move |pin| st.lock().unwrap().set_host_pin(&hid, pin));
-        let st = store.clone();
-        let hid = id.clone();
-        let save_status: crate::host::StatusSaver =
-            Box::new(move |status| st.lock().unwrap().set_host_status(&hid, status));
-        links.insert(
-            id,
-            Link::new(cfg, pinned, saved_status, save_pin, save_status),
-        );
+        let target = config
+            .hosts
+            .get(&cfg.id)
+            .and_then(|host| host.herdr_target.clone());
+        links.insert(cfg.id.clone(), configured_link(&store, cfg, target));
     }
     let hub = Arc::new(Hub {
+        authentication: Default::default(),
+        authentication_admissions: Default::default(),
+        authentication_confirmations: Default::default(),
         store,
         herdr,
-        remotes: links,
+        remotes: Mutex::new(links),
+        settings: Mutex::new(settings),
         mcp,
         answered: tokio::sync::Notify::new(),
+        client_versions: Mutex::default(),
+        auto_close_graces: Mutex::default(),
         interactions: tokio::sync::Mutex::new(()),
         host_observations: Mutex::new(Weak::new()),
         host_snapshot: Mutex::new(None),
@@ -3644,6 +6450,13 @@ pub async fn run(
             waking.wake_saved_answers().await;
         }
     });
+    let closing = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            closing.auto_close_tick().await;
+        }
+    });
     tokio::spawn(monitor(hub.clone()));
     loop {
         let (stream, _) = crate::accept_unix(&listener).await;
@@ -3684,6 +6497,7 @@ pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::f
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
         .with_context(|| format!("opening {role} state lock {}", path.display()))?;
     // SAFETY: the descriptor remains owned by the returned file.
@@ -4278,6 +7092,7 @@ impl Hub {
         crate::planning::relative(path)?;
         let checkout = {
             let store = self.store.lock().unwrap();
+            store.data.ensure_active_project(project)?;
             if let Some(ws) = ws {
                 crate::planning::check_workstream(&store.data, project, ws)?;
             }
@@ -4409,6 +7224,8 @@ impl Hub {
                     snapshot: None,
                     unavailable: Some("source has not been verified".into()),
                     last_checked_ms: 0,
+                    attention_since_ms: None,
+                    source_problem_since_ms: None,
                     retired_numbers: Default::default(),
                     retired_tickets: Default::default(),
                     location_binding: observed.as_ref().ok().map(|s| s.location.clone()),
@@ -4550,6 +7367,8 @@ impl Hub {
         let result = if map.source.host != LOCAL_HOST
             && self
                 .remotes
+                .lock()
+                .unwrap()
                 .get(&map.source.host)
                 .is_none_or(|link| !link.is_connected())
         {
@@ -4599,6 +7418,168 @@ impl Hub {
             .unwrap()
             .observe_map(id, &map.source, result)
     }
+    async fn prepare_map_decision(
+        &self,
+        id: &str,
+        ticket: u32,
+        authority: crate::planning::DecisionAuthority,
+        revision: String,
+        request_id: &str,
+        answer: &str,
+    ) -> Result<crate::planning::DecisionStatus> {
+        self.require_map(id)?;
+        crate::planning::valid_id(request_id)?;
+        anyhow::ensure!(
+            !answer.trim().is_empty() && answer.chars().count() <= 4000,
+            "decision answer must contain 1 to 4000 characters"
+        );
+        let lock = self.observation_lock(id);
+        let _guard = lock.lock().await;
+        let map = self.refresh_map_locked(id).await?;
+        authority.validate(&map)?;
+        let record = crate::planning::DecisionRecord::new(id, ticket, authority, revision, answer);
+        self.store
+            .lock()
+            .unwrap()
+            .prepare_decision(request_id, record)?;
+        self.map_decision_status_locked(id, ticket, request_id)
+            .await
+    }
+    async fn map_decision_status(
+        &self,
+        id: &str,
+        ticket: u32,
+        request_id: &str,
+    ) -> Result<crate::planning::DecisionStatus> {
+        self.require_map(id)?;
+        crate::planning::valid_id(request_id)?;
+        let lock = self.observation_lock(id);
+        let _guard = lock.lock().await;
+        self.refresh_map_locked(id).await?;
+        self.map_decision_status_locked(id, ticket, request_id)
+            .await
+    }
+    async fn map_decision_status_locked(
+        &self,
+        id: &str,
+        ticket: u32,
+        request_id: &str,
+    ) -> Result<crate::planning::DecisionStatus> {
+        use crate::planning::{
+            DecisionMarkers as Markers, DecisionPhase as Phase, DecisionReadOutcome as Outcome,
+            DecisionStatus,
+        };
+        let (map, record, active) = {
+            let store = self.store.lock().unwrap();
+            let map = store
+                .data
+                .planning
+                .maps
+                .iter()
+                .find(|map| map.id == id)
+                .context("unknown map")?
+                .clone();
+            let active = store.data.ensure_active_project(&map.project_id).is_ok();
+            (
+                map,
+                store.data.planning.decisions.get(request_id).cloned(),
+                active,
+            )
+        };
+        let Some(mut record) = record else {
+            return Ok(DecisionStatus{request_id:request_id.into(),record:None,outcome:Outcome::Uncertain{error:"No authoritative receipt exists for this saved request. Inspect the original tracker; the request will not be repeated".into()},retry_allowed:false});
+        };
+        anyhow::ensure!(
+            record.map_id == id && record.ticket == ticket,
+            "decision request belongs to another map or ticket"
+        );
+        let mut retry_allowed = false;
+        let outcome = match record.phase {
+            Phase::Committed => Outcome::Confirmed,
+            Phase::Refused => Outcome::Refused,
+            _ => {
+                if record.authority.validate(&map).is_err() {
+                    Outcome::Uncertain{error:"The original decision authority changed. Inspect its original source; nothing will be resent".into()}
+                } else {
+                    let mut source = map.source.clone();
+                    source.checkout = record.authority.checkout.clone();
+                    source.path = Path::new(&record.authority.location)
+                        .strip_prefix(&record.authority.checkout)?
+                        .to_str()
+                        .context("source path is not UTF-8")?
+                        .into();
+                    let reply = self
+                        .source_call(
+                            &source,
+                            crate::planning::SourceOperation::InspectDecision {
+                                checkout: source.checkout.clone(),
+                                path: source.path.clone(),
+                                location: record.authority.location.clone(),
+                                ticket,
+                                request_id: request_id.into(),
+                                answer_hash: record.answer_hash.clone(),
+                                legacy_hash: record.legacy_hash.clone(),
+                            },
+                        )
+                        .await;
+                    match reply {
+                        Err(error) => Outcome::Uncertain {
+                            error: error.message,
+                        },
+                        Ok(reply) => match reply
+                            .decision
+                            .context("source returned no decision inspection")?
+                        {
+                            Markers::Committed => {
+                                self.store
+                                    .lock()
+                                    .unwrap()
+                                    .observe_decision(request_id, Phase::Committed)?;
+                                record.phase = Phase::Committed;
+                                Outcome::Confirmed
+                            }
+                            Markers::Refused => {
+                                self.store
+                                    .lock()
+                                    .unwrap()
+                                    .observe_decision(request_id, Phase::Refused)?;
+                                record.phase = Phase::Refused;
+                                Outcome::Refused
+                            }
+                            Markers::Absent if record.phase == Phase::Prepared => {
+                                let snapshot = reply.snapshot.context("source returned no map")?;
+                                retry_allowed = active
+                                    && map.unavailable.is_none()
+                                    && !map.retired_numbers.contains(&ticket)
+                                    && snapshot.revision == record.revision
+                                    && snapshot
+                                        .tickets
+                                        .iter()
+                                        .any(|row| row.number == ticket && row.frontier());
+                                Outcome::NotSent
+                            }
+                            marker => {
+                                if marker == Markers::Partial && record.phase == Phase::Prepared {
+                                    self.store
+                                        .lock()
+                                        .unwrap()
+                                        .observe_decision(request_id, Phase::Uncertain)?;
+                                    record.phase = Phase::Uncertain;
+                                }
+                                Outcome::Uncertain{error:"The decision is partial or its admitted write is unconfirmed. Inspect the ticket and map; checking never completes or repeats source writes".into()}
+                            }
+                        },
+                    }
+                }
+            }
+        };
+        Ok(DecisionStatus {
+            request_id: request_id.into(),
+            record: Some(record),
+            outcome,
+            retry_allowed,
+        })
+    }
     async fn resolve_map_decision(
         &self,
         id: &str,
@@ -4608,27 +7589,35 @@ impl Hub {
         request_id: String,
         answer: String,
     ) -> Result<crate::planning::TrackedMap> {
+        use crate::planning::{DecisionPhase as Phase, DecisionReadOutcome as Outcome};
         self.require_map(id)?;
         let observation = self.observation_lock(id);
         let _observation = observation.lock().await;
-        {
-            let store = self.store.lock().unwrap();
-            authority.validate(
-                store
-                    .data
-                    .planning
-                    .maps
-                    .iter()
-                    .find(|m| m.id == id)
-                    .context("unknown map")?,
-            )?;
-        }
         let map = self.refresh_map_locked(id).await?;
         authority.validate(&map)?;
         anyhow::ensure!(map.unavailable.is_none(), "map source is unavailable");
-        // Authority was checked against the frozen host/spoke/canonical source.
-        // Use that source with the current verified transport selector; a session
-        // selector is not a filesystem identity or a decision destination.
+        let record = crate::planning::DecisionRecord::new(
+            id,
+            ticket,
+            authority.clone(),
+            revision.clone(),
+            &answer,
+        );
+        let admitted = self
+            .store
+            .lock()
+            .unwrap()
+            .admit_decision(&request_id, record)?;
+        if !admitted {
+            let status = self
+                .map_decision_status_locked(id, ticket, &request_id)
+                .await?;
+            return match status.outcome {
+                Outcome::Confirmed=>Ok(map),
+                Outcome::Refused=>Err(crate::planning::DecisionRefused("decision was refused without source writes; review a fresh answer".into()).into()),
+                _=>Err(anyhow::anyhow!("Decision outcome is uncertain. Inspect its source; the admitted write will not be repeated")),
+            };
+        }
         let mut canonical_source = map.source.clone();
         canonical_source.checkout = authority.checkout.clone();
         canonical_source.path = Path::new(&authority.location)
@@ -4640,28 +7629,47 @@ impl Hub {
             .source_call(
                 &canonical_source,
                 crate::planning::SourceOperation::Resolve {
-                    location: authority.location.clone(),
+                    location: authority.location,
                     checkout: canonical_source.checkout.clone(),
                     path: canonical_source.path.clone(),
                     ticket,
                     revision,
-                    request_id,
+                    request_id: request_id.clone(),
                     answer,
                 },
             )
-            .await
-            .map_err(|e| {
-                if e.kind == "decision_refused" {
-                    anyhow::Error::new(crate::planning::DecisionRefused(e.message))
-                } else {
-                    anyhow::anyhow!(e.message)
-                }
-            })?;
+            .await;
+        let phase = match &result {
+            Ok(_) => Phase::Committed,
+            Err(error) if error.kind == "decision_refused" => Phase::Refused,
+            _ => Phase::Uncertain,
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .observe_decision(&request_id, phase)?;
+        let result = result.map_err(|error| {
+            if error.kind == "decision_refused" {
+                anyhow::Error::new(crate::planning::DecisionRefused(error.message))
+            } else {
+                anyhow::anyhow!(error.message)
+            }
+        })?;
         self.store.lock().unwrap().observe_map(
             id,
             &map.source,
             result.snapshot.context("source returned no map"),
         )
+    }
+    async fn wayfinder_preview(
+        &self,
+        map: &str,
+        ticket: u32,
+    ) -> Result<crate::planning::SourcePreview> {
+        let map_id = crate::planning::resolve_command_map(&self.store.lock().unwrap().data, map)?;
+        let request = crate::planning::SourceRequest::Map { map_id, ticket };
+        self.source_preview(&request, &crate::planning::SourceOptions::default())
+            .await
     }
     async fn source_preview(
         &self,
@@ -4757,12 +7765,36 @@ impl Hub {
             }
         }
     }
+    fn accepted_source_launch(
+        &self,
+        request_id: &str,
+        expected: &crate::planning::SourcePreview,
+    ) -> Result<Option<Run>> {
+        let run = self
+            .store
+            .lock()
+            .unwrap()
+            .source_request(request_id)
+            .cloned();
+        if let Some(run) = &run {
+            anyhow::ensure!(
+                run.source_preview.as_ref() == Some(expected),
+                "request ID belongs to another launch"
+            );
+        }
+        Ok(run)
+    }
     async fn launch_source(
         self: &Arc<Self>,
         request_id: &str,
         expected: &crate::planning::SourcePreview,
     ) -> Result<Run> {
         crate::planning::valid_id(request_id)?;
+        // An accepted receipt is independent of today's endpoint, source or
+        // authentication context. It never admits another launch or prompt.
+        if let Some(run) = self.accepted_source_launch(request_id, expected)? {
+            return Ok(run);
+        }
         // Serialize revalidation and claim only against this execution host.
         // Recovery uses the same host gate; other hosts remain independent.
         // Only the host must be known here: an accepted request ID replays its
@@ -4770,23 +7802,18 @@ impl Hub {
         // strict target check guards the new-launch path below.
         anyhow::ensure!(
             expected.settings.host == LOCAL_HOST
-                || self.remotes.contains_key(&expected.settings.host),
+                || self
+                    .remotes
+                    .lock()
+                    .unwrap()
+                    .contains_key(&expected.settings.host),
             "unknown host {}",
             expected.settings.host
         );
         let launch = self.source_launch_lock(&expected.settings.host);
         let _launch = launch.lock().await;
-        if let Some(run) = self
-            .store
-            .lock()
-            .unwrap()
-            .source_request(request_id)
-            .cloned()
-        {
-            anyhow::ensure!(
-                run.source_preview.as_ref() == Some(expected),
-                "request ID belongs to another launch"
-            );
+        // Another request may have accepted this ID while the host gate waited.
+        if let Some(run) = self.accepted_source_launch(request_id, expected)? {
             return Ok(run);
         }
         // A new execution must retain its previewed selector and a verified target.
@@ -4801,6 +7828,7 @@ impl Hub {
                 == *expected,
             "source or launch settings changed; preview again"
         );
+        self.take_authentication_admission(&format!("source:{request_id}"), &expected.settings)?;
         let endpoint = self.herdr_for(&expected.settings.host)?;
         let session = endpoint.session();
         let (run, created) = self
@@ -5532,15 +8560,21 @@ mod tests {
         store.data.local_herdr_target = Some(crate::herdr::HerdrTarget::tui("none"));
         store.save().unwrap();
         Arc::new(Hub {
+            authentication: Default::default(),
+            authentication_admissions: Default::default(),
+            authentication_confirmations: Default::default(),
             store: Arc::new(Mutex::new(store)),
             herdr: HerdrClient::new("herdr-unused", "none"),
-            remotes: BTreeMap::new(),
+            remotes: Mutex::new(BTreeMap::new()),
+            settings: Mutex::new(crate::settings::Settings::open(dir, Default::default()).unwrap()),
             mcp: McpSetup {
                 exe: "drover".into(),
                 socket: dir.join("hub.sock"),
                 dir: dir.join("mcp"),
             },
             answered: tokio::sync::Notify::new(),
+            client_versions: Mutex::default(),
+            auto_close_graces: Mutex::default(),
             interactions: tokio::sync::Mutex::new(()),
             host_observations: Mutex::new(Weak::new()),
             host_snapshot: Mutex::new(None),
@@ -5554,6 +8588,880 @@ mod tests {
             resuming_prompts: Mutex::new(HashSet::new()),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    fn authentication_hub(
+        dir: &Path,
+        reply: &str,
+    ) -> (Arc<Hub>, String, crate::workflow::EffectiveLaunch) {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = dir.join("claude");
+        std::fs::write(
+            &executable,
+            crate::cli_auth::owned_claude_status_script(&format!(
+                "printf '%s\\n' '{}'\nexit {}\n",
+                reply.replace('\'', "'\\''"),
+                if reply.contains("false") { 1 } else { 0 }
+            )),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut h = hub(dir);
+        Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::new("owned-uninstalled-herdr", "none")
+            .with_path(dir.to_string_lossy().into_owned());
+        let workstream = {
+            let mut store = h.store.lock().unwrap();
+            let project = store.create_project("Auth project").unwrap();
+            store
+                .create_workstream(&project.id, "Auth work")
+                .unwrap()
+                .id
+        };
+        let settings = h
+            .direct_launch(
+                &workstream,
+                dir.to_str().unwrap(),
+                Some("claude"),
+                None,
+                Some(LOCAL_HOST),
+                None,
+            )
+            .unwrap();
+        (h, workstream, settings)
+    }
+    fn direct_auth_request(workstream: &str, dir: &Path) -> Request {
+        Request::LaunchRun {
+            agent_kind: None,
+            workstream_id: workstream.into(),
+            cwd: dir.to_string_lossy().into(),
+            cli: Some("claude".into()),
+            prompt: None,
+            host: Some(LOCAL_HOST.into()),
+        }
+    }
+    #[tokio::test]
+    async fn accepted_source_receipt_precedes_removed_host_and_changed_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let (workstream, accepted) = {
+            let mut store = h.store.lock().unwrap();
+            let project = store.create_project("Accepted source").unwrap();
+            let workstream = store
+                .create_workstream(&project.id, "Original destination")
+                .unwrap();
+            let run = store
+                .create_run(
+                    &workstream.id,
+                    "claude",
+                    "/original-checkout",
+                    "original-session",
+                )
+                .unwrap();
+            (workstream.id, run.id)
+        };
+        let settings = h
+            .direct_launch(
+                &workstream,
+                "/original-checkout",
+                Some("claude"),
+                Some("Frozen task"),
+                Some("removed-host"),
+                None,
+            )
+            .unwrap();
+        let registration = crate::planning::MapSource {
+            host: "removed-host".into(),
+            checkout: "/original-checkout".into(),
+            path: "map.md".into(),
+            spoke_id: Some("original-spoke".into()),
+            herdr_session: "original-session".into(),
+        };
+        let expected = crate::planning::SourcePreview {
+            request: crate::planning::SourceRequest::Map {
+                map_id: "removed-map".into(),
+                ticket: 1,
+            },
+            options: Default::default(),
+            source: crate::planning::RunSource::Map {
+                map_id: "removed-map".into(),
+                ticket: 1,
+                ticket_path: "issues/01-owned.md".into(),
+                revision: "original-revision".into(),
+                source: registration.clone(),
+                registration: Box::new(registration),
+            },
+            settings,
+            execution_spoke_id: Some("original-spoke".into()),
+            execution_session: Some("original-session".into()),
+        };
+        {
+            let mut store = h.store.lock().unwrap();
+            store
+                .update_run(&accepted, |run| {
+                    run.host = "removed-host".into();
+                    run.status = RunStatus::Unknown;
+                    run.source_request_id = Some("accepted-source".into());
+                    run.source_preview = Some(expected.clone());
+                    run.source_stage = Some(crate::planning::SourceStage::Claimed);
+                    run.launch = Some(expected.settings.clone());
+                })
+                .unwrap();
+            store.data.launch_defaults.cli = "opencode".into();
+            store.save().unwrap();
+        }
+        assert!(h.herdr_for("removed-host").is_err());
+        assert!(h.store.lock().unwrap().data.planning.maps.is_empty());
+        let before = serde_json::to_value(&h.store.lock().unwrap().data).unwrap();
+        for _ in 0..2 {
+            match h
+                .handle(Request::LaunchSource {
+                    request_id: "accepted-source".into(),
+                    expected: Box::new(expected.clone()),
+                })
+                .await
+            {
+                Response::Run { ok: true, run } => assert_eq!(run.id, accepted),
+                other => panic!("accepted receipt was hidden by a fresh check: {other:?}"),
+            }
+        }
+        match h
+            .handle(Request::Wayfinder {
+                map: "removed-map".into(),
+                ticket: 1,
+                request_id: "accepted-source".into(),
+            })
+            .await
+        {
+            Response::Run { ok: true, run } => assert_eq!(run.id, accepted),
+            other => panic!("Wayfinder hid a canonical accepted receipt: {other:?}"),
+        }
+        assert!(matches!(
+            h.handle(Request::Wayfinder {
+                map: "removed-map".into(),
+                ticket: 2,
+                request_id: "accepted-source".into(),
+            })
+            .await,
+            Response::Err { ok: false, .. }
+        ));
+        for changed in [
+            crate::planning::SourcePreview {
+                request: crate::planning::SourceRequest::Map {
+                    map_id: "another-map".into(),
+                    ticket: 1,
+                },
+                ..expected.clone()
+            },
+            crate::planning::SourcePreview {
+                request: crate::planning::SourceRequest::Map {
+                    map_id: "removed-map".into(),
+                    ticket: 2,
+                },
+                ..expected.clone()
+            },
+            crate::planning::SourcePreview {
+                execution_session: Some("different-session".into()),
+                ..expected.clone()
+            },
+            crate::planning::SourcePreview {
+                settings: crate::workflow::EffectiveLaunch {
+                    final_prompt: "Different task".into(),
+                    ..expected.settings.clone()
+                },
+                ..expected.clone()
+            },
+        ] {
+            assert!(h
+                .launch_source("accepted-source", &changed)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("request ID belongs to another launch"));
+        }
+        assert!(h
+            .launch_source("genuinely-new-source", &expected)
+            .await
+            .is_err());
+        assert_eq!(
+            serde_json::to_value(&h.store.lock().unwrap().data).unwrap(),
+            before
+        );
+        assert!(
+            h.source_launches.lock().unwrap().is_empty(),
+            "accepted reads never entered a fresh host launch gate"
+        );
+        assert!(h.authentication_admissions.lock().unwrap().is_empty());
+        assert!(h.authentication_confirmations.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn wayfinder_freezes_source_request_before_authentication_and_cannot_bypass_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, workstream, _) = authentication_hub(dir.path(), "unparseable owned status");
+        std::fs::create_dir(dir.path().join("issues")).unwrap();
+        std::fs::write(dir.path().join("map.md"), "# Owned auth map\n").unwrap();
+        let ticket = dir.path().join("issues/01-owned.md");
+        std::fs::write(
+            &ticket,
+            "# Owned ticket\nType: build\nStatus: open\n\n## Demo\nFixture only.\n",
+        )
+        .unwrap();
+        let project = {
+            let mut store = h.store.lock().unwrap();
+            let id = store
+                .data
+                .workstreams
+                .iter()
+                .find(|ws| ws.id == workstream)
+                .unwrap()
+                .project_id
+                .clone();
+            store
+                .data
+                .projects
+                .iter_mut()
+                .find(|project| project.id == id)
+                .unwrap()
+                .checkouts
+                .insert(LOCAL_HOST.into(), dir.path().to_string_lossy().into());
+            store.save().unwrap();
+            id
+        };
+        let map = h
+            .register_map(None, &project, LOCAL_HOST, "map.md", Some(&workstream))
+            .await
+            .unwrap();
+        let request_id = "owned-wayfinder-auth";
+        let (id, preview) = match h
+            .handle(Request::Wayfinder {
+                map: map.id.clone(),
+                ticket: 1,
+                request_id: request_id.into(),
+            })
+            .await
+        {
+            Response::AuthenticationRequired {
+                confirmation_id: Some(id),
+                preview,
+                ..
+            } => (id, preview),
+            other => {
+                panic!("Wayfinder did not expose its source authentication challenge: {other:?}")
+            }
+        };
+        let pending = {
+            let all = h.authentication_confirmations.lock().unwrap();
+            let pending = all.get(&id).unwrap();
+            assert_eq!(pending.settings, preview);
+            serde_json::from_value::<Request>(pending.request.clone()).unwrap()
+        };
+        match pending {
+            Request::LaunchSource {
+                request_id: stored_id,
+                expected,
+            } => {
+                assert_eq!(stored_id, request_id);
+                assert_eq!(expected.settings, preview);
+                assert_eq!(
+                    expected.request,
+                    crate::planning::SourceRequest::Map {
+                        map_id: map.id.clone(),
+                        ticket: 1
+                    }
+                );
+            }
+            other => panic!("confirmation stored an unfrozen command: {other:?}"),
+        }
+        assert!(h.store.lock().unwrap().data.runs.is_empty());
+        assert!(!std::fs::read_to_string(&ticket)
+            .unwrap()
+            .contains("Drover claim:"));
+        assert!(matches!(
+            h.dispatch(
+                Request::Wayfinder {
+                    map: map.id,
+                    ticket: 1,
+                    request_id: "alternate-wayfinder".into(),
+                },
+                None
+            )
+            .await,
+            Response::Err { ok: false, .. }
+        ));
+        h.settings.lock().unwrap().document.revision += 1;
+        assert!(matches!(
+            h.handle(Request::ConfirmAuthentication {
+                confirmation_id: id
+            })
+            .await,
+            Response::AuthenticationResult { ok: false, .. }
+        ));
+        assert!(h.store.lock().unwrap().data.runs.is_empty());
+        assert!(!std::fs::read_to_string(ticket)
+            .unwrap()
+            .contains("Drover claim:"));
+        assert!(h.authentication_admissions.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn authentication_blocks_definitive_signed_out_preflight_across_launch_families() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, workstream, settings) =
+            authentication_hub(dir.path(), r#"{"loggedIn":false,"authMethod":"none"}"#);
+        let source = crate::planning::SourcePreview {
+            request: crate::planning::SourceRequest::Document {
+                attachment_id: "owned-doc".into(),
+            },
+            options: Default::default(),
+            source: crate::planning::RunSource::Document {
+                artifact_id: "owned-artifact".into(),
+                attachment_id: "owned-doc".into(),
+                attachment_revision: 0,
+                reference: crate::planning::DocumentReference::Url {
+                    url: "https://example.invalid/owned".into(),
+                },
+            },
+            settings: settings.clone(),
+            execution_spoke_id: None,
+            execution_session: Some("none".into()),
+        };
+        let continuation = crate::continuation::Preview {
+            action: crate::continuation::Action::LaunchAgain,
+            run_id: "not-yet-admitted".into(),
+            settings: settings.clone(),
+            target: h.herdr.target(),
+            spoke_id: None,
+            exited_ms: Some(1),
+            native_session: None,
+            method: "owned fixture".into(),
+        };
+        let requests = vec![
+            direct_auth_request(&workstream, dir.path()),
+            Request::LaunchWorkflow {
+                request_id: "owned-workflow".into(),
+                workstream_id: workstream.clone(),
+                options: crate::workflow::LaunchOptions {
+                    workflow_id: String::new(),
+                    prompt: String::new(),
+                    ..Default::default()
+                },
+                expected: Box::new(settings.clone()),
+            },
+            Request::LaunchSource {
+                request_id: "owned-source".into(),
+                expected: Box::new(source),
+            },
+            Request::ContinueRun {
+                request_id: "owned-continuation".into(),
+                expected: Box::new(continuation),
+            },
+        ];
+        for request in requests {
+            match h.handle(request).await {
+                Response::AuthenticationRequired {
+                    authentication,
+                    confirmation_id,
+                    ..
+                } => {
+                    assert_eq!(authentication.status, crate::cli_auth::Status::SignedOut);
+                    assert!(
+                        confirmation_id.is_none(),
+                        "known signed-out has no bypass ID"
+                    );
+                }
+                other => panic!("unexpected response {other:?}"),
+            }
+        }
+        assert!(h.store.lock().unwrap().data.runs.is_empty());
+        assert!(h.authentication_confirmations.lock().unwrap().is_empty());
+        assert!(h.authentication_admissions.lock().unwrap().is_empty());
+        assert!(
+            h.take_authentication_admission(&format!("direct:{workstream}"), &settings)
+                .is_err(),
+            "internal alternate entry point has no permit"
+        );
+    }
+    #[tokio::test]
+    async fn authentication_confirmation_is_one_use_and_checks_changed_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, workstream, _) = authentication_hub(dir.path(), "unparseable owned fixture");
+        let id = match h.handle(direct_auth_request(&workstream, dir.path())).await {
+            Response::AuthenticationRequired {
+                confirmation_id: Some(id),
+                ..
+            } => id,
+            other => panic!("unexpected response {other:?}"),
+        };
+        h.store.lock().unwrap().data.launch_defaults.instructions = "changed after preview".into();
+        let changed = serde_json::to_value(
+            h.handle(Request::ConfirmAuthentication {
+                confirmation_id: id,
+            })
+            .await,
+        )
+        .unwrap();
+        assert_eq!(changed["ok"], false);
+        assert!(h.store.lock().unwrap().data.runs.is_empty());
+        let id = match h.handle(direct_auth_request(&workstream, dir.path())).await {
+            Response::AuthenticationRequired {
+                confirmation_id: Some(id),
+                ..
+            } => id,
+            other => panic!("unexpected response {other:?}"),
+        };
+        let first = serde_json::to_value(
+            h.handle(Request::ConfirmAuthentication {
+                confirmation_id: id.clone(),
+            })
+            .await,
+        )
+        .unwrap();
+        assert_eq!(first["ok"], true);
+        let second = serde_json::to_value(
+            h.handle(Request::ConfirmAuthentication {
+                confirmation_id: id,
+            })
+            .await,
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(h.store.lock().unwrap().data.runs.len(), 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if h.store.lock().unwrap().data.runs[0].status == RunStatus::Failed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_operation_uses_captured_selection_even_if_changed_before_first_poll() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("unexpected-probe");
+        let executable = dir.path().join("must-not-run");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf probe > '{}'; exit 93\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut h = hub(dir.path());
+        Arc::get_mut(&mut h).unwrap().herdr =
+            HerdrClient::new(executable.to_str().unwrap(), "none")
+                .with_path(dir.path().to_str().unwrap().into());
+        let original: crate::herdr::HerdrTarget = serde_json::from_value(serde_json::json!({"backend":"core","session":"captured-unsupported","socket":null,"machine":null})).unwrap();
+        h.store.lock().unwrap().data.local_herdr_target = Some(original.clone());
+        let revision = h.settings.lock().unwrap().document.revision;
+        let (target, checkouts) = h.diagnostic_inputs(LOCAL_HOST).unwrap();
+        let operation = h.diagnostics(LOCAL_HOST, target, checkouts, revision);
+        // An async operation has not been polled yet: reproduce the exact
+        // capture-to-first-poll seam without clocks or scheduling assumptions.
+        h.store.lock().unwrap().data.local_herdr_target = Some(h.herdr.target());
+        let report = operation.await.unwrap();
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].target.as_ref(), Some(&original));
+        assert_eq!(report.checks[0].host, LOCAL_HOST);
+        assert_eq!(report.checks[0].outcome, crate::doctor::Outcome::Fail);
+        assert!(report.checks[0].detail.contains("unsupported"));
+        assert!(
+            !marker.exists(),
+            "newer supported selection must not be probed"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_timeout_retains_request_start_target_after_stored_selection_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("version-started");
+        let executable = dir.path().join("owned-herdr");
+        // Only this owned Herdr --version call waits. Refusal stubs keep
+        // CLI version/auth lookups from falling through to installed alternatives.
+        for cli in ["claude", "codex", "opencode"] {
+            let stub = dir.path().join(cli);
+            std::fs::write(&stub, "#!/bin/sh\nexit 93\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf started > '{}'; exec /bin/sleep 10; fi\nexit 93\n", marker.display())).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut h = hub(dir.path());
+        Arc::get_mut(&mut h).unwrap().herdr =
+            HerdrClient::new(executable.to_str().unwrap(), "none")
+                .with_path(dir.path().to_str().unwrap().into());
+        let original = h
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .local_herdr_target
+            .clone()
+            .unwrap();
+        let running = {
+            let h = h.clone();
+            tokio::spawn(async move {
+                h.diagnostics_with_timeout(LOCAL_HOST, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("owned version probe started under the original target");
+        let replacement = crate::herdr::HerdrTarget::tui("replacement-after-request-start");
+        h.store.lock().unwrap().data.local_herdr_target = Some(replacement.clone());
+        let report = running.await.unwrap();
+        assert_eq!(report.checks.len(), 1);
+        let check = &report.checks[0];
+        assert_eq!(check.host, LOCAL_HOST);
+        assert_eq!(check.target.as_ref(), Some(&original));
+        assert_eq!(
+            check.context,
+            "configured host route; request-start target snapshot"
+        );
+        assert!(check.method.contains("Existing configured host route"));
+        assert!(check.detail.contains("timed out"));
+        assert!(check.observed_ms > 0);
+        assert_eq!(check.outcome, crate::doctor::Outcome::UnableToDetermine);
+        assert!(!check.ok);
+        assert_eq!(report.totals.unable_to_determine, 1);
+        assert_eq!(
+            h.store.lock().unwrap().data.local_herdr_target,
+            Some(replacement)
+        );
+    }
+
+    #[test]
+    fn auto_close_minimum_grace_uses_monotonic_time_and_new_grace_resets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let mut run = {
+            let mut store = h.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            store.create_run(&w.id, "codex", "/tmp", "none").unwrap()
+        };
+        run.auto_close.phase = crate::auto_close::Phase::Grace;
+        run.auto_close.started_ms = Some(1);
+        run.auto_close.deadline_ms = Some(2);
+        assert!(
+            !h.auto_close_grace_due(&run),
+            "Expired wall-clock timestamp cannot cause early input"
+        );
+        h.auto_close_graces
+            .lock()
+            .unwrap()
+            .get_mut(&run.id)
+            .unwrap()
+            .1 =
+            tokio::time::Instant::now() - Duration::from_millis(crate::auto_close::GRACE_MS + 1);
+        assert!(h.auto_close_grace_due(&run));
+        run.auto_close.started_ms = Some(3);
+        assert!(
+            !h.auto_close_grace_due(&run),
+            "Replacement grace must receive a full new monotonic interval"
+        );
+    }
+    #[tokio::test]
+    async fn auto_close_reads_answer_hash_from_original_authority_and_refuses_retargeting() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("issues")).unwrap();
+        std::fs::write(dir.path().join("map.md"), "# Synthetic auto-close map\n").unwrap();
+        let ticket_path = dir.path().join("issues/01-fixture.md");
+        let original = "# Synthetic ticket\nType: build\nStatus: open\n";
+        std::fs::write(&ticket_path, original).unwrap();
+        let h = hub(dir.path());
+        let (project, workstream) = {
+            let mut store = h.store.lock().unwrap();
+            let p = store.create_project("Synthetic auto-close").unwrap();
+            let w = store.create_workstream(&p.id, "Fixture").unwrap();
+            store.data.projects[0]
+                .checkouts
+                .insert(LOCAL_HOST.into(), dir.path().to_string_lossy().into());
+            store.save().unwrap();
+            (p.id, w.id)
+        };
+        let map = h
+            .register_map(None, &project, LOCAL_HOST, "map.md", Some(&workstream))
+            .await
+            .unwrap();
+        let run = {
+            let mut store = h.store.lock().unwrap();
+            let preview = crate::planning::preview(
+                &store.data,
+                &crate::planning::SourceRequest::Map {
+                    map_id: map.id.clone(),
+                    ticket: 1,
+                },
+                &Default::default(),
+                "none",
+            )
+            .unwrap();
+            store
+                .create_source_run("auto-close-fixture", &preview, "none")
+                .unwrap()
+                .0
+        };
+        let open = h.auto_close_ticket(&run).await.unwrap().unwrap();
+        assert_eq!(open.status, "open");
+        assert!(!open.has_answer);
+        std::fs::write(
+            &ticket_path,
+            original.replace("Status: open", "Status: resolved")
+                + "\n## Answer\nSynthetic result verified.\n",
+        )
+        .unwrap();
+        let resolved = h.auto_close_ticket(&run).await.unwrap().unwrap();
+        assert_eq!(resolved.status, "resolved");
+        assert!(resolved.has_answer);
+        assert_ne!(open.content_hash, resolved.content_hash);
+        assert!(resolved.content_hash.starts_with("sha256:"));
+        assert!(Hub::auto_close_evidence_current(
+            &h.store.lock().unwrap().data,
+            &resolved
+        ));
+        std::fs::write(&ticket_path, "# Synthetic ticket\nType: build\nStatus: resolved\nReview before close: yes\n\n## Answer\nChanged result.\n").unwrap();
+        let changed = h.auto_close_ticket(&run).await.unwrap().unwrap();
+        assert!(changed.review_before_close);
+        assert_ne!(resolved.content_hash, changed.content_hash);
+        assert!(
+            !Hub::auto_close_evidence_current(&h.store.lock().unwrap().data, &resolved),
+            "Old accepted bytes cannot authorize current close"
+        );
+        std::fs::remove_file(&ticket_path).unwrap();
+        assert!(
+            h.auto_close_ticket(&run).await.is_err(),
+            "Missing source ticket cannot establish eligibility"
+        );
+        std::fs::write(&ticket_path, "# Synthetic ticket\nType: build\nStatus: resolved\n\n## Answer\nRestored verified result.\n").unwrap();
+        assert!(h.auto_close_ticket(&run).await.is_ok());
+        std::fs::write(dir.path().join("other-map.md"), "# Retargeted source\n").unwrap();
+        std::fs::rename(
+            dir.path().join("map.md"),
+            dir.path().join("original-map.md"),
+        )
+        .unwrap();
+        symlink("other-map.md", dir.path().join("map.md")).unwrap();
+        assert!(
+            h.auto_close_ticket(&run).await.is_err(),
+            "An alias retarget cannot substitute a different authoritative map"
+        );
+        assert!(
+            h.store.lock().unwrap().data.runs[0]
+                .control_actions
+                .is_empty(),
+            "Evidence reads send no native input"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_resume_keeps_batch_retry_retrieval_and_delivery_private() {
+        use crate::state::{BatchAnswer, BatchQuestionInput, BatchSubmission};
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let (run_id, view) = {
+            let mut s = h.store.lock().unwrap();
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            let run = s.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+            let view = s
+                .ask_question_batch(
+                    &run.id,
+                    "original-batch",
+                    vec![
+                        BatchQuestionInput {
+                            text: "PRIVATE_PRIOR_QUESTION".into(),
+                            choices: vec![],
+                            recommendation: Some("PRIVATE_RECOMMENDATION".into()),
+                        },
+                        BatchQuestionInput {
+                            text: "Still pending?".into(),
+                            choices: vec![],
+                            recommendation: None,
+                        },
+                    ],
+                )
+                .unwrap();
+            s.answer_question_batch(
+                &view.batch.id,
+                BatchSubmission {
+                    request_id: "owner-save".into(),
+                    version: 1,
+                    answers: vec![BatchAnswer {
+                        question_id: view.questions[0].id.clone(),
+                        answer: "PRIVATE_PRIOR_ANSWER".into(),
+                        note: Some("PRIVATE_PRIOR_NOTE".into()),
+                    }],
+                    shared_note: Some("PRIVATE_PRIOR_SHARED".into()),
+                },
+            )
+            .unwrap();
+            let settings = crate::workflow::EffectiveLaunch {
+                agent_kind: Default::default(),
+                workstream_id: w.id,
+                workflow_id: String::new(),
+                workflow_revision: 0,
+                workflow_name: String::new(),
+                host: "local".into(),
+                cwd: "/tmp".into(),
+                cli: "claude".into(),
+                model: None,
+                instructions: String::new(),
+                prompt: String::new(),
+                final_prompt: String::new(),
+            };
+            s.update_run(&run.id, |r| {
+                r.status = RunStatus::Launching;
+                r.exited_ms = None;
+                r.pane_id = Some("provisional-pane".into());
+                r.terminal_id = Some("provisional-terminal".into());
+                r.agent_session = Some("wrong-conversation".into());
+                r.continuations.push(crate::continuation::Attempt {
+                    request_id: "resume".into(),
+                    result_run_id: run.id.clone(),
+                    at_ms: 1,
+                    preview: crate::continuation::Preview {
+                        action: crate::continuation::Action::Resume,
+                        run_id: run.id.clone(),
+                        settings,
+                        target: run.herdr_target.clone().unwrap(),
+                        spoke_id: None,
+                        exited_ms: Some(1),
+                        native_session: None,
+                        method: "synthetic pending binding".into(),
+                    },
+                    previous_pane: Some("original-pane".into()),
+                    previous_terminal: Some("original-terminal".into()),
+                    confirmed_ms: None,
+                    previous_completion_identity: None,
+                    previous_completion_outcome: None,
+                    previous_completed_ms: None,
+                    previous_reported_status: None,
+                    previous_reported_ms: None,
+                    observed_closed_ms: None,
+                });
+            })
+            .unwrap();
+            (run.id, view)
+        };
+        for status in [RunStatus::Launching, RunStatus::Unknown] {
+            h.store
+                .lock()
+                .unwrap()
+                .update_run(&run_id, |r| r.status = status)
+                .unwrap();
+            let before = h.store.lock().unwrap().data.clone();
+            let requests = vec![
+                // An exact ask retry can return old answers and receipts too.
+                Request::AskQuestionBatch {
+                    run_id: run_id.clone(),
+                    request_id: "original-batch".into(),
+                    questions: view.batch.input.clone(),
+                },
+                Request::AskQuestionBatch {
+                    run_id: run_id.clone(),
+                    request_id: "late-new-batch".into(),
+                    questions: view.batch.input.clone(),
+                },
+                Request::GetQuestionBatch {
+                    run_id: run_id.clone(),
+                    batch_id: view.batch.id.clone(),
+                },
+                // Batch wakes deliberately reuse these existing per-question paths.
+                Request::WaitAnswer {
+                    run_id: run_id.clone(),
+                    question_id: view.questions[0].id.clone(),
+                    wait_ms: 0,
+                },
+                Request::AckDelivery {
+                    run_id: run_id.clone(),
+                    question_id: view.questions[0].id.clone(),
+                },
+            ];
+            for request in requests {
+                let response = h.handle(request).await;
+                assert!(
+                    matches!(&response, Response::Err { error, .. } if error.contains("Native resume identity is not yet verified"))
+                );
+                assert!(!serde_json::to_string(&response)
+                    .unwrap()
+                    .contains("PRIVATE_"));
+                assert_eq!(
+                    h.store.lock().unwrap().data,
+                    before,
+                    "Unbound resume changed prior batch state"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_archive_admits_only_confirmed_nonlaunch_without_any_pane_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = hub(dir.path());
+        Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::new(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/fake-herdr.sh")
+                .to_str()
+                .unwrap(),
+            "demo",
+        );
+        let (scope, run_id) = {
+            let mut s = h.store.lock().unwrap();
+            s.data.local_herdr_target = Some(h.herdr.target());
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+            s.update_run(&r.id, |r| r.status = RunStatus::Failed)
+                .unwrap();
+            (crate::lifecycle::Scope::Project(p.id), r.id)
+        };
+        assert!(h
+            .set_scope_archived(&scope, true, true)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_some());
+        h.set_scope_archived(&scope, false, false).await.unwrap();
+        {
+            let mut s = h.store.lock().unwrap();
+            s.update_run(&run_id, |r| {
+                r.pane_id = Some("w1:p1".into());
+                r.terminal_id = Some("term_a".into());
+            })
+            .unwrap();
+        }
+        assert!(!h
+            .set_scope_archived(&scope, true, true)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_none());
+        {
+            let mut s = h.store.lock().unwrap();
+            s.update_run(&run_id, |r| {
+                r.status = RunStatus::Unknown;
+                r.pane_id = None;
+                r.terminal_id = None;
+            })
+            .unwrap();
+        }
+        assert!(!h
+            .set_scope_archived(&scope, true, true)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_none());
     }
 
     #[tokio::test]
@@ -6499,16 +10407,21 @@ for line in sys.stdin:
                 remote_drover: "unused".into(),
                 spoke_socket: None,
             };
-            Arc::get_mut(&mut hub).unwrap().remotes.insert(
-                id.into(),
-                Link::new(
-                    cfg,
-                    Some("spoke".into()),
-                    None,
-                    Box::new(|_| Ok(())),
-                    Box::new(|_| Ok(())),
-                ),
-            );
+            Arc::get_mut(&mut hub)
+                .unwrap()
+                .remotes
+                .get_mut()
+                .unwrap()
+                .insert(
+                    id.into(),
+                    Link::new(
+                        cfg,
+                        Some("spoke".into()),
+                        None,
+                        Box::new(|_| Ok(())),
+                        Box::new(|_| Ok(())),
+                    ),
+                );
         }
         let worker = tokio::spawn(monitor(hub.clone()));
         let result = // Slack for a loaded machine; a sequential monitor would need >10 s.
@@ -6541,8 +10454,8 @@ for line in sys.stdin:
                 .unwrap();
         }
         for _ in 0..5 {
-            hub.reconcile_host("z-healthy", &hub.remotes["z-healthy"])
-                .await;
+            let healthy = hub.remotes.lock().unwrap()["z-healthy"].clone();
+            hub.reconcile_host("z-healthy", &healthy).await;
         }
         assert_eq!(
             std::fs::read_to_string(&log)
@@ -7062,6 +10975,8 @@ for line in sys.stdin:
             snapshot: None,
             unavailable: None,
             last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
             retired_numbers: retired,
             retired_tickets: Default::default(),
             location_binding: None,
@@ -7574,5 +11489,184 @@ esac
         })
         .await
         .expect("abandoned answer wait remained active");
+    }
+    #[tokio::test]
+    async fn shared_native_observation_records_natural_exit_without_controls_and_refuses_unknowns()
+    {
+        use crate::run_controls::{Action, Attempt, Identity, Outcome};
+        for boundary in ["view", "background"] {
+            for mode in [
+                "same-shell",
+                "gone",
+                "reused",
+                "another-agent",
+                "unknown-session",
+                "unavailable",
+                "changed-target",
+                "missing-pin",
+                "save-failure",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let h = hub(dir.path());
+                let run = {
+                    let mut store = h.store.lock().unwrap();
+                    let project = store.create_project("P").unwrap();
+                    let workstream = store.create_workstream(&project.id, "W").unwrap();
+                    let run = store
+                        .create_run(&workstream.id, "claude", "/tmp", "none")
+                        .unwrap();
+                    store
+                        .update_run(&run.id, |r| {
+                            r.status = RunStatus::Running;
+                            r.pane_id = Some("w1:p1".into());
+                            r.terminal_id = Some("original".into());
+                            r.agent_session = Some("native".into());
+                            r.native_approval_pending = true;
+                            r.completed_ms = Some(1);
+                            r.source_request_id = Some("retained-claim".into());
+                            if mode == "missing-pin" {
+                                r.agent_session = None;
+                            }
+                            r.control_actions.push(Attempt {
+                                request_id: "uncertain-exit".into(),
+                                action: Action::Exit,
+                                identity: Identity::of(r, "unverified".into()),
+                                method: "/exit".into(),
+                                outcome: Outcome::Uncertain,
+                                at_ms: 1,
+                                detail: "Unknown delivery".into(),
+                                owner_confirmed_running_ms: None,
+                                observed_absent_ms: None,
+                            });
+                        })
+                        .unwrap();
+                    store
+                        .ask_question(&run.id, "Retained question?", &[])
+                        .unwrap();
+                    if mode == "changed-target" {
+                        store.data.local_herdr_target =
+                            Some(crate::herdr::HerdrTarget::tui("other"));
+                    }
+                    store.data.runs[0].clone()
+                };
+                let mut pane: Pane = serde_json::from_value(serde_json::json!({"pane_id":"w1:p1","terminal_id":"original","agent_status":"unknown","focused":false})).unwrap();
+                if mode == "reused" {
+                    pane.terminal_id = Some("replacement".into());
+                }
+                if mode == "another-agent" {
+                    pane.agent = Some("codex".into());
+                }
+                if mode == "unknown-session" {
+                    pane.agent = Some("claude".into());
+                }
+                let panes = if mode == "unavailable" {
+                    Err(HerdrError {
+                        kind: "unavailable".into(),
+                        message: "offline".into(),
+                    })
+                } else {
+                    Ok(if mode == "gone" {
+                        Vec::new()
+                    } else {
+                        vec![pane]
+                    })
+                };
+                if mode == "save-failure" {
+                    std::fs::remove_file(dir.path().join("state.json")).unwrap();
+                    std::fs::create_dir(dir.path().join("state.json")).unwrap();
+                }
+                if boundary == "background" {
+                    h.record_attention_observation(LOCAL_HOST, &panes);
+                } else {
+                    let _ = h.view(run.clone(), &panes).await;
+                }
+                let stored = h.recorded_run(&run.id).unwrap();
+                let exited = matches!(mode, "same-shell" | "gone");
+                assert_eq!(stored.exited_ms.is_some(), exited, "{boundary}/{mode}");
+                assert_eq!(
+                    stored.control_actions[0].outcome == Outcome::Confirmed,
+                    exited,
+                    "{boundary}/{mode}"
+                );
+                assert!(
+                    stored.native_approval_pending,
+                    "Disappearance/unknown cannot answer a native request"
+                );
+                assert_eq!(stored.source_request_id.as_deref(), Some("retained-claim"));
+                assert_eq!(
+                    h.store.lock().unwrap().data.questions[0].status,
+                    QuestionStatus::Waiting
+                );
+                if exited {
+                    let summary: crate::run_list::RunSummary =
+                        h.view(stored.clone(), &panes).await.into();
+                    assert_eq!(
+                        summary.verification.state,
+                        crate::verify::VerificationState::Gone
+                    );
+                    assert_eq!(summary.exited_ms, stored.exited_ms);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_host_edits_replace_routes_without_rewriting_recorded_run_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let run = {
+            let mut store = h.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            store.upsert_host("linux", "old-host").unwrap();
+            store.set_host_pin("linux", Some("recorded-spoke")).unwrap();
+            store.data.hosts[0].herdr_target = Some(crate::herdr::HerdrTarget::tui("remote"));
+            store
+                .create_run_on("linux", &w.id, "claude", "/tmp", "remote")
+                .unwrap()
+        };
+        let mut config = crate::settings::Config::default();
+        config.hosts.insert(
+            "linux".into(),
+            crate::settings::Host {
+                target: "old-host".into(),
+                herdr_target: Some(crate::herdr::HerdrTarget::tui("remote")),
+            },
+        );
+        h.save_settings(0, config.clone()).await.unwrap();
+        let old = h.remotes.lock().unwrap()["linux"].clone();
+        let before = h.recorded_run(&run.id).unwrap();
+        config.hosts.get_mut("linux").unwrap().target = "new-host".into();
+        config.hosts.get_mut("linux").unwrap().herdr_target =
+            Some(crate::herdr::HerdrTarget::tui("changed"));
+        config.defaults.agent_kind = crate::state::AgentKind::Design;
+        h.save_settings(1, config.clone()).await.unwrap();
+        assert_eq!(h.recorded_run(&run.id).unwrap(), before);
+        assert!(
+            h.endpoint_for_run(&run).is_err(),
+            "changed configured target refuses old run control"
+        );
+        assert!(!old.ping().await, "retired links cannot reconnect");
+        assert_eq!(h.store.lock().unwrap().data.hosts[0].target, "new-host");
+        assert_eq!(
+            h.store.lock().unwrap().data.launch_defaults.agent_kind,
+            crate::state::AgentKind::Design
+        );
+        config.hosts.clear();
+        h.save_settings(2, config).await.unwrap();
+        assert!(
+            h.herdr_for("linux").is_err(),
+            "removed hosts have no route fallback"
+        );
+        assert_eq!(
+            h.recorded_run(&run.id).unwrap().spoke_id.as_deref(),
+            Some("recorded-spoke")
+        );
+        let mut bad = crate::settings::Config::default();
+        bad.project_auto_close.insert("deleted".into(), true);
+        assert!(
+            h.save_settings(3, bad).await.is_err(),
+            "cannot create preferences for absent scopes"
+        );
     }
 }

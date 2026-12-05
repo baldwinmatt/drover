@@ -1,0 +1,108 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
+// Actual Chrome and hub; synthetic original Markdown. LIVE_HERDR=1 uses an isolated real session.
+import puppeteer from 'puppeteer-core';
+import {loginWhenReady} from './login.mjs';
+import {spawn,execFileSync} from 'node:child_process';
+import {existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync,realpathSync,chmodSync} from 'node:fs';
+import {resolve,dirname,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import {tmpdir} from 'node:os';
+import {randomUUID} from 'node:crypto';
+import assert from 'node:assert/strict';
+const live=process.env.LIVE_HERDR==='1';
+assert(!live||process.env.HERDR_ENV==='1','LIVE_HERDR requires HERDR_ENV=1 inside a Herdr-managed pane');
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')),dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-map28-')),checkout=join(dir,'checkout'),session='drover-map28-'+randomUUID().replaceAll('-','').slice(0,12);
+const childEnv=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('HERDR_')&&!key.startsWith('FAKE_')));
+const herdrBin=live?(childEnv.PATH??'').split(process.platform==='win32'?';':':').map(p=>join(p,'herdr')).find(p=>existsSync(p)):join(root,'tests/fixtures/fake-herdr.sh');
+assert(herdrBin,'Herdr executable not found');
+const selector=args=>{assert(/^drover-map28-[a-f0-9]{12}$/.test(session)&&session!=='default');assert(!args.some(a=>['--session','--machine','--remote','--socket'].includes(a)));return ['--session',session,...args];};
+const herdrLog=join(dir,'herdr-calls.jsonl'),readOnlyHerdr=join(dir,'read-only-herdr.mjs');
+// The hub can only observe this owned session. A regression cannot start a paid CLI.
+writeFileSync(readOnlyHerdr,`#!/usr/bin/env node
+import {execFileSync} from 'node:child_process';
+import {appendFileSync} from 'node:fs';
+const args=process.argv.slice(2);appendFileSync(${JSON.stringify(herdrLog)},JSON.stringify(args)+String.fromCharCode(10));
+if(JSON.stringify(args)!==JSON.stringify(['--session',${JSON.stringify(session)},'api','snapshot']))throw Error('Map fixture permits only owned-session snapshots');
+process.stdout.write(execFileSync(${JSON.stringify(herdrBin)},args,{env:process.env,timeout:15000}));
+`);chmodSync(readOnlyHerdr,0o755);
+mkdirSync(join(checkout,'issues'),{recursive:true});writeFileSync(join(checkout,'map.md'),'# Frontier demo\n\n## Decisions so far\n');
+const kinds=['build','task','research','prototype','grilling','task','build','research','prototype','grilling','task'];
+const ticket=(n,status='open',extra='')=>writeFileSync(join(checkout,`issues/${String(n).padStart(2,'0')}-work.md`),`# Work ${n}\nType: ${kinds[n-1]}\nStatus: ${status}\n${extra}\n## Demo\nOriginal synthetic fixture.\n`);
+for(let n=1;n<=11;n++)ticket(n,n===7?'claimed':n===9?'resolved':'open',n===6?'Owner decision: yes\n':n===8?'Blocked by: 7\n':n===10?'Drover claim: external\n':'');
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const herdr=(...args)=>execFileSync(herdrBin,selector(args),{encoding:'utf8',timeout:15000,stdio:['ignore','pipe','pipe'],env:childEnv});
+const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
+let server,hub,browser,ownedWorkspace,ownedPane,serverStderr='',probeError='';
+const stop=async p=>{if(!p||p.exitCode!==null||p.signalCode!==null)return;const done=new Promise(r=>p.once('exit',r));p.kill();await done;};
+try {
+ if(live){server=spawn(herdrBin,selector(['server']),{stdio:['ignore','ignore','pipe'],env:childEnv});server.stderr.on('data',data=>{serverStderr=(serverStderr+data).slice(0,8192);});for(let i=0;;i++){try{herdr('api','snapshot');break;}catch(error){probeError=String(error.stderr??error.message).slice(0,4096);}assert(i<100&&server.exitCode===null,'owned Herdr server startup');await new Promise(r=>setTimeout(r,100));}const created=JSON.parse(herdr('workspace','create','--cwd',checkout,'--label','Map 28 synthetic demo','--no-focus')).result;ownedWorkspace=created.workspace.workspace_id;ownedPane=created.root_pane.pane_id;assert(ownedWorkspace&&ownedPane,'workspace creation must return its owned workspace and pane');}
+ hub=spawn(binary,['hub','--state-dir',join(dir,'state'),'--herdr-session',session,'--herdr-bin',readOnlyHerdr,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:childEnv});
+ for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await new Promise(r=>setTimeout(r,100));}
+ browser=await puppeteer.launch({executablePath:[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p)),headless:true,args:['--no-sandbox'],env:childEnv});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ const api=(p,b)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},p,b);
+ if(live)assert((await api('/panes')).panes.some(p=>p.pane_id===ownedPane),'the real owned pane must be observed through the read-only hub');
+ const project=(await api('/projects',{name:'Map frontier demo'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Synthetic work'})).workstream.id;
+ await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});
+ const map=(await api('/projects/'+project+'/maps',{host:'local',path:'map.md',workstream_id:ws})).map.id;
+ const open=async()=>{await page.evaluate(async map=>{await refresh(true);go('map:'+map);},map);await page.waitForSelector('[data-map-summary]');};
+ const refresh=async()=>{await api('/maps/'+map+'/refresh',{});await open();};await open();
+ const mapNeeds=()=>page.evaluate(map=>({all:allNeeds().filter(n=>n.kind==='map'&&n.map.id===map).map(n=>({id:n.id,count:n.count,ms:n.ms,unavailable:!!n.map.unavailable})),admitted:needs().filter(n=>n.kind==='map'&&n.map.id===map).length}),map);
+ const originalAge=(await api('/planning')).planning.maps.find(m=>m.id===map).attention_since_ms;
+ assert(originalAge>0);assert.deepEqual(await mapNeeds(),{all:[{id:'map:'+map,count:7,ms:originalAge,unavailable:false}],admitted:1});
+ assert.equal(await page.$$eval('#rail .qrow[data-sel^="map:"]',es=>es.length),1,'one map item replaces all per-ticket decisions');
+ assert.match(await page.$eval('#rail .qrow[data-sel^="map:"]',e=>e.textContent),/7 frontier tickets/);
+ if(evidence)await page.screenshot({path:join(evidence,'map-attention-count.png'),fullPage:true});
+ // Workstream priority cannot silence a project-owned map item.
+ await api('/workstreams/'+ws+'/priority',{priority:'parked'});await open();assert.equal((await mapNeeds()).admitted,1);
+ await api('/projects/'+project+'/priority',{priority:'parked'});await open();assert.equal((await mapNeeds()).admitted,0);assert.equal((await mapNeeds()).all[0].ms,originalAge);
+ await api('/projects/'+project+'/priority',{priority:'now'});await open();assert.equal((await mapNeeds()).admitted,1);
+ // Exercise ordering against ordinary questions and the unchanged host warning rule.
+ const ordered=await page.evaluate(map=>{const saved=D;try {const m=structuredClone(mapOf(map));D={...D,planning:{...D.planning,maps:[m]},runs:[],questions:[{id:'older-question',status:'waiting',asked_ms:1,text:'Fixture'}],artifact_data:{attention:[]},hosts:[{id:'fixture-host',warning:true,down_since_ms:0}],panes:{}};return needs().map(n=>n.id);}finally{D=saved;}},map);
+ assert.deepEqual(ordered,['map:'+map,'q:older-question','h:fixture-host'],'project now outranks next; host warnings remain last');
+ await api('/projects/'+project+'/priority',{priority:'next'});await open();
+ await api('/scopes/lifecycle',{scope:{kind:'project',id:project},archived:true,anyway:true});await open();assert.equal((await mapNeeds()).all.length,0);
+ await api('/scopes/lifecycle',{scope:{kind:'project',id:project},archived:false,anyway:true});await open();assert.equal((await mapNeeds()).all[0].ms,originalAge);
+ await page.click('#rail .qrow[data-sel="map:'+map+'"]');await page.waitForSelector('[data-map-summary]');
+
+ assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'1/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11');
+ assert.deepEqual(await page.$$eval('[data-map-group]',es=>es.map(e=>[e.dataset.mapGroup,e.open,e.querySelector('summary').textContent])),[['frontier',true,'Frontier (7)'],['claimed',false,'Claimed (2)'],['blocked',false,'Blocked (1)'],['resolved',false,'Resolved (1)']]);
+ for(let n=1;n<=5;n++){
+  const form=`[data-map-ticket="${n}"] [data-source-preview]`;await page.$eval(form,f=>{const group=f.closest('details[data-panel-group]');if(!group.open)group.querySelector('summary').click();});
+  assert.equal(await page.$eval(form+' button',e=>e.textContent),'Start agent run');
+  assert.equal(await page.$eval(`[data-map-ticket="${n}"] [data-map-answer]`,e=>e.classList.contains('primary')),false);
+  await page.$eval(form,f=>f.requestSubmit());await page.waitForFunction((map,n)=>sourcePreview?.origin===JSON.stringify({kind:'map',map_id:map,ticket:n})&&document.querySelector(`[data-map-ticket="${n}"] [data-source-confirmation]`)?.textContent.includes('exact ticket '+String(n).padStart(2,'0')),{},map,n);
+  assert.match(await page.$eval('[data-source-confirmation]',e=>e.textContent),new RegExp('exact ticket 0'+n));
+ }
+ assert.equal(await page.$('[data-map-ticket="6"] [data-source-preview]'),null);
+ assert.equal(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.classList.contains('primary')),true);
+ assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.textContent),/Only the owner/);
+ assert.match(await page.$eval('[data-map-ticket="5"]',e=>e.textContent),/fresh run.*Conversation fork is unavailable/);
+ // A changed source invalidates the displayed preview before any claim or run.
+ ticket(5,'open','\nChanged source wording.\n');await page.click('[data-confirm-source]');await page.waitForFunction(()=>document.getElementById('banner').textContent.includes('Source launch refused'));
+ assert.equal((await api('/run-summaries/v1')).runs.length,0);assert.match(readFileSync(join(checkout,'issues/05-work.md'),'utf8'),/Status: open/);
+ // Counted disclosures persist on reload, independently per group and map.
+ await page.$eval('[data-map-group="claimed"]',e=>e.open=true);await page.waitForFunction(()=>localStorage.getItem([...Object.keys(localStorage)].find(k=>k.endsWith(':claimed')))==='true');
+ await page.reload();await page.waitForSelector('[data-map-group="claimed"]');assert(await page.$eval('[data-map-group="claimed"]',e=>e.open));assert(!await page.$eval('[data-map-group="blocked"]',e=>e.open));
+ mkdirSync(join(checkout,'empty/issues'),{recursive:true});writeFileSync(join(checkout,'empty/map.md'),'# Empty\n');const empty=(await api('/projects/'+project+'/maps',{host:'local',path:'empty/map.md',workstream_id:ws})).map.id;
+ await page.evaluate(async id=>{await refresh(true);go('map:'+id);},empty);assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'0/0 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'empty frontier has no disclosure');assert(!await page.$eval('[data-map-group="claimed"]',e=>e.open));await open();
+ // Failed source refresh retains exactly the valid counts and disables dispatch.
+ renameSync(join(checkout,'map.md'),join(checkout,'missing.md'));await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^1\/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11 · stale/);assert.equal(await page.$('[data-source-preview]'),null);assert(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.disabled));assert.deepEqual(await mapNeeds(),{all:[{id:'map:'+map,count:null,ms:originalAge,unavailable:true}],admitted:1});assert.match(await page.$eval('#rail .qrow[data-sel="map:'+map+'"]',e=>e.textContent),/Map source problem.*frontier unverified/);if(evidence)await page.screenshot({path:join(evidence,'map-attention-source-problem.png'),fullPage:true});renameSync(join(checkout,'missing.md'),join(checkout,'map.md'));
+ // New valid snapshots replace the summary, including zero and all resolved.
+ for(let n=1;n<=11;n++)ticket(n);await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^0\/11 resolved/);assert.equal((await mapNeeds()).all[0].ms,originalAge);assert.equal((await mapNeeds()).all[0].count,11);
+ // Agent work also accepts explicit owner-supplied decisions through the guarded writer.
+ await page.click('[data-map-ticket="1"] details[data-disclosure^="map-record:"] > summary');await page.waitForSelector('[data-map-ticket="1"] [data-map-decision] textarea',{visible:true});await page.type('[data-map-ticket="1"] [data-map-decision] textarea','Synthetic owner supplied result');assert(await page.$eval('[data-map-ticket="1"] [data-map-decision] textarea',e=>e===document.activeElement));await page.click('[data-map-ticket="1"] [data-map-answer]');await page.waitForFunction(()=>document.querySelector('[data-map-summary]').textContent.startsWith('1/11 resolved'));
+ assert.match(readFileSync(join(checkout,'issues/01-work.md'),'utf8'),/## Answer\n\nSynthetic owner supplied result/);
+ for(let n=1;n<=11;n++)ticket(n,'resolved');await refresh();assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'resolved map has no empty frontier list');assert.equal((await mapNeeds()).all.length,0);assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).attention_since_ms,null);
+
+ // An owner-only frontier gets exactly one counted item and no dispatch authorization.
+ ticket(6,'open','Owner decision: yes\n');await refresh();assert.equal((await mapNeeds()).all[0].count,1);assert((await mapNeeds()).all[0].ms>=originalAge);assert.equal(await page.$('[data-map-ticket="6"] [data-source-preview]'),null);if(evidence)await page.screenshot({path:join(evidence,'map-attention-owner-only.png'),fullPage:true});
+ ticket(6,'resolved');await refresh();assert.equal((await mapNeeds()).all.length,0);
+ // Denied browser storage falls back safely to in-memory disclosure state.
+ await page.evaluate(()=>{Object.defineProperty(window,'localStorage',{configurable:true,get(){throw Error('Storage denied');}});render();document.querySelector('[data-map-group="resolved"]').open=true;});await new Promise(r=>setTimeout(r,50));await page.evaluate(()=>render());assert(await page.$eval('[data-map-group="resolved"]',e=>e.open));
+ const denied=await browser.newPage();denied.on('pageerror',e=>errors.push(String(e)));await denied.evaluateOnNewDocument(()=>Object.defineProperty(window,'localStorage',{configurable:true,get(){throw Error('Storage denied at startup');}}));await denied.goto(`http://127.0.0.1:${port}/#map:${map}`);await denied.waitForSelector('[data-map-summary]');assert.equal(await denied.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');await denied.close();
+ assert.equal((await api('/run-summaries/v1')).runs.length,0);assert.deepEqual(errors,[]);for(const args of readFileSync(herdrLog,'utf8').trim().split('\n').map(JSON.parse))assert.deepEqual(args,['--session',session,'api','snapshot']);
+ console.log(JSON.stringify({result:'passed',browser:await browser.version(),liveHerdr:live,session:live?session:null,ownedWorkspace:ownedWorkspace??null,ownedPane:ownedPane??null,binary,checks:['one counted map item including owner frontier','project priority admission and priority-age order','archive suppression and restore admission','single unverified source problem with retained age','owner-only attention without dispatch','all five agent work types preview','direct owner action','changed-source refusal without claim','independent persisted counted groups','per-map preference','empty/zero/all resolved','numeric frontier includes owner excludes claims and blockers','failed-refresh counts retention and disabled dispatch','guarded secondary record decision','denied-storage memory fallback'],limitation:'No upstream agent launched; native control and remote capabilities are not asserted.'}));
+} finally {await browser?.close();await stop(hub);if(live){try{herdr('server','stop');}catch{}await stop(server);if(evidence)writeFileSync(join(evidence,session+'-startup.json'),JSON.stringify({session,serverPid:server?.pid,exitCode:server?.exitCode,signalCode:server?.signalCode,ownedWorkspace,ownedPane,serverStderr,probeError},null,2),{mode:0o600});}rmSync(dir,{recursive:true,force:true});}

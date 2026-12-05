@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 import {activate,setValue} from './actions.mjs';
 // Real Chrome/hub: compact polling, explicit details, pagination, old attention.
 import puppeteer from 'puppeteer-core';
@@ -29,6 +31,7 @@ try {
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),requests=[],errors=[];
  await page.bringToFront();
  page.on('request',r=>requests.push(new URL(r.url()).pathname));page.on('pageerror',e=>errors.push(String(e)));
+ const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(value.error);return value;},path,body);
  const observePolling=async()=>{const before=requests.filter(path=>path==='/api/run-summaries/v1').length,deadline=Date.now()+10000;while(Date.now()<deadline){if(requests.filter(path=>path==='/api/run-summaries/v1').length>=before+4)return;await new Promise(resolve=>setTimeout(resolve,100));}assert.fail('visible page did not poll summary pages');};
  await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
  await page.waitForSelector('[data-run="run_55"]');
@@ -43,6 +46,28 @@ try {
  assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',e=>e.length),1,'older uncertainty vanished from attention');
  await observePolling();
  assert(!requests.some(p=>p.endsWith('/detail/v1')),'background polling fetched details');
+ // The global page excludes old attention/reference cache rows until loaded.
+ await page.evaluate(()=>go('runs:'));await page.waitForSelector('.all-runs-table');
+ assert.equal(await page.$$eval('.all-runs-table tbody tr',rows=>rows.length),50);
+ assert.equal(await page.$('.all-runs-table [data-run="run_0"]'),null,'old actionable cache row is outside this page');
+ assert.equal(await page.$('.all-runs-table [data-run="run_3"]'),null,'history reference is outside this page');
+ assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',rows=>rows.length),1,'old actionable row remains in the real queue');
+ assert.match(await page.$eval('#detail',e=>e.innerText),/50 shown · 50 of 56 retained runs loaded/);
+ await api('/runs/run_55/archive',{anyway:true});await page.evaluate(()=>refresh(true));assert.equal(await page.$('.all-runs-table [data-run="run_55"]'),null);assert.match(await page.$eval('#detail',e=>e.innerText),/49 shown · 50 of 56 retained runs loaded/);await activate(page,'#rail [data-include-archived]');await page.waitForSelector('.all-runs-table [data-run="run_55"]');assert.equal(await page.$$eval('.all-runs-table tbody tr',rows=>rows.length),50,'Include archived preserves page membership');await api('/runs/run_55/restore',{});await activate(page,'#rail [data-include-archived]');await page.evaluate(()=>refresh(true));await page.waitForSelector('.all-runs-table [data-run="run_55"]');
+ await activate(page,'#detail [data-load-more-runs]');await page.waitForSelector('.all-runs-table [data-run="run_0"]');
+ assert.equal(await page.$$eval('.all-runs-table tbody tr',rows=>new Set(rows.map(r=>r.dataset.run)).size),56);
+ assert.match(await page.$eval('#detail',e=>e.innerText),/56 shown · 56 of 56 retained runs loaded/);
+ await setValue(page,'#filter','Old audit');await page.waitForFunction(()=>runPage?.search==='Old audit');
+ assert.deepEqual(await page.$$eval('.all-runs-table tbody tr',rows=>rows.map(r=>r.dataset.run)),['run_2']);
+ assert.match(await page.$eval('#detail',e=>e.innerText),/1 shown · 1 of 1 retained runs loaded/);
+ assert.equal(await page.$eval('#rail [data-reading-key="navigation:runs"] .meta',e=>e.textContent),'56','global navigation count is independent of the search page');
+ assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',rows=>rows.length),1);
+ await setValue(page,'#filter','');await page.waitForFunction(()=>runPage?.search==='');
+ // Preserve an actual server search page while observing a later real rename.
+ // Its returned membership remains authoritative until the next search read.
+ await page.evaluate(()=>clearInterval(timer));const projectSlug=await page.evaluate(()=>proj('p').slug);await api('/projects/p/edit',{name:'History search fixture',slug:projectSlug});await setValue(page,'#filter','History search fixture');await page.waitForFunction(()=>runPage?.search==='History search fixture');const searchIds=await page.$$eval('.all-runs-table tbody tr',rows=>rows.map(r=>r.dataset.run));assert.equal(searchIds.length,50);
+ await api('/projects/p/edit',{name:'Renamed after search snapshot',slug:projectSlug});const renamed=(await api('/overview')).projects;await page.evaluate(projects=>{D.projects=projects;render();},renamed);assert.deepEqual(await page.$$eval('.all-runs-table tbody tr',rows=>rows.map(r=>r.dataset.run)),searchIds,'a later name observation cannot re-filter the authoritative search page');
+ await api('/projects/p/edit',{name:'History',slug:projectSlug});await setValue(page,'#filter','');await page.evaluate(async()=>{await refresh(true);timer=setInterval(()=>refresh(false),2000);});await page.evaluate(()=>go('ws:w'));await page.waitForSelector('[data-run="run_55"]');
  await activate(page,'[data-run="run_55"]');await page.waitForSelector('[data-final-prompt]');
  assert.equal(await page.$eval('[data-final-prompt]',e=>e.textContent),prompt);
  const details=requests.filter(p=>p.endsWith('/detail/v1')).length;assert.equal(details,1);

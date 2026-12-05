@@ -17,23 +17,78 @@ use std::sync::{Arc, Mutex};
 
 const INDEX: &str = include_str!("ui.html");
 
+fn index_html() -> String {
+    INDEX
+        .replace("{{BUILD_LABEL}}", env!("DROVER_BUILD_LABEL"))
+        .replace("{{BUILD_CLASS}}", env!("DROVER_BUILD_CLASS"))
+}
+
 pub struct App {
     pub socket: PathBuf,
     pub token: String,
     cookie_name: String,
     sessions: Mutex<HashSet<String>>,
+    tickets: Arc<crate::browser_login::Tickets>,
+    service: Option<(PathBuf, Option<String>)>,
 }
 
 type Shared = Arc<App>;
 
 pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
+    router_with_tickets(
+        socket,
+        token,
+        port,
+        Arc::new(crate::browser_login::Tickets::default()),
+    )
+}
+
+pub fn router_with_tickets(
+    socket: PathBuf,
+    token: String,
+    port: u16,
+    tickets: Arc<crate::browser_login::Tickets>,
+) -> Router {
+    build_router(socket, token, port, tickets, None)
+}
+
+pub fn router_with_service(
+    socket: PathBuf,
+    token: String,
+    port: u16,
+    tickets: Arc<crate::browser_login::Tickets>,
+    state_dir: PathBuf,
+    generation: Option<String>,
+) -> Router {
+    build_router(socket, token, port, tickets, Some((state_dir, generation)))
+}
+
+fn build_router(
+    socket: PathBuf,
+    token: String,
+    port: u16,
+    tickets: Arc<crate::browser_login::Tickets>,
+    service: Option<(PathBuf, Option<String>)>,
+) -> Router {
     let app: Shared = Arc::new(App {
         socket,
         token,
         cookie_name: format!("drover_session_{port}"),
+        tickets,
         sessions: Mutex::new(HashSet::new()),
+        service,
     });
     let api = Router::new()
+        .route("/diagnostics/:id", get(diagnostics))
+        .route("/authentication/:id", get(authentication_status))
+        .route("/authentication/confirm", post(confirm_authentication))
+        .route(
+            "/authentication/confirm/:id",
+            get(authentication_confirmation_status),
+        )
+        .route("/service", get(service_status))
+        .route("/service/restart", post(restart_service))
+        .route("/settings", get(get_settings).post(save_settings))
         .route("/overview", get(overview))
         .route("/planning", get(planning))
         .route("/projects/:id/default-workstream", post(default_workstream))
@@ -44,6 +99,14 @@ pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
             post(release_retired_ticket),
         )
         .route("/maps/:id/decisions/:ticket", post(resolve_map_decision))
+        .route(
+            "/maps/:id/decisions/:ticket/prepare",
+            post(prepare_map_decision),
+        )
+        .route(
+            "/maps/:id/decisions/:ticket/requests/:request_id",
+            get(map_decision_status),
+        )
         .route("/source-launches/preview", post(preview_source))
         .route("/source-launches", post(launch_source))
         .route("/source-launches/:id", get(source_launch_status))
@@ -83,6 +146,27 @@ pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
         .route("/runs/:id/name", post(name_run))
+        .route("/deletions/preview", post(preview_deletion))
+        .route("/deletions", post(delete_records))
+        .route("/scopes/lifecycle", post(scope_lifecycle))
+        .route("/runs/:id/controls", get(run_controls).post(control_run))
+        .route("/runs/:id/continuations", get(continuations))
+        .route(
+            "/runs/:id/continuations/preview",
+            post(preview_continuation),
+        )
+        .route("/continuation-requests", post(continue_run))
+        .route("/continuation-requests/:id", get(continuation_status))
+        .route("/runs/:id/auto-close/keep-open", post(keep_auto_close_open))
+        .route("/runs/:id/auto-close/close-now", post(close_auto_close_now))
+        .route(
+            "/runs/:id/exited-approval/dismiss",
+            post(dismiss_exited_approval),
+        )
+        .route(
+            "/runs/:id/controls/still-running",
+            post(confirm_control_running),
+        )
         .route("/runs/:id/archive", post(archive_run))
         .route("/runs/:id/restore", post(restore_run))
         .route("/runs/:id/trust", post(decide_trust))
@@ -93,9 +177,20 @@ pub fn router(socket: PathBuf, token: String, port: u16) -> Router {
         .route("/questions", get(questions))
         .route("/questions/:id/answer", post(answer_question))
         .route("/questions/:id/dismiss", post(dismiss_question))
+        .route("/question-batches/:id/answer", post(answer_question_batch))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
     Router::new()
-        .route("/", get(|| async { Html(INDEX) }))
+        .route("/", get(|| async { Html(index_html()) }))
+        .route(
+            "/favicon.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("favicon.svg"),
+                )
+            }),
+        )
+        .route("/login", get(ticket_login))
         .route("/api/login", post(login))
         .route("/api/session", get(session))
         .nest("/api", api)
@@ -158,6 +253,65 @@ fn same_origin(headers: &HeaderMap) -> bool {
     ) {
         (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
         _ => false,
+    }
+}
+
+async fn diagnostics(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::Diagnostics { host_id: id }).await
+}
+
+#[derive(Default, Deserialize)]
+struct ServiceStatusQuery {
+    request_id: Option<String>,
+}
+
+async fn service_status(
+    State(app): State<Shared>,
+    Query(query): Query<ServiceStatusQuery>,
+) -> Response {
+    let Some((dir, generation)) = &app.service else {
+        return Json(
+            json!({"service":null,"error":"This HTTP instance has no native service context"}),
+        )
+        .into_response();
+    };
+    let result = async {
+        let receipt = query
+            .request_id
+            .as_deref()
+            .map(|id| crate::service::restart_receipt(dir, id))
+            .transpose()?
+            .flatten();
+        let service = crate::service::status(dir, generation.as_deref()).await?;
+        Ok::<_, anyhow::Error>((service, receipt))
+    }
+    .await;
+    match result {
+        Ok((service, receipt)) => {
+            Json(json!({"service":service,"receipt":receipt})).into_response()
+        }
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn restart_service(
+    State(app): State<Shared>,
+    Json(request): Json<crate::service::RestartRequest>,
+) -> Response {
+    let Some((dir, Some(generation))) = &app.service else {
+        return (StatusCode::CONFLICT,Json(json!({"error":"This hub is not service-managed. Use drover service install/start explicitly."}))).into_response();
+    };
+    match crate::service::request_restart(dir, generation, request).await {
+        Ok(receipt) => (StatusCode::ACCEPTED, Json(json!({"receipt":receipt}))).into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -257,13 +411,38 @@ async fn login(State(app): State<Shared>, Json(body): Json<Login>) -> Response {
         )
             .into_response();
     }
+    session_response(&app, Json(json!({"ok": true})).into_response())
+}
+
+#[derive(Deserialize)]
+struct TicketLogin {
+    ticket: String,
+}
+
+async fn ticket_login(State(app): State<Shared>, Query(body): Query<TicketLogin>) -> Response {
+    let mut response = axum::response::Redirect::to("/").into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if app.tickets.redeem(&body.ticket) {
+        session_response(&app, response)
+    } else {
+        // Redirect also removes rejected/expired credentials from the URL.
+        response
+    }
+}
+
+fn session_response(app: &App, mut resp: Response) -> Response {
     let sid = crate::random_hex(24);
     app.sessions.lock().unwrap().insert(sid.clone());
     let cookie = format!(
         "{}={sid}; HttpOnly; SameSite=Strict; Path=/",
         app.cookie_name
     );
-    let mut resp = Json(json!({"ok": true})).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
     resp.headers_mut().append(
@@ -289,6 +468,55 @@ async fn forward(app: &App, req: Request) -> Response {
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct AuthenticationQuery {
+    #[serde(default)]
+    force: bool,
+}
+async fn authentication_status(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<AuthenticationQuery>,
+) -> Response {
+    forward(
+        &app,
+        Request::AuthenticationStatus {
+            host_id: id,
+            force: q.force,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct AuthenticationConfirm {
+    confirmation_id: String,
+}
+async fn confirm_authentication(
+    State(app): State<Shared>,
+    Json(body): Json<AuthenticationConfirm>,
+) -> Response {
+    forward(
+        &app,
+        Request::ConfirmAuthentication {
+            confirmation_id: body.confirmation_id,
+        },
+    )
+    .await
+}
+
+async fn authentication_confirmation_status(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> Response {
+    forward(
+        &app,
+        Request::AuthenticationConfirmationStatus {
+            confirmation_id: id,
+        },
+    )
+    .await
 }
 
 async fn overview(State(app): State<Shared>) -> Response {
@@ -341,10 +569,12 @@ async fn rebind_host(
 #[derive(Deserialize)]
 struct LaunchBody {
     #[serde(default)]
-    agent_kind: crate::state::AgentKind,
+    agent_kind: Option<crate::state::AgentKind>,
     cwd: String,
-    #[serde(default = "default_cli")]
-    cli: String,
+    #[serde(default)]
+    cli: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
     #[serde(default)]
     host: Option<String>,
 }
@@ -361,6 +591,7 @@ async fn launch_run(
             workstream_id: id,
             cwd: b.cwd,
             cli: b.cli,
+            prompt: b.prompt,
             host: b.host,
         },
     )
@@ -370,7 +601,7 @@ async fn launch_run(
 #[derive(Deserialize)]
 struct AdoptBody {
     #[serde(default)]
-    agent_kind: crate::state::AgentKind,
+    agent_kind: Option<crate::state::AgentKind>,
     pane_id: String,
 }
 
@@ -385,6 +616,102 @@ async fn adopt_pane(
             agent_kind: b.agent_kind,
             workstream_id: id,
             pane_id: b.pane_id,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ConfirmControlBody {
+    request_id: String,
+    expected: crate::run_controls::Identity,
+}
+async fn confirm_control_running(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<ConfirmControlBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ConfirmControlRunning {
+            run_id: id,
+            request_id: b.request_id,
+            expected: b.expected,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct DismissExitedBody {
+    expected_exited_ms: u64,
+}
+async fn dismiss_exited_approval(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<DismissExitedBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::DismissExitedApproval {
+            run_id: id,
+            expected_exited_ms: b.expected_exited_ms,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct AutoCloseBody {
+    expected_started_ms: u64,
+}
+async fn keep_auto_close_open(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<AutoCloseBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::KeepAutoCloseOpen {
+            run_id: id,
+            expected_started_ms: b.expected_started_ms,
+        },
+    )
+    .await
+}
+async fn close_auto_close_now(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<AutoCloseBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::CloseAutoCloseNow {
+            run_id: id,
+            expected_started_ms: b.expected_started_ms,
+        },
+    )
+    .await
+}
+async fn run_controls(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::RunControls { run_id: id }).await
+}
+#[derive(Deserialize)]
+struct ControlBody {
+    request_id: String,
+    action: crate::run_controls::Action,
+    expected: crate::run_controls::Identity,
+}
+async fn control_run(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<ControlBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ControlRun {
+            run_id: id,
+            request_id: b.request_id,
+            action: b.action,
+            expected: b.expected,
         },
     )
     .await
@@ -412,6 +739,51 @@ async fn name_run(
 }
 
 #[derive(Deserialize)]
+struct DeletionTargetBody {
+    target: crate::deletion::Target,
+}
+#[derive(Deserialize)]
+struct DeleteRecordsBody {
+    expected: crate::deletion::Preview,
+    confirmation: String,
+}
+async fn preview_deletion(
+    State(app): State<Shared>,
+    Json(b): Json<DeletionTargetBody>,
+) -> Response {
+    forward(&app, Request::PreviewDeletion { target: b.target }).await
+}
+async fn delete_records(State(app): State<Shared>, Json(b): Json<DeleteRecordsBody>) -> Response {
+    forward(
+        &app,
+        Request::DeleteRecords {
+            expected: Box::new(b.expected),
+            confirmation: b.confirmation,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ScopeLifecycleBody {
+    scope: crate::lifecycle::Scope,
+    archived: bool,
+    #[serde(default)]
+    anyway: bool,
+}
+async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycleBody>) -> Response {
+    forward(
+        &app,
+        Request::SetScopeArchived {
+            scope: b.scope,
+            archived: b.archived,
+            anyway: b.anyway,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
 struct ArchiveBody {
     #[serde(default)]
     anyway: bool,
@@ -430,6 +802,46 @@ async fn archive_run(
     )
     .await
 }
+async fn continuations(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::Continuations { run_id: id }).await
+}
+#[derive(Deserialize)]
+struct ContinuationAction {
+    action: crate::continuation::Action,
+}
+async fn preview_continuation(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<ContinuationAction>,
+) -> Response {
+    forward(
+        &app,
+        Request::PreviewContinuation {
+            run_id: id,
+            action: b.action,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct ContinueBody {
+    request_id: String,
+    expected: crate::continuation::Preview,
+}
+async fn continue_run(State(app): State<Shared>, Json(b): Json<ContinueBody>) -> Response {
+    forward(
+        &app,
+        Request::ContinueRun {
+            request_id: b.request_id,
+            expected: Box::new(b.expected),
+        },
+    )
+    .await
+}
+async fn continuation_status(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::ContinuationStatus { request_id: id }).await
+}
+
 async fn restore_run(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::RestoreRun { run_id: id }).await
 }
@@ -528,6 +940,21 @@ async fn dismiss_question(State(app): State<Shared>, Path(question_id): Path<Str
     forward(&app, Request::DismissQuestion { question_id }).await
 }
 
+async fn answer_question_batch(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(submission): Json<crate::state::BatchSubmission>,
+) -> Response {
+    forward(
+        &app,
+        Request::AnswerQuestionBatch {
+            batch_id: id,
+            submission,
+        },
+    )
+    .await
+}
+
 #[derive(Deserialize)]
 struct AnswerBody {
     answer: String,
@@ -583,9 +1010,6 @@ async fn set_workstream_priority(
     .await
 }
 
-fn default_cli() -> String {
-    "claude".into()
-}
 #[derive(Deserialize)]
 struct UncertaintyBody {
     expected: Vec<String>,
@@ -960,6 +1384,38 @@ struct MapDecisionBody {
     request_id: String,
     answer: String,
 }
+async fn prepare_map_decision(
+    State(app): State<Shared>,
+    Path((id, ticket)): Path<(String, u32)>,
+    Json(body): Json<MapDecisionBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::PrepareMapDecision {
+            map_id: id,
+            ticket,
+            authority: body.authority,
+            revision: body.revision,
+            request_id: body.request_id,
+            answer: body.answer,
+        },
+    )
+    .await
+}
+async fn map_decision_status(
+    State(app): State<Shared>,
+    Path((id, ticket, request_id)): Path<(String, u32, String)>,
+) -> Response {
+    forward(
+        &app,
+        Request::MapDecisionStatus {
+            map_id: id,
+            ticket,
+            request_id,
+        },
+    )
+    .await
+}
 async fn resolve_map_decision(
     State(app): State<Shared>,
     Path((id, ticket)): Path<(String, u32)>,
@@ -1047,4 +1503,23 @@ async fn run_detail(State(app): State<Shared>, Path(run_id): Path<String>) -> Re
 
 async fn run_summary(State(app): State<Shared>, Path(run_id): Path<String>) -> Response {
     forward(&app, Request::RunSummaryV1 { run_id }).await
+}
+
+async fn get_settings(State(app): State<Shared>) -> Response {
+    forward(&app, Request::Settings).await
+}
+#[derive(Deserialize)]
+struct SaveSettingsBody {
+    revision: u64,
+    config: crate::settings::Config,
+}
+async fn save_settings(State(app): State<Shared>, Json(b): Json<SaveSettingsBody>) -> Response {
+    forward(
+        &app,
+        Request::SaveSettings {
+            revision: b.revision,
+            config: b.config,
+        },
+    )
+    .await
 }

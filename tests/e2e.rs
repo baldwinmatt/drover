@@ -9,6 +9,8 @@ struct Hub {
     child: ChildGuard,
     port: u16,
     token: String,
+    // Fields drop in declaration order: reap the child before removing its tools.
+    _authentication: tempfile::TempDir,
 }
 
 /// Own the process from the instant spawn succeeds, including readiness failures.
@@ -405,10 +407,13 @@ fn start_selection(
     env: &[(&str, &str)],
     extra: &[String],
 ) -> Hub {
+    let authentication = synthetic_authentication();
+    let authentication_path = synthetic_authentication_path(authentication.path(), env);
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
     configure_test_child(&mut command, env);
     command
         .envs(env.iter().copied())
+        .env("PATH", authentication_path)
         .args(["hub", "--state-dir"])
         .arg(dir);
     if let Some(session) = session {
@@ -452,6 +457,7 @@ fn start_selection(
         }
         if let Some(token) = line.strip_prefix("login token:").map(str::trim) {
             return Hub {
+                _authentication: authentication,
                 child,
                 port: port.expect("startup banner did not report its listen port"),
                 token: token.to_owned(),
@@ -460,8 +466,264 @@ fn start_selection(
     }
 }
 
+// Only synthetic fixture children inherit these strict, owned status commands.
+// They never run an upstream CLI, login, model or native agent process.
+fn synthetic_authentication() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("drover-synthetic-auth-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    for (cli, version) in [
+        ("claude", "2.1.336"),
+        ("codex", "0.173.0"),
+        ("opencode", "1.0.204"),
+    ] {
+        let group = if cli == "codex" { "login" } else { "auth" };
+        let root = if cli == "opencode" {
+            "opencode auth"
+        } else {
+            group
+        };
+        let status = if cli == "opencode" {
+            "opencode auth list"
+        } else {
+            "status"
+        };
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$#" = 1 ] && [ "$1" = --version ]; then printf '%s\n' '{version}'; exit 0; fi
+if [ "$#" = 1 ] && [ "$1" = --help ]; then printf 'Commands:\n  {root}  Owned interface\n'; exit 0; fi
+if [ "$#" = 2 ] && [ "$1 $2" = '{group} --help' ]; then printf 'Commands:\n  {status}  Owned read-only status\n'; exit 0; fi
+case "{cli}:$1:$2:$#" in
+ claude:auth:status:2) printf '%s\n' '{{"loggedIn":true,"authMethod":"claude.ai"}}'; exit 0;;
+ codex:login:status:2) printf 'Logged in using ChatGPT\n' >&2; exit 0;;
+ opencode:auth:list:2) printf '%s\n' '{{"providers":["owned-synthetic"]}}'; exit 0;;
+esac
+exit 93
+"#
+        );
+        let path = dir.path().join(cli);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+fn synthetic_authentication_path(
+    owned: &std::path::Path,
+    env: &[(&str, &str)],
+) -> std::ffi::OsString {
+    let previous = env
+        .iter()
+        .find_map(|(key, value)| (*key == "PATH").then_some(std::ffi::OsString::from(*value)))
+        .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+    std::env::join_paths(
+        std::iter::once(owned.to_path_buf()).chain(std::env::split_paths(&previous)),
+    )
+    .unwrap()
+}
+
 /// Returns (status, headers-lowercased, body).
+// Existing non-authentication scenarios explicitly consent only to the exact
+// challenge returned for their original request. No launch mutation is retried.
 fn req(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    cookie: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String, String) {
+    let response = req_raw(port, method, path, host, cookie, body);
+    let launch_path = path == "/api/source-launches"
+        || path == "/api/continuation-requests"
+        || path.strip_prefix("/api/workstreams/").is_some_and(|rest| {
+            rest.split_once('/').is_some_and(|(id, action)| {
+                !id.is_empty() && matches!(action, "runs" | "workflow-runs")
+            })
+        });
+    if method != "POST" || response.0 != 400 || !launch_path {
+        return response;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&response.2) else {
+        return response;
+    };
+    if !matches!(
+        value["authentication"]["status"].as_str(),
+        Some("signed_in" | "unable_to_determine")
+    ) {
+        return response;
+    }
+    let Some(id) = value
+        .get("confirmation_id")
+        .and_then(|v| v.as_str())
+        .filter(|_| value.get("authentication").is_some())
+    else {
+        return response;
+    };
+    let confirm = serde_json::json!({"confirmation_id":id}).to_string();
+    let (status, headers, body) = req_raw(
+        port,
+        "POST",
+        "/api/authentication/confirm",
+        host,
+        cookie,
+        Some(&confirm),
+    );
+    let value = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+    (
+        status,
+        headers,
+        value.get("result").map(|v| v.to_string()).unwrap_or(body),
+    )
+}
+
+// A bounded mock HTTP peer verifies the fixture's consent transport itself;
+// it does not start a hub, native CLI, model, service or SSH process.
+fn authentication_fixture_peer(
+    replies: Vec<(u16, serde_json::Value)>,
+) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::BufRead;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, reply) in replies {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "fixture consent did not send its expected single request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(request.len() < 16384);
+            }
+            assert!(length <= 65536, "fixture request exceeded its bounded body");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            request.push_str(std::str::from_utf8(&body).unwrap());
+            requests.push(request);
+            let body = reply.to_string();
+            write!(reader.get_mut(),"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+        requests
+    });
+    (port, worker)
+}
+
+#[test]
+fn synthetic_consent_confirms_exact_challenge_without_resending_launch_payload() {
+    let original = r#"{"request_id":"immutable-request","expected":{"private_prompt":"preserve exactly","revision":7}}"#;
+    let (port, peer) = authentication_fixture_peer(vec![
+        (
+            400,
+            serde_json::json!({"ok":false,"authentication":{"status":"unable_to_determine"},"confirmation_id":"opaque-exact-challenge"}),
+        ),
+        (
+            200,
+            serde_json::json!({"ok":true,"result":{"ok":true,"run":{"id":"accepted-once"}}}),
+        ),
+    ]);
+    let reply = req(
+        port,
+        "POST",
+        "/api/source-launches",
+        &format!("127.0.0.1:{port}"),
+        Some("fixture-cookie"),
+        Some(original),
+    );
+    assert_eq!(reply.0, 200);
+    assert_eq!(json(&reply.2)["run"]["id"], "accepted-once");
+    let sent = peer.join().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].starts_with("POST /api/source-launches HTTP/1.1\r\n"));
+    assert_eq!(sent[0].split_once("\r\n\r\n").unwrap().1, original);
+    assert!(sent[1].starts_with("POST /api/authentication/confirm HTTP/1.1\r\n"));
+    assert!(sent[1].contains("Cookie: fixture-cookie\r\n"));
+    assert_eq!(
+        json(sent[1].split_once("\r\n\r\n").unwrap().1),
+        serde_json::json!({"confirmation_id":"opaque-exact-challenge"})
+    );
+}
+
+#[test]
+fn synthetic_consent_cannot_hide_blocking_status_or_confirm_unrelated_mutations() {
+    for (path, status) in [
+        ("/api/source-launches", "missing"),
+        ("/api/continuation-requests", "signed_out"),
+        ("/api/workstreams/w/runs", "unsupported"),
+        ("/api/projects", "unable_to_determine"),
+    ] {
+        // Even an erroneous server-supplied ID cannot let this fixture helper
+        // turn a blocking result or unrelated mutation into a consent.
+        let blocked = serde_json::json!({"ok":false,"authentication":{"status":status},"confirmation_id":"must-not-be-used"});
+        let (port, peer) = authentication_fixture_peer(vec![(400, blocked.clone())]);
+        let reply = req(
+            port,
+            "POST",
+            path,
+            &format!("127.0.0.1:{port}"),
+            Some("fixture-cookie"),
+            Some("{}"),
+        );
+        assert_eq!(reply.0, 400);
+        assert_eq!(json(&reply.2), blocked);
+        assert_eq!(peer.join().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn synthetic_status_tools_refuse_login_model_and_unknown_arguments() {
+    let owned = synthetic_authentication();
+    for cli in ["claude", "codex", "opencode"] {
+        for args in [
+            &["auth", "login"][..],
+            &["login"][..],
+            &["--prompt", "must-not-run"][..],
+            &["auth", "status", "unexpected"][..],
+        ] {
+            let output = Command::new(owned.path().join(cli))
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(93),
+                "synthetic {cli} accepted {args:?}"
+            );
+            assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        }
+    }
+}
+
+fn req_raw(
     port: u16,
     method: &str,
     path: &str,
@@ -1635,6 +1897,23 @@ impl McpClient {
         json(&line)
     }
 
+    fn worker_context(&mut self) -> serde_json::Value {
+        let id = self.send(
+            "initialize",
+            serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{}}),
+        );
+        let reply = self.recv();
+        assert_eq!(reply["id"], id);
+        let instructions = reply["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("drover_ask_question"));
+        let text = instructions
+            .split_once("Drover dispatched-worker context: ")
+            .unwrap()
+            .1;
+        let context = text.split_once(". Adopt this existing claim").unwrap().0;
+        serde_json::from_str(context).unwrap()
+    }
+
     fn tool_send(&mut self, name: &str, args: serde_json::Value) -> u64 {
         self.send(
             "tools/call",
@@ -1723,6 +2002,8 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
             "drover_report_artifact",
             "drover_report_status",
             "drover_ask_question",
+            "drover_ask_question_batch",
+            "drover_get_question_batch",
             "drover_get_answer"
         ]
     );
@@ -3453,6 +3734,7 @@ const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake
 struct Spoke {
     child: ChildGuard,
     socket: std::path::PathBuf,
+    _authentication: Option<tempfile::TempDir>,
 }
 
 fn start_spoke(dir: &std::path::Path, env: &[(&str, &str)]) -> Spoke {
@@ -3468,10 +3750,13 @@ fn start_spoke_selection(
 ) -> Spoke {
     std::fs::create_dir_all(dir).unwrap();
     let socket = dir.join("spoke.sock");
+    let authentication = synthetic_authentication();
+    let authentication_path = synthetic_authentication_path(authentication.path(), env);
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
     configure_test_child(&mut command, env);
     command
         .envs(env.iter().copied())
+        .env("PATH", authentication_path)
         .args(["spoke", "--state-dir"])
         .arg(dir);
     if let Some(session) = session {
@@ -3494,7 +3779,11 @@ fn start_spoke_selection(
                     let response = json(&line);
                     assert_eq!(response["ok"], true, "{response}");
                     assert!(response["data"]["spoke_id"].is_string(), "{response}");
-                    return Spoke { child, socket };
+                    return Spoke {
+                        _authentication: Some(authentication),
+                        child,
+                        socket,
+                    };
                 }
             }
         }
@@ -3706,6 +3995,7 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
     let other = store.create_workstream(&project.id, "Other").unwrap();
     drop(store);
     let entry = |id: &str, workstream: &str, kind: &str, at_ms: u64| LedgerEvent {
+        auto_close: None,
         run_name: None,
         agent_kind: None,
         id: id.into(),
@@ -4051,6 +4341,9 @@ struct Remote {
 }
 
 fn remote(spoke_env: &[(&str, &str)]) -> Remote {
+    remote_with_hub_env(spoke_env, &[])
+}
+fn remote_with_hub_env(spoke_env: &[(&str, &str)], hub_env: &[(&str, &str)]) -> Remote {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let spoke_log = p.join("spoke-herdr.log");
@@ -4064,16 +4357,15 @@ fn remote(spoke_env: &[(&str, &str)]) -> Remote {
     ];
     env.extend_from_slice(spoke_env);
     let spoke = start_spoke(&p.join("spoke"), &env);
-    let hub = start_remote_hub(
-        &p.join("hub"),
-        &spoke,
-        &[
-            ("FAKE_SSH_DOWN", down.to_str().unwrap()),
-            ("FAKE_SSH_PIDFILE", pids.to_str().unwrap()),
-            // The hub's own Herdr is a different, quiet one.
-            ("FAKE_HERDR_LOG", p.join("hub-herdr.log").to_str().unwrap()),
-        ],
-    );
+    let hub_log = p.join("hub-herdr.log");
+    let mut environment = vec![
+        ("FAKE_SSH_DOWN", down.to_str().unwrap()),
+        ("FAKE_SSH_PIDFILE", pids.to_str().unwrap()),
+        // The hub's own Herdr is a different, quiet one.
+        ("FAKE_HERDR_LOG", hub_log.to_str().unwrap()),
+    ];
+    environment.extend_from_slice(hub_env);
+    let hub = start_remote_hub(&p.join("hub"), &spoke, &environment);
     let cookie = login(&hub);
     Remote {
         _dir: dir,
@@ -4394,6 +4686,7 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
     r.spoke.child.wait().unwrap();
     let new_dir = r._dir.path().join("spoke2");
     std::fs::create_dir_all(&new_dir).unwrap();
+    let second_authentication = synthetic_authentication();
     let mut second = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_drover"))
             .args(["spoke", "--state-dir"])
@@ -4403,6 +4696,10 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
             .args(["--herdr-session", "demo", "--herdr-bin", FAKE_HERDR])
             .env("FAKE_HERDR_PANES", &r.panes)
             .env("FAKE_HERDR_LOG", &r.spoke_log)
+            .env(
+                "PATH",
+                synthetic_authentication_path(second_authentication.path(), &[]),
+            )
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -4494,6 +4791,7 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
 fn a_missing_spoke_is_reported_not_hidden() {
     let dir = tempfile::tempdir().unwrap();
     let spoke = Spoke {
+        _authentication: None,
         child: ChildGuard(Command::new("sleep").arg("60").spawn().unwrap()),
         socket: dir.path().join("none.sock"),
     };
@@ -4589,6 +4887,113 @@ fn rebind_does_not_trust_a_different_next_responder() {
     assert!(rt.block_on(link.rebind("displayed-spoke")).is_err());
     assert_eq!(link.pinned().as_deref(), Some("original-spoke"));
 }
+#[test]
+fn deletion_retires_remote_capabilities_after_durable_commit_and_reconciles_lost_ack() {
+    let fault = tempfile::tempdir().unwrap();
+    let drop_reply = fault.path().join("drop-retirement");
+    std::fs::write(&drop_reply, "drop").unwrap();
+    let r = remote_with_hub_env(
+        &[],
+        &[("FAKE_SSH_RETIRE_DROP", drop_reply.to_str().unwrap())],
+    );
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("remote ready", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+    let config = r._dir.path().join("spoke/mcp").join(format!("{id}.json"));
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    std::fs::write(&r.panes, r#"{"result":{"panes":[]}}"#).unwrap();
+    let (status, body) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/runs/{id}/archive"),
+        r#"{"anyway":true}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let target = serde_json::json!({"kind":"run","id":id});
+    let (status, body) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/deletions/preview",
+        &serde_json::json!({"target":target}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let preview = body["deletion_preview"].clone();
+    let hub_state = r._dir.path().join("hub/state.json");
+    let before = json(&std::fs::read_to_string(&hub_state).unwrap());
+    // A failed hub save must preserve both the run and its remote capability.
+    let fail = hub_state.with_extension("json.tmp");
+    std::fs::create_dir(&fail).unwrap();
+    let (status, _) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/deletions",
+        &serde_json::json!({"expected":preview,"confirmation":preview["confirmation"]}).to_string(),
+    );
+    assert_ne!(status, 200);
+    std::fs::remove_dir(&fail).unwrap();
+    let unchanged = json(&std::fs::read_to_string(&hub_state).unwrap());
+    assert_eq!(unchanged["runs"], before["runs"]);
+    let (error, message) = mcp.tool(
+        "drover_report_status",
+        serde_json::json!({"message":"still registered"}),
+    );
+    assert!(!error, "{message}");
+    wait_until("accepted report imported before preview", || {
+        run_view(&r.hub, &r.cookie, &id)["reported_status"] == "still registered"
+    });
+    // Re-preview because the accepted status report can change the frozen run.
+    let (status, body) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/deletions/preview",
+        &serde_json::json!({"target":target}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let preview = body["deletion_preview"].clone();
+    let (status, body) = post(
+        &r.hub,
+        &r.cookie,
+        "/api/deletions",
+        &serde_json::json!({"expected":preview,"confirmation":preview["confirmation"]}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    wait_until("durable remote retirement with lost reply", || {
+        drop_reply.with_extension("observed").exists()
+            || std::path::PathBuf::from(format!("{}.observed", drop_reply.display())).exists()
+    });
+    let state = json(&std::fs::read_to_string(&hub_state).unwrap());
+    assert!(state["retired_runs"][&id]["remote_pending"]
+        .as_bool()
+        .unwrap());
+    assert!(state["runs"].as_array().unwrap().is_empty());
+    let (error, message) = mcp.tool(
+        "drover_report_status",
+        serde_json::json!({"message":"deleted private payload"}),
+    );
+    assert!(error, "{message}");
+    assert!(message.contains("capability"), "{message}");
+    std::fs::remove_file(&r.down).unwrap();
+    wait_until("retirement acknowledgment reconciled", || {
+        json(&std::fs::read_to_string(&hub_state).unwrap())["retired_runs"][&id]["remote_pending"]
+            == false
+    });
+    let state = json(&std::fs::read_to_string(&hub_state).unwrap());
+    assert!(state["runs"].as_array().unwrap().is_empty());
+    assert!(!state.to_string().contains("deleted private payload"));
+    let remote_state =
+        json(&std::fs::read_to_string(r._dir.path().join("spoke/agent-state.json")).unwrap());
+    assert!(remote_state["channels"].get(&id).is_none());
+    assert!(remote_state["outbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["run_id"] != id));
+}
+
 #[test]
 fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answers() {
     let mut r = remote(&[]);
@@ -5147,6 +5552,375 @@ fn map_preview(h: &Hub, cookie: &str, map: &str, ticket: u32) -> serde_json::Val
     assert_eq!(status, 200, "{v}");
     v["source_preview"].clone()
 }
+// Exercise the installed command, not a generated prompt or an alternate claim API.
+// Raw mode is deliberately available for policy/read-only assertions below.
+fn wayfinder_command_raw(
+    state: &std::path::Path,
+    map: &str,
+    ticket: u32,
+    request: &str,
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_drover"))
+        .arg("wayfinder")
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--request-id")
+        .arg(request)
+        .arg("--")
+        .arg(map)
+        .arg(ticket.to_string())
+        .output()
+        .unwrap()
+}
+fn owner_command_json(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "missing single command JSON document: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+fn launch_confirmation_command(
+    state: &std::path::Path,
+    id: &str,
+    launch_anyway: bool,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    command
+        .arg("launch-confirmation")
+        .arg(id)
+        .arg("--state-dir")
+        .arg(state);
+    if launch_anyway {
+        command.arg("--launch-anyway");
+    }
+    command.output().unwrap()
+}
+fn wayfinder_command(
+    state: &std::path::Path,
+    map: &str,
+    ticket: u32,
+    request: &str,
+) -> (bool, serde_json::Value) {
+    let output = wayfinder_command_raw(state, map, ticket, request);
+    let value = owner_command_json(&output);
+    // Existing positive scenarios explicitly consent to only the opaque result
+    // of their original immutable Wayfinder request. Never resend Wayfinder or
+    // reconstruct its source payload in order to obtain a launch.
+    if !output.status.success()
+        && matches!(
+            value["authentication"]["status"].as_str(),
+            Some("signed_in" | "unable_to_determine")
+        )
+    {
+        if let Some(id) = value["confirmation_id"].as_str() {
+            let reviewed = launch_confirmation_command(state, id, false);
+            let review = owner_command_json(&reviewed);
+            assert!(reviewed.status.success(), "{review}");
+            assert_eq!(review["pending"], true);
+            assert_eq!(review["confirmation_id"], id);
+            let confirmed = launch_confirmation_command(state, id, true);
+            let result = owner_command_json(&confirmed);
+            return (confirmed.status.success(), result);
+        }
+    }
+    (output.status.success(), value)
+}
+
+#[test]
+fn wayfinder_authentication_preview_and_read_only_confirmation_never_claim_or_launch() {
+    let checkout = tempfile::tempdir().unwrap();
+    planning_fixture(checkout.path());
+    let state = tempfile::tempdir().unwrap();
+    let log = state.path().join("calls");
+    let ticket = checkout.path().join("issues/01-ticket.md");
+    let original = std::fs::read(&ticket).unwrap();
+    let h = start_with(
+        state.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_CLAIM_CHECK", ticket.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (p, w) = planning_project(&h, &cookie, checkout.path(), "local");
+    let map = register_synthetic_map(&h, &cookie, &p, &w, "local");
+    // First prove the owner CLI cannot turn a definitive negative into an
+    // opaque confirmation or source claim. These are strict owned fixtures.
+    let executable = h._authentication.path().join("claude");
+    let normal = std::fs::read_to_string(&executable).unwrap();
+    let signed_out = normal.replace(
+        r#"claude:auth:status:2) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;;"#,
+        r#"claude:auth:status:2) printf '%s\n' '{"loggedIn":false,"authMethod":"none"}'; exit 1;;"#,
+    );
+    assert_ne!(signed_out, normal);
+    std::fs::write(&executable, signed_out).unwrap();
+    let blocked = wayfinder_command_raw(state.path(), &map, 1, "command-signed-out");
+    let refusal = owner_command_json(&blocked);
+    assert!(!blocked.status.success(), "{refusal}");
+    assert_eq!(refusal["authentication"]["status"], "signed_out");
+    assert!(refusal["confirmation_id"].is_null());
+    assert!(!String::from_utf8_lossy(&blocked.stderr).contains("--launch-anyway"));
+    assert_eq!(std::fs::read(&ticket).unwrap(), original);
+    assert!(get(&h, &cookie, "/api/run-summaries/v1")["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(count(&log, "tab create"), 0);
+    assert_eq!(count(&log, "agent start"), 0);
+    // A separate positive CLI contract retains the existing explicit-consent
+    // demo; this image edit is not the post-login Re-check scenario.
+    std::fs::write(&executable, normal).unwrap();
+    let raw = wayfinder_command_raw(state.path(), &map, 1, "command-review-only");
+    let challenge = owner_command_json(&raw);
+    assert!(
+        !raw.status.success(),
+        "fresh command must wait for explicit owner consent: {challenge}"
+    );
+    assert_eq!(challenge["authentication"]["status"], "unable_to_determine");
+    assert_eq!(challenge["preview"]["workstream_id"], w);
+    assert_eq!(challenge["preview"]["host"], "local");
+    assert!(String::from_utf8_lossy(&raw.stderr).contains("launch-confirmation"));
+    let id = challenge["confirmation_id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    let read = launch_confirmation_command(state.path(), id, false);
+    let pending = owner_command_json(&read);
+    assert!(read.status.success(), "{pending}");
+    assert_eq!(pending["pending"], true);
+    assert_eq!(pending["confirmation_id"], id);
+    let human = String::from_utf8_lossy(&read.stderr);
+    assert!(
+        human.contains("Workstream:")
+            && human.contains(&w)
+            && human.contains("Host: local")
+            && human.contains("Exact initial task:")
+    );
+    assert!(human.contains(challenge["preview"]["final_prompt"].as_str().unwrap()));
+    assert_eq!(
+        std::fs::read(&ticket).unwrap(),
+        original,
+        "preview/read-only confirmation wrote the source claim"
+    );
+    assert!(!ticket.with_extension("md.observed").exists());
+    assert!(get(&h, &cookie, "/api/run-summaries/v1")["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(count(&log, "tab create"), 0);
+    assert_eq!(count(&log, "agent start"), 0);
+    let admitted = launch_confirmation_command(state.path(), id, true);
+    let result = owner_command_json(&admitted);
+    assert!(admitted.status.success(), "{result}");
+    let run = result["run"]["id"].as_str().unwrap();
+    assert_eq!(result["run"]["source_request_id"], "command-review-only");
+    wait_until("explicit command consent creates one tab", || {
+        count(&log, "tab create") == 1
+    });
+    assert!(std::fs::read_to_string(&ticket)
+        .unwrap()
+        .contains("Drover claim: command-review-only"));
+    let receipt = launch_confirmation_command(state.path(), id, false);
+    assert!(receipt.status.success());
+    assert_eq!(owner_command_json(&receipt)["run"]["id"], run);
+    let replay = wayfinder_command_raw(state.path(), &map, 1, "command-review-only");
+    assert!(replay.status.success());
+    assert_eq!(owner_command_json(&replay)["run"]["id"], run);
+    assert_eq!(
+        get(&h, &cookie, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(count(&log, "tab create"), 1);
+}
+
+#[test]
+fn wayfinder_command_dispatches_once_and_routes_questions_to_that_run() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    std::fs::write(
+        root.path().join("issues/06-resolved.md"),
+        "# Completed fixture\nType: task\nStatus: resolved\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let claim = root.path().join("issues/01-ticket.md");
+    let log = state.path().join("calls");
+    let panes = state.path().join("panes.json");
+    std::fs::write(&panes,r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"command-session","agent_status":"idle"}]}"#).unwrap();
+    let h = start_with(
+        state.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_CLAIM_CHECK", claim.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (p, w) = planning_project(&h, &cookie, root.path(), "local");
+    let map = register_synthetic_map(&h, &cookie, &p, &w, "local");
+    for ticket in [3, 4, 5, 6, 99] {
+        let (ok, reply) =
+            wayfinder_command(state.path(), &map, ticket, &format!("refuse-{ticket}"));
+        assert!(!ok, "{reply}");
+        assert_eq!(
+            get(&h, &cookie, "/api/run-summaries/v1")["runs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    // Two owner requests race for one authoritative claim; one command wins.
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| wayfinder_command(state.path(), &map, 1, "command-first"));
+        let second = scope.spawn(|| wayfinder_command(state.path(), &map, 1, "command-second"));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.0).count(), 1, "{results:?}");
+    let run = &results.iter().find(|r| r.0).unwrap().1["run"];
+    let id = run["id"].as_str().unwrap();
+    let request = run["source_request_id"].as_str().unwrap();
+    wait_until("command run running", || {
+        run_view(&h, &cookie, id)["status"] == "running"
+    });
+    assert!(claim.with_extension("md.observed").exists());
+    let (ok, replay) = wayfinder_command(state.path(), &map, 1, request);
+    assert!(ok, "{replay}");
+    assert_eq!(replay["run"]["id"], id);
+    assert!(!wayfinder_command(state.path(), &map, 2, request).0);
+    wait_until("command worker initial task", || {
+        run_view(&h, &cookie, id)["launch_prompt_outcome"] == "submitted"
+    });
+    let prompt_log = std::fs::read_to_string(&log).unwrap();
+    assert!(prompt_log.contains(run["launch"]["final_prompt"].as_str().unwrap()));
+    assert!(
+        !prompt_log.contains("dispatched-worker context"),
+        "task must not gain a hidden prefix"
+    );
+    let mut mcp = McpClient::from_config(
+        state
+            .path()
+            .join(format!("mcp/{id}.json"))
+            .to_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        mcp.worker_context(),
+        serde_json::json!({"run_id":id,"claim_id":request,"map_id":map,"ticket":1})
+    );
+    assert!(
+        !mcp.tool(
+            "drover_report_status",
+            serde_json::json!({"message":"Synthetic command worker"})
+        )
+        .0
+    );
+    assert_eq!(
+        run_view(&h, &cookie, id)["reported_status"],
+        "Synthetic command worker"
+    );
+    let call = mcp.tool_send(
+        "drover_ask_question",
+        serde_json::json!({"question":"Choose synthetic direction","choices":["alpha","beta"]}),
+    );
+    let question = wait_for_question(&h, &cookie);
+    assert_eq!(question["run_id"], id);
+    let qid = question["id"].as_str().unwrap();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/questions/{qid}/answer"),
+            r#"{"answer":"alpha"}"#
+        )
+        .0,
+        200
+    );
+    let answer = mcp.recv();
+    assert_eq!(answer["id"], call);
+    assert!(answer.to_string().contains("alpha"));
+    assert_eq!(
+        get(&h, &cookie, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("tab create")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn wayfinder_command_failure_unknown_and_ambiguous_sources_keep_existing_guards() {
+    for unknown in [false, true] {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer
+            .path()
+            .join(if unknown { "checkout" } else { "no-tab" });
+        planning_fixture(&root);
+        let state = tempfile::tempdir().unwrap();
+        let env = if unknown {
+            vec![("FAKE_HERDR_NOT_READY", "1")]
+        } else {
+            vec![]
+        };
+        let h = start_with(state.path(), "demo", &env);
+        let c = login(&h);
+        let (p, w) = planning_project(&h, &c, &root, "local");
+        let map = register_synthetic_map(&h, &c, &p, &w, "local");
+        let (ok, reply) = wayfinder_command(state.path(), &map, 1, "command-outcome");
+        assert!(ok, "{reply}");
+        let id = reply["run"]["id"].as_str().unwrap();
+        wait_until("command launch outcome", || {
+            run_view(&h, &c, id)["status"] == if unknown { "unknown" } else { "failed" }
+        });
+        wait_until("command claim outcome", || {
+            std::fs::read_to_string(root.join("issues/01-ticket.md"))
+                .unwrap()
+                .contains(if unknown {
+                    "Status: claimed"
+                } else {
+                    "Status: open"
+                })
+        });
+        let (ok, replay) = wayfinder_command(state.path(), &map, 1, "command-outcome");
+        assert!(ok, "{replay}");
+        assert_eq!(replay["run"]["id"], id);
+        assert!(std::fs::read_to_string(root.join("issues/04-ticket.md"))
+            .unwrap()
+            .contains("Status: claimed"));
+        let other = outer.path().join("other");
+        planning_fixture(&other);
+        let (p2, w2) = planning_project(&h, &c, &other, "local");
+        register_synthetic_map(&h, &c, &p2, &w2, "local");
+        for ambiguous in ["map.md", "Synthetic map"] {
+            let (ok, reply) = wayfinder_command(state.path(), ambiguous, 2, "ambiguous-command");
+            assert!(!ok, "{reply}");
+            assert!(
+                reply.to_string().contains("ambiguous map identity"),
+                "{reply}"
+            );
+        }
+        assert!(!wayfinder_command(state.path(), "unregistered", 2, "missing-command").0);
+        assert_eq!(
+            get(&h, &c, "/api/run-summaries/v1")["runs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
 #[test]
 fn a_held_remote_claim_does_not_block_local_confirmation_or_get_recovered_as_abandoned() {
     let dir = tempfile::tempdir().unwrap();
@@ -5479,6 +6253,14 @@ fn remote_map_operations_claim_only_the_authoritative_spoke_checkout() {
     assert!(std::fs::read_to_string(claim)
         .unwrap()
         .contains("Drover claim: remote-map"));
+    let id = v["run"]["id"].as_str().unwrap();
+    let config = spoke_dir.path().join(format!("mcp/{id}.json"));
+    wait_until("remote generated worker MCP config", || config.exists());
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    assert_eq!(
+        mcp.worker_context(),
+        serde_json::json!({"run_id":id,"claim_id":"remote-map","map_id":map,"ticket":1})
+    );
     let actions = std::fs::read_to_string(log).unwrap_or_default();
     assert!(
         actions.lines().any(|action| action == "read_map"),
@@ -6005,6 +6787,24 @@ fn project_map_and_owner_decisions_work_without_a_destination_workstream() {
     assert_eq!(status, 200, "{v}");
     assert!(v["map"]["default_workstream_id"].is_null());
     let map = v["map"]["id"].as_str().unwrap();
+    let (ok, refusal) = wayfinder_command(state.path(), map, 1, "no-default-command");
+    assert!(!ok, "{refusal}");
+    assert!(
+        refusal.to_string().contains("destination workstream"),
+        "{refusal}"
+    );
+    assert_eq!(
+        get(&h, &c, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Status: open")
+    );
     let (status, v) = post(
         &h,
         &c,
@@ -6016,7 +6816,14 @@ fn project_map_and_owner_decisions_work_without_a_destination_workstream() {
     let revision =
         get(&h, &c, "/api/planning")["planning"]["maps"][0]["snapshot"]["revision"].clone();
     let authority = decision_authority(&get(&h, &c, "/api/planning")["planning"]["maps"][0]);
-    let (status,v)=post(&h,&c,&format!("/api/maps/{map}/decisions/5"),&serde_json::json!({"authority":authority,"revision":revision,"request_id":"no-destination","answer":"Use green"}).to_string());
+    let body = serde_json::json!({"authority":authority,"revision":revision,"request_id":"no-destination","answer":"Use green"});
+    prepare_decision(&h, &c, &format!("/api/maps/{map}/decisions/5"), &body);
+    let (status, v) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5"),
+        &body.to_string(),
+    );
     assert_eq!(status, 200, "{v}");
     let (_, w) = post(
         &h,
@@ -6092,9 +6899,95 @@ fn local_source_confirmations_and_replays_are_bound_to_actual_herdr_selector() {
     );
 }
 
+fn prepare_decision(h: &Hub, cookie: &str, endpoint: &str, body: &serde_json::Value) {
+    let (status, value) = post(h, cookie, &format!("{endpoint}/prepare"), &body.to_string());
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["decision"]["outcome"]["kind"], "not_sent", "{value}");
+}
 fn decision_authority(map: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({"registration":map["source"],"registration_revision":map["registration_revision"],"checkout":map["snapshot"]["checkout"],"location":map["snapshot"]["location"]})
 }
+#[test]
+fn map_decision_recovery_reads_never_admit_unknown_or_replay_confirmed_source_writes() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let cookie = login(&h);
+    let (project, workstream) = planning_project(&h, &cookie, root.path(), "local");
+    let map = register_synthetic_map(&h, &cookie, &project, &workstream, "local");
+    let tracked = get(&h, &cookie, "/api/planning")["planning"]["maps"][0].clone();
+    let endpoint = format!("/api/maps/{map}/decisions/5");
+    let body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"read-only-recovery","answer":"Original synthetic recovery choice"});
+    let ticket = root.path().join("issues/05-ticket.md");
+    let source = root.path().join("map.md");
+    let original = (
+        std::fs::read(&ticket).unwrap(),
+        std::fs::read(&source).unwrap(),
+    );
+    let status_path = format!("{endpoint}/requests/read-only-recovery");
+    let unknown = get(&h, &cookie, &status_path);
+    assert_eq!(unknown["decision"]["outcome"]["kind"], "uncertain");
+    assert_eq!(unknown["decision"]["retry_allowed"], false);
+    // Even an explicit old client POST has no proof that this legacy request was not sent.
+    let (_, unknown) = post(&h, &cookie, &endpoint, &body.to_string());
+    assert_eq!(unknown["outcome"]["kind"], "uncertain");
+    assert_eq!(
+        (
+            std::fs::read(&ticket).unwrap(),
+            std::fs::read(&source).unwrap()
+        ),
+        original
+    );
+    prepare_decision(&h, &cookie, &endpoint, &body);
+    for _ in 0..2 {
+        let never_sent = get(&h, &cookie, &status_path);
+        assert_eq!(never_sent["decision"]["outcome"]["kind"], "not_sent");
+        assert_eq!(never_sent["decision"]["retry_allowed"], true);
+        assert_eq!(
+            (
+                std::fs::read(&ticket).unwrap(),
+                std::fs::read(&source).unwrap()
+            ),
+            original
+        );
+    }
+    let (_, committed) = post(&h, &cookie, &endpoint, &body.to_string());
+    assert_eq!(committed["outcome"]["kind"], "committed", "{committed}");
+    let written = (
+        std::fs::read(&ticket).unwrap(),
+        std::fs::read(&source).unwrap(),
+    );
+    let confirmed = get(&h, &cookie, &status_path);
+    assert_eq!(confirmed["decision"]["outcome"]["kind"], "confirmed");
+    assert_eq!(confirmed["decision"]["retry_allowed"], false);
+    let (_, repeated) = post(&h, &cookie, &endpoint, &body.to_string());
+    assert_eq!(repeated["outcome"]["kind"], "committed");
+    assert_eq!(
+        (
+            std::fs::read(&ticket).unwrap(),
+            std::fs::read(&source).unwrap()
+        ),
+        written
+    );
+    let record =
+        get(&h, &cookie, "/api/planning")["planning"]["decisions"]["read-only-recovery"].clone();
+    assert!(!record
+        .to_string()
+        .contains("Original synthetic recovery choice"));
+    let mut changed = body;
+    changed["answer"] = "Another intent cannot reuse the receipt".into();
+    let (_, rejected) = post(&h, &cookie, &endpoint, &changed.to_string());
+    assert_eq!(rejected["outcome"]["kind"], "uncertain");
+    assert_eq!(
+        (
+            std::fs::read(&ticket).unwrap(),
+            std::fs::read(&source).unwrap()
+        ),
+        written
+    );
+}
+
 #[test]
 fn decision_refusal_is_structured_and_cancels_delayed_writes_on_local_and_spoke_sources() {
     for remote_host in [false, true] {
@@ -6109,6 +7002,12 @@ fn decision_refusal_is_structured_and_cancels_delayed_writes_on_local_and_spoke_
         let map = register_synthetic_map(&r.hub, &r.cookie, &p, &w, host);
         let tracked = get(&r.hub, &r.cookie, "/api/planning")["planning"]["maps"][0].clone();
         let body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"stale-decision","answer":"Use green"});
+        prepare_decision(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/maps/{map}/decisions/5"),
+            &body,
+        );
         let other = root.join("issues/02-ticket.md");
         let original = std::fs::read(&other).unwrap();
         std::fs::write(
@@ -6129,6 +7028,7 @@ fn decision_refusal_is_structured_and_cancels_delayed_writes_on_local_and_spoke_
             .contains("## Answer"));
         let mut fresh = body;
         fresh["request_id"] = "reviewed-again".into();
+        prepare_decision(&r.hub, &r.cookie, &endpoint, &fresh);
         let (_, v) = post(&r.hub, &r.cookie, &endpoint, &fresh.to_string());
         assert_eq!(v["outcome"]["kind"], "committed", "{v}");
     }
@@ -6154,6 +7054,7 @@ fn saved_decisions_cannot_follow_host_alias_or_registration_changes() {
     let tracked = get(&r.hub, &r.cookie, "/api/planning")["planning"]["maps"][0].clone();
     let mut body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"original-authority","answer":"Stay on original host"});
     let endpoint = format!("/api/maps/{map}/decisions/5");
+    prepare_decision(&r.hub, &r.cookie, &endpoint, &body);
     for (host, path) in [
         ("linux", "map.md"),
         ("linux", "alias.md"),
@@ -6273,6 +7174,7 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
     let other = other["workstream"]["id"].as_str().unwrap();
     let tracked = get(&h, &c, "/api/planning")["planning"]["maps"][0].clone();
     let body = serde_json::json!({"authority":decision_authority(&tracked),"revision":tracked["snapshot"]["revision"],"request_id":"destination-stable","answer":"Original answer survives destination edits"});
+    prepare_decision(&h, &c, &format!("/api/maps/{map}/decisions/5"), &body);
     std::fs::write(root.path().join("map.md.drover-lock"), "").unwrap();
     let readonly = ReadOnlyDirectory::new(root.path());
     let (_, partial) = post(
@@ -6308,20 +7210,41 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
             assert_eq!(status, 400, "{v}");
         }
     }
+    let before = (
+        std::fs::read(root.path().join("map.md")).unwrap(),
+        std::fs::read(root.path().join("issues/05-ticket.md")).unwrap(),
+    );
+    let status = get(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/decisions/5/requests/destination-stable"),
+    );
+    assert_eq!(
+        status["decision"]["outcome"]["kind"], "uncertain",
+        "{status}"
+    );
+    assert_eq!(status["decision"]["retry_allowed"], false);
+    assert_eq!(
+        (
+            std::fs::read(root.path().join("map.md")).unwrap(),
+            std::fs::read(root.path().join("issues/05-ticket.md")).unwrap()
+        ),
+        before
+    );
     let (_, complete) = post(
         &h,
         &c,
         &format!("/api/maps/{map}/decisions/5"),
         &body.to_string(),
     );
-    assert_eq!(complete["outcome"]["kind"], "committed", "{complete}");
+    assert_eq!(complete["outcome"]["kind"], "uncertain", "{complete}");
     let (_, replay) = post(
         &h,
         &c,
         &format!("/api/maps/{map}/decisions/5"),
         &body.to_string(),
     );
-    assert_eq!(replay["outcome"]["kind"], "committed");
+    assert_eq!(replay["outcome"]["kind"], "uncertain");
     assert_eq!(
         std::fs::read_to_string(root.path().join("issues/05-ticket.md"))
             .unwrap()
@@ -6334,7 +7257,7 @@ fn destination_edits_and_canonical_aliases_preserve_partial_decision_authority()
             .unwrap()
             .matches("Original answer survives")
             .count(),
-        1
+        0
     );
     assert!(get(&h, &c, "/api/run-summaries/v1")["runs"]
         .as_array()
@@ -6420,6 +7343,7 @@ fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
     assert!(initial["unavailable"].is_null(), "{registered}");
     // Leave a genuine partial decision on A before its alias moves to readable B.
     let decision = serde_json::json!({"authority":decision_authority(&initial),"revision":initial["snapshot"]["revision"],"request_id":"return-to-original","answer":"Complete only the original source"});
+    prepare_decision(&h, &c, &format!("/api/maps/{map}/decisions/5"), &decision);
     std::fs::write(a.join("map.md.drover-lock"), "").unwrap();
     let readonly = ReadOnlyDirectory::new(&a);
     let (_, partial) = post(
@@ -6481,7 +7405,7 @@ fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
         &format!("/api/maps/{map}/decisions/5"),
         &decision.to_string(),
     );
-    assert_eq!(complete["outcome"]["kind"], "committed", "{complete}");
+    assert_eq!(complete["outcome"]["kind"], "uncertain", "{complete}");
     assert_eq!(
         std::fs::read_to_string(a.join("issues/05-ticket.md"))
             .unwrap()
@@ -6494,7 +7418,7 @@ fn readable_alias_retarget_before_destination_edit_keeps_original_authority() {
             .unwrap()
             .matches("Complete only the original source")
             .count(),
-        1
+        0
     );
     // An explicitly selected B path is a real location update, retaining map identity.
     let (_, explicit) = post(
@@ -6639,8 +7563,128 @@ fn retargeted_metadata_edit_preserves_ownership_and_explicit_relocation_checks_u
 }
 
 #[test]
+fn web_doctor_uses_the_existing_remote_spoke_route_and_claude_only_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let spoke = start_spoke(&dir.path().join("spoke"), &[]);
+    let state = dir.path().join("hub");
+    let log = dir.path().join("ssh-args");
+    let args = vec![
+        "--host".into(),
+        "linux=fakehost".into(),
+        "--ssh-bin".into(),
+        FAKE_SSH.into(),
+        "--remote-drover".into(),
+        env!("CARGO_BIN_EXE_drover").into(),
+        "--spoke-socket".into(),
+        spoke.socket.to_str().unwrap().into(),
+    ];
+    let h = start_args(
+        &state,
+        "demo",
+        FAKE_HERDR,
+        &[("FAKE_SSH_LOG", log.to_str().unwrap())],
+        &args,
+    );
+    let c = login(&h);
+    wait_until("remote diagnostic route", || {
+        get(&h, &c, "/api/hosts")["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|host| host["id"] == "linux" && host["state"] == "connected")
+    });
+    let settings = get(&h, &c, "/api/settings");
+    let response = get(&h, &c, "/api/diagnostics/linux");
+    assert_eq!(response["ok"], true, "{response}");
+    let checks = response["diagnostics"]["checks"].as_array().unwrap();
+    assert!(checks.len() > 3, "{response}");
+    for row in checks {
+        assert_eq!(row["host"], "linux");
+        assert_eq!(row["target"]["session"], "demo");
+        if let Some(remedy) = row["remedy"].as_str() {
+            assert!(remedy.starts_with("ssh 'fakehost'"), "{row}");
+        }
+    }
+    assert!(checks.iter().any(|row| row["check"] == "claude version"));
+    assert!(!checks
+        .iter()
+        .any(|row| row["check"] == "codex version" || row["check"] == "opencode version"));
+    assert!(checks
+        .iter()
+        .any(|row| row["check"] == "SSH spoke connection"));
+    assert_eq!(
+        get(&h, &c, "/api/settings")["settings"]["revision"],
+        settings["settings"]["revision"]
+    );
+    let transport = std::fs::read_to_string(log).unwrap();
+    assert!(transport.contains("StrictHostKeyChecking=yes"));
+    assert!(transport.contains("UpdateHostKeys=no"));
+}
+
+#[test]
+fn web_doctor_has_structured_totals_exact_targets_and_refuses_unsupported_probes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let probe_log = dir.path().join("diagnostic-calls");
+    let herdr = dir.path().join("herdr");
+    std::fs::write(&herdr,format!("#!/bin/sh\ncase \"$1\" in --version|integration) printf '%s\\n' \"$*\" >> '{}';; esac\nexec '{}' \"$@\"\n",probe_log.display(),FAKE_HERDR)).unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let h = start_bin(dir.path(), "demo", herdr.to_str().unwrap(), &[]);
+    let c = login(&h);
+    let response = get(&h, &c, "/api/diagnostics/local");
+    assert_eq!(response["ok"], true, "{response}");
+    let report = &response["diagnostics"];
+    let checks = report["checks"].as_array().unwrap();
+    for row in checks {
+        assert_eq!(row["host"], "local");
+        assert_eq!(row["target"]["session"], "demo");
+        assert!(row["method"].as_str().unwrap().len() > 3);
+        assert!(row["context"].as_str().unwrap().len() > 3);
+        assert!(row["observed_ms"].as_u64().unwrap() > 0);
+        assert_eq!(row["ok"], row["outcome"] == "pass");
+    }
+    for outcome in ["pass", "fail", "warn", "unable_to_determine"] {
+        assert_eq!(
+            report["totals"][outcome].as_u64().unwrap() as usize,
+            checks
+                .iter()
+                .filter(|row| row["outcome"] == outcome)
+                .count()
+        );
+    }
+    assert!(checks.iter().any(|row| row["check"] == "MCP hub socket"));
+    assert!(checks
+        .iter()
+        .any(|row| row["check"] == "service environment"));
+    let before = std::fs::read(&probe_log).unwrap();
+    let settings = get(&h, &c, "/api/settings");
+    let mut config = settings["settings"]["stored"].clone();
+    config["local_target"] = serde_json::json!({"backend":"core","session":"unsupported-demo","socket":null,"machine":null});
+    let (_, saved) = post(
+        &h,
+        &c,
+        "/api/settings",
+        &serde_json::json!({"revision":settings["settings"]["revision"],"config":config})
+            .to_string(),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    let refused = get(&h, &c, "/api/diagnostics/local");
+    assert_eq!(refused["diagnostics"]["checks"][0]["outcome"], "fail");
+    assert_eq!(
+        refused["diagnostics"]["checks"][0]["target"]["backend"],
+        "core"
+    );
+    assert_eq!(
+        std::fs::read(probe_log).unwrap(),
+        before,
+        "unsupported target must not invoke a fallback probe"
+    );
+}
+
+#[test]
 fn doctor_reports_missing_dependencies_checkouts_and_mcp_connections_without_writes() {
     let dir = tempfile::tempdir().unwrap();
+    let authentication = synthetic_authentication();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args([
             "doctor",
@@ -6655,6 +7699,10 @@ fn doctor_reports_missing_dependencies_checkouts_and_mcp_connections_without_wri
             "--run",
             "missing",
         ])
+        .env(
+            "PATH",
+            synthetic_authentication_path(authentication.path(), &[]),
+        )
         .current_dir(dir.path())
         .output()
         .unwrap();
@@ -6724,6 +7772,7 @@ fn recover_cli_needs_only_surviving_ledger_and_never_creates_daemon_state() {
 }
 
 fn doctor_output(args: &[&str]) -> serde_json::Value {
+    let authentication = synthetic_authentication();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args([
             "doctor",
@@ -6734,6 +7783,10 @@ fn doctor_output(args: &[&str]) -> serde_json::Value {
             "--herdr-session",
             "demo",
         ])
+        .env(
+            "PATH",
+            synthetic_authentication_path(authentication.path(), &[]),
+        )
         .args(args)
         .output()
         .unwrap();
@@ -6881,16 +7934,22 @@ fn doctor_displays_stored_core_and_pinned_tui_targets_separately_from_its_probe(
     let _hub = start(dir.path(), "demo");
     let socket = dir.path().join("hub.sock");
     let inspect = |run: Option<&str>| {
+        let authentication = synthetic_authentication();
         let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
-        command.args([
-            "doctor",
-            "--cli",
-            "codex",
-            "--herdr-bin",
-            FAKE_HERDR,
-            "--socket",
-            socket.to_str().unwrap(),
-        ]);
+        command
+            .env(
+                "PATH",
+                synthetic_authentication_path(authentication.path(), &[]),
+            )
+            .args([
+                "doctor",
+                "--cli",
+                "codex",
+                "--herdr-bin",
+                FAKE_HERDR,
+                "--socket",
+                socket.to_str().unwrap(),
+            ]);
         if let Some(run) = run {
             command.args(["--run", run]);
         }
@@ -6952,8 +8011,13 @@ fn doctor_rejects_a_listable_checkout_that_cannot_be_traversed() {
     let checkout = dir.path().join("list-only");
     std::fs::create_dir(&checkout).unwrap();
     std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let authentication = synthetic_authentication();
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
     command
+        .env(
+            "PATH",
+            synthetic_authentication_path(authentication.path(), &[]),
+        )
         .args([
             "doctor",
             "--cli",
@@ -6964,6 +8028,19 @@ fn doctor_rejects_a_listable_checkout_that_cannot_be_traversed() {
         ])
         .arg(&checkout);
     if unsafe { libc::geteuid() } == 0 {
+        // Keep the explicitly unprivileged child on synthetic executables too.
+        std::fs::set_permissions(
+            authentication.path(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        for cli in ["claude", "codex", "opencode"] {
+            std::fs::set_permissions(
+                authentication.path().join(cli),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
         command.uid(65534).gid(65534);
     }
     let output = command.output().unwrap();
@@ -6995,6 +8072,7 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let authentication = synthetic_authentication();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args([
             "doctor",
@@ -7013,6 +8091,10 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
             "--spoke-socket",
         ])
         .arg(&spoke.socket)
+        .env(
+            "PATH",
+            synthetic_authentication_path(authentication.path(), &[]),
+        )
         .env("FAKE_SSH_LOG", &log)
         .output()
         .unwrap();
@@ -8346,6 +9428,97 @@ fn run_summary_pages_exclude_launch_payloads_and_details_are_on_demand() {
 }
 
 #[test]
+fn run_observations_belong_to_native_detail_snapshots_not_cursor_request_clocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes.json");
+    std::fs::write(&panes, snapshot("term_a", "sess-1", "claude")).unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("Observation snapshots").unwrap();
+    let workstream = store
+        .create_workstream(&project.id, "Cursor observations")
+        .unwrap();
+    let unknown = store
+        .create_run(&workstream.id, "claude", "/tmp", "demo")
+        .unwrap();
+    store
+        .update_run(&unknown.id, |run| run.created_ms = 30)
+        .unwrap();
+    let active = store
+        .create_run(&workstream.id, "claude", "/tmp", "demo")
+        .unwrap();
+    store
+        .update_run(&active.id, |run| {
+            run.created_ms = 20;
+            run.status = drover::state::RunStatus::Running;
+            run.pane_id = Some("w1:p1".into());
+            run.terminal_id = Some("term_a".into());
+            run.agent_session = Some("sess-1".into());
+            run.herdr_target = Some(drover::herdr::HerdrTarget::tui("demo"));
+        })
+        .unwrap();
+    let older = store
+        .create_run(&workstream.id, "claude", "/tmp", "demo")
+        .unwrap();
+    store
+        .update_run(&older.id, |run| run.created_ms = 10)
+        .unwrap();
+    drop(store);
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let first = get(&h, &cookie, "/api/run-summaries/v1?limit=1");
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("cursor", cursor)
+        .append_pair("limit", "1")
+        .finish();
+    let path = format!("/api/run-summaries/v1?{query}");
+    let page = get(&h, &cookie, &path);
+    assert_eq!(page["runs"][0]["id"], active.id);
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(
+        page["runs"],
+        get(&h, &cookie, &path)["runs"],
+        "a live pane must not inject a request clock into fixed-cursor records"
+    );
+    assert!(
+        page["runs"][0].get("observation_ms").is_none(),
+        "volatile native detail observations do not belong in compact cursor records"
+    );
+    let unknown = run_view(&h, &cookie, &unknown.id);
+    assert_eq!(unknown["status"], "unknown");
+    assert!(
+        unknown["observation_ms"].is_null(),
+        "a successful host read cannot invent an observation of an unknown no-pane run"
+    );
+    let first = run_view(&h, &cookie, &active.id);
+    assert_eq!(first["verification"]["state"], "verified");
+    let first_time = first["observation_ms"]
+        .as_u64()
+        .expect("verified native detail has an observation time");
+    std::thread::sleep(Duration::from_millis(10));
+    let second = run_view(&h, &cookie, &active.id);
+    assert!(
+        second["observation_ms"].as_u64().unwrap() > first_time,
+        "a genuinely new native detail snapshot must advance its observation time"
+    );
+    std::fs::write(
+        &panes,
+        snapshot("replacement_terminal", "replacement_session", "claude"),
+    )
+    .unwrap();
+    let reused = run_view(&h, &cookie, &active.id);
+    assert_ne!(reused["verification"]["state"], "verified");
+    assert!(
+        reused["observation_ms"].is_null(),
+        "a replacement occupant is not a new verified observation of this run"
+    );
+}
+
+#[test]
 fn run_summary_cursor_keeps_membership_and_order_while_runs_are_added_and_renamed() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
@@ -8986,4 +10159,305 @@ fn spoke_socket_is_private_at_bind_and_state_directory_is_private() {
             0o700
         );
     }
+}
+
+#[cfg(test)]
+mod settings_targets {
+    use super::*;
+    use drover::herdr::{HerdrBackend, HerdrTarget};
+
+    fn fixture(dir: &std::path::Path, legacy_core: bool) -> (String, String, serde_json::Value) {
+        let path = dir.join("state.json");
+        let mut store = drover::state::Store::open(&path).unwrap();
+        let project = store.create_project("Recorded project").unwrap();
+        let workstream = store
+            .create_workstream(&project.id, "Historical run")
+            .unwrap();
+        let run = store
+            .create_run(&workstream.id, "codex", "/tmp", "historical")
+            .unwrap();
+        store
+            .update_run(&run.id, |r| r.status = drover::state::RunStatus::Failed)
+            .unwrap();
+        let mut data = store.data.clone();
+        drop(store);
+        if legacy_core {
+            data.local_herdr_target = Some(HerdrTarget {
+                backend: HerdrBackend::Core,
+                session: "legacy-core".into(),
+                socket: None,
+                machine: None,
+            });
+            std::fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        }
+        (
+            workstream.id,
+            run.id,
+            serde_json::to_value(run.herdr_target).unwrap(),
+        )
+    }
+    fn save(
+        h: &Hub,
+        cookie: &str,
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> serde_json::Value {
+        let view = get(h, cookie, "/api/settings")["settings"].clone();
+        let mut config = view["stored"].clone();
+        change(&mut config);
+        let (status, result) = post(
+            h,
+            cookie,
+            "/api/settings",
+            &serde_json::json!({"revision":view["revision"],"config":config}).to_string(),
+        );
+        assert_eq!(status, 200, "{result}");
+        result["settings"].clone()
+    }
+    fn automatic(view: &serde_json::Value) {
+        assert!(view["stored"]["local_target"].is_null());
+        assert_eq!(view["stored"]["local_target_selected"], true);
+        assert_eq!(view["resolved_targets"]["local"]["backend"], "tui");
+        assert_eq!(view["resolved_targets"]["local"]["session"], "demo");
+    }
+    #[test]
+    fn clearing_a_local_core_selector_survives_restart_after_an_intervening_state_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workstream, run, pin) = fixture(dir.path(), false);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        let core = save(
+            &h,
+            &cookie,
+            |c| c["local_target"] = serde_json::json!({"backend":"core","session":"unsupported","socket":null,"machine":null}),
+        );
+        assert_eq!(core["resolved_targets"]["local"]["backend"], "core");
+        assert_eq!(
+            post(
+                &h,
+                &cookie,
+                "/api/projects",
+                r#"{"name":"Force durable Core state"}"#
+            )
+            .0,
+            200
+        );
+        let durable: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+        assert_eq!(durable["local_herdr_target"]["backend"], "core");
+        automatic(&save(&h, &cookie, |c| {
+            c["local_target"] = serde_json::Value::Null;
+            c.as_object_mut().unwrap().remove("local_target_selected");
+        }));
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+        drop(h);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        automatic(&get(&h, &cookie, "/api/settings")["settings"]);
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+        // No actual agent can start through /usr/bin/false. Admission itself
+        // proves Automatic no longer falls back to the stale unsupported Core.
+        let (status, result) = post(
+            &h,
+            &cookie,
+            &format!("/api/workstreams/{workstream}/runs"),
+            r#"{"cwd":"/tmp","cli":"codex"}"#,
+        );
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["run"]["herdr_target"]["backend"], "tui");
+    }
+    #[test]
+    fn unrelated_saves_preserve_legacy_core_but_explicit_automatic_replaces_it_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, run, pin) = fixture(dir.path(), true);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        let untouched = save(&h, &cookie, |c| {
+            c["defaults"]["agent_kind"] = "research".into()
+        });
+        assert!(untouched["stored"]["local_target"].is_null());
+        assert_eq!(untouched["stored"]["local_target_selected"], false);
+        assert_eq!(
+            untouched["resolved_targets"]["local"]["session"],
+            "legacy-core"
+        );
+        drop(h);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        let view = get(&h, &cookie, "/api/settings")["settings"].clone();
+        assert_eq!(view["resolved_targets"]["local"]["session"], "legacy-core");
+        automatic(&save(&h, &cookie, |c| {
+            assert!(c["local_target"].is_null());
+            c["local_target_selected"] = true.into();
+        }));
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+        drop(h);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        automatic(&get(&h, &cookie, "/api/settings")["settings"]);
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+    }
+}
+
+#[test]
+fn mcp_batch_answers_notes_subset_and_idempotent_http_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = v["run"]["id"].as_str().unwrap();
+    let config = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("mcp/{run}.json"));
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let request = serde_json::json!({"request_id":"batch-one","questions":[{"text":"First?","choices":["a","b"],"recommendation":"a"},{"text":"Second?"}]});
+    let (error, text) = mcp.tool("drover_ask_question_batch", request.clone());
+    assert!(!error, "{text}");
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let view = &result["view"];
+    let batch = view["batch"]["id"].as_str().unwrap();
+    let qid = view["questions"][0]["id"].as_str().unwrap();
+    let (error, retry) = mcp.tool("drover_ask_question_batch", request);
+    assert!(!error);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&retry).unwrap()["view"]["batch"]["id"],
+        batch
+    );
+    let payload = serde_json::json!({"request_id":"answer-one","version":1,"answers":[{"question_id":qid,"answer":"b","note":"individual note"}],"shared_note":"shared note"});
+    let host = format!("127.0.0.1:{}", h.port);
+    let path = format!("/api/question-batches/{batch}/answer");
+    for _ in 0..2 {
+        let (status, _, body) = req(
+            h.port,
+            "POST",
+            &path,
+            &host,
+            Some(&cookie),
+            Some(&payload.to_string()),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    let mut altered = payload.clone();
+    altered["answers"][0]["answer"] = serde_json::json!("a");
+    assert_eq!(
+        req(
+            h.port,
+            "POST",
+            &path,
+            &host,
+            Some(&cookie),
+            Some(&altered.to_string())
+        )
+        .0,
+        400
+    );
+    let (error, text) = mcp.tool(
+        "drover_get_question_batch",
+        serde_json::json!({"batch_id":batch}),
+    );
+    assert!(!error, "{text}");
+    let received: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(received["questions"][0]["text"], "First?");
+    assert_eq!(received["questions"][0]["answer"], "b");
+    assert_eq!(received["questions"][0]["note"], "individual note");
+    assert_eq!(received["questions"][0]["shared_note"], "shared note");
+    assert_eq!(received["questions"][1]["status"], "waiting");
+    for _ in 0..50 {
+        if questions(&h, &cookie)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["id"] == qid && q["status"] == "delivered")
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("batch delivery was not acknowledged");
+}
+
+#[test]
+fn source_worker_context_reaches_real_bridge_for_each_local_cli_without_task_rewrite() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let cookie = login(&h);
+    let (p, w) = planning_project(&h, &cookie, root.path(), "local");
+    let map = register_synthetic_map(&h, &cookie, &p, &w, "local");
+    let expected = map_preview(&h, &cookie, &map, 1);
+    let (status, value) = post(
+        &h,
+        &cookie,
+        "/api/source-launches",
+        &serde_json::json!({"request_id":"context-local","expected":expected}).to_string(),
+    );
+    assert_eq!(status, 200, "{value}");
+    let mut run: drover::state::Run = serde_json::from_value(value["run"].clone()).unwrap();
+    let task = run.launch.as_ref().unwrap().final_prompt.clone();
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_drover"));
+    let socket = state.path().join("hub.sock");
+    for cli in ["claude", "codex", "opencode"] {
+        run.cli = cli.into();
+        let directory = state.path().join(cli);
+        std::fs::create_dir(&directory).unwrap();
+        let (args, env) =
+            drover::mcp::launch_setup_for_run(&directory, exe, &socket, &run).unwrap();
+        let command: Vec<String> = match cli {
+            "claude" => {
+                let path = &args[args.iter().position(|s| s == "--mcp-config").unwrap() + 1];
+                let config: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                config["mcpServers"]["drover"]["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().into())
+                    .collect()
+            }
+            "codex" => {
+                let setting = args
+                    .chunks_exact(2)
+                    .find_map(|p| p[1].strip_prefix("mcp_servers.drover.args="))
+                    .unwrap();
+                serde_json::from_str(setting).unwrap()
+            }
+            _ => {
+                let config: serde_json::Value =
+                    serde_json::from_str(env[0].strip_prefix("OPENCODE_CONFIG_CONTENT=").unwrap())
+                        .unwrap();
+                config["mcp"]["servers"]["drover"]["command"]
+                    .as_array()
+                    .unwrap()[1..]
+                    .iter()
+                    .map(|v| v.as_str().unwrap().into())
+                    .collect()
+            }
+        };
+        let mut client = McpClient::from_command(exe.to_str().unwrap(), &command);
+        assert_eq!(
+            client.worker_context(),
+            serde_json::json!({"run_id":run.id,"claim_id":"context-local","map_id":map,"ticket":1}),
+            "{cli}"
+        );
+        assert_eq!(run.launch.as_ref().unwrap().final_prompt, task);
+    }
+    let context=serde_json::json!({"run_id":"different-run","claim_id":"context-local","map_id":map,"ticket":1}).to_string();
+    let output = Command::new(exe)
+        .args([
+            "mcp",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--run",
+            &run.id,
+            "--worker-context",
+            &context,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("another run"));
 }

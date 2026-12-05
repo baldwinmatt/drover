@@ -12,8 +12,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Read an exact pending launch preview; only --launch-anyway admits it.
+    LaunchConfirmation {
+        confirmation_id: String,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Explicitly admit this one-use preview despite inconclusive auth.
+        #[arg(long)]
+        launch_anyway: bool,
+    },
     /// Diagnose dependencies, integrations, checkout and MCP/SSH connections.
     Doctor(drover::doctor::Options),
+    /// Dispatch exactly one registered map ticket using effective launch defaults.
+    Wayfinder {
+        /// Registered map ID, exact title, registered path or canonical absolute path.
+        map: String,
+        ticket: u32,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Reconcile an earlier invocation using its printed ID; never starts twice.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
     /// Print a best-effort project outline using only a surviving ledger.
     Recover {
         #[arg(long)]
@@ -24,37 +46,53 @@ enum Cmd {
         #[command(subcommand)]
         action: TrackerAction,
     },
+    /// Find/start the selected hub and open a single-use browser login.
+    Open {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Print the login URL, including SSH-tunnel guidance, without launching a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Manage this selected hub as a native per-user service (never Herdr/spoke).
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Run the hub: daemon on a Unix socket plus the loopback web UI.
     Hub {
         /// Directory holding state.json, hub.sock and auth-token.
-        #[arg(long, default_value = "./drover-data")]
-        state_dir: PathBuf,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
         /// Unix socket path for the daemon (default: <state-dir>/hub.sock).
         /// Unix socket paths are limited to roughly 100 bytes.
         #[arg(long)]
         socket: Option<PathBuf>,
         /// Herdr session override (default: the host's normal Herdr instance).
-        #[arg(long, default_value = "default")]
-        herdr_session: String,
+        #[arg(long)]
+        herdr_session: Option<String>,
         /// Herdr executable.
-        #[arg(long, default_value = "herdr")]
-        herdr_bin: String,
+        #[arg(long)]
+        herdr_bin: Option<String>,
         /// Loopback address for the web UI.
-        #[arg(long, default_value = "127.0.0.1:7878")]
-        listen: std::net::SocketAddr,
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
         /// A managed remote host as NAME=SSH_TARGET (repeatable). The hub
         /// reaches its spoke through `ssh SSH_TARGET drover relay`.
         #[arg(long = "host", value_name = "NAME=SSH_TARGET")]
         hosts: Vec<String>,
         /// SSH executable used to reach remote hosts.
-        #[arg(long, default_value = "ssh")]
-        ssh_bin: String,
+        #[arg(long)]
+        ssh_bin: Option<String>,
         /// The `drover` executable on remote hosts.
-        #[arg(long, default_value = "drover")]
-        remote_drover: String,
+        #[arg(long)]
+        remote_drover: Option<String>,
         /// The spoke socket on remote hosts (default: the spoke's own default).
         #[arg(long)]
         spoke_socket: Option<String>,
+        /// Native unit installation identity; not an owner configuration override.
+        #[arg(long, hide = true)]
+        service_generation: Option<String>,
     },
     /// Run a spoke on a managed remote host, beside Herdr and the agent CLI.
     Spoke {
@@ -88,6 +126,33 @@ enum Cmd {
         run: String,
         #[arg(long)]
         spoke_token: Option<String>,
+        /// Immutable map-dispatch identifiers for this run's MCP bootstrap.
+        #[arg(long)]
+        worker_context: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    Install {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    Uninstall {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    Start {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    Stop {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    Status {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -124,11 +189,69 @@ enum TrackerAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::LaunchConfirmation {
+            confirmation_id,
+            state_dir,
+            socket,
+            launch_anyway,
+        } => {
+            let socket = drover::cli_launch::socket(state_dir, socket);
+            let result =
+                drover::cli_launch::confirmation(&socket, &confirmation_id, launch_anyway).await?;
+            drover::cli_launch::present_response(&socket, &result)?;
+            Ok(())
+        }
+        Cmd::Service { action } => {
+            use drover::service::Action;
+            let (action, dir) = match action {
+                ServiceAction::Install { state_dir } => (Action::Install, state_dir),
+                ServiceAction::Uninstall { state_dir } => (Action::Uninstall, state_dir),
+                ServiceAction::Start { state_dir } => (Action::Start, state_dir),
+                ServiceAction::Stop { state_dir } => (Action::Stop, state_dir),
+                ServiceAction::Status { state_dir } => (Action::Status, state_dir),
+            };
+            let dir = dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&drover::service::execute(&dir, action).await?)?
+            );
+            Ok(())
+        }
+        Cmd::Wayfinder {
+            map,
+            ticket,
+            state_dir,
+            request_id,
+        } => {
+            let request_id =
+                request_id.unwrap_or_else(|| format!("wayfinder-{}", drover::random_hex(16)));
+            drover::planning::valid_id(&request_id)?;
+            // Print before I/O so an uncertain response can be reconciled exactly.
+            eprintln!("Wayfinder request ID: {request_id}");
+            let dir = state_dir
+                .or_else(|| std::env::var_os("DROVER_STATE_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("./drover-data"));
+            let reply = daemon::call(
+                &dir.join("hub.sock"),
+                &daemon::Request::Wayfinder {
+                    map,
+                    ticket,
+                    request_id,
+                },
+            )
+            .await
+            .context("dispatch response unavailable; reconcile with the same --request-id")?;
+            drover::cli_launch::present_response(&dir.join("hub.sock"), &reply)
+        }
         Cmd::Doctor(options) => {
             let checks = drover::doctor::diagnose(options).await;
-            let ok = checks.iter().all(|c| c.ok);
+            let totals = drover::doctor::Totals::of(&checks);
             println!("{}", serde_json::to_string_pretty(&checks)?);
-            if !ok {
+            eprintln!(
+                "Pass: {} · Fail: {} · Warn: {} · Unable to determine: {}",
+                totals.pass, totals.fail, totals.warn, totals.unable_to_determine
+            );
+            if totals.fail > 0 || totals.unable_to_determine > 0 {
                 bail!("diagnostic checks failed; see remedies above");
             }
             Ok(())
@@ -187,7 +310,10 @@ async fn main() -> Result<()> {
             socket,
             run,
             spoke_token,
-        } => drover::mcp::serve_scoped(&socket, &run, spoke_token).await,
+            worker_context,
+        } => {
+            drover::mcp::serve_scoped_with_context(&socket, &run, spoke_token, worker_context).await
+        }
         Cmd::Relay { socket, state_dir } => {
             let socket = match (socket, state_dir) {
                 (Some(s), _) => s,
@@ -228,6 +354,19 @@ async fn main() -> Result<()> {
             println!("  herdr session: {herdr_session}");
             drover::spoke::serve(listener, spoke).await
         }
+        Cmd::Open {
+            state_dir,
+            no_browser,
+        } => {
+            let dir = state_dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
+            let url = drover::startup::open(&dir).await?;
+            if no_browser || drover::startup::headless() {
+                println!("{}", headless_message(&url)?);
+            } else if drover::startup::browser(&url).is_err() {
+                println!("Could not open the browser. Open this single-use URL within 60 seconds:\n{url}");
+            }
+            Ok(())
+        }
         Cmd::Hub {
             state_dir,
             socket,
@@ -238,37 +377,70 @@ async fn main() -> Result<()> {
             ssh_bin,
             remote_drover,
             spoke_socket,
+            service_generation,
         } => {
-            let mut remotes = Vec::new();
-            for h in &hosts {
-                let (name, target) = h
+            let mut flags = drover::settings::Overrides {
+                listen,
+                herdr_bin,
+                herdr_session,
+                ssh_bin,
+                remote_drover,
+                spoke_socket,
+                state_dir: state_dir.is_some(),
+                socket: socket.is_some(),
+                ..Default::default()
+            };
+            for value in hosts {
+                let (id, target) = value
                     .split_once('=')
-                    .with_context(|| format!("--host '{h}' must be NAME=SSH_TARGET"))?;
-                let cfg = drover::host::RemoteConfig {
-                    id: name.to_string(),
-                    target: target.to_string(),
-                    ssh_bin: ssh_bin.clone(),
-                    remote_drover: remote_drover.clone(),
-                    spoke_socket: spoke_socket.clone(),
-                };
-                cfg.validate()?;
-                if remotes
-                    .iter()
-                    .any(|r: &drover::host::RemoteConfig| r.id == cfg.id)
+                    .context("--host must be NAME=SSH_TARGET")?;
+                if flags
+                    .hosts
+                    .insert(
+                        id.into(),
+                        drover::settings::Host {
+                            target: target.into(),
+                            herdr_target: None,
+                        },
+                    )
+                    .is_some()
                 {
-                    bail!("host '{}' is configured twice", cfg.id);
+                    bail!("host {id} is configured twice");
                 }
-                remotes.push(cfg);
             }
+            let state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
+            let state_dir = drover::startup::directory(&state_dir)?;
+            let _state_lock = daemon::lock_state_directory(&state_dir, "hub.lock", "hub daemon")?;
+            let service =
+                drover::service::hub_installation(&state_dir, service_generation.as_deref())?;
+            // The CLI-selected directory is authoritative. A stored destination is
+            // migration guidance, never an automatic redirect of durable state.
+            let settings = drover::settings::Settings::open(&state_dir, flags)?;
+            let config = settings.effective();
+            let remotes = config
+                .hosts
+                .iter()
+                .map(|(id, host)| config.remote(id, host))
+                .collect();
+            let herdr_session = config.restart.herdr_session.clone();
+            let herdr_bin = service
+                .as_ref()
+                .map(|installation| {
+                    drover::service::runtime_herdr(installation, &config.restart.herdr_bin)
+                })
+                .unwrap_or_else(|| config.restart.herdr_bin.clone());
+            let listen = config.restart.listen;
             if !listen.ip().is_loopback() {
                 bail!("--listen must be a loopback address; use an SSH tunnel for remote access");
             }
             if herdr_session.trim().is_empty() {
                 bail!("--herdr-session must not be empty");
             }
-            let _state_lock = daemon::lock_state_directory(&state_dir, "hub.lock", "hub daemon")?;
             let socket = socket.unwrap_or_else(|| state_dir.join("hub.sock"));
-            let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
+            let mut herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
+            if let Some(installation) = &service {
+                herdr = herdr.with_path(drover::service::captured_path(installation).into());
+            }
 
             // Bind both listeners up front so any failure is immediate.
             let unix = daemon::bind(&socket)?;
@@ -282,7 +454,9 @@ async fn main() -> Result<()> {
                 socket: std::fs::canonicalize(&socket)?,
                 dir: std::fs::canonicalize(&state_dir)?.join("mcp"),
             };
-            let d = tokio::spawn(daemon::run(unix, store, herdr, mcp, remotes));
+            let d = tokio::spawn(daemon::run_configured(
+                unix, store, herdr, mcp, remotes, settings,
+            ));
             let address = tcp.local_addr()?;
             println!("Drover hub");
             println!("  web UI:        http://{address}");
@@ -292,14 +466,40 @@ async fn main() -> Result<()> {
                 state::state_path(&state_dir).display()
             );
             println!("  herdr session: {herdr_session}");
-            for h in &hosts {
-                println!("  remote host:   {h}");
+            for (id, host) in &config.hosts {
+                println!("  remote host:   {id}={}", host.target);
             }
-            println!("  login token:   {token}");
-            let app = http::router(socket, token, address.port());
+            // A service log is not an intentional manual token-display channel.
+            if service.is_none() {
+                println!("  login token:   {token}");
+            }
+            let tickets = std::sync::Arc::new(drover::browser_login::Tickets::default());
+            let login_path = drover::browser_login::adjacent_socket(&socket)?;
+            let login = drover::browser_login::bind_control(&state_dir, &login_path)?;
+            let login_path = std::fs::canonicalize(login_path)?;
+            drover::browser_login::publish_locator(&state_dir, &login_path)?;
+            let login = drover::browser_login::serve(
+                login,
+                token.clone(),
+                state_dir
+                    .to_str()
+                    .context("state directory must be UTF-8")?
+                    .into(),
+                tcp.local_addr()?,
+                tickets.clone(),
+            );
+            let app = http::router_with_service(
+                socket,
+                token,
+                address.port(),
+                tickets,
+                state_dir.clone(),
+                service_generation,
+            );
             tokio::select! {
                 r = axum::serve(tcp, app) => r?,
                 r = d => r??,
+                r = login => r?,
             }
             Ok(())
         }
@@ -324,4 +524,118 @@ fn load_or_create_token(path: &std::path::Path) -> Result<String> {
         .open(path)?;
     writeln!(f, "{token}")?;
     Ok(token)
+}
+
+/// URL normalizes an explicit HTTP port 80 away, so tunnel guidance must also
+/// recognize the scheme's default port rather than requiring an explicit one.
+fn headless_message(url: &str) -> Result<String> {
+    let parsed = url::Url::parse(url)?;
+    let port = parsed
+        .port_or_known_default()
+        .context("hub URL missing port")?;
+    let host = parsed.host_str().context("hub URL missing host")?;
+    let mut local_url = parsed.clone();
+    local_url.set_host(Some("127.0.0.1"))?;
+    let forwarding = format!("127.0.0.1:{port}:{host}:{port}");
+    // Bracketed IPv6 addresses are glob patterns in zsh. Keep the complete
+    // forwarding specification one literal argument in portable shell syntax.
+    let forwarding = format!("'{}'", forwarding.replace("'", "'\\''"));
+    Ok(format!("Open this single-use URL within 60 seconds:\n{url}\nFor SSH access, forward the hub port from your local computer: ssh -N -L {forwarding} <hub-host>\nThen open this URL in your local browser:\n{local_url}\nKeep manual token login available as recovery."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::headless_message;
+
+    #[test]
+    fn launch_confirmation_defaults_to_read_only_and_requires_an_explicit_admission_flag() {
+        use clap::Parser;
+        let id = "0123456789abcdef0123456789abcdef";
+        for (arguments, expected) in [
+            (vec!["drover", "launch-confirmation", id], false),
+            (
+                vec!["drover", "launch-confirmation", id, "--launch-anyway"],
+                true,
+            ),
+        ] {
+            match super::Cli::try_parse_from(arguments).unwrap().cmd {
+                super::Cmd::LaunchConfirmation { launch_anyway, .. } => {
+                    assert_eq!(launch_anyway, expected)
+                }
+                _ => panic!("wrong command"),
+            }
+        }
+    }
+
+    #[test]
+    fn headless_guidance_matches_explicit_local_bind_and_remote_target() {
+        for (url, forward, local_url) in [
+            (
+                "http://127.0.0.1:80/login?ticket=synthetic",
+                "127.0.0.1:80:127.0.0.1:80",
+                "http://127.0.0.1/login?ticket=synthetic",
+            ),
+            (
+                "http://127.0.0.1/login?ticket=synthetic",
+                "127.0.0.1:80:127.0.0.1:80",
+                "http://127.0.0.1/login?ticket=synthetic",
+            ),
+            (
+                "http://127.0.0.2:7878/login?ticket=synthetic",
+                "127.0.0.1:7878:127.0.0.2:7878",
+                "http://127.0.0.1:7878/login?ticket=synthetic",
+            ),
+            (
+                "http://[::1]:7878/login?ticket=synthetic",
+                "127.0.0.1:7878:[::1]:7878",
+                "http://127.0.0.1:7878/login?ticket=synthetic",
+            ),
+            (
+                "http://[::1]:80/login?ticket=synthetic",
+                "127.0.0.1:80:[::1]:80",
+                "http://127.0.0.1/login?ticket=synthetic",
+            ),
+        ] {
+            let message = headless_message(url).unwrap();
+            assert_eq!(
+                message.lines().nth(1),
+                Some(url),
+                "direct URL remains usable"
+            );
+            assert!(message.contains(&format!("ssh -N -L '{forward}' <hub-host>")));
+            assert!(message.contains(&format!(
+                "Then open this URL in your local browser:\n{local_url}\n"
+            )));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn printed_ipv6_tunnel_command_preserves_argv_in_zsh() {
+        let message = headless_message("http://[::1]:7878/login?ticket=synthetic").unwrap();
+        let command = message
+            .lines()
+            .find_map(|line| line.split_once("computer: ssh "))
+            .map(|(_, command)| format!("ssh {}", command.replace("<hub-host>", "fixture-host")))
+            .unwrap();
+        // Execute the printed command through the user's real default shell,
+        // intercepting ssh itself so the regression never opens a connection.
+        let script = format!("ssh() {{ printf '%s\\n' \"$@\"; }}\n{command}");
+        let result = std::process::Command::new("/bin/zsh")
+            .args(["-f", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["-N", "-L", "127.0.0.1:7878:[::1]:7878", "fixture-host"]
+        );
+    }
 }

@@ -1,3 +1,5 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
 // Ticket 15: real Chrome/hub/MCP; optional --live-herdr uses an isolated real TUI.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
