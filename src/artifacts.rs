@@ -468,7 +468,7 @@ pub fn identify(
                         !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
                     };
                     let numbered = digits(p[3]);
-                    let link = (p[3] == "new" && p.len() > 4)
+                    let link = p[3] == "new"
                         || [".diff", ".patch"]
                             .iter()
                             .any(|suffix| p[3].strip_suffix(suffix).is_some_and(digits));
@@ -1336,6 +1336,19 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_pull_new_urls_are_links_at_any_depth() {
+        for url in [
+            "https://github.com/o/r/pull/new",
+            "https://github.com/o/r/pull/new/",
+            "https://github.com/o/r/pull/new/branch",
+        ] {
+            let (identity, group, _) = identify(ArtifactReference::Url { url: url.into() }, None)
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(group, ArtifactGroup::Link, "{url}");
+            assert!(matches!(identity, ArtifactIdentity::Url { .. }), "{url}");
+        }
+    }
     fn setup() -> (tempfile::TempDir, Store, String, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path().join("state.json")).unwrap();
