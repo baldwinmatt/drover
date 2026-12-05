@@ -136,8 +136,19 @@ impl Journal {
 
     fn save(&self) -> Result<()> {
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         let tmp = self.path.with_extension("json.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
+        // The journal names working directories, panes and agent sessions;
+        // like every other spoke state file it is private to the owner.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        // A leftover temp file keeps its old mode; mode() applies on creation only.
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+
         f.write_all(&serde_json::to_vec_pretty(&self.entries)?)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
@@ -158,10 +169,24 @@ pub struct Spoke {
 /// Load the spoke's persistent ID from `dir/spoke-id`, creating it once.
 pub fn load_or_create_id(dir: &Path) -> Result<String> {
     let path = dir.join("spoke-id");
-    if let Ok(t) = std::fs::read_to_string(&path) {
-        let t = t.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
+    // Mint a new identity only when none exists. An unreadable or non-UTF-8
+    // file is an existing identity we cannot read; replacing it would orphan
+    // every run pinned to the old ID.
+    match std::fs::read_to_string(&path) {
+        Ok(t) => {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "reading spoke identity {}; fix its permissions or restore it (replacing it would orphan runs pinned to the old ID)",
+                    path.display()
+                )
+            })
         }
     }
     let id = format!("spoke_{}", crate::random_hex(8));
@@ -526,6 +551,47 @@ pub async fn relay(socket: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_journal_is_private_even_in_a_directory_left_world_readable() {
+        // F2b #11.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        let mut journal = Journal::open(path.clone()).unwrap();
+        journal
+            .entries
+            .insert("run:start".into(), JournalEntry { reply: None });
+        // A stale, world-readable temp file from an older build must not leak.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, "old").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        journal.save().unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn an_unreadable_spoke_identity_is_never_replaced() {
+        // F2b #22: a new ID would orphan every run pinned to the old one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spoke-id");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(load_or_create_id(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+        std::fs::remove_file(&path).unwrap();
+        let minted = load_or_create_id(dir.path()).unwrap();
+        assert_eq!(load_or_create_id(dir.path()).unwrap(), minted);
+        // Permission failures are the same class (root ignores the mode).
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+            let result = load_or_create_id(dir.path());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(result.is_err());
+            assert_eq!(load_or_create_id(dir.path()).unwrap(), minted);
+        }
+    }
 
     #[test]
     fn two_spokes_cannot_share_state_even_with_different_sockets() {
