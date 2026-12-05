@@ -101,7 +101,7 @@ try {
   await page.waitForSelector(`#detail [data-run="${id}"]`);
   await clickStable(page,`#detail [data-run="${id}"]`);
   await page.waitForSelector('#detail [data-herdr-target]');
-  assert.match(await page.$eval('#detail [data-herdr-target]',e=>e.textContent),/core.*unsupported in v1.1/);
+  assert.match(await page.$eval('#detail [data-herdr-target]',e=>e.textContent),/core.*unsupported in 0.1.1/);
   assert.equal((await page.$$('#detail [data-focus]')).length,0);
   console.log(`target browser test passed (${live?'live Herdr '+live:'synthetic Herdr'}): pin, restart/rebind refusal, Core refusal; state ${dir}`);
 } catch(error) { console.error(error); throw error; } finally { if(browser) await browser.close(); await stop(); }

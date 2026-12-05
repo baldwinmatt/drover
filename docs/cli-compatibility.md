@@ -1,6 +1,6 @@
 # Verified CLI compatibility
 
-This is the local release-candidate matrix for Drover 0.1.0, tested December 2, 2026 against candidate `89edb794df68987cdc3272a2bf46c3abcede6d5b`. An owner provenance sign-off was recorded for that candidate only; `main` is later and its real-CLI and SSH results are not re-verified (see the [acceptance report](release-acceptance.md)). Public publication has not happened. The release version string is not yet decided. Install Herdr and upstream CLIs separately; install each CLI's current Herdr integration on its execution host before launching. Without that integration Herdr can recognize a ready screen while lacking native conversation identity; Drover retains the answer and safely withholds wake.
+This is the local release-candidate matrix for Drover 0.1.0, tested December 2, 2026 against candidate `89edb794df68987cdc3272a2bf46c3abcede6d5b`. An owner provenance sign-off was recorded for that candidate only; `main` is later and its real-CLI and SSH results are not re-verified (see the [acceptance report](release-acceptance.md)). Public publication has not happened. The release version is 0.1.0. Install Herdr and upstream CLIs separately; install each CLI's current Herdr integration on its execution host before launching. Without that integration Herdr can recognize a ready screen while lacking native conversation identity; Drover retains the answer and safely withholds wake.
 
 | Host topology / native target | Verified environment | Actual upstream owner loop |
 | --- | --- | --- |

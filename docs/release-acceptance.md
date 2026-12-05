@@ -45,6 +45,13 @@ All Drover-generated first-task non-submission diagnostics, including legacy rea
 
 ## Known gaps and accepted limits
 
-- **Synthetic-only scenarios.** Artifact detach/re-report, inaccessible-document refusal and decision/source authority are verified by synthetic Chrome fixtures, not by real CLIs. GitHub observation used a public PR through a GET-only recorder; no private repository was covered. No in-session native Allow/Deny is shipped (see the [compatibility matrix](cli-compatibility.md)), so there is no real-CLI Allow/Deny acceptance. The specification asked for more; these are recorded as accepted limits pending an owner decision, not as met.
+- **Release version.** The release is 0.1.0 and Cargo.toml stays 0.1.0 (owner decision, 2026-12-05); there is no 1.0.0 bump.
+- **Version naming.** Releases shift right with a leading zero: what planning called v1.0 is 0.1.0 and v1.1 is 0.1.1.
+- **Re-cut acceptance not yet run.** The real-CLI and mixed-host acceptance runs (`tests/acceptance/local.mjs`, `tests/acceptance/mixed.mjs`) must still be executed by the owner against the re-cut candidate before sign-off. Nothing here records that as done.
+- **Run moves descoped.** Moving a run between workstreams is not part of 0.1.0; old `run_moved` ledger records still display.
+- **Include archived gating (F4 #8)** and **`sync_committed_parent` is log-only (F4 #10):** left as is for 0.1.0.
+- **Same-spoke `herdr_target` change (F1 #3):** left as is for 0.1.0.
+- **Conflicting remote re-answer alert.** Tracked follow-up, not in 0.1.0.
+- **Synthetic-only scenarios.** Artifact detach/re-report, inaccessible-document refusal and decision/source authority are verified by synthetic Chrome fixtures, not by real CLIs. GitHub observation used a public PR through a GET-only recorder; no private repository was covered. No in-session native Allow/Deny is shipped (see the [compatibility matrix](cli-compatibility.md)), so there is no real-CLI Allow/Deny acceptance. The specification asked for more; the owner accepted these as documented limits for 0.1.0; they are not met.
 - **Socket-binding test flakes.** After the candidate, fix rounds saw unexplained, uncaptured failures in the socket-binding tests (`binding_preserves_non_socket_paths_and_replaces_only_stale_sockets` once; `binding_refuses_live_and_stale_unleased_sockets_with_recovery_steps` as a Linux panic; one macOS failure in 25 library runs). They are not explained; re-run and capture the message before release.
 - **Linux gates after the candidate.** The Linux browser and Python gates were not run for the later fix rounds unless a later note says so.

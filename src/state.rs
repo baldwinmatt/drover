@@ -1601,7 +1601,7 @@ impl Store {
     }
 
     fn migrate_slugs(&mut self) -> bool {
-        // v1.0 appended records in creation order but stored no timestamp.
+        // 0.1.0 appended records in creation order but stored no timestamp.
         // Zero is the serde default for those records, not proof of a tie.
         // Preserve their insertion order; only recorded timestamps use ID ties.
         let mut projects: Vec<_> = self
@@ -2603,7 +2603,7 @@ mod slug_tests {
     fn legacy_records_without_timestamps_keep_insertion_order_through_upgrade() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        // Actual v1.0 shape: neither creation timestamps nor slugs existed.
+        // Actual 0.1.0 shape: neither creation timestamps nor slugs existed.
         // Random IDs intentionally sort opposite to durable insertion order.
         std::fs::write(
             &path,

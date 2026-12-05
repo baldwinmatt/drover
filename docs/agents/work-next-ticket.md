@@ -1,6 +1,6 @@
 # Work the next ticket
 
-Build the frontier ticket of type `build` on the Drover v1 map. Any agent can run this: point it at this file, or invoke the `work-next-ticket` skill, which points here. Paths are relative to the repository root.
+Build the frontier ticket of type `build` on the Drover 0.1.0 map. Any agent can run this: point it at this file, or invoke the `work-next-ticket` skill, which points here. Paths are relative to the repository root.
 
 `Type: build` extends the tracker's ticket types. A build ticket is one demo-able slice with explicit scope limits.
 

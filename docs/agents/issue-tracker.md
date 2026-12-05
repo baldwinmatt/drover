@@ -2,7 +2,7 @@
 
 Issues and specs for this repo live as markdown files in `.scratch/`.
 
-The active map is Drover v1.0 at `.scratch/drover-v1/map.md`. `.scratch/` is Git-ignored, so it exists only in a local checkout that has the planning tree; it is not part of a public clone.
+The active map is Drover 0.1.0 at `.scratch/drover-v1/map.md`. `.scratch/` is Git-ignored, so it exists only in a local checkout that has the planning tree; it is not part of a public clone. The `drover-v1` and `drover-v1.1` directories hold 0.1.0 and 0.1.1.
 
 ## Conventions
 

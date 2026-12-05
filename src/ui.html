@@ -427,7 +427,7 @@ function sourceCrumb(r) {
   const source=r.source ?? r.source_preview?.source;if(!source) return '';
   return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
 }
-function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in v1.1' : ''}` : 'Unverified target; controls unavailable'; }
+function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in 0.1.1' : ''}` : 'Unverified target; controls unavailable'; }
 function updateRunDetails(id) {
   const section=document.querySelector(`[data-run-details="${CSS.escape(id)}"]`);
   if(!section){render();return;}

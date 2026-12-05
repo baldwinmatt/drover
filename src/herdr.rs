@@ -75,7 +75,7 @@ impl HerdrTarget {
     pub fn ensure_supported(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.backend == HerdrBackend::Tui,
-            "Herdr Core execution is unsupported in v1.1"
+            "Herdr Core execution is unsupported in 0.1.1"
         );
         anyhow::ensure!(
             !self.session.trim().is_empty(),

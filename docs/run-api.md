@@ -38,7 +38,7 @@ Lifecycle metadata (`completed_ms` and `archived_ms`) remains in every summary. 
 
 Pinned `herdr_target` metadata remains in summaries, so doctor and run diagnostics stay exact without loading saved prompts. The browser's Herdr-target and artifact callers use the versioned summaries API.
 
-Runs cannot be moved between workstreams in v1.0: no request, route or control reassigns a run's workstream. (The ledger and history code still carry a `run_moved` event kind that nothing emits.)
+Runs cannot be moved between workstreams in 0.1.0: no request, route or control reassigns a run's workstream. (History still displays any existing `run_moved` ledger record, but nothing emits one.)
 
 ## Owner question dismissal
 

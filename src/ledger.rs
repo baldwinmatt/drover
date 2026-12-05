@@ -291,20 +291,6 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 Some(format!("{:?}", r.status).to_lowercase()),
             ));
         }
-        if old.is_some_and(|o| o.workstream_id != r.workstream_id) {
-            out.push(event(
-                new,
-                "run_moved",
-                "owner",
-                EventContext {
-                    ws: Some(&r.workstream_id),
-                    project: None,
-                    run: Some(&r.id),
-                    artifact: None,
-                },
-                None,
-            ));
-        }
         if let Some(preview) = &r.source_preview {
             let artifact = match &preview.source {
                 crate::planning::RunSource::Document { artifact_id, .. } => {
@@ -912,6 +898,31 @@ mod tests {
         let history = crate::history::read(&path, &s.data.ledger_deleted, &p.id, &w.id);
         assert_eq!(history.status, crate::history::HistoryStatus::Incomplete);
         assert!(crate::recovery::recover(&path).unwrap().events > 0);
+    }
+
+    #[test]
+    fn an_old_run_moved_ledger_line_still_loads_and_displays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let path = s.ledger_path();
+        let old = format!(
+            "{{\"id\":\"event_old_move\",\"at_ms\":1,\"kind\":\"run_moved\",\"actor\":\"owner\",\"project_id\":\"{}\",\"project_name\":\"P\",\"workstream_id\":\"{}\",\"workstream_name\":\"W\",\"run_id\":\"run_x\",\"artifact_id\":null,\"reference\":null,\"outcome\":null}}\n",
+            p.id, w.id
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(old.as_bytes())
+            .unwrap();
+        let read = read_with_count(&path).unwrap();
+        assert_eq!(read.skipped_records, 0);
+        assert!(read.events.iter().any(|e| e.kind == "run_moved"));
+        let history = crate::history::read(&path, &s.data.ledger_deleted, &p.id, &w.id);
+        assert_eq!(history.status, crate::history::HistoryStatus::Ready);
+        assert!(format!("{:?}", history.entries).contains("Run moved into this workstream"));
     }
 
     #[test]
