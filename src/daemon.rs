@@ -1417,9 +1417,16 @@ impl Hub {
                 .context("unknown run")?;
             run.proven_never_started() && run.source_release_pending()
         };
+        let mut permanent = None;
         if release_pending {
             // Hiding the run would hide the retained-claim diagnostic with it.
-            self.release_failed_source(id).await;
+            if let ReleaseOutcome::Retained {
+                message,
+                permanent: true,
+            } = self.release_failed_source(id).await
+            {
+                permanent = Some(message);
+            }
         }
         let run = {
             let mut store = self.store.lock().unwrap();
@@ -1430,11 +1437,34 @@ impl Hub {
                 .find(|r| r.id == id)
                 .context("unknown run")?;
             if run.proven_never_started() {
-                anyhow::ensure!(
-                    !run.source_release_pending(),
-                    "Archive refused: the ticket claim has not been released yet. {}",
-                    run.detail
-                );
+                if run.source_release_pending() {
+                    let Some(reason) = permanent else {
+                        anyhow::bail!(
+                            "Archive refused: the ticket claim has not been released yet. {}",
+                            run.detail
+                        );
+                    };
+                    anyhow::ensure!(
+                        anyway,
+                        "Archive refused: the ticket claim cannot be released ({reason}). Choose Archive anyway to abandon the claim; the ticket stays claimed in its map until you free it there"
+                    );
+                    // The owner's explicit choice: record it, then archive.
+                    let previous = run.clone();
+                    store.update_run(id, |r| {
+                        r.claim_abandoned = true;
+                        r.detail = format!(
+                            "{} Claim abandoned by owner: {reason}",
+                            without_release_diagnostic(&r.detail)
+                        );
+                    })?;
+                    return match store.set_run_archived(id, true, anyway) {
+                        Ok(run) => Ok(run),
+                        Err(error) => {
+                            let _ = store.update_run(id, |r| *r = previous);
+                            Err(error)
+                        }
+                    };
+                }
                 return store.set_run_archived(id, true, anyway);
             }
             run.clone()
@@ -4361,6 +4391,7 @@ impl Hub {
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active = HashSet::new();
+        let mut hosts = HashMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -4370,20 +4401,21 @@ impl Hub {
                             continue;
                         }
                         let hub = self.clone();
-                        tasks.spawn(async move {
+                        let task_host = host.clone();
+                        let handle = tasks.spawn(async move {
                             for id in ids {
                                 match sweep {
                                     SourceSweep::RefreshMaps => { let _ = hub.refresh_map(&id).await; }
-                                    SourceSweep::ReleaseClaims => hub.release_failed_source(&id).await,
+                                    SourceSweep::ReleaseClaims => { hub.release_failed_source(&id).await; }
                                 }
                             }
-                            host
+                            task_host
                         });
+                        hosts.insert(handle.id(), host);
                     }
                 }
-                Some(result) = tasks.join_next() => {
-                    let host = result.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
-                    active.remove(&host);
+                Some(result) = tasks.join_next_with_id() => {
+                    settle_sweep_task(result, &mut hosts, &mut active);
                 }
             }
         }
@@ -4405,11 +4437,13 @@ impl Hub {
                 }
             }
             SourceSweep::ReleaseClaims => {
-                for run in store.data.runs.iter().filter(|run| {
-                    run.status == RunStatus::Failed
-                        && run.source_request_id.is_some()
-                        && run.source_stage != Some(crate::planning::SourceStage::Released)
-                }) {
+                // Only a Map claim can be released; a Document run has nothing to retry.
+                for run in store
+                    .data
+                    .runs
+                    .iter()
+                    .filter(|run| run.source_release_pending())
+                {
                     hosts
                         .entry(run.host.clone())
                         .or_default()
@@ -4825,17 +4859,17 @@ impl Hub {
         self.recorded_run(run_id)
     }
 
-    async fn release_failed_source(&self, run_id: &str) {
+    async fn release_failed_source(&self, run_id: &str) -> ReleaseOutcome {
         let Ok(run) = self.recorded_run(run_id) else {
-            return;
+            return ReleaseOutcome::NotApplicable;
         };
         if run.status != RunStatus::Failed
             || run.source_stage == Some(crate::planning::SourceStage::Released)
         {
-            return;
+            return ReleaseOutcome::NotApplicable;
         }
         let (Some(token), Some(preview)) = (&run.source_request_id, &run.source_preview) else {
-            return;
+            return ReleaseOutcome::NotApplicable;
         };
         if let crate::planning::RunSource::Map {
             map_id,
@@ -4845,6 +4879,9 @@ impl Hub {
             ..
         } = &preview.source
         {
+            if run.claim_abandoned {
+                return ReleaseOutcome::NotApplicable;
+            }
             let observation = self.observation_lock(map_id);
             let _observation = observation.lock().await;
             match self
@@ -4867,24 +4904,91 @@ impl Hub {
                     );
                     let _ = self.store.lock().unwrap().update_run(run_id, |r| {
                         r.no_herdr_launch_attempt = r.proven_never_started();
-                        r.source_stage = Some(crate::planning::SourceStage::Released)
+                        r.source_stage = Some(crate::planning::SourceStage::Released);
+                        // A diagnostic from an earlier failed release is stale now.
+                        r.detail = without_release_diagnostic(&r.detail);
                     });
+                    return ReleaseOutcome::Released;
                 }
                 Err(e) => {
-                    const DIAGNOSTIC: &str =
-                        " Ticket claim retained because release could not be confirmed: ";
-                    let original = run
-                        .detail
-                        .split_once(DIAGNOSTIC)
-                        .map_or(run.detail.as_str(), |(s, _)| s);
-                    let detail = format!("{original}{DIAGNOSTIC}{}", e.message);
+                    let original = without_release_diagnostic(&run.detail);
+                    let detail = format!("{original}{RELEASE_DIAGNOSTIC}{}", e.message);
                     if detail != run.detail {
                         self.set(run_id, |r| r.detail = detail);
                     }
+                    return ReleaseOutcome::Retained {
+                        message: e.message.clone(),
+                        permanent: release_error_is_permanent(&e),
+                    };
                 }
             }
         }
+        ReleaseOutcome::NotApplicable
     }
+}
+
+const RELEASE_DIAGNOSTIC: &str = " Ticket claim retained because release could not be confirmed: ";
+
+/// Drop a stale "claim retained" diagnostic (and the reconciling wording that
+/// precedes the first release attempt) once a release has succeeded.
+fn without_release_diagnostic(detail: &str) -> String {
+    let base = detail
+        .split_once(RELEASE_DIAGNOSTIC)
+        .map_or(detail, |(s, _)| s);
+    base.replace(
+        "outcome unknown; nothing launched; reconciling own claim",
+        "outcome unknown; nothing launched",
+    )
+}
+
+/// Account for one finished sweep task. A panicking host task is logged and
+/// its host freed for the next tick; it must not end the sweeper and abort
+/// every other host's tasks.
+fn settle_sweep_task(
+    result: Result<(tokio::task::Id, String), tokio::task::JoinError>,
+    hosts: &mut HashMap<tokio::task::Id, String>,
+    active: &mut HashSet<String>,
+) {
+    match result {
+        Ok((id, host)) => {
+            hosts.remove(&id);
+            active.remove(&host);
+        }
+        Err(error) => {
+            let host = hosts.remove(&error.id());
+            eprintln!(
+                "source sweep task for {} failed: {error}",
+                host.as_deref().unwrap_or("an unknown host")
+            );
+            if let Some(host) = host {
+                active.remove(&host);
+            }
+        }
+    }
+}
+
+/// What a failed-claim release attempt established.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReleaseOutcome {
+    /// Not a failed Map run, already released, or the claim was abandoned.
+    NotApplicable,
+    Released,
+    /// The claim is still held. `permanent` errors cannot succeed on retry.
+    Retained {
+        message: String,
+        permanent: bool,
+    },
+}
+
+/// A release that can never succeed: the run's spoke was replaced, the host is
+/// gone from this hub's configuration, or the checkout or map no longer exists.
+/// Everything else (link loss, timeouts, a busy source) is retried.
+fn release_error_is_permanent(error: &HerdrError) -> bool {
+    error.kind == "identity_mismatch"
+        || error.message.starts_with("unknown host")
+        || error.message.contains("project checkout is unavailable")
+        || error.message.contains("project checkout unavailable")
+        || error.message.contains("map source is unavailable")
 }
 
 #[cfg(test)]
@@ -6517,12 +6621,10 @@ for line in sys.stdin:
         );
     }
 
-    #[tokio::test]
-    async fn never_started_archive_waits_for_the_ticket_claim_release() {
+    /// A failed, never-started Map run whose ticket claim sits on `host`.
+    fn failed_map_run(hub: &Hub, host: &str) -> String {
         use crate::planning::{MapSource, RunSource, SourceStage};
-        let dir = tempfile::tempdir().unwrap();
-        let hub = hub(dir.path());
-        let id = {
+        {
             let mut store = hub.store.lock().unwrap();
             let project = store.create_project("Archive").unwrap();
             let workstream = store.create_workstream(&project.id, "Runs").unwrap();
@@ -6541,7 +6643,7 @@ for line in sys.stdin:
                 final_prompt: String::new(),
             };
             let source = MapSource {
-                host: "offline-host".into(),
+                host: host.into(),
                 checkout: "/c".into(),
                 path: ".scratch/m".into(),
                 spoke_id: None,
@@ -6575,7 +6677,14 @@ for line in sys.stdin:
                 })
                 .unwrap()
                 .id
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn never_started_archive_waits_for_the_ticket_claim_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let id = failed_map_run(&hub, "offline-host");
         let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
         assert!(error.contains("claim"), "{error}");
         assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
@@ -6647,6 +6756,136 @@ for line in sys.stdin:
         // A genuinely new request still needs a verified target.
         let error = hub.launch_source("replay-2", &preview).await.unwrap_err();
         assert!(error.to_string().contains("Herdr target"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_permanently_unreleasable_claim_is_abandoned_only_by_an_explicit_owner_archive() {
+        // F2b #2: a dropped host (or replaced spoke, or deleted checkout) can
+        // never confirm the release; the owner must still be able to archive.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let id = failed_map_run(&hub, "offline-host");
+        let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be released"), "{error}");
+        assert!(error.contains("Archive anyway"), "{error}");
+        assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+        let run = hub.archive_run(&id, true).await.unwrap();
+        assert!(run.archived_ms.is_some());
+        assert!(run.claim_abandoned);
+        assert!(!run.source_release_pending());
+        assert!(
+            run.detail.contains("Claim abandoned by owner"),
+            "{}",
+            run.detail
+        );
+        assert!(run.detail.contains("unknown host"), "{}", run.detail);
+    }
+
+    #[test]
+    fn only_permanent_release_errors_may_be_abandoned() {
+        let error = |kind: &str, message: &str| HerdrError {
+            kind: kind.into(),
+            message: message.into(),
+        };
+        for permanent in [
+            error(
+                "identity_mismatch",
+                "the run no longer belongs to this spoke",
+            ),
+            error("remote_mcp", "unknown host linux"),
+            error("remote_mcp", "project checkout is unavailable"),
+            error("remote_mcp", "map source is unavailable"),
+        ] {
+            assert!(release_error_is_permanent(&permanent), "{permanent:?}");
+        }
+        for transient in [
+            error("link_lost", "link lost"),
+            error("timeout", "no reply"),
+            error("host_unreachable", "ssh: connection refused"),
+            error("ambiguous", "unclear"),
+            error("remote_mcp", "previous map read is still in progress"),
+        ] {
+            assert!(!release_error_is_permanent(&transient), "{transient:?}");
+        }
+    }
+
+    #[test]
+    fn a_successful_release_clears_the_stale_retained_claim_diagnostic() {
+        // F2b #15.
+        let failed =
+            format!("Ticket claim refused; nothing launched: x{RELEASE_DIAGNOSTIC}link lost");
+        assert_eq!(
+            without_release_diagnostic(&failed),
+            "Ticket claim refused; nothing launched: x"
+        );
+        assert_eq!(
+            without_release_diagnostic(
+                "Ticket claim outcome unknown; nothing launched; reconciling own claim: y"
+            ),
+            "Ticket claim outcome unknown; nothing launched: y"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_release_sweep_selects_only_runs_with_a_claim_to_release() {
+        // F2b #13: a failed Document run can never be released; stop re-listing it.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let map_run = failed_map_run(&hub, "local");
+        let document_run = {
+            let mut store = hub.store.lock().unwrap();
+            let ws = store.data.workstreams[0].id.clone();
+            let run = store.create_run(&ws, "claude", "/tmp", "none").unwrap();
+            let preview = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == map_run)
+                .unwrap()
+                .source_preview
+                .clone()
+                .map(|mut p| {
+                    p.source = crate::planning::RunSource::Document {
+                        artifact_id: "a".into(),
+                        attachment_id: "b".into(),
+                        attachment_revision: 1,
+                        reference: crate::planning::DocumentReference::Url {
+                            url: "https://example.com/d".into(),
+                        },
+                    };
+                    p
+                });
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Failed;
+                    r.source_stage = Some(crate::planning::SourceStage::Claimed);
+                    r.source_request_id = Some("doc-token".into());
+                    r.source_preview = preview;
+                })
+                .unwrap()
+                .id
+        };
+        let work = hub.source_sweep_work(SourceSweep::ReleaseClaims);
+        let selected: Vec<&String> = work.values().flatten().collect();
+        assert!(selected.contains(&&map_run), "{work:?}");
+        assert!(!selected.contains(&&document_run), "{work:?}");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_host_task_does_not_end_the_sweeper_or_stall_its_host() {
+        // F2b #9.
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut hosts = HashMap::new();
+        let mut active: HashSet<String> = ["bad".to_string(), "good".to_string()].into();
+        let bad = tasks.spawn(async { panic!("injected host failure") });
+        hosts.insert(bad.id(), "bad".to_string());
+        let good = tasks.spawn(async { "good".to_string() });
+        hosts.insert(good.id(), "good".to_string());
+        while let Some(result) = tasks.join_next_with_id().await {
+            settle_sweep_task(result, &mut hosts, &mut active);
+        }
+        assert!(active.is_empty(), "{active:?}");
+        assert!(hosts.is_empty());
     }
 
     #[tokio::test]

@@ -215,6 +215,7 @@ function archiveControls(r) {
  if(pending.some(q=>q.status==='waiting')) reason='Answer the pending questions and let the original agent retrieve the answers before archiving.';
  else if(pending.length) reason='The original agent needs to retrieve the saved answer before you can archive. If the run stopped, resume it if possible.';
  else if(r.native_blocked||r.awaiting_owner||unacknowledgedInputs(r).length) reason='Resolve pending approvals or uncertain input first.';
+ else if(r.proven_never_started&&r.claim_release_pending) return `<p class="muted" data-archive-blocker>The ticket claim has not been released yet, and Drover keeps retrying. If the host, spoke or checkout is gone for good, Archive anyway abandons the claim; the ticket stays claimed in its map until you free it there.</p><button class="b" data-archive-run="${esc(r.id)}" data-anyway="true">Archive anyway…</button>`;
  else if(r.proven_never_started) return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="false">Archive</button>`;
  else if(r.status==='failed') reason='Archive is unavailable for failed launches.';
  else if(r.status==='unknown') reason=r.host==='local'?'Drover could not verify the local launch outcome. Archive is unavailable for this run.':'Reconnect the original spoke so Drover can check the launch outcome.';

@@ -7,6 +7,9 @@ pub struct RunSummary {
     pub archived_ms: Option<u64>,
     pub completed_ms: Option<u64>,
     pub proven_never_started: bool,
+    /// A failed Map run whose ticket claim is not yet released or abandoned.
+    #[serde(default)]
+    pub claim_release_pending: bool,
     pub agent_kind: AgentKind,
     pub kind_number: u64,
     pub custom_name: Option<String>,
@@ -72,6 +75,7 @@ impl From<crate::daemon::RunView> for RunSummary {
         let r = view.run;
         Self {
             proven_never_started: r.proven_never_started(),
+            claim_release_pending: r.source_release_pending(),
             herdr_target: r.herdr_target,
             archived_ms: r.archived_ms,
             completed_ms: r.completed_ms,

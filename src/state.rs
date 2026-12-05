@@ -96,6 +96,11 @@ pub struct Run {
     /// Recorded by code paths that stopped before requesting a Herdr launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_herdr_launch_attempt: bool,
+    /// The owner explicitly gave up on releasing this failed run's ticket
+    /// claim because the release can never succeed (replaced spoke, removed
+    /// host, missing checkout). The ticket stays claimed in its map.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_abandoned: bool,
     #[serde(default)]
     pub agent_kind: AgentKind,
     #[serde(default)]
@@ -171,6 +176,7 @@ impl Run {
     /// A failed Map run whose ticket claim has not been confirmed released.
     pub fn source_release_pending(&self) -> bool {
         self.status == RunStatus::Failed
+            && !self.claim_abandoned
             && self.source_stage != Some(crate::planning::SourceStage::Released)
             && self.source_request_id.is_some()
             && matches!(
@@ -847,6 +853,7 @@ impl Store {
             archived_ms: None,
             completed_ms: None,
             no_herdr_launch_attempt: false,
+            claim_abandoned: false,
             agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
             kind_number: 0,
             custom_name: None,
