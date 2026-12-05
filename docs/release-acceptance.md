@@ -1,16 +1,27 @@
 # Release-candidate acceptance report
 
-> **Status: bound to candidate `89edb79`, not to `main`.** Every release artifact below (packaged archives, owner provenance sign-off, the real-CLI and mixed-host SSH acceptance runs, the compatibility matrix) was produced on December 2, 2026 for candidate `89edb794df68987cdc3272a2bf46c3abcede6d5b`. `main` is later: spoke protocol 4 to 5, browser-facing HTTP middleware (Host, Origin and framing checks), a rewritten remote launch/reconcile path, socket lease changes, new dependencies and many UI/API changes landed after it. Fix-round verification on those later commits ran cargo, Chrome and Python gates only; `tests/acceptance/local.mjs`, `tests/acceptance/mixed.mjs` and `tools/package-release.py` were not re-run, and the existing sign-off does not cover them.
+> **Status: candidate `d6ae13067c1be14803a7b2c9ee84b9f3f7e0ee77` (0.1.0) cut December 5, 2026. Owner provenance sign-off and real-CLI acceptance are PENDING; nothing here is signed off.** The candidate is identified by its commit SHA only (no tag). The archives below are bound to that commit, not to the docs commit that records them (this docs commit follows the candidate and is not part of any archive). The older evidence further down was produced on December 2, 2026 for the earlier candidate `89edb794df68987cdc3272a2bf46c3abcede6d5b` and does not cover the new candidate.
 >
-> Release checklist before publishing anything from `main`:
-> - [ ] Cut a new candidate commit from `main`.
-> - [ ] Re-run `tests/acceptance/local.mjs` and `tests/acceptance/mixed.mjs` (real CLIs, real SSH, protocol 5) against it.
-> - [ ] Regenerate the archives with `tools/package-release.py` and re-run the Linux gates.
-> - [ ] Obtain a fresh owner provenance sign-off bound to the new candidate and archive hashes.
->
-> Nothing in this repository records a sign-off for any commit other than `89edb79`.
+> Re-cut checklist for `d6ae130` (an unchecked box means not done):
+> - [x] Candidate frozen from a clean `main` at `d6ae130`.
+> - [x] macOS gates at `d6ae130` (Rust 1.95.0): `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (257 library + 143 `e2e` + 3 `run_names`, all passing), the 19 Chrome suites chained by `npm test` in `tests/browser` (Chrome 158.0.8127.108), and 5 Python packager tests.
+> - [x] Linux gates at `d6ae130` in native aarch64 container `drover20-linux-native` as UID 65534, built from the verified source archive (idle: load average 0.27 at start): fmt, clippy, `cargo test --locked` (255 library + 143 `e2e` + 3 `run_names`, all passing) and 5 Python tests. The container has no Chrome, so the Linux browser gate was not run.
+> - [x] Archives regenerated with `tools/package-release.py` for macOS and Linux (hashes below) and smoke-tested (`--help`, `doctor`, hub login page, authenticated API call, state-directory modes, second-hub refusal).
+> - [ ] `tests/acceptance/local.mjs` (real Claude/Codex/OpenCode): **not run**; the owner has not approved paid runs for this session. Owner must run it.
+> - [ ] `tests/acceptance/mixed.mjs` (real SSH mixed host and Linux single host): **waived by owner, no SSH target available; not run.** This is not a pass.
+> - [ ] Fresh owner provenance sign-off bound to `d6ae130` and the archive hashes below: **pending, owner only.**
 
-Verification date for candidate `89edb79`: December 2, 2026. The archive manifest identifies the exact committed candidate, native target, toolchain, source/binary hashes and included dependency notices. This report records tested behavior; the owner must separately approve that immutable candidate's provenance before publication. No remote push, public release or PR creation was performed.
+### Candidate d6ae130 archives (December 5, 2026)
+
+| Target | Archive SHA256 | Binary SHA256 |
+| --- | --- | --- |
+| Source (both) | `56a73ad086203c3b7bdc57bf4cc97bd4443d48441ef06359775ebf2e4479c63a` | n/a |
+| `aarch64-apple-darwin` | `a06383a700a7635e1102eecb8563a484bf14226f57fdd16b17c0f448e67ad7fd` | `022ab989d84104c516b93239a7cb7a4813963d8c3fcd711ac337447a0d86ef3b` |
+| `aarch64-unknown-linux-gnu` | `c7f56995696a559f5759f3d553531fe1232be3a6140eb210a136756dc8c6fff3` | `aa12d1a20363b226ae65f4b6b4f038227472a0b5aa3422b6364ee2d8d867deec` |
+
+Both manifests record revision `d6ae130...`, the same source archive hash, Rust 1.95.0 and 146 dependency notices; they differ only in target, build line, rustc host and binary hash. The Linux package was built from the macOS source archive using `--source-archive` and `--source-sha256`. Owner provenance sign-off is still required.
+
+Verification date for the earlier candidate `89edb79`: December 2, 2026. The archive manifest identifies the exact committed candidate, native target, toolchain, source/binary hashes and included dependency notices. This report records tested behavior; the owner must separately approve that immutable candidate's provenance before publication. No remote push, public release or PR creation was performed.
 
 | Scenario | Evidence and result |
 | --- | --- |
@@ -47,11 +58,12 @@ All Drover-generated first-task non-submission diagnostics, including legacy rea
 
 - **Release version.** The release is 0.1.0 and Cargo.toml stays 0.1.0 (owner decision, 2026-12-05); there is no 1.0.0 bump.
 - **Version naming.** Releases shift right with a leading zero: what planning called v1.0 is 0.1.0 and v1.1 is 0.1.1.
-- **Re-cut acceptance not yet run.** The real-CLI and mixed-host acceptance runs (`tests/acceptance/local.mjs`, `tests/acceptance/mixed.mjs`) must still be executed by the owner against the re-cut candidate before sign-off. Nothing here records that as done.
+- **Re-cut acceptance not yet run.** `tests/acceptance/local.mjs` has not been run against `d6ae130`; the owner must run it before sign-off. Nothing here records it as done.
+- **Mixed-host SSH acceptance waived.** `tests/acceptance/mixed.mjs` was waived by the owner on December 5, 2026 because no SSH target is available; it was not run. Only the existing fake-ssh/e2e coverage applies, so the Linux-spoke and mixed-host behaviors (remote launch/reconcile, lost launch reply, spoke protocol 5 over real SSH, Linux single-host hub via SSH forwarding, remote map/document flow) remain unverified against real SSH for this candidate.
 - **Run moves descoped.** Moving a run between workstreams is not part of 0.1.0; old `run_moved` ledger records still display.
 - **Include archived gating (F4 #8)** and **`sync_committed_parent` is log-only (F4 #10):** left as is for 0.1.0.
 - **Same-spoke `herdr_target` change (F1 #3):** left as is for 0.1.0.
 - **Conflicting remote re-answer alert.** Tracked follow-up, not in 0.1.0.
 - **Synthetic-only scenarios.** Artifact detach/re-report, inaccessible-document refusal and decision/source authority are verified by synthetic Chrome fixtures, not by real CLIs. GitHub observation used a public PR through a GET-only recorder; no private repository was covered. No in-session native Allow/Deny is shipped (see the [compatibility matrix](cli-compatibility.md)), so there is no real-CLI Allow/Deny acceptance. The specification asked for more; the owner accepted these as documented limits for 0.1.0; they are not met.
 - **Socket-binding test flakes.** After the candidate, fix rounds saw unexplained, uncaptured failures in the socket-binding tests (`binding_preserves_non_socket_paths_and_replaces_only_stale_sockets` once; `binding_refuses_live_and_stale_unleased_sockets_with_recovery_steps` as a Linux panic; one macOS failure in 25 library runs). They are not explained; re-run and capture the message before release.
-- **Linux gates after the candidate.** The Linux browser and Python gates were not run for the later fix rounds unless a later note says so.
+- **Linux gates for `d6ae130`.** Linux fmt, clippy, cargo and Python gates ran; the Linux browser gate did not (no Chrome in the container).
