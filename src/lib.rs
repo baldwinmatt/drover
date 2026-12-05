@@ -29,6 +29,13 @@ pub fn random_hex(bytes: usize) -> String {
     hex(&buf)
 }
 
+/// Byte limit for a path or argument crossing the hub/spoke boundary.
+pub const MAX_PATH_BYTES: usize = 4096;
+/// Argument-count limit for a remote authentication selection.
+pub const MAX_ARGUMENTS: usize = 32;
+/// Checkout-count limit for diagnostics and their hub/spoke validation.
+pub const MAX_CHECKOUTS: usize = 32;
+
 /// Lowercase hexadecimal encoding of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

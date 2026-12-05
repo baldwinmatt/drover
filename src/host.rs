@@ -880,7 +880,7 @@ impl Link {
             || observation
                 .executable
                 .as_ref()
-                .is_some_and(|p| p.len() > 4096)
+                .is_some_and(|p| p.len() > crate::MAX_PATH_BYTES)
         {
             return Err(bad(
                 "authentication status",

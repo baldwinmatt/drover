@@ -299,9 +299,12 @@ impl Spoke {
         match req {
             SpokeRequest::Authentication { selection, force } => {
                 if selection.cli.len() > 20
-                    || selection.cwd.len() > 4096
-                    || selection.arguments.len() > 32
-                    || selection.arguments.iter().any(|v| v.len() > 4096)
+                    || selection.cwd.len() > crate::MAX_PATH_BYTES
+                    || selection.arguments.len() > crate::MAX_ARGUMENTS
+                    || selection
+                        .arguments
+                        .iter()
+                        .any(|v| v.len() > crate::MAX_PATH_BYTES)
                     || selection.executable.is_some()
                     || selection.executable_image.is_some()
                     || !Path::new(&selection.cwd).is_absolute()
@@ -324,7 +327,9 @@ impl Spoke {
                 SpokeReply::ok(serde_json::to_value(value).unwrap())
             }
             SpokeRequest::Diagnostics { checkouts } => {
-                if checkouts.len() > 32 || checkouts.iter().any(|p| p.len() > 4096) {
+                if checkouts.len() > crate::MAX_CHECKOUTS
+                    || checkouts.iter().any(|p| p.len() > crate::MAX_PATH_BYTES)
+                {
                     return SpokeReply::err(HerdrError {
                         kind: "bad_request".into(),
                         message: "diagnostic checkout limit exceeded".into(),

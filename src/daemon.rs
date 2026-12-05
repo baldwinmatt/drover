@@ -1155,7 +1155,7 @@ impl Hub {
             "working directory must be an absolute path"
         );
         anyhow::ensure!(
-            settings.cwd.len() <= 4096,
+            settings.cwd.len() <= crate::MAX_PATH_BYTES,
             "Authentication checkout exceeds the 4096-byte path limit"
         );
         crate::workflow::supported_cli(&settings.cli)?;

@@ -530,9 +530,9 @@ pub async fn inspect_host(
     bind(checks, "local", Some(&client.target()), None)
 }
 fn checkout_checks(checkouts: Vec<PathBuf>) -> Vec<Check> {
-    let omitted = checkouts.len() > 32;
+    let omitted = checkouts.len() > crate::MAX_CHECKOUTS;
     let mut checks = Vec::new();
-    for path in checkouts.into_iter().take(32) {
+    for path in checkouts.into_iter().take(crate::MAX_CHECKOUTS) {
         let observed = (|| -> anyhow::Result<()> {
             anyhow::ensure!(path.is_absolute(), "checkout must be an absolute path");
             anyhow::ensure!(
