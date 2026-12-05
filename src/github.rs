@@ -293,10 +293,10 @@ impl GitHub {
         let mut secondary = false;
         if response.status() == reqwest::StatusCode::FORBIDDEN
             && response.headers().get("retry-after").is_none()
-            && !response
+            && response
                 .headers()
                 .get("x-ratelimit-remaining")
-                .is_some_and(|v| v == "0")
+                .is_none_or(|v| v != "0")
         {
             let (status, headers) = (response.status(), response.headers().clone());
             let body = response
