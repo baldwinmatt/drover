@@ -12,6 +12,31 @@ A successful start confirmed from the same spoke journal and native conversation
 
 Uncertain launches and input are never repeated automatically. Reconnect the same spoke, inspect the recorded outcome and current verified pane, and let Drover reconcile. An uncertain launch keeps its map claim. Inspect **Unknown** outcomes before taking further action; no new launch is proof of the old launch failing.
 
+## Files, locks and modes
+
+The state directory (`--state-dir`, default `./drover-data` for the hub, `~/.drover/spoke` for a spoke) is created `0700`, must be owned by the daemon user and must not be group- or other-writable.
+
+| File | Mode | Back up? | Notes |
+| --- | --- | --- | --- |
+| `state.json` | 0600 | Yes | Authoritative state; contains prompts and question/answer text. |
+| `ledger.jsonl` | 0600 | Yes | History only; see ledger-only recovery below. |
+| `auth-token` | 0600 | Optional | Login token; regenerated if absent. Do not copy it between hosts. |
+| `mcp/` | 0600 files | No | Generated per-run MCP configs; regenerated for new launches. |
+| `hub.lock` / `spoke.lock` | 0600 | No | Held while the daemon runs, so a second daemon cannot share the directory. |
+| `hub.sock` / `spoke.sock` | 0600 | No | Unix sockets. Do not move or copy one while an agent uses it. |
+| `.drover-<socket name>.lock` | 0600 | No | The socket's lease, beside the socket (for example `.drover-hub.sock.lock`). Needed to prove a stale socket is ours; do not restore it from a backup or copy it to another host. |
+| `.dXX/` | 0700 | No | Short-lived staging directory beside the socket during bind; leftovers are safe to delete when no daemon runs. |
+| Spoke: `spoke-id`, `journal.json`, `agent-state.json` | 0600 for the journal and agent state | Yes (spoke ID and journal) | The spoke ID is the host's identity: copying it to another host makes two spokes claim one identity. |
+
+## Upgrading
+
+- **State compatibility.** `state.json` carries no schema version. Open state written by a newer build only with that build or newer; an older build can silently drop fields it does not know. Keep a copy of `state.json` before upgrading, and downgrading is unsupported.
+- **Browser sessions.** The session cookie is now `drover_session_<port>`; sign in once with the login token after upgrading. Sessions are in memory, so every hub restart also needs a new sign-in.
+- **State directory.** It must be user-owned and not group- or other-writable (`chmod go-w`).
+- **Sockets.** A hub or spoke refuses a socket without a lease (`Unleased socket at ...`). Stop the old daemon, remove that socket and retry.
+- **Spoke protocol.** The protocol is 5 (was 4). A hub and spoke that differ refuse each other with "the spoke speaks protocol N but this hub needs protocol M"; upgrade Drover on the older side so both match.
+- **API.** `GET /api/runs` is retired; use the versioned summary routes in [run-api](run-api.md).
+
 ## Hub socket connections
 
 A socket client can close its write half after sending its request and still read
