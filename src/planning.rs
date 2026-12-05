@@ -656,7 +656,13 @@ fn status_text(text: &str, status: &str, claim: Option<&str>) -> Result<String> 
         if header && !replaced && line.starts_with("Status:") {
             let value = &line["Status:".len()..];
             let leading = value.len() - value.trim_start().len();
-            let trailing = value.len() - value.trim_end().len();
+            // A blank value is all leading space; counting it again as trailing
+            // would emit it twice and break claim/release byte restoration.
+            let trailing = if value.trim().is_empty() {
+                0
+            } else {
+                value.len() - value.trim_end().len()
+            };
             if ending.is_empty() {
                 if let Some(token) = claim {
                     out.push_str(&format!("Drover claim: {token}\n"));
@@ -2071,6 +2077,29 @@ mod tests {
             crate::release_filesystem_workers_for_test();
             let error = result.unwrap_err().to_string();
             assert!(error.contains("too many filesystem checks"), "{error}");
+        }
+    }
+    #[test]
+    fn blank_status_values_round_trip_through_claim_and_release() {
+        for original in [
+            "# T\nStatus: \n## Body\n",
+            "# T\nStatus:   \r\n## Body\n",
+            "# T\nStatus:",
+            "# T\nStatus: open \n## Body\n",
+        ] {
+            let status = original
+                .lines()
+                .find_map(|l| l.strip_prefix("Status:"))
+                .unwrap()
+                .trim()
+                .to_owned();
+            let claimed = status_text(original, "claimed", None).unwrap();
+            assert_eq!(claimed.matches("claimed").count(), 1);
+            if status.is_empty() {
+                assert!(!claimed.contains("claimed "), "{claimed:?}");
+            }
+            let released = status_text(&claimed, &status, None).unwrap();
+            assert_eq!(released, original);
         }
     }
     #[test]
