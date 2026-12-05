@@ -21,6 +21,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The spoke's create_tab chains up to three 5 s Herdr steps (tab create, cwd
+/// probe, then tab close or terminal backfill), plus transport grace.
+const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
 
@@ -926,7 +929,7 @@ impl Herdr {
                             label: label.into(),
                         },
                         &identity,
-                        CALL_TIMEOUT,
+                        CREATE_TAB_TIMEOUT,
                     )
                     .await?;
                 tab_from(&v).ok_or_else(|| bad("tab", &v))
@@ -1145,6 +1148,12 @@ impl Herdr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_remote_create_tab_budget_covers_the_spokes_three_herdr_steps() {
+        // F2b #21: three 5 s steps must fit before the hub gives up.
+        assert!(CREATE_TAB_TIMEOUT >= Duration::from_secs(3 * 5 + 2));
+        assert!(CREATE_TAB_TIMEOUT > CALL_TIMEOUT);
+    }
     fn config() -> RemoteConfig {
         RemoteConfig {
             id: "test".into(),

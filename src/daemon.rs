@@ -697,6 +697,18 @@ fn default_cli() -> String {
 }
 
 impl Hub {
+    /// Report why a remote host cannot be used before its Herdr target is
+    /// consulted: a host that has never completed a Hello has no target, and
+    /// the owner needs the connectivity reason, not "unverified".
+    fn ensure_host_connected(&self, host: &str, refusal: &str) -> Result<()> {
+        if let Some(link) = self.remotes.get(host) {
+            if !link.is_connected() {
+                anyhow::bail!("{refusal}: {}", link.status().detail);
+            }
+        }
+        Ok(())
+    }
+
     fn herdr_for(&self, host: &str) -> Result<Herdr> {
         let endpoint = if host == LOCAL_HOST {
             Herdr::Local(self.herdr.clone())
@@ -804,6 +816,10 @@ impl Hub {
         if !matches!(cli, "claude" | "codex" | "opencode") {
             anyhow::bail!("unsupported agent CLI {cli}");
         }
+        self.ensure_host_connected(
+            host,
+            &format!("host {host} is not connected, so nothing was launched"),
+        )?;
         let herdr = self.herdr_for(host)?;
         if host != LOCAL_HOST && cli != "claude" {
             anyhow::bail!("remote launches currently support Claude Code only");
@@ -2625,24 +2641,27 @@ impl Hub {
             } => {
                 let host = host.as_deref().unwrap_or(LOCAL_HOST);
                 if host != LOCAL_HOST {
+                    if let Err(e) = self.ensure_host_connected(
+                        host,
+                        &format!("host {host} is not connected, so nothing was launched"),
+                    ) {
+                        return err(e);
+                    }
+                    // Probe exactly the directory that will be launched.
+                    if !Path::new(&cwd).is_absolute() {
+                        return err(anyhow::anyhow!(
+                            "working directory must be an absolute path"
+                        ));
+                    }
                     let endpoint = match self.herdr_for(host) {
                         Ok(endpoint) => endpoint,
                         Err(e) => return err(e),
                     };
-                    if let Herdr::Remote(link) = &endpoint {
-                        if !link.is_connected() {
-                            return err(anyhow::anyhow!(
-                                "host {host} is not connected, so nothing was launched: {}",
-                                link.status().detail
-                            ));
-                        }
-                    }
-                    match endpoint.directory_exists(cwd.trim()).await {
+                    match endpoint.directory_exists(&cwd).await {
                         Ok(true) => {}
                         Ok(false) => {
                             return err(anyhow::anyhow!(
-                                "working directory does not exist on host {host}: {}",
-                                cwd.trim()
+                                "working directory does not exist on host {host}: {cwd}"
                             ))
                         }
                         Err(e) => return err(anyhow::anyhow!(e.message)),
@@ -3123,12 +3142,9 @@ impl Hub {
         &self,
         settings: &crate::workflow::EffectiveLaunch,
     ) -> Result<()> {
+        self.ensure_host_connected(&settings.host, "workflow execution host is unavailable")?;
         let endpoint = self.herdr_for(&settings.host)?;
-        if let Herdr::Remote(link) = &endpoint {
-            anyhow::ensure!(
-                link.is_connected(),
-                "workflow execution host is unavailable"
-            );
+        if let Herdr::Remote(_) = &endpoint {
             anyhow::ensure!(
                 settings.cli == "claude",
                 "remote workflows currently support Claude Code only"
@@ -3379,6 +3395,18 @@ impl Hub {
                         let session=Some(session);
                         self.set(&run.id,|r|{if r.pin_session(session){r.status=RunStatus::Running;r.detail=format!("{cli} is running in its recorded conversation (confirmed after reconnecting)");r.pane_id=Some(tab.pane_id);r.terminal_id=tab.terminal_id;}});
                         self.resume_first_prompt(&run.id);
+                    } else if matches!(&start, Outcome::Done(Err(e)) if e.kind == "agent_pane_busy") {
+                        // Herdr refused before starting anything; the live path
+                        // records the same refusal as Failed.
+                        let message = match &start {
+                            Outcome::Done(Err(e)) => e.message.clone(),
+                            _ => String::new(),
+                        };
+                        update(
+                            RunStatus::Failed,
+                            format!("Agent was not started: {message}"),
+                            Some(tab),
+                        );
                     } else {
                         let detail = match &start {
                             Outcome::Done(Err(error)) if error.kind != "link_lost" => {
@@ -3939,16 +3967,14 @@ impl Hub {
         checkout: String,
         path: String,
     ) -> Result<crate::planning::MapSource> {
+        self.ensure_host_connected(host, "source execution host is unavailable")?;
         let endpoint = self.herdr_for(host)?;
         let spoke_id = match &endpoint {
             Herdr::Local(_) => None,
-            Herdr::Remote(l) => {
-                anyhow::ensure!(l.is_connected(), "source execution host is unavailable");
-                Some(
-                    l.pinned()
-                        .context("source spoke has no verified identity")?,
-                )
-            }
+            Herdr::Remote(l) => Some(
+                l.pinned()
+                    .context("source spoke has no verified identity")?,
+            ),
         };
         Ok(crate::planning::MapSource {
             host: host.into(),
@@ -4635,7 +4661,15 @@ impl Hub {
         crate::planning::valid_id(request_id)?;
         // Serialize revalidation and claim only against this execution host.
         // Recovery uses the same host gate; other hosts remain independent.
-        self.herdr_for(&expected.settings.host)?;
+        // Only the host must be known here: an accepted request ID replays its
+        // recorded run even if the host's Herdr target is unverified now. The
+        // strict target check guards the new-launch path below.
+        anyhow::ensure!(
+            expected.settings.host == LOCAL_HOST
+                || self.remotes.contains_key(&expected.settings.host),
+            "unknown host {}",
+            expected.settings.host
+        );
         let launch = self.source_launch_lock(&expected.settings.host);
         let _launch = launch.lock().await;
         if let Some(run) = self
@@ -4651,7 +4685,7 @@ impl Hub {
             );
             return Ok(run);
         }
-        // A new execution must retain its previewed selector; accepted IDs only reconcile.
+        // A new execution must retain its previewed selector and a verified target.
         anyhow::ensure!(
             expected.execution_session.as_deref()
                 == Some(self.herdr_for(&expected.settings.host)?.session().as_str()),
@@ -6436,6 +6470,74 @@ for line in sys.stdin:
         let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
         assert!(error.contains("claim"), "{error}");
         assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_source_launch_is_replayed_even_when_the_host_target_is_unverified() {
+        // F2b #16: replay precedes the strict Herdr target check.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let preview = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Replay").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let settings = crate::workflow::EffectiveLaunch {
+                agent_kind: crate::state::AgentKind::None,
+                workstream_id: workstream.id.clone(),
+                workflow_id: "wf".into(),
+                workflow_revision: 1,
+                workflow_name: "Frozen".into(),
+                host: "local".into(),
+                cwd: "/tmp".into(),
+                cli: "claude".into(),
+                model: None,
+                instructions: String::new(),
+                prompt: String::new(),
+                final_prompt: String::new(),
+            };
+            let source = crate::planning::MapSource {
+                host: "local".into(),
+                checkout: "/c".into(),
+                path: ".scratch/m".into(),
+                spoke_id: None,
+                herdr_session: "none".into(),
+            };
+            let preview = crate::planning::SourcePreview {
+                request: crate::planning::SourceRequest::Document {
+                    attachment_id: "a".into(),
+                },
+                options: Default::default(),
+                source: crate::planning::RunSource::Map {
+                    map_id: "m".into(),
+                    ticket: 1,
+                    ticket_path: "1.md".into(),
+                    revision: "r".into(),
+                    source: source.clone(),
+                    registration: Box::new(source),
+                },
+                settings,
+                execution_spoke_id: None,
+                execution_session: Some("none".into()),
+            };
+            let run = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            let preview_for_run = preview.clone();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Unknown;
+                    r.source_request_id = Some("replay-1".into());
+                    r.source_preview = Some(preview_for_run);
+                })
+                .unwrap();
+            store.data.local_herdr_target = None;
+            preview
+        };
+        let run = hub.launch_source("replay-1", &preview).await.unwrap();
+        assert_eq!(run.source_request_id.as_deref(), Some("replay-1"));
+        // A genuinely new request still needs a verified target.
+        let error = hub.launch_source("replay-2", &preview).await.unwrap_err();
+        assert!(error.to_string().contains("Herdr target"), "{error:#}");
     }
 
     #[tokio::test]

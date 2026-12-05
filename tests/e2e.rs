@@ -3893,6 +3893,61 @@ fn remote(spoke_env: &[(&str, &str)]) -> Remote {
 }
 
 #[test]
+fn a_remote_launch_probes_the_exact_directory_it_launches() {
+    // F2b #1: the preflight and the launch must name the same directory.
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let real = r._dir.path().to_str().unwrap().to_string();
+    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, &format!("{real} "));
+    assert_eq!(
+        st, 400,
+        "a trailing space must not probe the trimmed path: {v}"
+    );
+    assert!(
+        v["error"].as_str().unwrap().contains(&format!("{real} ")),
+        "{v}"
+    );
+    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, "relative/dir");
+    assert_eq!(st, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("absolute"), "{v}");
+    assert_eq!(count(&r.spoke_log, "tab create"), 0);
+    assert_eq!(
+        get(&r.hub, &r.cookie, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn a_launch_on_a_never_connected_host_reports_the_connection_failure() {
+    // F2b #17: the connectivity reason, not "Herdr target is unverified".
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let down = p.join("ssh-down");
+    std::fs::write(&down, "").unwrap();
+    let spoke = start_spoke(&p.join("spoke"), &[]);
+    let hub = start_remote_hub(
+        &p.join("hub"),
+        &spoke,
+        &[("FAKE_SSH_DOWN", down.to_str().unwrap())],
+    );
+    let cookie = login(&hub);
+    let ws = workstream(&hub, &cookie);
+    let (st, v) = remote_launch(&hub, &cookie, &ws, p.to_str().unwrap());
+    assert_eq!(st, 400, "{v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(
+        error.contains("not connected") && !error.contains("unverified"),
+        "{v}"
+    );
+}
+
+#[test]
 fn a_remote_host_is_verified_and_a_run_launches_on_it() {
     let r = remote(&[]);
     wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
@@ -6787,6 +6842,46 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
 #[test]
 fn confirmed_lost_start_must_deliver_the_never_attempted_map_seed() {
     lost_start_first_prompt(false);
+}
+
+#[test]
+fn a_lost_reply_after_a_pane_busy_refusal_reconciles_to_failed() {
+    // F2b #4: the live path records agent_pane_busy as "Agent was not started".
+    let r = remote(&[
+        ("FAKE_HERDR_PANE_BUSY", "1"),
+        ("FAKE_HERDR_START_DELAY", "3"),
+    ]);
+    wait_host(&r.hub, &r.cookie, "remote connected", |v| {
+        v["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, r._dir.path().to_str().unwrap());
+    assert_eq!(st, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("start attempted on spoke", || {
+        count(&r.spoke_log, "agent start") == 1
+    });
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_until("lost start unknown", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "unknown"
+    });
+    let journal_path = r._dir.path().join("spoke/journal.json");
+    wait_until("durable busy refusal", || {
+        std::fs::read(&journal_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|j| j[format!("{id}:start")]["reply"]["ok"] == false)
+    });
+    std::fs::remove_file(&r.down).unwrap();
+    wait_until("refusal reconciles to failed", || {
+        let v = run_view(&r.hub, &r.cookie, &id);
+        v["status"] == "failed"
+            && v["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("Agent was not started"))
+    });
+    assert_eq!(count(&r.spoke_log, "agent start"), 1);
 }
 
 #[test]
