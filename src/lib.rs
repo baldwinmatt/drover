@@ -75,6 +75,15 @@ pub(crate) async fn accept_unix(
 static FILESYSTEM_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_FILESYSTEM_WORKERS: usize = 16;
 
+#[cfg(test)]
+pub(crate) fn fill_filesystem_workers_for_test() {
+    FILESYSTEM_WORKERS.fetch_add(MAX_FILESYSTEM_WORKERS, std::sync::atomic::Ordering::SeqCst);
+}
+#[cfg(test)]
+pub(crate) fn release_filesystem_workers_for_test() {
+    FILESYSTEM_WORKERS.fetch_sub(MAX_FILESYSTEM_WORKERS, std::sync::atomic::Ordering::SeqCst);
+}
+
 struct FilesystemWorker(&'static std::sync::atomic::AtomicUsize);
 
 impl FilesystemWorker {

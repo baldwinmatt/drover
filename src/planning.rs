@@ -928,9 +928,11 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
         readable: true,
     })
 }
+/// Inspecting or locating an artifact runs under the shared stuck-worker cap.
+const ARTIFACT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
     if let SourceOperation::InspectArtifact { path } = op {
-        return tokio::task::spawn_blocking(move || {
+        return crate::bounded_filesystem(ARTIFACT_PROBE_TIMEOUT, move || {
             Ok(SourceReply {
                 artifact_path: None,
                 artifact_detection: Some(crate::artifacts::detect_file("local", &path)),
@@ -942,24 +944,29 @@ pub async fn execute(op: SourceOperation) -> Result<SourceReply> {
     }
 
     if let SourceOperation::LocateArtifact { checkout, path } = op {
-        return tokio::task::spawn_blocking(move || -> Result<SourceReply> {
-            let root = std::fs::canonicalize(checkout).context("project checkout unavailable")?;
-            let absolute = std::fs::canonicalize(path).context("artifact source unavailable")?;
-            let relative = absolute
-                .strip_prefix(&root)
-                .context("artifact is outside this project checkout")?
-                .to_str()
-                .context("artifact path is not UTF-8")?
-                .to_owned();
-            self::relative(&relative)?;
-            read_text(&absolute)?;
-            Ok(SourceReply {
-                artifact_detection: None,
-                artifact_path: Some(relative),
-                snapshot: None,
-                readable: true,
-            })
-        })
+        return crate::bounded_filesystem(
+            ARTIFACT_PROBE_TIMEOUT,
+            move || -> Result<SourceReply> {
+                let root =
+                    std::fs::canonicalize(checkout).context("project checkout unavailable")?;
+                let absolute =
+                    std::fs::canonicalize(path).context("artifact source unavailable")?;
+                let relative = absolute
+                    .strip_prefix(&root)
+                    .context("artifact is outside this project checkout")?
+                    .to_str()
+                    .context("artifact path is not UTF-8")?
+                    .to_owned();
+                self::relative(&relative)?;
+                read_text(&absolute)?;
+                Ok(SourceReply {
+                    artifact_detection: None,
+                    artifact_path: Some(relative),
+                    snapshot: None,
+                    readable: true,
+                })
+            },
+        )
         .await?;
     }
 
@@ -2046,6 +2053,25 @@ mod tests {
             .read_ms = recent;
         let again = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         assert_eq!(again.snapshot.unwrap().read_ms, recent);
+    }
+    #[tokio::test]
+    async fn artifact_inspection_and_location_respect_the_stuck_filesystem_worker_cap() {
+        let d = fixture();
+        let file = d.path().join("map.md").to_str().unwrap().to_owned();
+        let ops = [
+            SourceOperation::InspectArtifact { path: file.clone() },
+            SourceOperation::LocateArtifact {
+                checkout: d.path().to_str().unwrap().into(),
+                path: file,
+            },
+        ];
+        for op in ops {
+            crate::fill_filesystem_workers_for_test();
+            let result = execute(op).await;
+            crate::release_filesystem_workers_for_test();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("too many filesystem checks"), "{error}");
+        }
     }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
