@@ -46,7 +46,7 @@ npm test --prefix tests/browser
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools -p 'test_*.py'
 ```
 
-The nine Chrome suites exercise synthetic local/SSH endpoints, adapters, priority, workflow overrides, map claim-before-launch and lost-reply reconciliation, document comments/direction, private history and state-only acknowledgment recovery. These fixtures supplement actual upstream CLI acceptance; they do not establish support for untested native protocols.
+The Chrome suites chained by `npm test` in `tests/browser/package.json` (19 at the time of writing) exercise synthetic local/SSH endpoints, adapters, priority, workflow overrides, map claim-before-launch and lost-reply reconciliation, document comments/direction, private history and state-only acknowledgment recovery. These fixtures supplement actual upstream CLI acceptance; they do not establish support for untested native protocols.
 
 Opt-in actual upstream CLI fixtures create only new named Herdr sessions and synthetic temporary state. They may consume your CLI provider usage. Install and authenticate upstream tools first:
 
