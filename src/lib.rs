@@ -68,16 +68,75 @@ pub(crate) async fn accept_unix(
     }
 }
 
+/// Blocking filesystem workers that have started and not yet returned. A
+/// timed-out walk on a hung mount cannot be cancelled, so it keeps its permit
+/// until the kernel lets it go; once this many are stuck, new probes are
+/// refused instead of queueing behind them in the shared blocking pool.
+static FILESYSTEM_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_FILESYSTEM_WORKERS: usize = 16;
+
+struct FilesystemWorker(&'static std::sync::atomic::AtomicUsize);
+
+impl FilesystemWorker {
+    fn admit(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> anyhow::Result<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        counter
+            .fetch_update(SeqCst, SeqCst, |n| (n < max).then_some(n + 1))
+            .map(|_| Self(counter))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "too many filesystem checks are still running; a mount may be unresponsive"
+                )
+            })
+    }
+}
+
+impl Drop for FilesystemWorker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run a filesystem check on the blocking pool for at most `limit`, under the
+/// shared stuck-worker cap. The permit moves into the worker, so a timed-out
+/// check that is still blocked in the kernel stays counted.
+pub(crate) async fn bounded_filesystem<T: Send + 'static>(
+    limit: std::time::Duration,
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    bounded_filesystem_in(&FILESYSTEM_WORKERS, MAX_FILESYSTEM_WORKERS, limit, probe).await
+}
+
+async fn bounded_filesystem_in<T: Send + 'static>(
+    counter: &'static std::sync::atomic::AtomicUsize,
+    max: usize,
+    limit: std::time::Duration,
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    let permit = FilesystemWorker::admit(counter, max)?;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        probe()
+    });
+    match tokio::time::timeout(limit, worker).await {
+        Ok(result) => result.map_err(|e| anyhow::anyhow!("filesystem worker failed: {e}")),
+        Err(_) => anyhow::bail!("filesystem check timed out"),
+    }
+}
+
 /// Bound filesystem probes without occupying an async worker on a hung mount.
 pub(crate) async fn filesystem_probe<T: Send + 'static>(
     probe: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::task::spawn_blocking(probe),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("filesystem probe timed out"))??
+    bounded_filesystem(std::time::Duration::from_secs(5), probe)
+        .await
+        .map_err(|e| {
+            if e.to_string() == "filesystem check timed out" {
+                anyhow::anyhow!("filesystem probe timed out")
+            } else {
+                e
+            }
+        })?
 }
 
 /// Rename has committed: a parent-sync failure cannot roll back that file.
@@ -101,5 +160,62 @@ pub(crate) fn sync_committed_parent(path: &std::path::Path) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod filesystem_worker_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    static TEST_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tokio::test]
+    async fn stuck_filesystem_checks_are_capped_instead_of_exhausting_the_blocking_pool() {
+        // F2b #10: abandoned walks keep their permit until they return.
+        const CAP: usize = 4;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hold = |gate: Arc<(Mutex<bool>, Condvar)>| {
+            move || {
+                let (open, signal) = &*gate;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = signal.wait(open).unwrap();
+                }
+            }
+        };
+        for _ in 0..CAP {
+            let error = bounded_filesystem_in(
+                &TEST_WORKERS,
+                CAP,
+                Duration::from_millis(20),
+                hold(gate.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{error}");
+        }
+        let error = bounded_filesystem_in(&TEST_WORKERS, CAP, Duration::from_secs(1), || ())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("too many filesystem checks"),
+            "{error}"
+        );
+        // Letting the stuck workers go frees their permits.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        for _ in 0..500 {
+            if bounded_filesystem_in(&TEST_WORKERS, CAP, Duration::from_secs(1), || ())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("permits were never returned");
     }
 }

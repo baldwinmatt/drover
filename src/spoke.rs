@@ -585,7 +585,7 @@ mod tests {
         // Permission failures are the same class (root ignores the mode).
         if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
             let result = load_or_create_id(dir.path());
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             assert!(result.is_err());

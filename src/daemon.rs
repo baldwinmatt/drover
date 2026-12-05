@@ -4008,15 +4008,11 @@ impl Hub {
         group: Option<crate::artifacts::ArtifactGroup>,
     ) -> Result<crate::artifacts::PreparedArtifact> {
         let data = self.store.lock().unwrap().data.artifact_data.clone();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || {
-                crate::artifacts::PreparedArtifact::read(&data, reference, group)
-            }),
-        )
+        crate::bounded_filesystem(Duration::from_secs(10), move || {
+            crate::artifacts::PreparedArtifact::read(&data, reference, group)
+        })
         .await
-        .context("artifact filesystem preflight timed out")?
-        .context("artifact preflight worker failed")?
+        .context("artifact filesystem preflight failed")?
     }
     fn source_binding(
         &self,
