@@ -105,6 +105,8 @@ pub fn source_error(error: anyhow::Error) -> crate::herdr::HerdrError {
         message: format!("{error:#}"),
     }
 }
+/// An unchanged map's `read_ms` is rewritten at most this often.
+const READ_REFRESH_MS: u64 = 60_000;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MapSnapshot {
     pub checkout: String,
@@ -1244,9 +1246,13 @@ impl Store {
                         }
                     }
                     if let Some(old) = &m.snapshot {
+                        // Persist a fresh read time only on change or once it is a
+                        // minute old, so frequent unchanged refreshes do not rewrite state.
                         let read_ms = next.read_ms;
                         next.read_ms = old.read_ms;
-                        if &next != old {next.read_ms = read_ms;}
+                        if &next != old || read_ms.saturating_sub(old.read_ms) >= READ_REFRESH_MS {
+                            next.read_ms = read_ms;
+                        }
                     }
                     if m.snapshot.as_ref() != Some(&next) || m.unavailable.is_some() {
                         m.last_checked_ms = now_ms();
@@ -1996,6 +2002,50 @@ mod tests {
             .unwrap();
         assert!(renewed.tickets[2].decision_since_ms.unwrap() > age);
         assert_eq!(renewed.tickets[4].decision_since_ms, Some(1));
+    }
+    #[test]
+    fn unchanged_map_refresh_keeps_last_valid_read_time_current_without_per_refresh_writes() {
+        let d = fixture();
+        let mut store = Store::open(d.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        store.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id.clone(),
+            source: source.clone(),
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+        });
+        store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let three_days = 3 * 24 * 3600 * 1000;
+        let stale = now_ms() - three_days;
+        store.data.planning.maps[0]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .read_ms = stale;
+        let refreshed = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(refreshed.snapshot.unwrap().read_ms > stale + three_days / 2);
+        let recent = now_ms() - 5_000;
+        store.data.planning.maps[0]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .read_ms = recent;
+        let again = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(again.snapshot.unwrap().read_ms, recent);
     }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
