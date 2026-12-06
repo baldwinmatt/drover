@@ -11267,12 +11267,17 @@ mod owner_prompts {
         let hub = start_with(dir.path(), "demo", &env);
         assert_eq!(states(dir.path()), ["req-1:queued", "req-2:queued"]);
         write_panes("idle");
-        wait_for(dir.path(), &["req-1:submitted", "req-2:submitted"]);
+        wait_for(dir.path(), &["req-1:submitted", "req-2:queued"]);
+        // A submitted head holds the queue until a turn is observed.
+        write_panes("working");
+        wait_for(dir.path(), &["req-1:delivered", "req-2:queued"]);
+        write_panes("idle");
+        wait_for(dir.path(), &["req-1:delivered", "req-2:submitted"]);
         drop(hub);
         // Submitted prompts stay submitted and are never sent again.
         let _hub = start_with(dir.path(), "demo", &env);
         std::thread::sleep(Duration::from_secs(5));
-        assert_eq!(states(dir.path()), ["req-1:submitted", "req-2:submitted"]);
+        assert_eq!(states(dir.path()), ["req-1:delivered", "req-2:submitted"]);
         let sent = std::fs::read_to_string(&log).unwrap();
         let prompts: Vec<_> = sent
             .lines()

@@ -14318,7 +14318,7 @@ esac
             std::fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}]}}\\n' \"$(cat '{d}/status')\"\nelse\n echo \"$*\" >> '{d}/calls'\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
+                    "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}]}}\\n' \"$(cat '{d}/status')\"\nelse\n echo \"$*\" >> '{d}/calls'\n echo \"ARGC=$# TEXT=$6\" >> '{d}/argv'\n [ -e '{d}/jam' ] && mkdir '{d}/state.json.tmp'\n [ -e '{d}/slow' ] && sleep 5\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
                     d = dir.path().display()
                 ),
             )
@@ -14403,7 +14403,7 @@ esac
     }
 
     #[tokio::test]
-    async fn only_the_head_is_attempted_and_order_is_strict() {
+    async fn only_the_head_is_attempted_and_a_submitted_head_holds_the_queue() {
         let rig = PromptRig::new("working");
         for n in 1..=3 {
             rig.send(&format!("req-{n}"), &format!("prompt {n}"))
@@ -14414,20 +14414,228 @@ esac
         rig.hub.deliver_owner_prompts().await;
         assert_eq!(rig.sends().len(), 1);
         assert!(rig.sends()[0].ends_with("prompt 1"));
-        // The next prompt waits out the settle window even though the pane reads idle.
+        // Receipt is unconfirmed, so the next prompt waits however long the pane reads idle.
+        for _ in 0..3 {
+            rig.settle();
+            rig.hub.deliver_owner_prompts().await;
+        }
+        assert_eq!(rig.sends().len(), 1, "a submitted head holds the queue");
+        rig.status("working");
         rig.hub.deliver_owner_prompts().await;
-        assert_eq!(rig.sends().len(), 1);
+        assert_eq!(rig.states()[0].1, DeliveryState::Delivered);
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.sends().len(), 1, "the settle window is a minimum gap");
         rig.settle();
         rig.hub.deliver_owner_prompts().await;
         assert!(rig.sends()[1].ends_with("prompt 2"));
         assert_eq!(
             rig.states().iter().map(|s| s.1).collect::<Vec<_>>(),
             [
-                DeliveryState::Submitted,
+                DeliveryState::Delivered,
                 DeliveryState::Submitted,
                 DeliveryState::Queued
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn an_unobserved_submission_becomes_unknown_after_sixty_seconds_and_needs_a_dismissal() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "one").await.unwrap();
+        rig.send("req-2", "two").await.unwrap();
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
+            crate::state::now_ms() - 30_000;
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
+            crate::state::now_ms() - 61_000;
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Unknown);
+        assert!(rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .unresolved_prompt(&rig.run));
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(
+            rig.sends().len(),
+            1,
+            "an expired submission is never resent and blocks the next"
+        );
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .drop_delivery(&rig.run, "req-1")
+            .unwrap();
+        rig.settle();
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[1].1, DeliveryState::Submitted);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_request_mid_send_leaves_unknown_never_submitting() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "slow one").await.unwrap();
+        rig.status("idle");
+        std::fs::write(rig.dir.path().join("slow"), "").unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(700),
+            rig.hub.deliver_owner_prompt(&rig.run),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the send was still in flight");
+        let record = rig.hub.store.lock().unwrap().delivery("req-1").unwrap();
+        assert_eq!(record.state, DeliveryState::Unknown, "{}", record.detail);
+        assert!(rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .unresolved_prompt(&rig.run));
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_after_a_send_never_leaves_submitting_in_memory() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.status("idle");
+        std::fs::write(rig.dir.path().join("jam"), "").unwrap();
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.sends().len(), 1);
+        let state = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .delivery("req-1")
+            .unwrap()
+            .state;
+        assert_eq!(
+            state,
+            DeliveryState::Submitted,
+            "the outcome is kept in memory"
+        );
+        std::fs::remove_dir(rig.dir.path().join("state.json.tmp")).unwrap();
+        rig.hub.store.lock().unwrap().save().unwrap();
+        let disk = Store::open(rig.dir.path().join("state.json")).unwrap();
+        assert_eq!(
+            disk.delivery("req-1").unwrap().state,
+            DeliveryState::Submitted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_starting_with_a_dash_is_one_exact_argument_and_control_characters_are_refused()
+    {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "-x --wait --until idle").await.unwrap();
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        let argv = std::fs::read_to_string(rig.dir.path().join("argv")).unwrap();
+        assert_eq!(argv.trim(), "ARGC=6 TEXT=-x --wait --until idle");
+        let calls = std::fs::read_to_string(rig.dir.path().join("calls")).unwrap();
+        assert!(
+            !calls.contains(" -- "),
+            "herdr rejects `--` before the text: {calls}"
+        );
+        for bad in ["a\u{1b}[31m", "a\rb", "a\u{7f}", "a\u{0}b", "a\u{85}b"] {
+            let error = rig.send("req-bad", bad).await.unwrap_err().to_string();
+            assert!(error.contains("control"), "{bad:?}: {error}");
+        }
+        rig.send("req-2", "two\nlines\tand a tab").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_records_are_capped_per_run_and_live_ones_are_never_pruned() {
+        let rig = PromptRig::new("working");
+        rig.send("live-queued", "q").await.unwrap();
+        {
+            let mut store = rig.hub.store.lock().unwrap();
+            let template = store.delivery("live-queued").unwrap();
+            for n in 0..30 {
+                let mut d = template.clone();
+                d.request_id = format!("old-{n:02}");
+                d.state = if n % 2 == 0 {
+                    DeliveryState::Delivered
+                } else {
+                    DeliveryState::Dropped
+                };
+                store.data.deliveries.push(d);
+            }
+            let mut unknown = template.clone();
+            unknown.request_id = "live-unknown".into();
+            unknown.state = DeliveryState::Unknown;
+            store.data.deliveries.insert(0, unknown);
+            let mut submitted = template.clone();
+            submitted.request_id = "live-submitted".into();
+            submitted.state = DeliveryState::Submitted;
+            store.data.deliveries.insert(0, submitted);
+            store.save().unwrap();
+        }
+        let all = rig.hub.store.lock().unwrap().deliveries_for(&rig.run);
+        let terminal: Vec<_> = all
+            .iter()
+            .filter(|d| matches!(d.state, DeliveryState::Delivered | DeliveryState::Dropped))
+            .map(|d| d.request_id.as_str())
+            .collect();
+        assert_eq!(terminal.len(), crate::state::DELIVERY_TERMINAL_CAP);
+        assert_eq!(terminal.last(), Some(&"old-29"), "the newest are kept");
+        assert!(!terminal.contains(&"old-00"), "the oldest go first");
+        for live in ["live-queued", "live-unknown", "live-submitted"] {
+            assert!(all.iter().any(|d| d.request_id == live), "{live} survived");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_owner_prompt_blocks_saved_answer_wakes() {
+        let rig = PromptRig::new("working");
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert!(rig.hub.wake_eligible(&run));
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Unknown;
+        assert!(
+            !rig.hub.wake_eligible(&run),
+            "no typing into a pane with uncertain owner input"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_hashes_are_salted_per_record_and_an_exited_run_is_refused_at_enqueue() {
+        let rig = PromptRig::new("working");
+        let a = rig.send("req-a", "yes").await.unwrap();
+        let b = rig.send("req-b", "yes").await.unwrap();
+        assert_ne!(
+            a[0].content_hash, b[1].content_hash,
+            "same text, different salt"
+        );
+        assert_ne!(
+            a[0].content_hash,
+            crate::sha256_hex(b"yes"),
+            "no bare hash of a short prompt"
+        );
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| r.exited_ms = Some(1))
+            .unwrap();
+        let error = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_owner_prompt(&rig.run, "req-c", "z")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exited"), "{error}");
     }
 
     #[tokio::test]
@@ -14622,7 +14830,15 @@ esac
         assert!(!text.contains("SECRET-BODY-TEXT"));
         let events: Vec<_> = ledger.iter().filter(|e| e.kind == "owner_prompt").collect();
         assert!(events.len() >= 2, "queued and submitted are both recorded");
-        let hash = crate::sha256_hex(b"SECRET-BODY-TEXT");
+        let hash = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .delivery("req-1")
+            .unwrap()
+            .content_hash;
+        assert_ne!(hash, crate::sha256_hex(b"SECRET-BODY-TEXT"));
         assert!(events
             .iter()
             .all(|e| e.reference.as_deref() == Some("req-1")

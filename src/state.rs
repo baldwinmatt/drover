@@ -703,6 +703,9 @@ pub struct StateData {
 
 /// Most prompts that may wait for one run.
 pub const DELIVERY_QUEUE_CAP: usize = 5;
+/// Terminal records (delivered, failed, dropped, dismissed) kept per run; the
+/// newest by arrival survive and live records are never pruned.
+pub const DELIVERY_TERMINAL_CAP: usize = 20;
 /// Largest accepted prompt body, in bytes.
 pub const DELIVERY_MAX_BYTES: usize = 8 * 1024;
 /// A prompt already submitted keeps the next one back this long, so a pane that
