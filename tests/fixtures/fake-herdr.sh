@@ -3,6 +3,9 @@
 # session fails like a missing server. Launch behaviour is driven by --cwd:
 #   */no-tab      `tab create` fails      (confirmed non-launch)
 # and by FAKE_HERDR_NOT_READY=1, which makes `agent start` fail (outcome unknown).
+# FAKE_HERDR_LINE_LIMIT=1 makes `agent start` refuse like a canonical-mode terminal
+# (before anything is queued); FAKE_HERDR_LINE_LIMIT=enforce refuses only when the
+# submitted line (kind plus shell-quoted agent args) exceeds 1024 bytes.
 # While the file $FAKE_HERDR_TRUST exists, `agent start` is blocked on Claude Code's
 # trust dialog, which `agent read` shows.
 # Every call is appended to $FAKE_HERDR_LOG when set.
@@ -113,6 +116,19 @@ if args[9:10] not in ([], ["--"]) or any(
     reject("invalid_agent_args")
 PYSTART
   [ -n "$FAKE_HERDR_START_DELAY" ] && sleep "$FAKE_HERDR_START_DELAY"
+  if [ -n "$FAKE_HERDR_LINE_LIMIT" ]; then
+    python3 - "$FAKE_HERDR_LINE_LIMIT" "$@" <<'PYLIMIT' || exit $?
+import json, shlex, sys
+mode, args = sys.argv[1], sys.argv[2:]
+rest = args[args.index("--") + 1:] if "--" in args else []
+line = len(" ".join(shlex.quote(a) for a in [args[4]] + rest).encode()) + 1
+if mode == "1" or line > 1024:
+    message = (f"input contains a {line}-byte line but the terminal is in canonical mode "
+               "with a 1024-byte limit; wait for the shell prompt and retry")
+    print(json.dumps({"error": {"code": "invalid_params", "message": message}}), file=sys.stderr)
+    sys.exit(1)
+PYLIMIT
+  fi
   if [ "$FAKE_HERDR_PANE_BUSY" = 1 ]; then
     echo '{"error":{"code":"agent_pane_busy","message":"agent target pane is not an available shell"}}' >&2
     exit 1

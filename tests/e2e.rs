@@ -2232,6 +2232,160 @@ fn busy_shell_refusal_marks_the_run_failed() {
     }
 }
 
+fn line_limit_refusal_settles(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let run = run_view(h, cookie, id);
+        if run["status"] != "launching" {
+            return run;
+        }
+        assert!(Instant::now() < deadline, "{run}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn line_limit_refusal_marks_failed_and_offers_launch_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with(dir.path(), "demo", &[("FAKE_HERDR_LINE_LIMIT", "1")]);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let run = line_limit_refusal_settles(&h, &cookie, id);
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(
+        run["detail"].as_str().unwrap().contains("canonical mode"),
+        "{run}"
+    );
+    assert!(
+        !run["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Launch outcome unknown"),
+        "{run}"
+    );
+    let continuations = get(&h, &cookie, &format!("/api/runs/{id}/continuations"));
+    assert_eq!(
+        continuations["continuation"]["launch_again"]["enabled"], true,
+        "{continuations}"
+    );
+}
+
+#[test]
+fn a_normal_claude_launch_stays_under_the_terminal_line_limit() {
+    // Synthetic: the fixture refuses a submitted line over 1024 bytes, as a
+    // canonical-mode terminal does. The default Claude command used to be 1,138+ bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with(dir.path(), "demo", &[("FAKE_HERDR_LINE_LIMIT", "enforce")]);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let run = line_limit_refusal_settles(&h, &cookie, id);
+    assert_eq!(run["status"], "running", "{run}");
+}
+
+#[test]
+fn an_oversized_launch_command_is_refused_before_any_herdr_launch_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    // The state directory path appears twice on the Claude command line.
+    let mut state = dir.path().to_path_buf();
+    while state.as_os_str().len() < 700 {
+        state.push("d".repeat(100));
+    }
+    std::fs::create_dir_all(&state).unwrap();
+    let socket = dir.path().join("hub.sock");
+    let h = start_args(
+        &state,
+        "demo",
+        FAKE_HERDR,
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+        &["--socket".into(), socket.to_str().unwrap().into()],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let run = line_limit_refusal_settles(&h, &cookie, id);
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(
+        run["detail"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was sent to Herdr"),
+        "{run}"
+    );
+    for call in ["tab create", "agent start", "pane run", "agent prompt"] {
+        assert_eq!(count(&log, call), 0, "{call}");
+    }
+}
+
+#[test]
+fn a_lost_reply_after_a_line_limit_refusal_reconciles_to_failed() {
+    let r = remote(&[
+        ("FAKE_HERDR_LINE_LIMIT", "1"),
+        ("FAKE_HERDR_START_DELAY", "3"),
+    ]);
+    wait_host(&r.hub, &r.cookie, "remote connected", |v| {
+        v["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (st, v) = remote_launch(&r.hub, &r.cookie, &ws, r._dir.path().to_str().unwrap());
+    assert_eq!(st, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("start attempted on spoke", || {
+        count(&r.spoke_log, "agent start") == 1
+    });
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_until("lost start unknown", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "unknown"
+    });
+    let journal_path = r._dir.path().join("spoke/journal.json");
+    wait_until("durable line-limit refusal", || {
+        std::fs::read(&journal_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|j| j[format!("{id}:start")]["reply"]["ok"] == false)
+    });
+    std::fs::remove_file(&r.down).unwrap();
+    wait_until("refusal reconciles to failed", || {
+        let v = run_view(&r.hub, &r.cookie, &id);
+        v["status"] == "failed"
+            && v["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("canonical mode"))
+    });
+    assert_eq!(count(&r.spoke_log, "agent start"), 1);
+}
+
+#[test]
+fn an_ordinary_start_failure_stays_launch_outcome_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with(dir.path(), "demo", &[("FAKE_HERDR_NOT_READY", "1")]);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let run = line_limit_refusal_settles(&h, &cookie, id);
+    assert_eq!(run["status"], "unknown", "{run}");
+    assert!(run["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Launch outcome unknown"));
+    let continuations = get(&h, &cookie, &format!("/api/runs/{id}/continuations"));
+    assert_eq!(
+        continuations["continuation"]["launch_again"]["enabled"], false,
+        "{continuations}"
+    );
+}
+
 #[test]
 fn trust_actions_accept_the_wrapped_physical_checkout_path() {
     let dir = tempfile::tempdir().unwrap();
