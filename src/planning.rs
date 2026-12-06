@@ -57,7 +57,7 @@ pub struct MapBlocker {
     pub reason: String,
 }
 pub const MAP_LIFECYCLE_NOTICE: &str =
-    "The source file is not touched. No pane receives input and no ticket changes.";
+    "The source file is not touched. No pane receives input and no ticket changes; a ticket Drover held a claim on stays claimed in the source until you free it there.";
 /// What an owner action would affect, bound to the registration it was read from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MapLifecyclePreview {
@@ -1600,7 +1600,8 @@ impl StateData {
                         .into(),
                 });
             }
-            if action == MapAction::Detach {
+            // Archive refuses further reconciliation, so it needs the same guard.
+            {
                 for (request_id, _) in self
                     .planning
                     .decisions
@@ -1609,7 +1610,7 @@ impl StateData {
                 {
                     blockers.push(MapBlocker {
                         run_id: request_id.clone(),
-                        reason: "Reconcile the pending owner decision before detaching".into(),
+                        reason: "Reconcile the pending owner decision first".into(),
                     });
                 }
             }

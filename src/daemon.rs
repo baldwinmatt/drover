@@ -773,15 +773,29 @@ impl Drop for LocalMapRead {
     }
 }
 
-/// A detached map's claims were released by the owner, so no exited run on it
-/// has a claim left to reconcile.
+/// A detached map's claims were released by the owner, and an archived map is
+/// frozen until Restore, so neither raises a claim reminder for its exited runs.
 fn claim_attention(data: &crate::state::StateData, run: &Run) -> bool {
-    let detached = matches!(
+    let quiet = matches!(
         run.source_preview.as_ref().map(|p| &p.source),
         Some(crate::planning::RunSource::Map { map_id, .. })
             if data.planning.detached.contains_key(map_id)
+                || data
+                    .planning
+                    .maps
+                    .iter()
+                    .any(|m| m.id == *map_id && m.archive.is_some())
     );
-    !detached && crate::run_controls::claim_needs_attention(data, run)
+    !quiet && crate::run_controls::claim_needs_attention(data, run)
+}
+
+/// An archived map's source is frozen: nothing writes it until Restore.
+fn run_map_archived(data: &crate::state::StateData, run: &Run) -> bool {
+    matches!(
+        run.source_preview.as_ref().map(|p| &p.source),
+        Some(crate::planning::RunSource::Map { map_id, .. })
+            if data.planning.maps.iter().any(|m| m.id == *map_id && m.archive.is_some())
+    )
 }
 
 type MapObservationLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
@@ -7609,6 +7623,7 @@ impl Hub {
                     .runs
                     .iter()
                     .filter(|run| run.source_release_pending())
+                    .filter(|run| !run_map_archived(&store.data, run))
                 {
                     hosts
                         .entry(run.host.clone())
@@ -8314,6 +8329,13 @@ impl Hub {
             }
             let observation = self.observation_lock(map_id);
             let _observation = observation.lock().await;
+            // Checked under the lock Archive takes, so a release never writes a frozen source.
+            if run_map_archived(&self.store.lock().unwrap().data, &run) {
+                return ReleaseOutcome::Retained {
+                    message: "map is archived; Restore it to release this claim".into(),
+                    permanent: false,
+                };
+            }
             match self
                 .source_call(
                     source,
@@ -11951,7 +11973,7 @@ for line in sys.stdin:
             .update_run(&id, |r| r.status = RunStatus::Failed)
             .unwrap();
         lifecycle(&hub, &map.id, MapAction::Detach).await;
-        assert_eq!(attention(&hub).0, false);
+        assert!(!attention(&hub).0);
     }
 
     #[tokio::test]
