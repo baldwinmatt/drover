@@ -13,21 +13,28 @@ restarts the spoke; restart it yourself.
 Assumes a POSIX login shell on the host (not fish or csh).
 """
 import argparse
+import hashlib
 import os
+import re
+import secrets
 import signal
 import subprocess
 import sys
 
-RESOLVE = ('case "$1" in "~") p=$HOME;; "~/"*) p=${HOME}/${1#"~/"};; /*) p=$1;; *) p=$HOME/$1;; esac; '
-           'printf %s "$p"')
-# Exit 3: nothing installed. Otherwise the binary's own status and output.
-VERSION = ('[ -e "$1" ] || exit 3; '
-           'if command -v timeout >/dev/null 2>&1; then exec timeout "$2" "$1" --version; '
+# Exit 4: the path is a directory. Exit 5: empty or ends in "/". Anything else
+# is the absolute path between the markers (shell banners cannot corrupt it).
+RESOLVE = ('case "$1" in ""|*/) exit 5;; "~") p=$HOME;; "~/"*) p=${HOME}/${1#"~/"};; /*) p=$1;; '
+           '*) p=$HOME/$1;; esac; [ -d "$p" ] && exit 4; printf "@@DROVER@@%s@@END@@" "$p"')
+EXISTS = 'test -e "$1"'
+VERSION = ('if command -v timeout >/dev/null 2>&1; then exec timeout "$2" "$1" --version; '
            'else exec "$1" --version; fi')
 UPLOAD = 'set -e; mkdir -p "$(dirname "$1")"; cat > "$1"; chmod 755 "$1"'
-HASH = 'for f; do (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f" 2>/dev/null) | cut -d" " -f1; done'
-SWAP = ('set -e; if [ "$3" = keep ]; then cp -p "$1" "$1.prev.tmp"; mv -f "$1.prev.tmp" "$1.prev"; fi; '
-        'mv -f "$2" "$1"')
+# One line per file: its size, then its sha256 (empty when no hash tool works).
+FACTS = ('for f; do printf "%s " "$(wc -c < "$f" | tr -d " ")"; '
+         '(sha256sum "$f" 2>/dev/null || shasum -a 256 "$f" 2>/dev/null) | cut -d" " -f1 | head -n1; '
+         'echo; done')
+SWAP = ('if [ "$3" = keep ]; then cp -p "$1" "$1.prev.tmp" && mv -f "$1.prev.tmp" "$1.prev" '
+        '|| { rm -f "$1.prev.tmp"; exit 1; }; fi; mv -f "$2" "$1"')
 RESTORE = 'mv -f "$1.prev" "$1"'
 REMOVE = 'rm -f "$1"'
 
@@ -39,7 +46,8 @@ class Abort(Exception):
 class Result:
     def __init__(self, rc, out, err, timed_out):
         self.rc, self.timed_out = rc, timed_out
-        self.out = out.decode(errors='replace').strip()
+        self.raw = out.decode(errors='replace')
+        self.out = self.raw.strip()
         self.err = err.decode(errors='replace').strip()
 
     @property
@@ -63,14 +71,15 @@ class Host:
                                 stderr=subprocess.PIPE, start_new_session=True)
         try:
             out, err = proc.communicate(data, timeout=timeout or self.timeout)
-            return Result(proc.returncode, out, err, False)
+            # 124 is GNU timeout's own status: the remote command hung.
+            return Result(proc.returncode, out, err, proc.returncode == 124)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             out, err = proc.communicate()
             return Result(None, out, err, True)
 
     def version(self, path):
-        return self.run(VERSION, path, str(self.timeout))
+        return self.run(VERSION, path, str(self.timeout + 5))
 
 
 def quote(text):
@@ -83,25 +92,45 @@ def describe(result, what):
     return f'{what} failed (status {result.rc}): {result.err or result.out or "no output"}'
 
 
+def facts(host, local, *paths):
+    """[(size, sha256 or '')] for each remote path, or None when unreadable."""
+    got = host.run(FACTS, *paths)
+    rows = [line.split(' ') + [''] for line in got.out.split('\n')]
+    if got.rc != 0 or len(rows) != len(paths):
+        return None
+    return [(int(r[0]) if r[0].isdigit() else -1, r[1]) for r in rows]
+
+
 def flow(host, args, data, note):
     resolved = host.run(RESOLVE, args.remote_path)
-    if resolved.lost or resolved.rc != 0 or not resolved.out:
+    if resolved.rc in (4, 5):
+        why = 'is a directory' if resolved.rc == 4 else 'is empty or ends in "/"; give the file path'
+        raise Abort(f'--remote-path {args.remote_path!r} {why}; nothing was changed on the host')
+    found = re.search(r'@@DROVER@@(.*)@@END@@', resolved.raw, re.S)
+    if resolved.lost or resolved.rc != 0 or not found:
         raise Abort(describe(resolved, 'looking up the install path') + '; nothing was changed on the host')
-    dest = resolved.out
-    stage, prev = dest + '.new', dest + '.prev'
+    dest = found.group(1)
+    stage, prev = f'{dest}.new.{secrets.token_hex(4)}', dest + '.prev'
     unchanged = f'the installed binary at {dest} is unchanged'
 
-    probe = host.version(dest)
-    if probe.lost:
-        raise Abort(describe(probe, 'checking the installed binary') + f'; nothing was changed on the host')
-    installed = probe.rc == 0 and bool(probe.out)
+    exists = host.run(EXISTS, dest)
+    if exists.lost or exists.rc not in (0, 1):
+        raise Abort(describe(exists, 'checking the install path') + '; nothing was changed on the host')
+    exists = exists.rc == 0
+    probe = host.version(dest) if exists else None
+    if probe is not None and probe.lost:
+        raise Abort(describe(probe, 'checking the installed binary') + '; nothing was changed on the host')
+    installed = probe is not None and probe.rc == 0 and bool(probe.out)
     current = probe.out if installed else None
-    exists = probe.rc != 3
 
+    local_sha, local_size = hashlib.sha256(data).hexdigest(), len(data)
     note['stage'] = stage
     upload = host.run(UPLOAD, stage, data=data, timeout=host.upload_timeout)
     if upload.rc != 0:
         raise Abort(describe(upload, 'upload') + f'; {unchanged}')
+    staged = facts(host, None, stage)
+    if staged is None or staged[0][0] != local_size or (staged[0][1] and staged[0][1] != local_sha):
+        raise Abort(f'the uploaded file does not match the local file (size or sha256); {unchanged}')
     check = host.version(stage)
     new = check.out
     if check.rc != 0 or not new:
@@ -110,16 +139,18 @@ def flow(host, args, data, note):
         raise Abort(f'the uploaded binary reports {new!r}, not the expected {args.expect_label!r}; {unchanged}')
 
     if installed and current == new:
-        hashes = host.run(HASH, dest, stage).out.split('\n')
-        if len(hashes) != 2 or not all(hashes) or hashes[0] == hashes[1]:
+        have = facts(host, None, dest)
+        if have and have[0][1] and have[0][1] == local_sha and have[0][0] == local_size:
             print(f'already up to date: {new}')
             return
+        # The label alone cannot show the content is the same (dirty builds share one).
+        print('same label, but the content could not be shown identical; reinstalling', file=sys.stderr)
 
     keep = 'keep' if installed else 'skip'
     swap = host.run(SWAP, dest, stage, keep)
     if swap.rc != 0:
-        raise Abort(describe(swap, 'the install step') + f'; the host may have changed: check {dest} and {prev} '
-                    f'(a staged copy may remain at {stage})')
+        raise Abort(describe(swap, 'the install step') + f'; the host may have changed: check {dest}, {prev} '
+                    f'and {dest}.prev.tmp (a staged copy may remain at {stage})')
 
     after = host.version(dest)
     if after.rc == 0 and after.out == new:
@@ -131,8 +162,11 @@ def flow(host, args, data, note):
               else f'the installed binary reports {after.out!r}, not {new!r}')
     if installed:
         undo = host.run(RESTORE, dest)
-        outcome = (f'the previous binary was restored at {dest}' if undo.rc == 0
-                   else f'restoring it failed, so check {dest} and {prev}')
+        back = host.version(dest) if undo.rc == 0 else None
+        if back is not None and back.rc == 0 and back.out == current:
+            outcome = f'the previous binary was restored at {dest} and reports {back.out}'
+        else:
+            outcome = f'restoring the previous binary failed or could not be verified, so check {dest} and {prev}'
     elif exists:
         outcome = f'the previous binary at {dest} was already broken and could not be restored; the new one is installed'
     else:
@@ -172,8 +206,11 @@ def main():
     finally:
         if 'stage' in note:
             gone = host.run(REMOVE, note['stage'], timeout=20)
-            if gone.rc != 0:
-                error = (error or '') + f'; could not remove the staged file {note["stage"]}'
+            if gone.rc != 0 and error:
+                error += f'; could not remove the staged file {note["stage"]}'
+            elif gone.rc != 0:
+                print(f'warning: the install succeeded but the staged file {note["stage"]} could not be removed',
+                      file=sys.stderr)
             elif error:
                 error += '; the staged file was removed'
     if error:

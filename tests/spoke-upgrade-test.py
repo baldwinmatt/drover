@@ -18,7 +18,7 @@ FAKE_SSH = '''#!/bin/sh
 echo "$@" >> "$FAKE_HOME/ssh-calls"
 [ -n "$FAKE_DOWN" ] && { echo "ssh: connect failed" >&2; exit 255; }
 case "$*" in *"cat >"*) [ -n "$FAKE_FAIL_UPLOAD" ] && { echo "disk full" >&2; exit 1; } ;; esac
-case "$*" in *"rm -f"*) [ -n "$FAKE_FAIL_RM" ] && { echo "rm lost" >&2; exit 1; } ;; esac
+case "$*" in *"'-c' 'rm -f"*) [ -n "$FAKE_FAIL_RM" ] && { echo "rm lost" >&2; exit 1; } ;; esac
 [ -n "$FAKE_NOHASH_BIN" ] && PATH="$FAKE_NOHASH_BIN:$PATH"
 while [ "$#" -gt 0 ]; do
   case "$1" in --) shift; break ;; -o) shift 2 ;; -*) shift ;; *) break ;; esac
