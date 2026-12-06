@@ -1,0 +1,55 @@
+name: Native archives
+# Builds candidate archives natively per target and uploads them as workflow
+# artifacts only. It never creates a release, tag or upload to a release page.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tools/package-release.py
+      - .github/workflows/archives.yml
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-14
+          # Oldest ubuntu runners GitHub still offers; the glibc floor is
+          # checked below and stated in docs/recovery-and-release.md.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Fetch dependencies for the offline build
+        run: cargo fetch --locked
+      - name: Package native archive
+        run: python3 tools/package-release.py --revision HEAD --out "$RUNNER_TEMP/candidate"
+      - name: Check the build label and glibc floor
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/check"
+          mkdir "$dir"
+          tar -xzf "$RUNNER_TEMP"/candidate/drover-*-${{ matrix.target }}.tar.gz -C "$dir"
+          "$dir/drover" --version
+          "$dir/drover" --version | grep -q 'clean build'
+          if [ "$RUNNER_OS" = Linux ]; then
+            max=$(objdump -T "$dir/drover" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+            echo "Highest glibc symbol version: $max"
+            test "$(printf '%s\n2.35\n' "$max" | sort -V | tail -1)" = 2.35
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drover-${{ matrix.target }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error

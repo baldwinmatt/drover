@@ -117,6 +117,23 @@ def licenses(source, destination, target):
     return len(inventory)
 
 
+def record_identity(source, repo, revision):
+    """Make the extracted tree a clean checkout of `revision`.
+
+    The build script derives the build label from Git, so a bare archive would
+    be labelled "source not recorded". Fetch only the commit object; the files
+    stay exactly those of `git archive`. The reserved identity file is excluded
+    so it does not make the tree look dirty.
+    """
+    def git(*args):
+        subprocess.check_call(['git', *args], cwd=source, stdout=subprocess.DEVNULL)
+    git('init', '-q')
+    git('fetch', '-q', '--no-tags', '--depth', '1', str(repo), revision)
+    git('reset', '-q', '--mixed', revision)
+    with (source / '.git/info/exclude').open('a') as exclude:
+        exclude.write('/release-source.json\n')
+
+
 def extract(tar, destination):
     # Compatible with Python 3.9+. Reject devices, owners, setuid bits and
     # traversal. Create safe internal symbolic links after all regular writes.
@@ -188,6 +205,8 @@ def main():
             if identity_file.exists():
                 raise RuntimeError('Reserved release-source.json is already present in Git tree')
             identity_file.write_text(json.dumps({'format': 1, 'revision': revision}, indent=2) + '\n')
+        if not args.source_archive:
+            record_identity(source, repo, revision)
         pin, build_env = pinned_environment(source)
         toolchain = run('rustup', 'run', pin, 'rustc', '--version', '--verbose', cwd=source, env=build_env)
         if 'release: ' + pin not in toolchain.splitlines():
@@ -221,11 +240,14 @@ def main():
         stage.mkdir()
         shutil.copyfile(build_dir / target / 'release/drover', stage / 'drover')
         (stage / 'drover').chmod(0o755)
+        build_label = run(str(stage / 'drover'), '--version').removeprefix('drover ')
+        if not args.source_archive and (revision[:7] not in build_label or 'clean build' not in build_label):
+            raise RuntimeError('Binary build label does not name the clean revision: ' + build_label)
         for name in ['LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md']:
             shutil.copyfile(source / name, stage / name)
         shutil.copytree(source / 'docs', stage / 'docs')
         count = licenses(source, stage / 'licenses', target)
-        manifest = {'revision': revision, 'target': target, 'rustc': toolchain,
+        manifest = {'revision': revision, 'target': target, 'build_label': build_label, 'rustc': toolchain,
                     'build': 'rustup run ' + pin + ' cargo build --release --locked --offline --target ' + target + ' --target-dir <temporary>/target',
                     'path_remapping': 'source -> /drover/source; temporary build -> /drover/build; Cargo home -> /drover/cargo (Rust and C)',
                     'source_archive_sha256': sha(src_archive), 'binary_sha256': sha(stage / 'drover'),

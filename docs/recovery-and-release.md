@@ -109,3 +109,20 @@ python3 tools/package-release.py --revision COMMIT_SHA --source-archive /tmp/dro
 ```
 
 Dependencies must already be cached (`cargo fetch --locked` prepares a new source checkout for an offline build). Python 3.9+ and a native Rust/C build toolchain are packaging dependencies. Do not substitute an emulated target result for native acceptance. Review `SHA256SUMS`, `manifest.json`, archive file lists, dependency legal texts, source and Git history together. The manifest requires **external owner provenance sign-off**; it never generates approval. Bind any owner decision externally to the exact candidate and archive hashes, without editing the approved source or artifacts. Only the owner can perform that final sign-off; these commands never publish, push, create a PR or send messages.
+
+### Native archives in CI
+
+`.github/workflows/archives.yml` (manual dispatch, or a pull request touching the packager or workflow) runs `tools/package-release.py` natively on one runner per target and uploads each candidate directory as a workflow artifact. It never creates a release, tag or release asset; publishing stays an owner action.
+
+| Target | Runner |
+| --- | --- |
+| macOS aarch64 (`aarch64-apple-darwin`) | `macos-14` |
+| Linux x86_64 (`x86_64-unknown-linux-gnu`) | `ubuntu-22.04` |
+| Linux aarch64 (`aarch64-unknown-linux-gnu`) | `ubuntu-22.04-arm` |
+
+Linux archives are built on Ubuntu 22.04, the oldest Ubuntu runner GitHub offers, so they need **glibc 2.35 or newer** (Debian 12, Ubuntu 22.04, RHEL 9 and later qualify; RHEL 8 and Ubuntu 20.04 do not). The job fails if the binary needs a newer glibc symbol. There is no musl build. The macOS floor is whatever the runner's SDK targets and is not otherwise checked.
+
+Each archive's `drover --version` and `manifest.json` carry the build label (`build_label`: Cargo version, short commit and `clean build`). When the packager builds from Git it records the commit in the extracted source so the label is not "source not recorded", and refuses to package a binary whose label does not name that clean commit. A build from an imported `--source-archive` has no Git history and reports an unrecorded source.
+
+Proof: the label and identity step is **real** on macOS aarch64 (a local run of the packager, whose binary printed the clean label). The workflow file is parsed and its glibc comparison exercised locally, but the Linux jobs and the glibc floor have **not** run on real runners; that is **synthetic**, pending the first workflow run.
+

@@ -87,6 +87,28 @@ class SourceArchiveTests(unittest.TestCase):
                 with tarfile.open(fileobj=raw) as tar, self.assertRaises(RuntimeError):
                     release.extract(tar, destination)
 
+    def test_extracted_source_records_the_commit_so_the_binary_carries_a_build_label(self):
+        # Synthetic: a tiny repository stands in for the Drover checkout.
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repo = root / 'repo'
+            repo.mkdir()
+            git = lambda *a, cwd=repo: subprocess.check_output(['git', *a], cwd=cwd, text=True).strip()
+            git('init', '-q')
+            (repo / 'a.txt').write_text('one')
+            git('add', '.')
+            git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'one')
+            revision = git('rev-parse', 'HEAD')
+            source = root / 'source'
+            raw = subprocess.check_output(['git', 'archive', revision], cwd=repo)
+            source.mkdir()
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                release.extract(tar, source)
+            (source / 'release-source.json').write_text('{}')
+            release.record_identity(source, repo, revision)
+            self.assertEqual(git('rev-parse', 'HEAD', cwd=source), revision)
+            self.assertEqual(git('status', '--porcelain', cwd=source), '')
+
 
 if __name__ == '__main__':
     unittest.main()
