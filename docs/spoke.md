@@ -7,12 +7,12 @@ This page is the one place for setting up, upgrading and diagnosing a managed ex
 | Setting | Default | Override |
 | --- | --- | --- |
 | Spoke state directory (spoke ID, operation journal, outbox, private MCP state, `answer-conflicts.jsonl`) | `$HOME/.drover/spoke` on the execution host | `drover spoke --state-dir` |
-| Spoke socket | `<spoke state dir>/spoke.sock` | `drover spoke --socket`; hub `--spoke-socket` and `drover relay --socket` must match |
+| Spoke socket | `<spoke state dir>/spoke.sock` | `drover spoke --socket`. The hub's relay looks in `$HOME/.drover/spoke/spoke.sock` unless told otherwise, so a custom spoke `--state-dir` or `--socket` needs a matching hub `--spoke-socket` |
 | Herdr instance on the execution host | the host's normal instance (the spoke passes session `default`) | `drover spoke --herdr-session <name>` (a named session never falls back to the normal one) |
 | Herdr executable (spoke) | `herdr` | `drover spoke --herdr-bin` |
 | SSH executable (hub) | `ssh` | hub `--ssh-bin` |
 | Remote Drover executable (hub) | `drover` on the remote `PATH` | hub `--remote-drover` |
-| SSH options the hub adds | `BatchMode=yes`, `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`; the rest comes from your SSH config | your `~/.ssh/config` |
+| SSH options the hub adds | Normal hub link: `-T`, `BatchMode=yes`, `ConnectTimeout=8`, `ServerAliveInterval=5`, `ServerAliveCountMax=2`; no host-key options, so host-key checking comes from your SSH config. Doctor and Diagnostics probes also add `StrictHostKeyChecking=yes` and `UpdateHostKeys=no` | your `~/.ssh/config` |
 | Hub state directory | `./drover-data` | `--state-dir` |
 | Hub web UI | `127.0.0.1:7878`, loopback only | `--listen` |
 | Cargo version | `0.1.0`; builds are told apart by the build label | none |
@@ -24,29 +24,29 @@ Use a private state directory for each spoke. The state directory and the socket
 1. On the execution host, install Drover (build it from the same source as the hub; see [quickstart](quickstart.md)), Herdr and Claude Code. Sign in to Claude Code there; account credentials stay on that host.
 2. Install the Herdr integration on the host: `herdr integration install claude`, then start the host's normal Herdr instance with `herdr`.
 3. In another terminal on the host, check it with `drover doctor --cli claude --checkout /absolute/checkout`, then run `drover spoke` (add `--state-dir` or `--herdr-session <name>` only to override a default above). For an isolated demo use `herdr --session <name> server` and `drover spoke --herdr-session <name>`.
-4. On the hub machine, configure noninteractive SSH with host-key verification (the host key must already be in `known_hosts`), then check the route with `drover doctor --cli claude --host user@linux-box` and start the hub with `--host linux=user@linux-box`. The hub runs `ssh <target> drover relay`. Add `--remote-drover` or `--spoke-socket` only if the remote binary or socket is not at its default.
-5. The hub pins the first spoke ID it sees. A different spoke ID is refused until you press **Trust the new spoke** or **Rebind** after verifying the replacement.
+4. On the hub machine, configure noninteractive SSH (the hub link uses `BatchMode`). The hub does not force host-key checking on its normal link, so add the host key to `known_hosts` yourself and set `StrictHostKeyChecking` in `~/.ssh/config`; doctor probes are always strict. Then check the route with `drover doctor --cli claude --host user@linux-box` and start the hub with `--host linux=user@linux-box`. The hub runs `ssh <target> drover relay`. Add `--remote-drover` or `--spoke-socket` only if the remote binary or socket is not at its default.
+5. The hub pins the first spoke ID it sees. A different spoke ID is refused until you verify the replacement and press **Trust the new spoke** on the host.
 
 ## Upgrade a host
 
 Installs are owner-run. The hub never pushes binaries, installs software or restarts spokes; it only reports the spoke's build label and any version skew. To upgrade:
 
 1. Build the new Drover from the same source as the hub and copy it to the execution host yourself (for example with `scp`), replacing the `drover` on the remote `PATH` or at the `--remote-drover` path.
-2. Restart the spoke on that host: stop the running `drover spoke` and start it again with the same options. The spoke ID and journal live in the state directory and survive a restart. The hub reconnects and replays pending reports and answers.
+2. Restart the spoke on that host: stop the running `drover spoke` and start it again with the same options. If startup reports `Unleased socket at ...`, remove that exact socket path and retry; this can be a one-time cleanup on upgrade (see [recovery](recovery-and-release.md)). The spoke ID and journal live in the state directory and survive a restart. The hub reconnects and replays pending reports and answers.
 3. Run `drover doctor --cli claude --host user@linux-box` from the hub machine and confirm the spoke's build label matches the hub's `drover --version`.
 
-Upgrade the hub and every spoke together. The handshake compares only the protocol number (currently 5), so an older spoke on the same protocol that lacks a newer operation is not caught at connect time. The hub reports `spoke_unsupported` when it sends such an operation (see below).
+Upgrade the hub and every spoke together. The handshake compares only the protocol number (currently 5), so an older spoke on the same protocol that lacks a newer operation is not caught at connect time. The hub reports `spoke_unsupported` when it sends an operation the spoke does not recognize (see Diagnostics); other mismatches may surface as ordinary errors.
 
 ## Diagnostics
 
 - `drover --version` shows the build label: Cargo version, short git hash and a clean or dirty marker. `drover doctor` and the version-skew error show it too.
 - `drover doctor --cli claude --host user@linux-box [--spoke-socket PATH] [--remote-drover PATH]` checks SSH and the spoke protocol without saving a binding. The hub's **Settings, Diagnostics** page runs the same checks for a configured host; see [host diagnostics](diagnostics.md).
-- `spoke_unsupported` means the spoke answered `bad_request` (unknown variant) to an operation it cannot deserialize. The error names the operation, the spoke's build label and its capabilities; upgrade Drover on the spoke host as above.
+- `spoke_unsupported` means the spoke answered `bad_request` with `unknown variant` for the exact operation the hub sent, so it does not recognize that operation. Other same-protocol mismatches, such as a changed field, may surface as ordinary errors instead. The error names the operation, the spoke's build label and its capabilities; upgrade Drover on the spoke host as above.
 - A protocol mismatch is refused at the handshake with a message naming both versions; upgrade the older side.
 - `<state dir>/answer-conflicts.jsonl` on the spoke records answers that differed from the one already saved (details below). The hub shows nothing for it; read it over SSH.
 - A host outage keeps last-known state and disables host-dependent controls. A launch whose reply was lost stays **Unknown**; inspect the pane before acting.
 
-Proof labels: unit and browser tests use **synthetic** fixtures. The one **real** acceptance recorded for this area is the macOS hub with a native ARM64 Linux container over generated-key SSH (details at the end of this page). Doc claims about defaults are checked against the source, not run on a live host.
+Proof labels: unit and browser tests use **synthetic** fixtures (fake `ssh`). The setup, upgrade and defaults on this page are **source-checked** only; no live host was used. Real SSH acceptance was recorded on 2 December for an earlier candidate (`89edb79`); for the 0.1.0 candidate the mixed-host SSH run was waived by the owner and not run (see [release acceptance](release-acceptance.md)). A live mixed-host check of these steps is an owner-run proof.
 
 ## Behavior and contracts
 
