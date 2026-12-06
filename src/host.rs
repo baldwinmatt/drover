@@ -777,11 +777,35 @@ impl Link {
                     Ok(r.data)
                 }
                 Ok(r) => {
-                    self.cache_reply(conn);
-                    Err(CallErr::Remote(r.error.unwrap_or(HerdrError {
+                    let mut error = r.error.unwrap_or(HerdrError {
                         kind: "unavailable".into(),
                         message: "the spoke reported a failure".into(),
-                    })))
+                    });
+                    // An older spoke cannot deserialize an operation added after
+                    // its build. Name the disabled operation with its build and
+                    // capabilities, read from a fresh Hello on the same socket.
+                    if let Some(op) = skew_reason(&error.kind, &error.message) {
+                        let hello = Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT)
+                            .await
+                            .map(|h| h.data)
+                            .unwrap_or(Value::Null);
+                        let capabilities = peer_capabilities(&hello);
+                        error = HerdrError {
+                            kind: "spoke_unsupported".into(),
+                            message: format!(
+                                "the spoke ({}; capabilities: {}) does not support `{op}`; \
+                                 upgrade Drover on the spoke host to use it",
+                                peer_build(&hello),
+                                if capabilities.is_empty() {
+                                    "none reported".to_string()
+                                } else {
+                                    capabilities.join(", ")
+                                }
+                            ),
+                        };
+                    }
+                    self.cache_reply(conn);
+                    Err(CallErr::Remote(error))
                 }
                 // A timeout means the peer is slow, not that the cached pipe was
                 // stale; retrying would double the caller's wait.
@@ -987,8 +1011,40 @@ impl Link {
 }
 
 /// The operation an older spoke could not deserialize, from its `bad_request`.
-fn skew_reason(_kind: &str, _message: &str) -> Option<String> {
-    None
+fn skew_reason(kind: &str, message: &str) -> Option<String> {
+    if kind != "bad_request" {
+        return None;
+    }
+    let rest = message.split_once("unknown variant `")?.1;
+    let op: String = rest
+        .chars()
+        .take_while(|c| *c != '`')
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(48)
+        .collect();
+    (!op.is_empty()).then_some(op)
+}
+
+/// The peer's capability names from Hello: at most 16 printable names of at
+/// most 32 characters each.
+fn peer_capabilities(data: &Value) -> Vec<String> {
+    data.get("capabilities")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|n| {
+                    n.chars()
+                        .filter(|c| c.is_ascii_graphic())
+                        .take(32)
+                        .collect::<String>()
+                })
+                .filter(|n| !n.is_empty())
+                .take(16)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The peer's build label from Hello, bounded and stripped of control
