@@ -1,0 +1,31 @@
+name: Real sshd
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/real-sshd.yml"
+      - "tests/real_sshd.rs"
+      - "tests/sshd/**"
+      - "src/host.rs"
+      - "src/spoke.rs"
+      - "src/doctor.rs"
+      - "Cargo.lock"
+
+# Live proof of the hub's SSH relay against a real sshd on loopback. Every key
+# and config is generated into a temp directory; nothing depends on an owner's
+# machine or ~/.ssh.
+jobs:
+  real-sshd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure sshd is installed
+        run: test -x /usr/sbin/sshd || sudo apt-get install -y openssh-server
+      - name: Real sshd spoke path
+        run: cargo test --locked --test real_sshd -- --test-threads=1
+        env:
+          DROVER_REQUIRE_REAL_SSHD: "1"

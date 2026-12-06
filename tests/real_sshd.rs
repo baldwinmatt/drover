@@ -1,0 +1,289 @@
+//! Live proof: the hub's SSH relay against a real `sshd` on loopback.
+//!
+//! Everything is generated into a temporary directory: host keys, a client
+//! key, `sshd_config`, `known_hosts` and the client config. Nothing reads the
+//! caller's `~/.ssh`, `SSH_AUTH_SOCK` or any existing Drover state. The spoke
+//! behind the relay uses the synthetic Herdr fixture, so only the SSH
+//! transport and the handshake are real.
+//!
+//! Without `sshd` the tests skip, unless `DROVER_REQUIRE_REAL_SSHD=1` (set in
+//! CI), where a missing `sshd` is a failure.
+
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Guard(Child);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn find_sshd() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(["/usr/sbin", "/usr/local/sbin", "/opt/homebrew/sbin"].map(PathBuf::from));
+    dirs.into_iter()
+        .map(|d| d.join("sshd"))
+        .find(|p| p.is_file())
+}
+
+fn keygen(path: &Path) {
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "drover-test", "-f"])
+        .arg(path)
+        .output()
+        .expect("ssh-keygen");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    dir: PathBuf,
+    _sshd: Guard,
+    _spoke: Guard,
+    socket: PathBuf,
+    port: u16,
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Returns None when sshd is absent and not required.
+fn start() -> Option<Env> {
+    let Some(sshd) = find_sshd() else {
+        assert!(
+            std::env::var("DROVER_REQUIRE_REAL_SSHD").as_deref() != Ok("1"),
+            "DROVER_REQUIRE_REAL_SSHD=1 but no sshd was found"
+        );
+        eprintln!("skipping: no sshd on this machine");
+        return None;
+    };
+    // A short path keeps the Unix socket under the platform's length limit.
+    let tmp = tempfile::Builder::new()
+        .prefix("dsd")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    keygen(&dir.join("host_key"));
+    keygen(&dir.join("client_key"));
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .expect("USER or LOGNAME");
+    std::fs::copy(dir.join("client_key.pub"), dir.join("authorized_keys")).unwrap();
+    let host_pub = std::fs::read_to_string(dir.join("host_key.pub")).unwrap();
+    let mut parts = host_pub.split_whitespace();
+    let known = format!(
+        "sshd-test {} {}\n",
+        parts.next().unwrap(),
+        parts.next().unwrap()
+    );
+    std::fs::write(dir.join("known_hosts"), known).unwrap();
+
+    let mut sshd_child = None;
+    let mut port = 0;
+    for _ in 0..5 {
+        port = free_port();
+        std::fs::write(
+            dir.join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\nPidFile {d}/sshd.pid\n\
+                 AuthorizedKeysFile {d}/authorized_keys\nPasswordAuthentication no\n\
+                 KbdInteractiveAuthentication no\nPubkeyAuthentication yes\nUsePAM no\n\
+                 StrictModes no\nAllowUsers {user}\nLogLevel ERROR\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(&sshd)
+            .args(["-D", "-e", "-f"])
+            .arg(dir.join("sshd_config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start sshd");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut up = false;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if up {
+            sshd_child = Some(Guard(child));
+            break;
+        }
+        child.kill().ok();
+        child.wait().ok();
+    }
+    let sshd_guard = sshd_child.expect("sshd did not start");
+    write_client_config(&dir, &user, port, "known_hosts");
+
+    let state = dir.join("spoke");
+    let socket = dir.join("spoke.sock");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let spoke = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["spoke", "--state-dir"])
+        .arg(&state)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--herdr-bin")
+        .arg(fixtures.join("fake-herdr.sh"))
+        .args(["--herdr-session", "demo"])
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("start spoke");
+    let spoke_guard = Guard(spoke);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "spoke socket never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(Env {
+        _dir: tmp,
+        dir,
+        _sshd: sshd_guard,
+        _spoke: spoke_guard,
+        socket,
+        port,
+    })
+}
+
+fn write_client_config(dir: &Path, user: &str, port: u16, known_hosts: &str) {
+    std::fs::write(
+        dir.join("ssh_config"),
+        format!(
+            "Host sshd-test\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n  \
+             IdentityFile {d}/client_key\n  IdentitiesOnly yes\n  IdentityAgent none\n  \
+             UserKnownHostsFile {d}/{known_hosts}\n  GlobalKnownHostsFile /dev/null\n  \
+             HostKeyAlias sshd-test\n  HashKnownHosts no\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// Run `drover doctor --host sshd-test` and return its "SSH spoke connection" check.
+fn doctor(env: &Env) -> serde_json::Value {
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sshd/ssh-wrapper.sh");
+    let out = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--host",
+            "sshd-test",
+            "--ssh-bin",
+        ])
+        .arg(&wrapper)
+        .arg("--remote-drover")
+        .arg(env!("CARGO_BIN_EXE_drover"))
+        .arg("--spoke-socket")
+        .arg(&env.socket)
+        .env("DROVER_REAL_SSHD_CONFIG", env.dir.join("ssh_config"))
+        .env("HOME", &env.dir)
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .expect("run doctor");
+    let checks: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", String::from_utf8_lossy(&out.stderr)));
+    checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "SSH spoke connection")
+        .unwrap_or_else(|| panic!("no SSH spoke connection check in {checks}"))
+        .clone()
+}
+
+#[test]
+fn real_sshd_connects_and_hello_carries_the_build_label() {
+    let Some(env) = start() else { return };
+    let check = doctor(&env);
+    let detail = check["detail"].as_str().unwrap();
+    assert_eq!(check["outcome"], "pass", "{detail}");
+    // Hub and spoke are the same binary, so the Hello build equals the hub's.
+    let label = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let label = String::from_utf8(label.stdout).unwrap();
+    let label = label.trim().trim_start_matches("drover ").to_string();
+    assert!(
+        detail.contains(&format!("Spoke build: {label};")),
+        "spoke build label {label:?} not in: {detail}"
+    );
+}
+
+#[test]
+fn real_sshd_refuses_a_changed_host_key() {
+    let Some(env) = start() else { return };
+    // Positive control: the same setup connects with the right key.
+    assert_eq!(doctor(&env)["outcome"], "pass");
+    let other = env.dir.join("other_key");
+    keygen(&other);
+    let public = std::fs::read_to_string(env.dir.join("other_key.pub")).unwrap();
+    let mut parts = public.split_whitespace();
+    std::fs::write(
+        env.dir.join("wrong_hosts"),
+        format!(
+            "sshd-test {} {}\n",
+            parts.next().unwrap(),
+            parts.next().unwrap()
+        ),
+    )
+    .unwrap();
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap();
+    write_client_config(&env.dir, &user, env.port, "wrong_hosts");
+    let check = doctor(&env);
+    let detail = check["detail"].as_str().unwrap();
+    assert_ne!(check["outcome"], "pass", "{detail}");
+    assert_eq!(check["ok"], false);
+    assert!(
+        detail.contains("Host key verification failed")
+            || detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"),
+        "expected a host-key failure, got: {detail}"
+    );
+}
+
+#[test]
+fn real_sshd_refuses_an_unknown_host_key() {
+    let Some(env) = start() else { return };
+    std::fs::write(env.dir.join("empty_hosts"), "").unwrap();
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap();
+    write_client_config(&env.dir, &user, env.port, "empty_hosts");
+    let check = doctor(&env);
+    let detail = check["detail"].as_str().unwrap();
+    assert_ne!(check["outcome"], "pass", "{detail}");
+    assert_eq!(check["ok"], false);
+    assert!(
+        detail.contains("Host key verification failed"),
+        "expected a host-key failure, got: {detail}"
+    );
+}
