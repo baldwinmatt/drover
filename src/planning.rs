@@ -327,6 +327,16 @@ pub struct MapTicket {
     pub decision_since_ms: Option<u64>,
 }
 impl MapTicket {
+    /// True for a row Drover could not read in full: too large, not UTF-8 or past
+    /// the snapshot budget. A held claim stays visible on such a row (status
+    /// `claimed`), so the reason, not the status, marks it.
+    pub fn is_unreadable(&self) -> bool {
+        self.status == "unreadable"
+            || self
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("unreadable:"))
+    }
     pub fn frontier(&self) -> bool {
         self.status == "open"
             && self.claim.is_none()
@@ -545,6 +555,27 @@ fn read_recovery(path: &Path) -> Result<String> {
         RECOVERY_CEILING,
         "source exceeds the 1 MiB recovery ceiling",
     )
+}
+/// Reads at most 8 KiB of a ticket Drover cannot read in full and reports the
+/// claim token its metadata header holds, if it is `claimed`. Bounded, never
+/// counted as the ticket's content, and used only to keep a held claim visible.
+fn header_claim(path: &Path) -> Option<String> {
+    let mut f = open_regular(path).ok()?;
+    let mut bytes = vec![];
+    Read::by_ref(&mut f)
+        .take(8 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A cut final line could be mistaken for a field value.
+    let complete = text.rfind('\n').map_or("", |i| &text[..=i]);
+    if metadata(complete, "Status:").ok().flatten() != Some("claimed") {
+        return None;
+    }
+    metadata(complete, "Drover claim:")
+        .ok()
+        .flatten()
+        .map(str::to_owned)
 }
 /// Reads one ticket against what is left of the snapshot budget. Metadata
 /// decides first, so an oversized file or one that cannot fit is never read.
@@ -812,6 +843,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                 let size = std::fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
                 revision.extend_from_slice(name.as_bytes());
                 revision.extend_from_slice(format!("\0unreadable:{size}").as_bytes());
+                let held = header_claim(&p);
                 tickets.push(MapTicket {
                     has_answer: false,
                     review_before_close: false,
@@ -820,10 +852,15 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                     title: format!("Ticket {number} ({name}) is unreadable"),
                     path: p.strip_prefix(&root)?.to_string_lossy().into(),
                     kind: "unknown".into(),
-                    status: "unreadable".into(),
+                    status: if held.is_some() {
+                        "claimed"
+                    } else {
+                        "unreadable"
+                    }
+                    .into(),
                     blockers: vec![],
                     owner_decision: false,
-                    claim: None,
+                    claim: held,
                     reason: Some(format!("unreadable: {error:#}")),
                     decision_since_ms: None,
                 });
@@ -858,7 +895,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             "ticket {} names a missing blocker",
             t.number
         );
-        t.reason = if t.status == "unreadable" {
+        t.reason = if t.is_unreadable() {
             t.reason.take()
         } else if t.status != "open" {
             Some(t.status.clone())
@@ -1114,7 +1151,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             .iter()
             .find(|row| row.number == *ticket)
             .context("original decision ticket is unavailable")?;
-        let text = if ticket.status == "unreadable" {
+        let text = if ticket.is_unreadable() {
             read_recovery(&Path::new(checkout).join(&ticket.path))?
         } else {
             read_text(&Path::new(checkout).join(&ticket.path))?
@@ -1244,22 +1281,30 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                     readable: true,
                 });
             };
-            if t.status == "claimed" && t.claim.as_deref() == Some(token) {
+            if t.is_unreadable() {
+                // Only a row whose header shows a held claim (status claimed) can
+                // need work; an unreadable row without one never held this claim.
+                if t.status == "claimed" && t.claim.as_deref() == Some(token) {
+                    let file = Path::new(checkout).join(&t.path);
+                    let text = read_recovery(&file).with_context(|| {
+                        format!(
+                            "ticket {ticket} still holds this claim but is too large to release automatically; remove its Drover claim line in the source"
+                        )
+                    })?;
+                    if metadata(&text, "Status:")? == Some("claimed")
+                        && metadata(&text, "Drover claim:")? == Some(token.as_str())
+                    {
+                        let released = status_text(&text, "open", None)?;
+                        replace_within(
+                            &file,
+                            &released,
+                            (text.len() as u64).min(RECOVERY_CEILING),
+                        )?;
+                    }
+                }
+            } else if t.status == "claimed" && t.claim.as_deref() == Some(token) {
                 let file = Path::new(checkout).join(&t.path);
                 replace(&file, &status_text(&read_text(&file)?, "open", None)?)?;
-            } else if t.status == "unreadable" {
-                // The claim may predate the growth that made this unreadable:
-                // never report a silent success while the marker could remain.
-                let file = Path::new(checkout).join(&t.path);
-                let text = read_recovery(&file).with_context(|| {
-                    format!("ticket {ticket} is unreadable; claimed work may remain in its source")
-                })?;
-                if metadata(&text, "Status:")? == Some("claimed")
-                    && metadata(&text, "Drover claim:")? == Some(token.as_str())
-                {
-                    let released = status_text(&text, "open", None)?;
-                    replace_within(&file, &released, (text.len() as u64).min(RECOVERY_CEILING))?;
-                }
             }
         }
         SourceOperation::Resolve {
@@ -1279,12 +1324,12 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             let file = Path::new(checkout).join(&t.path);
             // A decision already begun can finish after the ticket outgrew the
             // normal limit; a new one cannot (t.frontier() below).
-            let text = if t.status == "unreadable" {
+            let text = if t.is_unreadable() {
                 read_recovery(&file)?
             } else {
                 read_text(&file)?
             };
-            let ticket_title = if t.status == "unreadable" {
+            let ticket_title = if t.is_unreadable() {
                 title(&text).unwrap_or_else(|_| t.title.clone())
             } else {
                 t.title.clone()
@@ -2043,10 +2088,22 @@ impl Store {
                         return Ok(m.clone());
                     }
                     m.location_binding = Some(next.location.clone());
-                    // An unreadable row carries a synthetic title: it can neither
-                    // prove nor disprove that a returning number is the same ticket.
+                    // An unreadable row has no title of its own: carry the last one
+                    // seen at the same path so retiring it keeps a real identity.
+                    if let Some(old) = &m.snapshot {
+                        for t in next.tickets.iter_mut().filter(|t| t.is_unreadable()) {
+                            if let Some(o) = old
+                                .tickets
+                                .iter()
+                                .find(|o| o.number == t.number && o.path == t.path)
+                            {
+                                t.title = o.title.clone();
+                            }
+                        }
+                    }
+                    // An unreadable row returning cannot prove it is a different ticket.
                     let reused: Vec<&MapTicket> = next.tickets.iter().filter(|t| {
-                        t.status != "unreadable"
+                        !t.is_unreadable()
                             && m.retired_numbers.contains(&t.number)
                             && m.retired_tickets.get(&t.number)
                                 != Some(&(t.path.clone(), t.title.clone()))
@@ -2096,7 +2153,7 @@ impl Store {
                         kept.insert(t.number);
                     }
                     for t in &next.tickets {
-                        if kept.contains(&t.number) || t.status == "unreadable" {
+                        if kept.contains(&t.number) || t.is_unreadable() {
                             continue;
                         }
                         m.retired_numbers.remove(&t.number);
@@ -2107,9 +2164,7 @@ impl Store {
                     }
                     if let Some(old) = &m.snapshot {
                         for t in &old.tickets {
-                            if t.status != "unreadable"
-                                && !next.tickets.iter().any(|n| n.number == t.number)
-                            {
+                            if !next.tickets.iter().any(|n| n.number == t.number) {
                                 m.retired_numbers.insert(t.number);
                                 // An unresolved reconciliation keeps the identity the old
                                 // work was started against, so a returning replacement is
@@ -3720,11 +3775,9 @@ mod tests {
         let mut grown = std::fs::read_to_string(&file).unwrap();
         grown.push_str(&"x".repeat(200 * 1024));
         std::fs::write(&file, &grown).unwrap();
-        assert_eq!(
-            read(d.path()).tickets[0].status,
-            "unreadable",
-            "normal reads still refuse it"
-        );
+        let row = &read(d.path()).tickets[0];
+        assert!(row.is_unreadable(), "normal reads still refuse it");
+        assert_eq!(row.claim.as_deref(), Some("held"));
         execute_sync(release_op(d.path(), 1, "held")).unwrap();
         let released = std::fs::read_to_string(&file).unwrap();
         assert!(released.contains("Status: open") && !released.contains("Drover claim: held"));
