@@ -740,18 +740,20 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             return Report::new(bind(vec![invalid], &cfg.target, None, None)).checks;
         }
     }
+    // The probe check stays first: the target assignment below and Report::new
+    // both address checks[0].
     let mut checks = vec![check(
-        "Drover build",
-        true,
-        format!("This binary: {}", crate::spoke::BUILD_LABEL),
-    )];
-    checks.push(check(
         "standalone TUI probe target",
         true,
         format!(
             "Explicit standalone probe selection: tui · session {} · socket selected by session · machine local to execution host. This does not identify or retarget a stored hub/run target",
             o.herdr_session
         ),
+    )];
+    checks.push(check(
+        "Drover build",
+        true,
+        format!("This binary: {}", crate::spoke::BUILD_LABEL),
     ));
     let standalone = crate::herdr::HerdrTarget::tui(&o.herdr_session);
     let clients = if o.cli.is_empty() {

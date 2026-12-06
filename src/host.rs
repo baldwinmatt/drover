@@ -987,12 +987,15 @@ impl Link {
 }
 
 /// The peer's build label from Hello, bounded and stripped of control
-/// characters; an older spoke sends none.
+/// everything but printable ASCII, spaces and the label separator (this drops
+/// control, bidi and zero-width characters); an older spoke sends none.
 pub(crate) fn peer_build(data: &Value) -> String {
     match data.get("build").and_then(Value::as_str) {
-        Some(label) if !label.is_empty() => {
-            label.chars().filter(|c| !c.is_control()).take(96).collect()
-        }
+        Some(label) if !label.is_empty() => label
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ' || *c == '·')
+            .take(96)
+            .collect(),
         _ => "unknown build".into(),
     }
 }
@@ -1900,13 +1903,13 @@ done
         let script = dir.path().join("ssh");
         let long = "x".repeat(300);
         let cases: Vec<(String, String, &str)> = vec![
-            (r#","build":"v0.1.0 · abc1234 · dirty build""#.into(), "abc1234 · dirty".into(), "4"),
-            ("".into(), "unknown build".into(), "4"),
             (
-                format!(r#","build":"{long}""#),
-                "x".repeat(96),
+                r#","build":"v0.1.0 · abc1234 · dirty build""#.into(),
+                "abc1234 · dirty".into(),
                 "4",
             ),
+            ("".into(), "unknown build".into(), "4"),
+            (format!(r#","build":"{long}""#), "x".repeat(96), "4"),
             (
                 r#","build":"a\u0007b\u202Ec\u200Bd\u001b[31m""#.into(),
                 "abcd[31m".into(),
@@ -1936,7 +1939,9 @@ done
             assert!(error.contains(env!("DROVER_BUILD_LABEL")), "{error}");
             assert!(!error.contains(&"x".repeat(97)), "{error}");
             assert!(
-                !error.chars().any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200b}'),
+                !error
+                    .chars()
+                    .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200b}'),
                 "{error:?}"
             );
         }
@@ -1948,7 +1953,10 @@ done
         assert_eq!(v("a\u{202e}b\u{200b}c\u{2066}d\u{feff}e\n"), "abcde");
         assert_eq!(v(&"y".repeat(500)).chars().count(), 96);
         assert_eq!(v(""), "unknown build");
-        assert_eq!(peer_build(&serde_json::json!({"build": 7})), "unknown build");
+        assert_eq!(
+            peer_build(&serde_json::json!({"build": 7})),
+            "unknown build"
+        );
     }
 
     #[tokio::test]
@@ -1994,7 +2002,10 @@ done
             data.get("protocol").and_then(Value::as_u64),
             Some(crate::spoke::PROTOCOL as u64)
         );
-        assert!(data.get("spoke_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+        assert!(data
+            .get("spoke_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()));
         assert_eq!(
             data.get("herdr_session").and_then(Value::as_str),
             Some("demo")
@@ -2002,7 +2013,10 @@ done
         let target: HerdrTarget =
             serde_json::from_value(data.get("herdr_target").unwrap().clone()).unwrap();
         assert!(target.ensure_supported().is_ok());
-        assert_eq!(Some(target.session.as_str()), data.get("herdr_session").and_then(Value::as_str));
+        assert_eq!(
+            Some(target.session.as_str()),
+            data.get("herdr_session").and_then(Value::as_str)
+        );
         assert!(hello_target(data).is_some());
     }
 
