@@ -1850,6 +1850,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn differing_re_answer_writes_bounded_conflict_record_but_replay_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let result = mcp
+            .agent(
+                &token,
+                Request::AskQuestion {
+                    run_id: run.id.clone(),
+                    text: "First?".into(),
+                    choices: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let id = result["question"]["id"].as_str().unwrap().to_owned();
+        let answer = |text: &str| RemoteAnswer {
+            batch_id: None,
+            note: None,
+            shared_note: None,
+            run_id: run.id.clone(),
+            question_id: id.clone(),
+            answer: text.into(),
+        };
+        let path = dir.path().join("answer-conflicts.jsonl");
+        mcp.sync(&[], &[answer("SECRET-A")], 0).unwrap();
+        mcp.sync(&[], &[answer("SECRET-A")], 0).unwrap();
+        assert!(!path.exists(), "identical replay wrote a conflict record");
+        let result = mcp.sync(&[], &[answer("SECRET-B")], 0).unwrap();
+        assert_eq!(result.answer_receipts, [id.clone()]);
+        mcp.sync(&[], &[answer("SECRET-C")], 0).unwrap();
+        let raw = std::fs::read_to_string(&path).expect("no conflict record written");
+        assert!(!raw.contains("SECRET"), "record holds answer text");
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "one record per question");
+        assert_eq!(lines[0]["question_id"], id);
+        assert_eq!(lines[0]["run_id"], run.id);
+        assert!(lines[0]["answered_ms"].as_u64().unwrap() > 0);
+        assert!(lines[0]["conflict_ms"].as_u64() >= lines[0]["answered_ms"].as_u64());
+        let result = mcp
+            .agent(
+                &token,
+                Request::WaitAnswer {
+                    run_id: run.id.clone(),
+                    question_id: id.clone(),
+                    wait_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["question"]["answer"], "SECRET-A");
+    }
+
+    #[tokio::test]
     async fn conflicting_receipted_answer_does_not_block_sync_batch() {
         let dir = tempfile::tempdir().unwrap();
         let (run, _) = runs(dir.path());
