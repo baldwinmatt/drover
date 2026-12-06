@@ -4,7 +4,7 @@ use drover::{daemon, herdr::HerdrClient, http, state};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "drover", version)]
+#[command(name = "drover", version = env!("DROVER_BUILD_LABEL"))]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

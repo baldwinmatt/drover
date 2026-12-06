@@ -741,13 +741,18 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         }
     }
     let mut checks = vec![check(
+        "Drover build",
+        true,
+        format!("This binary: {}", crate::spoke::BUILD_LABEL),
+    )];
+    checks.push(check(
         "standalone TUI probe target",
         true,
         format!(
             "Explicit standalone probe selection: tui · session {} · socket selected by session · machine local to execution host. This does not identify or retarget a stored hub/run target",
             o.herdr_session
         ),
-    )];
+    ));
     let standalone = crate::herdr::HerdrTarget::tui(&o.herdr_session);
     let clients = if o.cli.is_empty() {
         vec!["claude".into(), "codex".into(), "opencode".into()]
@@ -869,7 +874,8 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         let remote = cfg.target.clone();
         let remote_binary = cfg.remote_drover.clone();
         let link = Link::diagnostic(cfg);
-        let ok = link.ping().await;
+        let spoke_build = link.spoke_build().await;
+        let ok = spoke_build.is_some();
         let target = link.status().herdr_target;
         let target_check = stored_target_check(
             "remote herdr target",
@@ -884,7 +890,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
             "SSH spoke connection",
             ok,
             if ok {
-                "SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID".into()
+                format!("SSH relay and protocol handshake succeeded; doctor did not save a binding. Hub still enforces its pinned spoke ID. Spoke build: {}; hub build: {}", spoke_build.as_deref().unwrap_or("unknown build"), crate::spoke::BUILD_LABEL)
             } else {
                 format!("{}. Check BatchMode SSH, host keys, remote Drover executable and running spoke/socket. Doctor does not change SSH trust",link.status().detail)
             },

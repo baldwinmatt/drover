@@ -627,10 +627,12 @@ impl Link {
         let spoke_protocol = hello.data.get("protocol").and_then(Value::as_u64);
         if hello.ok && spoke_protocol != Some(crate::spoke::PROTOCOL as u64) {
             return Err(CallErr::NotSent(format!(
-                "the spoke speaks protocol {} but this hub needs protocol {}; \
+                "the spoke speaks protocol {} ({}) but this hub needs protocol {} ({}); \
                  upgrade Drover on the older of the hub and the spoke so both run the same version",
                 spoke_protocol.map_or("unknown".to_string(), |v| v.to_string()),
-                crate::spoke::PROTOCOL
+                peer_build(&hello.data),
+                crate::spoke::PROTOCOL,
+                crate::spoke::BUILD_LABEL
             )));
         }
         if !hello.ok
@@ -919,6 +921,14 @@ impl Link {
         Ok(checks)
     }
 
+    /// The spoke's build label, from a fresh Hello; `None` if unreachable.
+    pub async fn spoke_build(&self) -> Option<String> {
+        self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
+            .await
+            .ok()
+            .map(|data| peer_build(&data))
+    }
+
     /// Check the link; opens it if needed.
     pub async fn ping(&self) -> bool {
         self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
@@ -973,6 +983,17 @@ impl Link {
             )
             .await?;
         Ok(parse_outcome(&data))
+    }
+}
+
+/// The peer's build label from Hello, bounded and stripped of control
+/// characters; an older spoke sends none.
+pub(crate) fn peer_build(data: &Value) -> String {
+    match data.get("build").and_then(Value::as_str) {
+        Some(label) if !label.is_empty() => {
+            label.chars().filter(|c| !c.is_control()).take(96).collect()
+        }
+        _ => "unknown build".into(),
     }
 }
 
@@ -1878,7 +1899,10 @@ done
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("ssh");
         for (extra, expect) in [
-            (r#","build":"v0.1.0 · abc1234 · dirty build""#, "abc1234 · dirty"),
+            (
+                r#","build":"v0.1.0 · abc1234 · dirty build""#,
+                "abc1234 · dirty",
+            ),
             ("", "unknown build"),
         ] {
             write_script(

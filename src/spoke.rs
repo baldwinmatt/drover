@@ -409,6 +409,8 @@ impl Spoke {
             SpokeRequest::Hello => SpokeReply::ok(json!({
                 "spoke_id": self.spoke_id,
                 "protocol": PROTOCOL,
+                "build": BUILD_LABEL,
+                "capabilities": CAPABILITIES,
                 "herdr_session": self.herdr.session,
                 "herdr_target": self.herdr.target(),
             })),
