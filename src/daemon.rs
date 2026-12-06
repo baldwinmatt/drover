@@ -13742,4 +13742,133 @@ esac
         );
         assert!(!events.iter().any(|e| e.kind == "run_archived"));
     }
+
+    fn remote_link(hub: &Hub, id: &str, state: crate::host::HostState, target: Option<&str>) {
+        let cfg = crate::host::RemoteConfig {
+            id: id.into(),
+            target: "unused".into(),
+            ssh_bin: "/nonexistent".into(),
+            remote_drover: "unused".into(),
+            spoke_socket: None,
+        };
+        let status = crate::host::LinkStatus {
+            herdr_target: target.map(HerdrTarget::tui),
+            state,
+            detail: String::new(),
+            spoke_id: Some("spoke-old".into()),
+            herdr_session: target.map(str::to_owned),
+            last_seen_ms: Some(1),
+            down_since_ms: None,
+            outage: 0,
+            dismissed_outage: None,
+        };
+        hub.remotes.lock().unwrap().insert(
+            id.into(),
+            Link::new(
+                cfg,
+                Some("spoke-old".into()),
+                Some(status),
+                Box::new(|_| Ok(())),
+                Box::new(|_| Ok(())),
+            ),
+        );
+    }
+
+    fn remote_stale_run(hub: &Hub) -> String {
+        let (_, run) = stale_run(hub, "drover-demo");
+        hub.store
+            .lock()
+            .unwrap()
+            .update_run(&run, |r| {
+                r.host = "mac-mini".into();
+                r.spoke_id = Some("spoke-old".into());
+            })
+            .unwrap();
+        run
+    }
+
+    #[tokio::test]
+    async fn the_scope_acknowledgement_covers_only_stale_runs_not_gone_unfinished_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+        let (project, stale) = stale_run(&hub, "drover-demo");
+        let ws = hub.recorded_run(&stale).unwrap().workstream_id;
+        // Verified gone in the current session, but never reported completion.
+        let gone = {
+            let mut store = hub.store.lock().unwrap();
+            let run = store.create_run(&ws, "claude", "/tmp", "default").unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.pane_id = Some("w9:p9".into());
+                    r.terminal_id = Some("gone".into());
+                })
+                .unwrap()
+                .id
+        };
+        let scope = crate::lifecycle::Scope::Project(project);
+        // The acknowledgement alone leaves the ordinary run's own guard in place.
+        let blockers = hub
+            .set_scope_archived_with(&scope, true, false, true)
+            .await
+            .unwrap();
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert_eq!(blockers[0].run_id, gone);
+        assert!(hub.recorded_run(&stale).unwrap().archived_ms.is_none());
+        // With the owner's separate Archive anyway both archive; only the stale run is marked.
+        let blockers = hub
+            .set_scope_archived_with(&scope, true, true, true)
+            .await
+            .unwrap();
+        assert!(blockers.is_empty(), "{blockers:?}");
+        let store = hub.store.lock().unwrap();
+        assert!(store.data.unverified_archives.contains_key(&stale));
+        assert!(!store.data.unverified_archives.contains_key(&gone));
+    }
+
+    #[tokio::test]
+    async fn a_recorded_session_error_other_than_server_not_running_blocks_unverified_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _) = stale_hub(dir.path(), "default", "other", "empty");
+        let (project, run) = stale_run(&hub, "drover-demo");
+        let error = hub.archive_run_unverified(&run).await.unwrap_err();
+        assert!(error.to_string().contains("could not be read"), "{error:#}");
+        assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+        let blockers = hub
+            .set_scope_archived_with(&crate::lifecycle::Scope::Project(project), true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert!(hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .unverified_archives
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_gone_or_rebound_spoke_or_a_changed_connected_target_allows_remote_unverified_archive(
+    ) {
+        use crate::host::HostState::{Connected, Connecting};
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, log) = stale_hub(dir.path(), "default", "live", "live");
+        let run = remote_stale_run(&hub);
+        // A momentary disconnect of the pinned spoke is not a gone spoke.
+        remote_link(&hub, "mac-mini", Connecting, Some("drover-demo"));
+        assert!(hub.archive_run_unverified(&run).await.is_err());
+        // A connected spoke with no reported target proves nothing.
+        remote_link(&hub, "mac-mini", Connected, None);
+        assert!(hub.archive_run_unverified(&run).await.is_err());
+        // A connected spoke on the same target is verifiable, not stale.
+        remote_link(&hub, "mac-mini", Connected, Some("drover-demo"));
+        assert!(hub.archive_run_unverified(&run).await.is_err());
+        assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+        // A connected spoke now on another target is a changed target.
+        remote_link(&hub, "mac-mini", Connected, Some("other-session"));
+        let archived = hub.archive_run_unverified(&run).await.unwrap();
+        assert!(archived.archived_ms.is_some());
+        assert!(calls(&log).is_empty(), "no remote or local call");
+    }
 }
