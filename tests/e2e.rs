@@ -8279,6 +8279,22 @@ fn doctor_output(args: &[&str]) -> serde_json::Value {
         .unwrap();
     serde_json::from_slice(&output.stdout).unwrap()
 }
+#[test]
+fn version_and_doctor_report_the_build_label() {
+    // Real: the compiled binary and the label its build script recorded.
+    let label = env!("DROVER_BUILD_LABEL");
+    let version = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    assert!(version.contains(label), "{version}");
+    let checks = doctor_output(&[]);
+    let build = diagnostic(&checks, "Drover build");
+    assert_eq!(build["ok"], true);
+    assert!(build["detail"].as_str().unwrap().contains(label), "{build}");
+}
+
 fn diagnostic<'a>(checks: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
     checks
         .as_array()

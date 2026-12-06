@@ -18,6 +18,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub const PROTOCOL: u32 = 5;
+/// Source identity recorded by the build script; Cargo stays at its version.
+pub const BUILD_LABEL: &str = env!("DROVER_BUILD_LABEL");
+/// Additive features this spoke offers. Peers ignore names they do not know.
+pub const CAPABILITIES: &[&str] = &["hello-build", "hello-capabilities"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -635,6 +639,17 @@ mod tests {
                 result => return result,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn hello_names_the_build_and_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = reopen(dir.path()).unwrap();
+        let reply = spoke.handle(SpokeRequest::Hello).await;
+        let data = serde_json::to_value(&reply).unwrap();
+        assert_eq!(data["data"]["build"], env!("DROVER_BUILD_LABEL"));
+        assert!(data["data"]["capabilities"].as_array().unwrap().len() >= 2);
+        assert_eq!(data["data"]["protocol"], PROTOCOL);
     }
 
     #[test]

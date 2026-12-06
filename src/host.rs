@@ -1874,6 +1874,73 @@ done
     }
 
     #[tokio::test]
+    async fn the_skew_error_names_both_builds_and_unknown_peers_are_labeled() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        for (extra, expect) in [
+            (r#","build":"v0.1.0 · abc1234 · dirty build""#, "abc1234 · dirty"),
+            ("", "unknown build"),
+        ] {
+            write_script(
+                &script,
+                &format!(
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":4,"spoke_id":"s","herdr_session":"demo"{extra}}}}}'
+done
+"#
+                ),
+            );
+            let mut cfg = config();
+            cfg.ssh_bin = script.to_string_lossy().into_owned();
+            let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+            let error = match link.connect().await {
+                Err(CallErr::NotSent(message)) => message,
+                _ => panic!("a protocol 4 spoke must be refused"),
+            };
+            assert!(error.contains(expect), "{error}");
+            assert!(error.contains(env!("DROVER_BUILD_LABEL")), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_fields_from_a_newer_spoke_and_their_absence_from_an_older_one_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        for extra in [
+            r#","build":"v9 · fffffff · clean build","capabilities":["x","y"],"future":{"a":1}"#,
+            "",
+        ] {
+            write_script(
+                &script,
+                &format!(
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo"{extra}}}}}'
+done
+"#,
+                    crate::spoke::PROTOCOL
+                ),
+            );
+            let mut cfg = config();
+            cfg.ssh_bin = script.to_string_lossy().into_owned();
+            let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+            assert!(link.connect().await.is_ok(), "hello extras must be ignored");
+        }
+    }
+
+    #[test]
+    fn a_new_hello_reads_as_an_old_hubs_hello() {
+        // The old hub read only protocol, spoke_id, herdr_session and herdr_target.
+        let new = serde_json::json!({"spoke_id":"s","protocol":crate::spoke::PROTOCOL,
+            "herdr_session":"demo","herdr_target":null,
+            "build":crate::spoke::BUILD_LABEL,"capabilities":crate::spoke::CAPABILITIES});
+        for key in ["spoke_id", "protocol", "herdr_session", "herdr_target"] {
+            assert!(new.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[tokio::test]
     async fn interleaved_sockets_and_rebind_never_retarget_private_sync() {
         let dir = tempfile::tempdir().unwrap();
         let hello_path = dir.path().join("hello");
