@@ -12545,3 +12545,140 @@ fn synthetic_markview_refuses_broad_roots_bad_bodies_and_hides_internals() {
     assert_eq!(opened["session"]["pid"], 0, "the PID stays server-side");
     stop_markview(&h, &cookie, opened["session"]["id"].as_str().unwrap());
 }
+
+#[test]
+fn synthetic_markview_a_serve_open_leaves_a_waiting_review_alone_and_the_reverse() {
+    let tools = MarkviewFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let h = start_with(dir.path(), "demo", &[("DROVER_MARKVIEW_BIN", &tools.bin())]);
+    let cookie = login(&h);
+    let (_, artifact) = attach_local(&h, &cookie, &docs.join("a.md"));
+    let (status, review) = open_markview(&h, &cookie, &artifact, true);
+    assert_eq!(status, 200, "{review}");
+    let review_port = review["session"]["port"].as_u64().unwrap();
+    let (status, serve) = open_markview(&h, &cookie, &artifact, false);
+    assert_eq!(status, 200, "{serve}");
+    assert!(
+        markview_port_open(review_port),
+        "a serve open must not stop a waiting review"
+    );
+    let serve_port = serve["session"]["port"].as_u64().unwrap();
+    assert_ne!(review_port, serve_port);
+    // The reverse: a second review open reuses the waiting review and leaves the serve alone.
+    let (_, again) = open_markview(&h, &cookie, &artifact, true);
+    assert_eq!(again["session"]["id"], review["session"]["id"]);
+    assert!(
+        markview_port_open(serve_port),
+        "a review open must not stop a live serve session"
+    );
+    tools.set("verdict", "approved");
+    wait_for_state("the verdict", Duration::from_secs(15), || {
+        markview_data(&h, &cookie)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == review["session"]["id"] && s["verdict"]["outcome"] == "approved")
+    });
+    stop_markview(&h, &cookie, serve["session"]["id"].as_str().unwrap());
+}
+
+#[test]
+fn synthetic_markview_a_failed_stop_keeps_the_record_and_retries() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = MarkviewFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    // A `ps` stub that fails while a control file exists and otherwise runs the real one.
+    let ps = tools.dir.path().join("ps");
+    std::fs::write(
+        &ps,
+        format!(
+            "#!/bin/sh\n[ -e '{0}/psfail' ] && exit 3\nexec /bin/ps \"$@\"\n",
+            tools.dir.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("DROVER_MARKVIEW_BIN", &tools.bin()),
+            ("DROVER_PS_BIN", ps.to_str().unwrap()),
+            ("DROVER_MARKVIEW_IDLE_SECS", "1"),
+        ],
+    );
+    let cookie = login(&h);
+    let (_, artifact) = attach_local(&h, &cookie, &docs.join("a.md"));
+    let (status, opened) = open_markview(&h, &cookie, &artifact, false);
+    assert_eq!(status, 200, "{opened}");
+    let port = opened["session"]["port"].as_u64().unwrap();
+    tools.set("psfail", "");
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(
+        markview_port_open(port),
+        "the idle sweep cannot verify, so it must not forget the process"
+    );
+    assert_eq!(
+        markview_data(&h, &cookie)["sessions"]
+            .as_array()
+            .map_or(0, Vec::len),
+        1
+    );
+    std::fs::remove_file(tools.dir.path().join("psfail")).unwrap();
+    wait_for_state("the retry to stop it", Duration::from_secs(20), || {
+        !markview_port_open(port)
+            && markview_data(&h, &cookie)["sessions"]
+                .as_array()
+                .is_none_or(|s| s.is_empty())
+    });
+}
+
+#[test]
+fn synthetic_markview_refuses_a_root_holding_an_aliased_token_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = MarkviewFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let base = std::fs::canonicalize(work.path()).unwrap();
+    let docs = base.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    std::fs::write(docs.join("tokens.json"), "{}").unwrap();
+    std::fs::set_permissions(
+        docs.join("tokens.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&docs, base.join("alias")).unwrap();
+    let alias_tokens = base.join("alias/tokens.json");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("DROVER_MARKVIEW_BIN", &tools.bin()),
+            ("DROVER_GITHUB_TOKENS_FILE", alias_tokens.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (_, artifact) = attach_local(&h, &cookie, &docs.join("a.md"));
+    let (status, refused) = open_markview(&h, &cookie, &artifact, false);
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("Choose a narrower folder"),
+        "{refused}"
+    );
+}
