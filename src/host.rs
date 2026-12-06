@@ -986,6 +986,11 @@ impl Link {
     }
 }
 
+/// The operation an older spoke could not deserialize, from its `bad_request`.
+fn skew_reason(_kind: &str, _message: &str) -> Option<String> {
+    None
+}
+
 /// The peer's build label from Hello, bounded and stripped of control
 /// everything but printable ASCII, spaces and the label separator (this drops
 /// control, bidi and zero-width characters); an older spoke sends none.
@@ -1945,6 +1950,50 @@ done
                 "{error:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_older_spokes_unknown_operation_reply_becomes_a_named_disabled_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+ case "$line" in
+  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.0 · abc1234 · clean build","capabilities":["hello-build","a\u0007b"]}}}}' ;;
+  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `outcome`, expected one of `hello`"}}}}' ;;
+ esac
+done
+"#,
+                crate::spoke::PROTOCOL
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        let error = link.outcome("r1").await.err().expect("must be refused");
+        assert_eq!(error.kind, "spoke_unsupported");
+        for needed in [
+            "outcome",
+            "abc1234 · clean",
+            "hello-build",
+            "upgrade Drover on the spoke host",
+        ] {
+            assert!(error.message.contains(needed), "{}", error.message);
+        }
+        assert!(
+            !error.message.chars().any(|c| c.is_control()),
+            "{:?}",
+            error.message
+        );
+        // A bad request of any other shape is not reinterpreted.
+        assert_eq!(
+            skew_reason("bad_request", "bad request: missing field `x`"),
+            None
+        );
+        assert_eq!(skew_reason("unavailable", "unknown variant `y`"), None);
     }
 
     #[test]

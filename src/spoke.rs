@@ -657,6 +657,38 @@ mod tests {
         assert_eq!(data["data"]["protocol"], PROTOCOL);
     }
 
+    #[tokio::test]
+    async fn an_operation_this_build_cannot_deserialize_gets_a_bad_request_naming_the_variant() {
+        // What an older spoke sends for an operation added after it was built:
+        // the line fails to deserialize, so the connection stays usable and the
+        // reply is a `bad_request` error carrying serde's "unknown variant".
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = Arc::new(reopen(dir.path()).unwrap());
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve_conn(spoke, server));
+        let (r, mut w) = client.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(b"{\"op\":\"from_a_newer_hub\"}\n{\"op\":\"hello\"}\n")
+            .await
+            .unwrap();
+        let mut first = String::new();
+        r.read_line(&mut first).await.unwrap();
+        let first: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["ok"], false);
+        assert_eq!(first["error"]["kind"], "bad_request");
+        assert!(
+            first["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown variant `from_a_newer_hub`"),
+            "{first}"
+        );
+        let mut second = String::new();
+        r.read_line(&mut second).await.unwrap();
+        let second: Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(second["ok"], true, "the connection must stay usable");
+    }
+
     #[test]
     fn the_journal_is_private_even_in_a_directory_left_world_readable() {
         // F2b #11.
