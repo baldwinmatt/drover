@@ -656,19 +656,31 @@ pub async fn execute(dir: &Path, action: Action) -> Result<Status> {
             if value.manager == Manager::Systemd {
                 checked("/usr/bin/systemctl", &["--user", "disable", &value.unit()]).await?;
             }
-            // Recheck bytes immediately before removing only our integration.
-            value.validate(&dir)?;
-            std::fs::remove_file(&value.unit_path)?;
-            crate::sync_landed_parent(&value.unit_path)?;
-            std::fs::remove_file(manifest(&dir))?;
-            crate::sync_landed_parent(&manifest(&dir))?;
+            let unsynced = remove_integration(value, &dir)?;
             if value.manager == Manager::Systemd {
                 checked("/usr/bin/systemctl", &["--user", "daemon-reload"]).await?;
+            }
+            if let Some(error) = unsynced {
+                return Err(error);
             }
         }
         Action::Status => {}
     }
     status(&dir, None).await
+}
+
+/// Removes the unit and the manifest. `Ok(Some(_))` means both removals
+/// happened but a directory sync did not land.
+fn remove_integration(value: &Installation, dir: &Path) -> Result<Option<anyhow::Error>> {
+    // Recheck bytes immediately before removing only our integration.
+    value.validate(dir)?;
+    // A sync error after one removal must never skip the other: with the unit
+    // gone and the manifest left, a retry could not validate and uninstall.
+    std::fs::remove_file(&value.unit_path)?;
+    let unit_sync = crate::sync_landed_parent(&value.unit_path);
+    std::fs::remove_file(manifest(dir))?;
+    let manifest_sync = crate::sync_landed_parent(&manifest(dir));
+    Ok(unit_sync.err().or(manifest_sync.err()))
 }
 
 async fn refuse_foreign_hub(value: &Installation) -> Result<()> {
@@ -1464,5 +1476,50 @@ mod durability_tests {
             write_private(&path, b"new").unwrap();
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_sync_error_after_the_unit_removal_still_removes_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let manager = Manager::current().unwrap();
+        let label = label(&state_dir);
+        let suffix = if manager == Manager::Launchd {
+            "plist"
+        } else {
+            "service"
+        };
+        let value = Installation {
+            version: 1,
+            generation: "a".repeat(32),
+            uid: uid(),
+            manager,
+            unit_path: state_dir.join(format!("{label}.{suffix}")),
+            label,
+            state_dir: state_dir.clone(),
+            executable: std::env::current_exe().unwrap(),
+            path: "/usr/bin:/bin".into(),
+            herdr_setting: "herdr".into(),
+            herdr_executable: None,
+        };
+        std::fs::write(&value.unit_path, value.render().unwrap()).unwrap();
+        write_private(&manifest(&state_dir), &serde_json::to_vec(&value).unwrap()).unwrap();
+        let outcome = {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            remove_integration(&value, &state_dir)
+        };
+        assert!(!value.unit_path.exists(), "unit removed");
+        assert!(
+            !manifest(&state_dir).exists(),
+            "a sync error must not strand the manifest"
+        );
+        let error = outcome
+            .unwrap()
+            .expect("the unlanded durability is reported");
+        assert!(error.downcast_ref::<crate::ChangeLanded>().is_some());
+        assert!(
+            installation(&state_dir).unwrap().is_none(),
+            "retry sees no service"
+        );
     }
 }
