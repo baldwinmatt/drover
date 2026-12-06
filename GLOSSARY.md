@@ -31,6 +31,9 @@ The owner's view of items awaiting a response or acknowledgment.
 **Agent question**  
 A structured request for owner input associated with an agent run. The run can retrieve the answer by question ID.
 
+**Owner prompt**  
+A follow-up instruction the owner sends to an existing agent run. It waits in that run's queue until the run is idle, and only the owner can originate one.
+
 **Native approval**  
 A CLI-issued request for a decision on a pending agent action.
 
