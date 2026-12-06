@@ -5468,7 +5468,7 @@ impl Hub {
                                     || r.completion_needs_attention()
                                     || r.attention_since_ms.is_some()
                                     || r.awaiting_owner.is_some()
-                                    || r.pending_exited_approval()
+                                    || r.pending_native_approval()
                                     || r.controls_unsettled()
                                     || crate::run_controls::claim_needs_attention(&store.data, r)
                                     || !r.unacknowledged_input_ids().is_empty()
@@ -11419,6 +11419,49 @@ echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
             runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
             [active]
         );
+    }
+
+    #[tokio::test]
+    async fn attention_filter_includes_a_pending_native_request_like_the_needs_you_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let older = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("P").unwrap();
+            let ws = store.create_workstream(&project.id, "W").unwrap();
+            let older = store.create_run(&ws.id, "claude", "/tmp", "none").unwrap();
+            store
+                .update_run(&older.id, |r| {
+                    r.status = RunStatus::Running;
+                    // Stored request no longer live-blocked (so no attention age),
+                    // still not dismissed: the UI lists it under Needs you.
+                    r.native_approval_pending = true;
+                })
+                .unwrap();
+            for _ in 0..3 {
+                store.create_run(&ws.id, "claude", "/tmp", "none").unwrap();
+            }
+            older.id
+        };
+        let Response::RunSummariesV1 { runs, total, .. } = hub
+            .handle(Request::RunSummariesV1 {
+                cursor: None,
+                limit: Some(1),
+                filter: crate::run_list::RunFilter {
+                    attention: true,
+                    ..Default::default()
+                },
+            })
+            .await
+        else {
+            panic!("missing summary page");
+        };
+        assert!(runs[0].native_request_pending);
+        assert_eq!(
+            runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            [older.as_str()]
+        );
+        assert_eq!(total, 1);
     }
 
     #[tokio::test]
