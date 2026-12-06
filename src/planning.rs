@@ -2368,9 +2368,14 @@ pub fn preview(
     Ok(preview)
 }
 fn map_dispatch_prompt(path: &str, ticket: u32, ticket_path: &str, owner_decision: bool) -> String {
-    let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it. Do not resolve the ticket until its requested result is achieved.", ticket_path);
+    let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it.", ticket_path);
+    let prompt = if owner_decision {
+        prompt
+    } else {
+        format!("{prompt} Do not resolve the ticket until its requested result is achieved.")
+    };
     if owner_decision {
-        format!("{prompt} This ticket is an owner decision: only the owner can answer it. Discuss the question with the owner in this pane and propose an answer (drover_ask_question is available for that), but you must not edit the ticket's status or record its answer. The owner records the decision through Drover's Record decision form.")
+        format!("{prompt} This ticket is an owner decision: only the owner can answer it. Discuss the question with the owner in this pane and propose an answer (drover_ask_question is available for that), but never resolve the ticket, edit its status or record its answer. The owner records the decision through Drover's Record decision form.")
     } else {
         prompt
     }
@@ -4402,7 +4407,11 @@ mod tests {
         assert!(!plain.contains("owner decision"));
         let owner = map_dispatch_prompt("/m/map.md", 5, "issues/05-t.md", true);
         assert!(owner.contains("This ticket is an owner decision"));
-        assert!(owner.contains("must not edit the ticket's status or record its answer"));
+        assert!(owner.contains("never resolve the ticket, edit its status or record its answer"));
+        assert!(!owner.contains("Do not resolve the ticket until"));
+        assert!(
+            plain.ends_with("Do not resolve the ticket until its requested result is achieved.")
+        );
         assert!(owner.contains("Record decision"));
         assert!(owner.contains("drover_ask_question"));
     }

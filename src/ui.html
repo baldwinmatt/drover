@@ -1240,7 +1240,7 @@ function pruneDecisionState(target){if(target.kind!=='project')return;for(const 
 function decisionTicketNumbers(mapId) {
  try {const prefix=decisionPendingPrefix+mapId+':';return [...new Set(Object.keys(localStorage).filter(k=>k.startsWith(prefix)).map(k=>Number(k.slice(prefix.length).split(':')[0])).filter(n=>Number.isSafeInteger(n)&&n>0))];}catch{return [];}
 }
-// Frontier includes direct owner decisions; dispatch is the narrower capability.
+// Frontier includes direct owner decisions, which are dispatchable too. A decision stays pending while a linked Drover run holds the claim.
 function mapTicketFrontier(t) {return t.status==='open'&&t.claim==null&&(t.reason==null||t.reason==='needs owner decision');}
 function mapTicketDecisionPending(t) {return !!t.owner_decision&&(mapTicketFrontier(t)||(t.drover_claim&&t.status==='claimed'&&t.claim!=null&&t.reason==='claimed'));}
 function mapTicketGroup(t) {return t.status==='resolved'?'resolved':t.status==='claimed'||t.claim!=null?'claimed':mapTicketFrontier(t)?'frontier':'blocked';}
