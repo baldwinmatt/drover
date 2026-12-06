@@ -51,11 +51,11 @@ const work=mkdtempSync(join(realpathSync(tmpdir()),'d23-mvw-'));const home=join(
 const port=await freePort();let hub,browser;const opened=[];
 const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,HOME:home,DROVER_MARKVIEW_BIN:markview}});for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)return;}catch{}assert(hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}throw Error('hub did not start');};
 const stopHub=async()=>{if(hub?.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}};
-let session;
+let session,page;
 try{
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  browser.on('targetcreated',t=>opened.push(t.url()));
- const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(String(e)));
+ page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const select=selector=>page.evaluate(sel=>{const element=document.querySelector(sel);if(!element)throw Error('missing element '+sel);element.click();},selector);
  const api=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},path,body);
  await page.goto(`http://127.0.0.1:${port}/`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#project-name',{visible:true});
@@ -95,6 +95,8 @@ try{
  assert.deepEqual(errors,[]);
  console.log(`markview sessions browser test passed (${real?'REAL markview binary':'SYNTHETIC markview stand-in'}): title link, new tab, reuse, collection, stop session, missing-source banner`);
 }finally{
+ // Ask the hub to stop what this run started first: it verifies start time and argv itself.
+ try{if(hub?.exitCode===null&&page){const recorded=JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).artifact_data?.markview?.sessions??[];for(const s of recorded)await page.evaluate(async id=>{await fetch('/api/markview/'+id+'/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});},s.id).catch(()=>{});}}catch{}
  await browser?.close();await stopHub();
  // Sessions outlive the hub by design; stop only ones this run started, and only after
  // their command line proves it is our Markview on the recorded port and target.

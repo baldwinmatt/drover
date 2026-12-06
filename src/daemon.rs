@@ -8197,7 +8197,7 @@ impl Hub {
             .unwrap()
             .markview_sessions()
             .iter()
-            .filter(|s| s.running() && s.artifact_id == artifact)
+            .filter(|s| s.running() && s.artifact_id == artifact && s.kind == kind)
             .cloned()
             .collect();
         for session in existing {
@@ -8229,8 +8229,16 @@ impl Hub {
                 (av::ProcessCheck::Match, _) => {
                     // Either the source changed or the listener is dead: replace it.
                     let stale = session.clone();
-                    let _ = tokio::task::spawn_blocking(move || av::stop_markview_process(&stale))
-                        .await?;
+                    if let Err(e) =
+                        tokio::task::spawn_blocking(move || av::stop_markview_process(&stale))
+                            .await?
+                    {
+                        // Only a process that is not ours may be forgotten; otherwise keep the
+                        // record and do not start a second server beside it.
+                        if !e.record_may_end() {
+                            anyhow::bail!("Could not stop the stale Markview session: {e}");
+                        }
+                    }
                     self.store.lock().unwrap().markview_end(
                         &session.id,
                         "source changed or listener lost",
@@ -8312,10 +8320,25 @@ impl Hub {
                 (pid, None)
             }
             MarkviewKind::Review => {
-                std::fs::create_dir_all(&log_dir)
-                    .context("cannot create the Markview log directory")?;
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&log_dir)
+                        .context("cannot create the Markview log directory")?;
+                }
                 let output = log_dir.join(format!("review-{id}.out"));
-                let file = std::fs::File::create(&output).context("cannot create review output")?;
+                let file = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&output)
+                        .context("cannot create review output")?
+                };
                 let mut command = tokio::process::Command::new(&bin);
                 command
                     .args(&args)
@@ -8429,20 +8452,15 @@ impl Hub {
         let reason = match &outcome {
             Ok(true) => "stopped by owner",
             Ok(false) => "exited",
-            Err(e)
-                if e.to_string().contains("Try again")
-                    || e.to_string().contains("did not exit") =>
-            {
-                // Not verified or still running: keep the record so it can be stopped later.
-                return outcome.map(|_| ());
-            }
+            // Unverified or still running: keep the record so it can be stopped later.
+            Err(e) if !e.record_may_end() => return Err(anyhow::anyhow!("{e}")),
             Err(_) => "process no longer verified",
         };
         self.store
             .lock()
             .unwrap()
             .markview_end(session_id, reason, None)?;
-        outcome.map(|_| ())
+        outcome.map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))
     }
     /// End sessions whose process left, no longer verifies, or has been idle too long.
     async fn markview_sweep(self: &Arc<Self>) {
@@ -8511,9 +8529,18 @@ impl Hub {
                         && crate::state::now_ms().saturating_sub(session.last_used_ms) >= idle =>
                 {
                     let stopping = session.clone();
-                    let _ =
+                    let stopped =
                         tokio::task::spawn_blocking(move || av::stop_markview_process(&stopping))
                             .await;
+                    match stopped {
+                        Ok(Err(e)) if !e.record_may_end() => {
+                            // Not verified or still alive: keep the record and retry next sweep.
+                            eprintln!("Markview idle stop will retry: {e}");
+                            continue;
+                        }
+                        Err(_) => continue,
+                        _ => {}
+                    }
                     self.store.lock().unwrap().markview_end(
                         &session.id,
                         "stopped after the idle timeout",

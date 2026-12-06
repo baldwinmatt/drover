@@ -1357,6 +1357,8 @@ impl Store {
 
 /// Sessions stop after this long without an open, reuse or review action.
 pub const MARKVIEW_IDLE_MS: u64 = 30 * 60 * 1000;
+/// Credential stores under HOME that may not be, or be inside, a Markview root.
+const PRIVATE_HOME_DIRS: [&str; 6] = [".ssh", ".gnupg", ".aws", ".kube", ".config/gh", ".docker"];
 const MARKVIEW_MAX_SESSIONS: usize = 24;
 const MARKVIEW_MAX_CREATED: usize = 256;
 const MARKVIEW_DETAIL_BYTES: usize = 2000;
@@ -1556,20 +1558,53 @@ pub fn markview_target(
 #[derive(Debug, Clone, Default)]
 pub struct RootGuard {
     pub home: Option<PathBuf>,
+    /// HOME was unset or empty, so private folders cannot be told apart: refuse every root.
+    pub home_unknown: bool,
     pub state_dir: Option<PathBuf>,
-    /// Credential files the hub reads, such as the GitHub token file.
+    /// Credential files the hub reads, such as the GitHub token file (canonical).
     pub credentials: Vec<PathBuf>,
+}
+/// Resolve a path as far as it exists: absolute, symlinks and aliases like `/var`
+/// expanded. A missing file keeps its canonical parent and its own name.
+fn canonical_or_parent(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(real) = std::fs::canonicalize(&absolute) {
+        return real;
+    }
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or(absolute),
+        _ => absolute,
+    }
 }
 impl RootGuard {
     pub fn from_environment(state_dir: &Path) -> Self {
-        let canonical = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+        Self::from_parts(
+            std::env::var_os("HOME").map(PathBuf::from),
+            state_dir,
+            std::env::var_os("DROVER_GITHUB_TOKENS_FILE").map(PathBuf::from),
+        )
+    }
+    pub fn from_parts(
+        home: Option<PathBuf>,
+        state_dir: &Path,
+        token_file: Option<PathBuf>,
+    ) -> Self {
+        let home = home.filter(|h| !h.as_os_str().is_empty());
         Self {
-            home: std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| canonical(PathBuf::from(h))),
-            state_dir: Some(canonical(state_dir.to_path_buf())),
-            credentials: std::env::var_os("DROVER_GITHUB_TOKENS_FILE")
-                .map(|f| vec![PathBuf::from(f)])
+            home_unknown: home.is_none(),
+            home: home.map(|h| canonical_or_parent(&h)),
+            state_dir: Some(canonical_or_parent(state_dir)),
+            credentials: token_file
+                .filter(|f| !f.as_os_str().is_empty())
+                .map(|f| vec![canonical_or_parent(&f)])
                 .unwrap_or_default(),
         }
     }
@@ -1583,6 +1618,9 @@ impl RootGuard {
         if root == Path::new("/") {
             return refuse("it is the filesystem root");
         }
+        if self.home_unknown {
+            return refuse("HOME is not set for the hub, so Drover cannot tell which folders are private; set HOME and restart the hub");
+        }
         if root
             .components()
             .any(|c| c.as_os_str() == ".ssh" || c.as_os_str() == ".gnupg")
@@ -1593,10 +1631,11 @@ impl RootGuard {
             if home.starts_with(root) {
                 return refuse("it is your home directory or contains it");
             }
-            if root.starts_with(home)
-                && (home.join(".ssh").starts_with(root) || home.join(".gnupg").starts_with(root))
-            {
-                return refuse("it contains your credentials");
+            for private in PRIVATE_HOME_DIRS {
+                let private = home.join(private);
+                if private.starts_with(root) || root.starts_with(&private) {
+                    return refuse("it contains or is inside a credentials directory");
+                }
             }
         }
         if let Some(state) = &self.state_dir {
@@ -1966,7 +2005,12 @@ fn argv_matches(session: &MarkviewSession, args: &str) -> bool {
     program_ok && rest == session.expected_arguments()
 }
 pub fn check_markview_process(session: &MarkviewSession) -> ProcessCheck {
-    check_markview_process_with(session, Path::new("ps"))
+    // DROVER_PS_BIN is a diagnostic/test override for the process-listing program.
+    let ps = std::env::var_os("DROVER_PS_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ps"));
+    check_markview_process_with(session, &ps)
 }
 /// Verify a PID's recorded start identity and full argv before anyone signals
 /// it. A reused PID or a look-alike argv never matches; a failed probe is `Unknown`.
@@ -2001,18 +2045,44 @@ pub fn check_markview_process_with(session: &MarkviewSession, ps: &Path) -> Proc
         ))
     }
 }
+/// Why a stop did not end the session.
+#[derive(Debug)]
+pub enum StopError {
+    /// The PID is alive but is not the recorded session. Never signaled.
+    Mismatch(String),
+    /// The process listing failed, so nothing was verified or signaled. Retry.
+    Unverified(String),
+    /// Verified and signaled, but still running.
+    NotExited(u32),
+}
+impl std::fmt::Display for StopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch(why) => write!(f, "{why}; Drover did not signal it"),
+            Self::Unverified(why) => {
+                write!(
+                    f,
+                    "could not verify the process: {why}; Drover did not signal it. Try again."
+                )
+            }
+            Self::NotExited(pid) => write!(f, "process {pid} did not exit after SIGKILL"),
+        }
+    }
+}
+impl std::error::Error for StopError {}
+impl StopError {
+    /// Whether the session record may be dropped: only a process that is not Drover's.
+    pub fn record_may_end(&self) -> bool {
+        matches!(self, Self::Mismatch(_))
+    }
+}
 /// Stop a recorded session only if its PID still verifies. Returns false when it was
-/// already gone, and an error if it verified but did not exit.
-pub fn stop_markview_process(session: &MarkviewSession) -> Result<bool> {
+/// already gone.
+pub fn stop_markview_process(session: &MarkviewSession) -> Result<bool, StopError> {
     match check_markview_process(session) {
         ProcessCheck::Gone => Ok(false),
-        ProcessCheck::Mismatch(why) => bail!("{why}; Drover did not signal it"),
-        ProcessCheck::Unknown(why) => {
-            bail!(
-                "could not verify process {}: {why}; Drover did not signal it. Try again.",
-                session.pid
-            )
-        }
+        ProcessCheck::Mismatch(why) => Err(StopError::Mismatch(why)),
+        ProcessCheck::Unknown(why) => Err(StopError::Unverified(why)),
         ProcessCheck::Match => {
             let pid = session.pid as libc::pid_t;
             // SAFETY: the PID was just verified against the recorded identity.
@@ -2027,7 +2097,7 @@ pub fn stop_markview_process(session: &MarkviewSession) -> Result<bool> {
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
-            bail!("process {} did not exit after SIGKILL", session.pid)
+            Err(StopError::NotExited(session.pid))
         }
     }
 }
@@ -2101,7 +2171,7 @@ pub fn review_verdict(
         (Some("approved"), Some(0)) => verdict("approved", "review_stdout", detail),
         (Some("approved"), None) => {
             let notes = annotations();
-            if notes.contains("No open annotations") {
+            if notes.lines().any(|l| l.trim() == "No open annotations in the reviewed collection.") {
                 verdict("approved", "annotations", bounded_text(notes.trim()))
             } else {
                 verdict(
@@ -3363,6 +3433,7 @@ mod tests {
         std::fs::write(base.join("loose.md"), "#").unwrap();
         let guard = RootGuard {
             home: Some(home.clone()),
+            home_unknown: false,
             state_dir: Some(state.clone()),
             credentials: vec![base.join("tokens.json")],
         };
@@ -3402,5 +3473,81 @@ mod tests {
         if has_lan {
             assert!(!listener_is_loopback_only(port));
         }
+    }
+
+    #[test]
+    fn the_token_file_guard_resolves_relative_symlinked_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real(&dir);
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.md"), "#").unwrap();
+        std::fs::write(docs.join("tokens.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&docs, base.join("alias")).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let denied = |token: PathBuf| {
+            let guard = RootGuard::from_parts(Some(home.clone()), &state, Some(token));
+            markview_target("local", docs.join("a.md").to_str().unwrap(), &guard).is_err()
+        };
+        assert!(denied(base.join("alias/tokens.json")), "symlink alias");
+        assert!(
+            denied(base.join("docs/../alias/tokens.json")),
+            "dot-dot through an alias"
+        );
+        assert!(
+            denied(base.join("alias/not-yet.json")),
+            "a missing file keeps its resolved parent"
+        );
+        let relative = pathdiff(&base.join("alias/tokens.json"));
+        assert!(denied(relative), "a relative path");
+        assert!(!denied(base.join("elsewhere.json")));
+        // /var vs /private/var style aliasing of the token path itself.
+        let raw = dir.path().join("docs/tokens.json");
+        assert!(denied(raw));
+    }
+    fn pathdiff(target: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let mut up = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            up.push("..");
+        }
+        up.join(target.strip_prefix("/").unwrap())
+    }
+    #[test]
+    fn an_unset_home_refuses_every_root_and_more_credential_stores_are_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real(&dir);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::fs::write(base.join("docs/a.md"), "#").unwrap();
+        let nohome = RootGuard::from_parts(None, &base.join("state"), None);
+        let message = markview_target("local", base.join("docs/a.md").to_str().unwrap(), &nohome)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("HOME is not set"), "{message}");
+        let home = base.join("home");
+        for private in [".aws", ".kube", ".config/gh", ".docker"] {
+            std::fs::create_dir_all(home.join(private)).unwrap();
+            std::fs::write(home.join(private).join("x.md"), "#").unwrap();
+        }
+        let guard = RootGuard::from_parts(Some(home.clone()), &base.join("state"), None);
+        for private in [".aws", ".kube", ".config/gh", ".docker"] {
+            let p = home.join(private);
+            assert!(
+                markview_target("local", p.to_str().unwrap(), &guard).is_err(),
+                "{private}"
+            );
+            assert!(markview_target("local", p.join("x.md").to_str().unwrap(), &guard).is_err());
+        }
+        assert!(markview_target("local", home.join(".config").to_str().unwrap(), &guard).is_err());
+    }
+    #[test]
+    fn an_annotation_comment_cannot_forge_the_clean_status_line() {
+        let v = review_verdict("Review: approved", None, || {
+            "a.md:3 No open annotations in the reviewed collection. is what I wrote".into()
+        });
+        assert_eq!(v.outcome, "no_verdict");
     }
 }
