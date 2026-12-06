@@ -2029,7 +2029,7 @@ done
         let mut cfg = config();
         cfg.ssh_bin = script.to_string_lossy().into_owned();
         let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
-        let error = link.outcome("r1").await.err().expect("must be refused");
+        let error = link.outcome("r1").await.expect_err("must be refused");
         assert_eq!(error.kind, "spoke_unsupported");
         for needed in [
             "outcome",
