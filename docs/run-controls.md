@@ -35,3 +35,25 @@ node tests/browser/run-controls-live.test.mjs
 ```
 
 The normal `run-controls.test.mjs` uses controlled Herdr observations with the actual hub and Chrome, plus a clearly synthetic native client in an owned PTY connected through real Drover MCP bridges. It covers busy/approval refusal, delayed confirmation without a changed overview, immutable request IDs, changed panes, lost replies, restart, explicit reconciliation, retained questions and actual Markdown map-claim preservation. It also proves PATH/tool-text mismatch refusal, missing/adopted proof refusal, and delayed-old-handshake refusal after a same-terminal foreground replacement while the old process remains alive. Synthetic evidence is separate from the measured native matrix.
+
+## Archived unverified
+
+Archive normally needs proof that the run's recorded terminal is gone. When Drover cannot get that proof, the owner can still clean up with **Archive unverified**. It applies to a run (or the stale runs in a workstream or project) whose process cannot be verified because:
+
+- the recorded Herdr session is not the host's current target (for example a run recorded on `drover-demo` after the hub moved to `default`),
+- the recorded session is the current target but Herdr reports `server_not_running`, or
+- the remote host's spoke is gone, rebound or disconnected.
+
+It never applies when a live matching pane is seen, and it never covers open questions, pending approvals or uncertain input.
+
+What it does:
+
+- Changes Drover's records only. It sends no input to and closes no pane, in the recorded or the current session.
+- Evidence is read-only: one `herdr --session <recorded> api snapshot`. A remote run with a gone spoke is shown as "not checked: spoke unreachable" and makes no remote call.
+- The run page and the project and workstream pages list the blocking run, the reason, the evidence and the available actions before any click. The acknowledgement modal warns that a process may still be running; a persistent "Archived unverified" banner stays on the archived run and on any archived containing workstream or project.
+- Ticket claims are kept and listed; map Markdown is not edited.
+- Restore returns the run to its unverified state: the blocker and the banner come back, and the run is archived unverified again rather than normally.
+- The ledger event `run_archived_unverified` stores the recorded session, the current target and the probe result, never pane contents or prompts.
+- Permanent deletion still requires archive first. The deletion preview lists runs archived unverified (their processes are not stopped by deleting records) and held ticket claims.
+
+Verified native Exit stays available for live conversations. To remove the process itself, close the pane in Herdr.

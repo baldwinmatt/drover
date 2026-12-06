@@ -132,6 +132,25 @@ impl Store {
         anyway: bool,
         checked_runs: &[Run],
     ) -> Result<()> {
+        self.set_scope_archived_unverified(
+            scope,
+            archived,
+            anyway,
+            checked_runs,
+            &Default::default(),
+        )
+    }
+
+    /// `unverified` marks runs the owner archived without verifying their process,
+    /// keyed by run ID. Other runs archived here are verified, so their mark clears.
+    pub fn set_scope_archived_unverified(
+        &mut self,
+        scope: &Scope,
+        archived: bool,
+        anyway: bool,
+        checked_runs: &[Run],
+        unverified: &std::collections::BTreeMap<String, crate::state::UnverifiedArchive>,
+    ) -> Result<()> {
         let existing = self.data.scope_archive(scope)?.cloned();
         if let Scope::Workstream(id) = scope {
             let w = self.data.workstreams.iter().find(|w| w.id == *id).unwrap();
@@ -197,6 +216,7 @@ impl Store {
                 w.archive = None;
             }
         }
+        let mut marks = Vec::new();
         for r in self
             .data
             .runs
@@ -206,10 +226,17 @@ impl Store {
             if archived && r.archived_ms.is_none() {
                 r.archived_ms = Some(stamp.at_ms);
                 r.archive_cascade = Some(action.clone());
+                marks.push((r.id.clone(), unverified.get(&r.id).cloned()));
             } else if !archived && r.archive_cascade.as_ref() == Some(&action) {
                 r.archived_ms = None;
                 r.archive_cascade = None;
             }
+        }
+        for (id, mark) in marks {
+            match mark {
+                Some(mark) => self.data.unverified_archives.insert(id, mark),
+                None => self.data.unverified_archives.remove(&id),
+            };
         }
         if let Err(error) = self.save() {
             self.data = previous;

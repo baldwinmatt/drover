@@ -87,8 +87,31 @@ pub struct Counts {
     pub push_reports: usize,
     pub repository_watches: usize,
 }
+/// A run archived without verifying its process: deleting its records does not
+/// stop or close anything, so the owner handles the process separately.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnverifiedRun {
+    pub run_id: String,
+    pub run_name: String,
+    pub recorded_session: String,
+    pub current_target: String,
+    pub probe: String,
+}
+
+/// A ticket claim held by a selected run. Deletion never edits map Markdown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldClaim {
+    pub run_id: String,
+    pub map_id: String,
+    pub ticket: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Preview {
+    #[serde(default)]
+    pub unverified_runs: Vec<UnverifiedRun>,
+    #[serde(default)]
+    pub held_claims: Vec<HeldClaim>,
     pub target: Target,
     pub confirmation: String,
     pub counts: Counts,
@@ -368,6 +391,30 @@ impl StateData {
             .into_iter()
             .map(|(h, p)| (h, p.into_iter().collect()))
             .collect();
+        let unverified_runs = runs
+            .iter()
+            .filter_map(|r| {
+                self.unverified_archives.get(&r.id).map(|u| UnverifiedRun {
+                    run_id: r.id.clone(),
+                    run_name: r.display_name(),
+                    recorded_session: u.recorded_session.clone(),
+                    current_target: u.current_target.clone(),
+                    probe: u.probe.clone(),
+                })
+            })
+            .collect();
+        let held_claims = runs
+            .iter()
+            .filter(|r| r.holds_ticket_claim())
+            .filter_map(|r| match r.source_preview.as_ref().map(|p| &p.source) {
+                Some(crate::planning::RunSource::Map { map_id, ticket, .. }) => Some(HeldClaim {
+                    run_id: r.id.clone(),
+                    map_id: map_id.clone(),
+                    ticket: *ticket,
+                }),
+                _ => None,
+            })
+            .collect();
         // Bind the preview to all records affecting deletion or reference retention.
         // Host observations, ledger activity and unrelated status polling do not
         // invalidate it; changed shared attachments/provider evidence safely do.
@@ -376,6 +423,8 @@ impl StateData {
             &confirmation,
             &counts,
             &checkout_paths_retained,
+            &unverified_runs,
+            &held_claims,
             &projects,
             &workstreams,
             &runs,
@@ -404,6 +453,8 @@ impl StateData {
         ))?;
         let revision = crate::sha256_hex(&bytes);
         Ok(Preview {
+            unverified_runs,
+            held_claims,
             target: target.clone(),
             confirmation,
             counts,
@@ -455,6 +506,8 @@ impl StateData {
     }
     fn remove_selected(&mut self, s: &Selection) {
         let candidates = self.deletion_artifacts(s);
+        self.unverified_archives
+            .retain(|id, _| !s.runs.contains(id));
         // Preserve the uniqueness high-water marks before dropping records.
         self.project_slug_tombstones.extend(
             self.projects

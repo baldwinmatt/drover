@@ -131,6 +131,19 @@ impl CompletionIdentity {
     }
 }
 
+/// Why Drover could not verify the process of an archived run. It holds the
+/// recorded session, the current target and the read-only probe result, never
+/// pane contents or prompts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnverifiedArchive {
+    /// `target_changed`, `session_unreachable` or `spoke_unreachable`.
+    pub kind: String,
+    pub recorded_session: String,
+    pub current_target: String,
+    pub probe: String,
+    pub at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
     #[serde(default)]
@@ -242,6 +255,18 @@ impl Run {
             && (self.no_herdr_launch_attempt
                 || self.start_refused_before_input
                 || matches!(self.source_stage, Some(Preparing | Claimed)))
+    }
+
+    /// A Map run whose ticket claim is still held. Archive keeps the claim and
+    /// never edits map Markdown.
+    pub fn holds_ticket_claim(&self) -> bool {
+        self.source_request_id.is_some()
+            && !self.claim_abandoned
+            && self.source_stage != Some(crate::planning::SourceStage::Released)
+            && matches!(
+                self.source_preview.as_ref().map(|p| &p.source),
+                Some(crate::planning::RunSource::Map { .. })
+            )
     }
 
     /// A failed Map run whose ticket claim has not been confirmed released.
@@ -604,6 +629,10 @@ pub struct HostOutage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
+    /// Runs archived without verifying their process, by run ID. Kept on
+    /// Restore so the warning and blocker return; removed with the run.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unverified_archives: std::collections::BTreeMap<String, UnverifiedArchive>,
     #[serde(default)]
     pub continuation_receipts: std::collections::BTreeMap<String, crate::continuation::Receipt>,
     #[serde(default)]
@@ -1515,6 +1544,18 @@ impl Store {
 
     /// Archive changes only visibility; retain the whole run and all linked records.
     pub fn set_run_archived(&mut self, id: &str, archived: bool, anyway: bool) -> Result<Run> {
+        self.set_run_archived_unverified(id, archived, anyway, None)
+    }
+
+    /// `unverified` records that the owner archived without verifying the process.
+    /// A verified archive clears an earlier mark; Restore keeps it.
+    pub fn set_run_archived_unverified(
+        &mut self,
+        id: &str,
+        archived: bool,
+        anyway: bool,
+        unverified: Option<UnverifiedArchive>,
+    ) -> Result<Run> {
         let i = self
             .data
             .runs
@@ -1552,6 +1593,12 @@ impl Store {
         let previous = self.data.clone();
         self.data.runs[i].archived_ms = archived.then(now_ms);
         self.data.runs[i].archive_cascade = None;
+        if archived {
+            match unverified {
+                Some(mark) => self.data.unverified_archives.insert(id.to_string(), mark),
+                None => self.data.unverified_archives.remove(id),
+            };
+        }
         if let Err(error) = self.save() {
             self.data = previous;
             return Err(error);

@@ -26,6 +26,21 @@ pub struct Pane {
     pub cwd: Option<String>,
 }
 
+/// `HerdrError::kind` of a snapshot that Herdr answered with `server_not_running`.
+pub const SERVER_NOT_RUNNING: &str = "server_not_running";
+
+/// The only Herdr access Drover uses on a session other than its current
+/// target: `herdr --session <recorded> api snapshot`. It exposes no mutating
+/// call, so evidence about a stale run's recorded session cannot change it.
+#[derive(Debug, Clone)]
+pub struct SnapshotProbe(HerdrClient);
+
+impl SnapshotProbe {
+    pub async fn snapshot(&self) -> Result<Vec<Pane>, HerdrError> {
+        self.0.panes().await
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HerdrError {
     /// Local command failures use `not_installed`, `unavailable`, `timeout`,
@@ -127,6 +142,13 @@ impl HerdrClient {
 
     pub fn target(&self) -> HerdrTarget {
         HerdrTarget::tui(&self.session)
+    }
+
+    /// A read-only probe of another session of this host, with the same binary and PATH.
+    pub fn snapshot_probe(&self, session: &str) -> SnapshotProbe {
+        let mut client = self.clone();
+        client.session = session.to_string();
+        SnapshotProbe(client)
     }
 
     pub async fn panes(&self) -> Result<Vec<Pane>, HerdrError> {
@@ -379,14 +401,22 @@ impl HerdrClient {
             let line_limit = (args.starts_with(&["agent", "start"])
                 || args.starts_with(&["pane", "run"]))
                 && is_line_limit_refusal(detail);
-            let pane_busy = serde_json::from_str::<Value>(stderr.trim())
+            let error_code = serde_json::from_str::<Value>(stderr.trim())
                 .ok()
-                .is_some_and(|error| {
-                    error.pointer("/error/code").and_then(Value::as_str) == Some("agent_pane_busy")
+                .and_then(|error| {
+                    error
+                        .pointer("/error/code")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
                 });
+            let pane_busy = error_code.as_deref() == Some("agent_pane_busy");
+            let not_running = error_code.as_deref() == Some("server_not_running")
+                && args.starts_with(&["api", "snapshot"]);
             return Err(HerdrError::new(
                 if out.status.code().is_none() {
                     "signal"
+                } else if not_running {
+                    SERVER_NOT_RUNNING
                 } else if line_limit {
                     "line_limit"
                 } else if pane_busy && args.starts_with(&["agent", "start"]) {

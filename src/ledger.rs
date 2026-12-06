@@ -486,9 +486,12 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
         if old.is_some_and(|o| o.archived_ms != r.archived_ms) {
+            let unverified = r.archived_ms.and(new.unverified_archives.get(&r.id));
             out.push(event(
                 new,
-                if r.archived_ms.is_some() {
+                if unverified.is_some() {
+                    "run_archived_unverified"
+                } else if r.archived_ms.is_some() {
                     "run_archived"
                 } else {
                     "run_restored"
@@ -500,7 +503,13 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                     run: Some(&r.id),
                     artifact: None,
                 },
-                None,
+                // Session names and the probe result only; never pane contents or prompts.
+                unverified.map(|u| {
+                    format!(
+                        "{}; recorded session {}; current target {}; probe: {}",
+                        u.kind, u.recorded_session, u.current_target, u.probe
+                    )
+                }),
             ));
         }
         if old.is_some_and(|o| o.status != r.status) {
