@@ -28,7 +28,6 @@ impl Blocker {
             name: run.display_name(),
             reason: error
                 .to_string()
-                .replace("Archive refused: ", "")
                 .replace("archive host", "execution host")
                 .replace("; archive never exits panes", ""),
         }

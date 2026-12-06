@@ -1847,7 +1847,9 @@ impl Hub {
         let run = self.recorded_run(id)?;
         let panes = self.host_panes(&run.host).await;
         let run = self.record_run_observation(&run, &panes)?;
-        self.verify_archive_absence(&run).await?;
+        self.verify_archive_absence(&run)
+            .await
+            .map_err(|e| anyhow::anyhow!("Continuation refused: {e:#}"))?;
         let store = self.store.lock().unwrap();
         self.validate_recorded_endpoint(&store.data, &run)?;
         crate::continuation::preview(&store.data, &run, action)
@@ -1961,7 +1963,9 @@ impl Hub {
         original.terminal_id = attempt.previous_terminal.clone();
         original.exited_ms = attempt.preview.exited_ms;
         original.native_session = attempt.preview.native_session.clone();
-        self.verify_archive_absence(&original).await?;
+        self.verify_archive_absence(&original)
+            .await
+            .map_err(|e| anyhow::anyhow!("Continuation refused: {e:#}"))?;
         crate::continuation::native_not_running(
             attempt
                 .preview
@@ -2081,7 +2085,8 @@ impl Hub {
         self.verify_workflow_host(&expected.settings).await?;
         // Directory/host preflight cannot turn an old exit observation into current absence.
         self.verify_archive_absence(&self.recorded_run(&expected.run_id)?)
-            .await?;
+            .await
+            .map_err(|e| anyhow::anyhow!("Continuation refused: {e:#}"))?;
         self.take_authentication_admission(&format!("continuation:{request}"), &expected.settings)?;
         let (run, created) = {
             let mut store = self.store.lock().unwrap();
@@ -3678,24 +3683,25 @@ impl Hub {
         Ok(question)
     }
 
+    /// Proves the recorded terminal is gone or an exited shell. The reason is
+    /// neutral: each caller (archive, resume, deletion) names its own action.
     async fn verify_archive_absence(&self, run: &Run) -> Result<()> {
         // Scope actions still verify the recorded endpoint for failed runs with
         // no pane identity. Partial tab creation needs reconciliation.
         if run.proven_never_started() && run.pane_id.is_none() && run.terminal_id.is_none() {
             self.endpoint_for_run(run)?;
-            self.host_panes(&run.host).await.map_err(|e| {
-                anyhow::anyhow!("Archive refused: host state unknown: {}", e.message)
-            })?;
+            self.host_panes(&run.host)
+                .await
+                .map_err(|e| anyhow::anyhow!("host state unknown: {}", e.message))?;
             self.endpoint_for_run(run)?;
             return Ok(());
         }
         anyhow::ensure!(
             run.status == RunStatus::Running,
-            "Archive refused: run state is unknown or not reconciled"
+            "run state is unknown or not reconciled"
         );
         self.check_terminal_absence(run, TerminalAbsence::GoneOrExitedShell)
-            .await
-            .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
+            .await?;
         self.endpoint_for_run(run)?;
         Ok(())
     }
@@ -3766,7 +3772,7 @@ impl Hub {
                 if let Err(error) = self.verify_archive_absence(run).await {
                     blockers.push(crate::lifecycle::ArchiveBlocker {
                         run_id: run.id.clone(),
-                        reason: error.to_string(),
+                        reason: format!("Archive refused: {error:#}"),
                     });
                 }
             }
@@ -3799,7 +3805,10 @@ impl Hub {
         let mut blockers = Vec::new();
         for run in runs {
             if let Err(error) = self.verify_archive_absence(run).await {
-                blockers.push(crate::deletion::Blocker::run(run, error));
+                blockers.push(crate::deletion::Blocker::run(
+                    run,
+                    anyhow::anyhow!("{error:#}"),
+                ));
             }
         }
         blockers
@@ -4545,16 +4554,21 @@ impl Hub {
                             Ok(run) => run,
                             Err(e) => return err(e),
                         };
-                        let absence = self.verify_archive_absence(&run).await.err();
+                        let absence = self
+                            .verify_archive_absence(&run)
+                            .await
+                            .err()
+                            .map(|e| format!("{e:#}"));
                         let store = self.store.lock().unwrap();
                         let mut continuation = crate::continuation::view(&store.data, &run);
                         if let Some(error) = absence {
-                            for capability in
-                                [&mut continuation.resume, &mut continuation.launch_again]
-                            {
+                            for (label, capability) in [
+                                ("Resume", &mut continuation.resume),
+                                ("Launch again", &mut continuation.launch_again),
+                            ] {
                                 if capability.enabled {
                                     capability.enabled = false;
-                                    capability.reason = error.to_string();
+                                    capability.reason = format!("{label} unavailable: {error}");
                                 }
                             }
                         }
@@ -11699,6 +11713,63 @@ esac
         .await
         .expect("abandoned answer wait remained active");
     }
+    #[tokio::test]
+    async fn resume_tooltip_does_not_borrow_the_archive_refusal_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let run_id = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("P").unwrap();
+            let ws = store.create_workstream(&project.id, "W").unwrap();
+            let settings = crate::workflow::EffectiveLaunch {
+                agent_kind: crate::state::AgentKind::Review,
+                workstream_id: ws.id.clone(),
+                workflow_id: "w".into(),
+                workflow_revision: 1,
+                workflow_name: "W".into(),
+                host: "local".into(),
+                cwd: "/tmp".into(),
+                cli: "claude".into(),
+                model: None,
+                instructions: String::new(),
+                prompt: "task".into(),
+                final_prompt: "task".into(),
+            };
+            let run = store
+                .create_run_with_launch(&ws.id, "claude", "/tmp", "none", Some(settings))
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.exited_ms = Some(10);
+                    r.pane_id = Some("w1:p1".into());
+                    r.terminal_id = Some("t".into());
+                    r.agent_session = Some("01234567-89ab-cdef-0123-456789abcdef".into());
+                })
+                .unwrap();
+            run.id
+        };
+        let Response::Continuations { continuation, .. } =
+            hub.handle(Request::Continuations { run_id }).await
+        else {
+            panic!("missing continuation view");
+        };
+        // Resume additionally needs a process-verified macOS native session, so
+        // it can be refused for an unrelated reason here; neither may borrow the
+        // archive prefix, and Launch again exercises the absence reason itself.
+        assert!(!continuation.resume.reason.contains("Archive refused"));
+        assert!(!continuation.launch_again.enabled);
+        assert!(
+            continuation
+                .launch_again
+                .reason
+                .starts_with("Launch again unavailable: "),
+            "{}",
+            continuation.launch_again.reason
+        );
+        assert!(!continuation.launch_again.reason.contains("Archive refused"));
+    }
+
     #[tokio::test]
     async fn a_transient_missing_snapshot_never_marks_a_live_run_exited() {
         let dir = tempfile::tempdir().unwrap();
