@@ -236,6 +236,66 @@ fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     drop(f);
     crate::sync_parent(path)
 }
+const ANSWER_CONFLICTS_FILE: &str = "answer-conflicts.jsonl";
+const MAX_ANSWER_CONFLICTS: usize = 100;
+#[derive(Serialize, Deserialize)]
+struct AnswerConflict {
+    run_id: String,
+    question_id: String,
+    answered_ms: u64,
+    conflict_ms: u64,
+}
+/// Appends one bounded record per conflicted question (no answer text). Best
+/// effort: a write failure is logged and never blocks the sync batch.
+fn record_answer_conflict(dir: &Path, record: AnswerConflict) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(ANSWER_CONFLICTS_FILE);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> = existing.lines().filter(|l| !l.is_empty()).collect();
+    if lines.iter().any(|l| {
+        serde_json::from_str::<AnswerConflict>(l)
+            .is_ok_and(|r| r.run_id == record.run_id && r.question_id == record.question_id)
+    }) {
+        return;
+    }
+    let result = (|| -> Result<()> {
+        let line = serde_json::to_string(&record)?;
+        if lines.len() >= MAX_ANSWER_CONFLICTS {
+            lines.drain(..lines.len() + 1 - MAX_ANSWER_CONFLICTS);
+            let mut body = lines.join("\n");
+            body.push('\n');
+            body.push_str(&line);
+            body.push('\n');
+            let tmp = path.with_extension("jsonl.tmp");
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(tmp, &path)?;
+            return crate::sync_parent(&path);
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&path)?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        writeln!(f, "{line}")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!(
+            "could not record answer conflict for {}: {e}",
+            record.question_id
+        );
+    }
+}
 fn event(d: &mut Data, run: &str, payload: RemotePayload) {
     d.next_sequence += 1;
     d.outbox.push(RemoteEvent {
@@ -498,6 +558,15 @@ impl RemoteMcp {
                 if let Some(existing) = &q.answer {
                     if existing != &answer.answer {
                         eprintln!("conflicting answer for already-answered remote question {}; keeping saved answer and receipting replay", q.id);
+                        record_answer_conflict(
+                            &self.dir,
+                            AnswerConflict {
+                                run_id: q.run_id.clone(),
+                                question_id: q.id.clone(),
+                                answered_ms: q.answered_ms.unwrap_or(0),
+                                conflict_ms: crate::state::now_ms(),
+                            },
+                        );
                     }
                     continue;
                 }
