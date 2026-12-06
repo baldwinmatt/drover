@@ -825,6 +825,15 @@ impl Drop for AuthenticationAdmissionGuard<'_> {
     }
 }
 
+fn github_interval(name: &str, default_ms: u64) -> Duration {
+    Duration::from_millis(
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default_ms),
+    )
+}
+
 struct Hub {
     authentication: crate::cli_auth::Cache,
     authentication_admissions: Mutex<HashMap<String, crate::cli_auth::Observation>>,
@@ -844,6 +853,9 @@ struct Hub {
     host_snapshot: Mutex<Option<PaneSnapshot>>,
     github_observations: tokio::sync::Mutex<()>,
     github_session: Arc<Mutex<crate::github::Session>>,
+    /// In-memory throttles: last add-time check per repository, last manual refresh.
+    github_checked: Mutex<HashMap<String, std::time::Instant>>,
+    github_pressed: Mutex<Option<std::time::Instant>>,
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
     absences: crate::run_controls::AbsenceTracker,
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1986,6 +1998,16 @@ impl Hub {
 
     /// One bounded, read-only request for a watch that was just added.
     async fn check_added_watch(&self, project_id: &str, repository: &str) {
+        let minimum = github_interval("DROVER_GITHUB_MIN_CHECK_MS", 30_000);
+        {
+            let mut checked = self.github_checked.lock().unwrap();
+            let now = std::time::Instant::now();
+            checked.retain(|_, at| now.duration_since(*at) < minimum);
+            if checked.contains_key(repository) {
+                return;
+            }
+            checked.insert(repository.to_owned(), now);
+        }
         let _observation = self.github_observations.lock().await;
         let watch = {
             let store = self.store.lock().unwrap();
@@ -2007,13 +2029,15 @@ impl Hub {
                     Ok(check) => check,
                     Err(_) => crate::github::WatchCheck {
                         code: Some(crate::github::HealthCode::Timeout),
-                        credential_configured: client.credential_configured(&watch.repository),
+                        credential_configured: Some(
+                            client.credential_configured(&watch.repository),
+                        ),
                     },
                 }
             }
             Err(_) => crate::github::WatchCheck {
                 code: Some(crate::github::HealthCode::ConfigError),
-                credential_configured: false,
+                credential_configured: None,
             },
         };
         let _ = self
@@ -2021,6 +2045,28 @@ impl Hub {
             .lock()
             .unwrap()
             .apply_watch_check(&watch.identity(), check);
+    }
+
+    /// A manual press inside the minimum interval returns the current state.
+    fn github_press_allowed(&self) -> bool {
+        let minimum = github_interval("DROVER_GITHUB_MIN_REFRESH_MS", 5_000);
+        // Only a failing watch is protected: healthy refreshes stay immediate.
+        let failing = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .artifact_data
+            .watches
+            .iter()
+            .any(|w| w.health_code.is_some());
+        let mut pressed = self.github_pressed.lock().unwrap();
+        let now = std::time::Instant::now();
+        if failing && pressed.is_some_and(|at| now.duration_since(at) < minimum) {
+            return false;
+        }
+        *pressed = Some(now);
+        true
     }
 
     async fn refresh_github(&self) -> Result<()> {
@@ -2053,7 +2099,7 @@ impl Hub {
                                     watch.identity(),
                                     crate::github::WatchCheck {
                                         code: Some(crate::github::HealthCode::ConfigError),
-                                        credential_configured: false,
+                                        credential_configured: None,
                                     },
                                 )
                             })
@@ -2083,7 +2129,7 @@ impl Hub {
                                     watch.identity(),
                                     crate::github::WatchCheck {
                                         code: Some(crate::github::HealthCode::Timeout),
-                                        credential_configured: watch.credential_configured,
+                                        credential_configured: None,
                                     },
                                 )
                             })
@@ -5923,7 +5969,11 @@ impl Hub {
                     Ok(()) => {
                         if enabled {
                             if let Ok(repo) = crate::artifacts::repository(&repository) {
-                                self.check_added_watch(&project_id, &repo).await;
+                                // Reply now; the check lands on the card when it finishes.
+                                let hub = self.clone();
+                                tokio::spawn(async move {
+                                    hub.check_added_watch(&project_id, &repo).await;
+                                });
                             }
                         }
                         Response::Done { ok: true }
@@ -5931,10 +5981,15 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
-            Request::RefreshGitHub => match self.refresh_github().await {
-                Ok(()) => self.artifact_response(),
-                Err(e) => err(e),
-            },
+            Request::RefreshGitHub => {
+                if !self.github_press_allowed() {
+                    return self.artifact_response();
+                }
+                match self.refresh_github().await {
+                    Ok(()) => self.artifact_response(),
+                    Err(e) => err(e),
+                }
+            }
             Request::WorkstreamHistory {
                 workstream_id,
                 cursor,
@@ -7582,6 +7637,8 @@ pub async fn run_configured(
         host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
         github_session: Default::default(),
+        github_checked: Default::default(),
+        github_pressed: Default::default(),
         reconcile_retries: Default::default(),
         absences: Default::default(),
         source_launches: Default::default(),
@@ -9860,6 +9917,8 @@ mod tests {
             host_snapshot: Mutex::new(None),
             github_observations: tokio::sync::Mutex::new(()),
             github_session: Default::default(),
+            github_checked: Default::default(),
+            github_pressed: Default::default(),
             reconcile_retries: Default::default(),
             absences: Default::default(),
             source_launches: Default::default(),

@@ -8872,7 +8872,7 @@ fn lost_start_first_prompt(hold_prompt_reply: bool) {
     wait_host(&r.hub, &r.cookie, "restarted host connected", |v| {
         v["state"] == "connected"
     });
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(1250));
     assert_eq!(
         run_view(&r.hub, &r.cookie, id)["launch_prompt_outcome"],
         if hold_prompt_reply {
@@ -9620,7 +9620,7 @@ fn loopback_github_fixtures_bypass_ambient_proxies() {
 }
 
 /// Synthetic loopback GitHub: serves the raw response currently selected, or
-/// drops the connection when it is empty. `{RESET}` becomes a reset two seconds out.
+/// drops the connection when it is empty. `{RESET}` becomes a reset at the next second.
 fn github_health_fixture() -> (
     String,
     std::sync::Arc<std::sync::Mutex<String>>,
@@ -9646,7 +9646,7 @@ fn github_health_fixture() -> (
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs()
-                        + 2;
+                        + 1;
                     let raw = served
                         .lock()
                         .unwrap()
@@ -9679,7 +9679,14 @@ fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
     let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
     let project = store.create_project("P").unwrap();
     drop(store);
-    let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("DROVER_GITHUB_API_BASE", &base),
+            ("DROVER_GITHUB_MIN_REFRESH_MS", "0"),
+        ],
+    );
     let cookie = login(&h);
     let watch = |h: &Hub, cookie: &str| {
         get(h, cookie, "/api/artifacts")["artifact_data"]["watches"][0].clone()
@@ -9696,8 +9703,7 @@ fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
         .0,
         200
     );
-    let card = watch(&h, &cookie);
-    assert_eq!(card["health_code"], "no_credential", "{card}");
+    let card = wait_for_health(&h, &cookie, "no_credential");
     assert_eq!(card["credential_configured"], false);
     assert_eq!(
         card["error"],
@@ -9873,10 +9879,10 @@ fn adding_a_watch_never_waits_for_a_slow_github() {
 }
 
 /// Synthetic proof: repeated adds are throttled per repository, and a manual refresh
-/// pressed too quickly returns the current state without another request.
+/// pressed too quickly on a failing watch returns the current state without another request.
 #[test]
 fn repeat_adds_and_quick_refreshes_do_not_hammer_github() {
-    let (base, hits) = counting_github(0, "200 OK");
+    let (base, hits) = counting_github(0, "404 Not Found");
     let dir = tempfile::tempdir().unwrap();
     let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
     let project = store.create_project("P").unwrap();

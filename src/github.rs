@@ -49,6 +49,7 @@ pub enum HealthCode {
     Moved,
     ConfigError,
     Timeout,
+    Unexpected,
 }
 impl HealthCode {
     pub fn as_str(self) -> &'static str {
@@ -62,6 +63,7 @@ impl HealthCode {
             Self::Moved => "moved",
             Self::ConfigError => "config_error",
             Self::Timeout => "timeout",
+            Self::Unexpected => "unexpected",
         }
     }
     pub fn message(self) -> &'static str {
@@ -75,6 +77,7 @@ impl HealthCode {
             Self::Moved => "GitHub repository moved; attach the new PR URL or update its watch",
             Self::ConfigError => "GitHub credential configuration is invalid",
             Self::Timeout => "GitHub did not respond in time",
+            Self::Unexpected => "GitHub returned an unexpected response",
         }
     }
 }
@@ -88,19 +91,20 @@ impl std::error::Error for HealthCode {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchCheck {
     pub code: Option<HealthCode>,
-    pub credential_configured: bool,
+    /// `None` leaves the stored boolean unchanged (for example on a config error).
+    pub credential_configured: Option<bool>,
 }
 impl WatchCheck {
     pub fn healthy() -> Self {
         Self {
             code: None,
-            credential_configured: false,
+            credential_configured: None,
         }
     }
     pub fn failed(code: HealthCode) -> Self {
         Self {
             code: Some(code),
-            credential_configured: false,
+            credential_configured: None,
         }
     }
 }
@@ -110,7 +114,7 @@ pub fn classify(error: &anyhow::Error, credential_configured: bool) -> HealthCod
     let code = error
         .downcast_ref::<HealthCode>()
         .copied()
-        .unwrap_or(HealthCode::Transport);
+        .unwrap_or(HealthCode::Unexpected);
     if !credential_configured
         && matches!(
             code,
@@ -149,7 +153,12 @@ impl RepositoryWatch {
             self.health_since_ms = Some(now_ms());
         }
         self.health_code = check.code;
-        self.credential_configured = check.credential_configured;
+        if let Some(credential) = check.credential_configured {
+            self.credential_configured = credential;
+        }
+        if check.code.is_some() {
+            self.checks_unavailable = false;
+        }
         self.error = check.code.map(|code| code.message().to_string());
     }
     fn matches(&self, id: &WatchIdentity) -> bool {
@@ -359,7 +368,7 @@ impl GitHub {
             .await;
         WatchCheck {
             code: result.err().map(|e| classify(&e, credential)),
-            credential_configured: credential,
+            credential_configured: Some(credential),
         }
     }
     fn credential_scope(&self, repository: &str) -> String {
@@ -503,7 +512,8 @@ impl GitHub {
             return Err(anyhow::Error::new(match response.status().as_u16() {
                 401 => HealthCode::CredentialRejected,
                 403 => HealthCode::InsufficientAccess,
-                _ => HealthCode::Transport,
+                500..=599 => HealthCode::Transport,
+                _ => HealthCode::Unexpected,
             }));
         }
         let etag = response
@@ -511,10 +521,15 @@ impl GitHub {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let value: Value = response
-            .json()
-            .await
-            .context("GitHub returned invalid JSON")?;
+        let value: Value = response.json().await.map_err(|e| {
+            anyhow::Error::new(if e.is_timeout() {
+                HealthCode::Timeout
+            } else if e.is_decode() {
+                HealthCode::Unexpected
+            } else {
+                HealthCode::Transport
+            })
+        })?;
         let mut session = self.session.lock().unwrap();
         session.bodies.remove(&key);
         if let Some(etag) = etag.filter(|_| value.to_string().len() <= 256 * 1024) {
@@ -757,7 +772,9 @@ impl GitHub {
                         watch.identity(),
                         WatchCheck {
                             code: None,
-                            credential_configured: self.credential_configured(&watch.repository),
+                            credential_configured: Some(
+                                self.credential_configured(&watch.repository),
+                            ),
                         },
                     ));
                 }
@@ -767,7 +784,7 @@ impl GitHub {
                         watch.identity(),
                         WatchCheck {
                             code: Some(classify(&e, credential)),
-                            credential_configured: credential,
+                            credential_configured: Some(credential),
                         },
                     ))
                 }
@@ -2385,7 +2402,7 @@ mod tests {
             HealthCode,
             HealthCode,
         );
-        let cases: [Case; 7] = [
+        let cases: [Case; 8] = [
             (
                 "401",
                 401,
@@ -2432,6 +2449,13 @@ mod tests {
                 HealthCode::Transport,
             ),
             (
+                "418",
+                418,
+                vec![],
+                HealthCode::Unexpected,
+                HealthCode::Unexpected,
+            ),
+            (
                 "moved",
                 301,
                 vec![("location", "https://other.example/x".into())],
@@ -2445,7 +2469,7 @@ mod tests {
                 let (github, watch) = watch(tokens);
                 let check = github.check_watch(&watch).await;
                 assert_eq!(check.code, Some(expected), "{name} tokens={tokens}");
-                assert_eq!(check.credential_configured, tokens);
+                assert_eq!(check.credential_configured, Some(tokens));
                 let message = check.code.unwrap().message();
                 assert!(!message.contains("SECRET") && !message.contains("TOKEN"));
                 // Recovery on the same client and session.
