@@ -3003,4 +3003,28 @@ mod tests {
         assert_eq!(check_markview_process(&session), ProcessCheck::Gone);
         assert!(!stop_markview_process(&session).unwrap());
     }
+
+    #[test]
+    fn a_review_is_approved_only_by_exit_zero_and_the_last_approving_line() {
+        let unknown = || "1 open comment".to_string();
+        for exit in [Some(1), Some(137), None] {
+            let v = review_verdict("Review: approved (0 open comments)", exit, unknown);
+            assert_ne!(v.outcome, "approved", "exit {exit:?} must never approve");
+        }
+        let v = review_verdict(
+            "Review: approved\nReview: changes requested (1 open)",
+            Some(0),
+            unknown,
+        );
+        assert_eq!(
+            v.outcome, "changes_requested",
+            "the last Review line decides"
+        );
+        let v = review_verdict(
+            "Review: changes requested\nReview: approved",
+            Some(0),
+            unknown,
+        );
+        assert_eq!(v.outcome, "approved");
+    }
 }

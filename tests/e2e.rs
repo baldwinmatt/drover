@@ -12330,3 +12330,82 @@ fn real_markview_serves_a_collection_with_a_drover_owned_comment_store_and_stops
         (Some("approved"), Some("review_stdout"))
     );
 }
+
+#[test]
+fn synthetic_markview_never_idle_stops_a_review_that_is_still_waiting() {
+    let tools = MarkviewFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("DROVER_MARKVIEW_BIN", &tools.bin()),
+            ("DROVER_MARKVIEW_IDLE_SECS", "1"),
+        ],
+    );
+    let cookie = login(&h);
+    let (_, artifact) = attach_local(&h, &cookie, &docs.join("a.md"));
+    let (status, opened) = open_markview(&h, &cookie, &artifact, true);
+    assert_eq!(status, 200, "{opened}");
+    let (port, id) = (
+        opened["session"]["port"].as_u64().unwrap(),
+        opened["session"]["id"].as_str().unwrap().to_string(),
+    );
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(
+        markview_port_open(port),
+        "a review waiting for a person survives the idle timeout"
+    );
+    tools.set("verdict", "approved");
+    wait_for_state("the verdict", Duration::from_secs(15), || {
+        markview_data(&h, &cookie)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str() && s["verdict"]["outcome"] == "approved")
+    });
+}
+
+#[test]
+fn synthetic_markview_concurrent_opens_share_one_session() {
+    let tools = MarkviewFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let h = start_with(dir.path(), "demo", &[("DROVER_MARKVIEW_BIN", &tools.bin())]);
+    let cookie = login(&h);
+    let (_, artifact) = attach_local(&h, &cookie, &docs.join("a.md"));
+    let port = h.port;
+    let results: Vec<_> = (0..2)
+        .map(|_| {
+            let (cookie, artifact) = (cookie.clone(), artifact.clone());
+            std::thread::spawn(move || {
+                let host = format!("127.0.0.1:{port}");
+                let (status, _, body) = req(
+                    port,
+                    "POST",
+                    &format!("/api/artifacts/{artifact}/markview"),
+                    &host,
+                    Some(&cookie),
+                    Some(r#"{"review":false}"#),
+                );
+                (status, json(&body))
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .collect();
+    assert!(results.iter().all(|r| r.0 == 200), "{results:?}");
+    assert_eq!(results[0].1["session"]["id"], results[1].1["session"]["id"]);
+    let sessions = markview_data(&h, &cookie)["sessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(sessions.len(), 1);
+    stop_markview(&h, &cookie, sessions[0]["id"].as_str().unwrap());
+}
