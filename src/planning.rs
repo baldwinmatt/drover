@@ -3595,6 +3595,181 @@ mod tests {
             .iter()
             .any(|t| t.number == 1 && t.dispatch_eligible()));
     }
+    fn claim_op(d: &Path, ticket: u32, revision: String, token: &str) -> SourceOperation {
+        SourceOperation::Claim {
+            checkout: d.to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket,
+            revision,
+            token: token.into(),
+        }
+    }
+    fn release_op(d: &Path, ticket: u32, token: &str) -> SourceOperation {
+        SourceOperation::Release {
+            checkout: d.to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket,
+            token: token.into(),
+        }
+    }
+    #[test]
+    fn eligibility_reserves_claim_headroom_at_the_size_limit() {
+        let d = fixture();
+        let near = big_ticket(d.path(), 6, "", MAX_FILE as usize - 100);
+        let edge = big_ticket(d.path(), 7, "", MAX_FILE as usize - 128);
+        let snapshot = read(d.path());
+        let by = |n| snapshot.tickets.iter().find(|t| t.number == n).unwrap();
+        // A claim would push this write over the limit, so it is not offered.
+        assert!(!by(6).dispatch_eligible());
+        assert!(by(6).reason.as_deref().unwrap().contains("claim"));
+        let before = std::fs::read(&near).unwrap();
+        assert!(execute_sync(claim_op(d.path(), 6, snapshot.revision.clone(), "t")).is_err());
+        assert_eq!(std::fs::read(&near).unwrap(), before);
+        // At the headroom boundary even a maximum-length token still fits.
+        assert!(by(7).dispatch_eligible());
+        let token = "t".repeat(100);
+        execute_sync(claim_op(d.path(), 7, snapshot.revision.clone(), &token)).unwrap();
+        assert!(std::fs::metadata(&edge).unwrap().len() <= MAX_FILE);
+    }
+    #[test]
+    fn a_held_claim_stays_releasable_after_the_ticket_grows() {
+        let d = fixture();
+        let file = d.path().join("issues/01-ticket.md");
+        let original = std::fs::read(&file).unwrap();
+        execute_sync(claim_op(d.path(), 1, read(d.path()).revision, "held")).unwrap();
+        let mut grown = std::fs::read_to_string(&file).unwrap();
+        grown.push_str(&"x".repeat(200 * 1024));
+        std::fs::write(&file, &grown).unwrap();
+        assert_eq!(
+            read(d.path()).tickets[0].status,
+            "unreadable",
+            "normal reads still refuse it"
+        );
+        execute_sync(release_op(d.path(), 1, "held")).unwrap();
+        let released = std::fs::read_to_string(&file).unwrap();
+        assert!(released.contains("Status: open") && !released.contains("Drover claim: held"));
+        assert!(released.len() < grown.len());
+        assert!(released.len() > original.len());
+        // Past the recovery ceiling the claim cannot be confirmed: say so, never succeed silently.
+        execute_sync(claim_op(d.path(), 2, read(d.path()).revision, "huge")).unwrap();
+        let file2 = d.path().join("issues/02-ticket.md");
+        let mut huge = std::fs::read_to_string(&file2).unwrap();
+        huge.push_str(&"x".repeat(2 * 1024 * 1024));
+        std::fs::write(&file2, &huge).unwrap();
+        assert!(execute_sync(release_op(d.path(), 2, "huge")).is_err());
+        assert_eq!(std::fs::read_to_string(&file2).unwrap(), huge);
+    }
+    #[test]
+    fn a_partly_committed_decision_completes_after_the_ticket_grows() {
+        let d = fixture();
+        let map = d.path().join("map.md");
+        let original_map = std::fs::read_to_string(&map).unwrap();
+        let op = SourceOperation::Resolve {
+            location: read(d.path()).location,
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 5,
+            revision: read(d.path()).revision,
+            request_id: "partial".into(),
+            answer: "Use green".into(),
+        };
+        execute_sync(op.clone()).unwrap();
+        std::fs::write(&map, &original_map).unwrap();
+        let file = d.path().join("issues/05-ticket.md");
+        let mut grown = std::fs::read_to_string(&file).unwrap();
+        grown.push_str(&"x".repeat(200 * 1024));
+        std::fs::write(&file, &grown).unwrap();
+        execute_sync(op).unwrap();
+        assert!(std::fs::read_to_string(&map)
+            .unwrap()
+            .contains("drover-decision:5:partial:"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), grown);
+    }
+    fn run_on(s: &mut Store, ticket: u32) {
+        let preview = preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        s.create_source_run(&format!("claim-{ticket}"), &preview, "demo")
+            .unwrap();
+    }
+    #[test]
+    fn a_retired_number_returning_oversized_is_not_a_false_reconciliation() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        run_on(&mut s, 2);
+        let file = d.path().join("issues/02-ticket.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::write(&file, format!("{original}{}", "x".repeat(200 * 1024))).unwrap();
+        let map = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(map.unavailable, None);
+        assert!(s.data.planning.reconciliations.is_empty());
+        // The same ticket becoming readable again is still the same ticket.
+        std::fs::write(&file, &original).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(s.data.planning.reconciliations.is_empty());
+    }
+    #[test]
+    fn a_ticket_retired_while_unreadable_does_not_trigger_reconciliation_on_return() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        run_on(&mut s, 2);
+        let file = d.path().join("issues/02-ticket.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{original}{}", "x".repeat(200 * 1024))).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::write(&file, &original).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(s.data.planning.reconciliations.is_empty());
+    }
+    #[test]
+    fn aggregate_budget_is_a_hard_total_of_bytes_read() {
+        let d = fixture();
+        for n in 6..=45 {
+            big_ticket(d.path(), n, "", MAX_FILE as usize - 16);
+        }
+        let snapshot = read(d.path());
+        let mut total = std::fs::metadata(d.path().join("map.md")).unwrap().len();
+        for t in snapshot.tickets.iter().filter(|t| t.status != "unreadable") {
+            total += std::fs::metadata(d.path().join(&t.path)).unwrap().len();
+        }
+        assert!(total <= 4 * 1024 * 1024, "{total}");
+        assert!(snapshot.tickets.iter().any(|t| t.status == "unreadable"));
+    }
+    #[test]
+    fn utf8_file_over_the_limit_is_reported_as_too_large() {
+        let d = fixture();
+        let path = d.path().join("issues/06-wide.md");
+        // Shift the multibyte characters so one of the paddings puts the
+        // limit-plus-one cut inside a character.
+        for shift in 0..3usize {
+            let head = format!(
+                "# Wide\n\nType: build\nStatus: open\n{}\n## Body\n",
+                "y".repeat(shift)
+            );
+            let chars = (MAX_FILE as usize - head.len()) / 3 + 2;
+            std::fs::write(&path, format!("{head}{}", "字".repeat(chars))).unwrap();
+            assert!(std::fs::metadata(&path).unwrap().len() > MAX_FILE);
+            let snapshot = read(d.path());
+            let row = snapshot.tickets.iter().find(|t| t.number == 6).unwrap();
+            assert_eq!(row.status, "unreadable");
+            assert!(
+                row.reason.as_deref().unwrap().contains("128 KiB"),
+                "{shift}: {:?}",
+                row.reason
+            );
+        }
+    }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
         let d = fixture();
