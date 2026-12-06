@@ -94,6 +94,8 @@ fn build_router(
         .route("/projects/:id/default-workstream", post(default_workstream))
         .route("/projects/:id/maps", post(register_map))
         .route("/maps/:id/refresh", post(refresh_map))
+        .route("/maps/:id/lifecycle/preview", post(preview_map_lifecycle))
+        .route("/maps/:id/lifecycle", post(apply_map_lifecycle))
         .route(
             "/maps/:id/retired/:ticket/release",
             post(release_retired_ticket),
@@ -1380,6 +1382,44 @@ async fn release_retired_ticket(
         Request::ReleaseRetiredTicket {
             map_id: id,
             ticket,
+            registration_revision: body.registration_revision,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct MapLifecyclePreviewBody {
+    action: crate::planning::MapAction,
+}
+async fn preview_map_lifecycle(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<MapLifecyclePreviewBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::PreviewMapLifecycle {
+            map_id: id,
+            action: body.action,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct MapLifecycleBody {
+    action: crate::planning::MapAction,
+    registration_revision: u64,
+}
+async fn apply_map_lifecycle(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<MapLifecycleBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::ApplyMapLifecycle {
+            map_id: id,
+            action: body.action,
             registration_revision: body.registration_revision,
         },
     )

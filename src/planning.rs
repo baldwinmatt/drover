@@ -23,6 +23,58 @@ pub struct PlanningData {
     /// still point at the old ticket. Keyed by map ID, then ticket number.
     #[serde(default)]
     pub reconciliations: BTreeMap<String, BTreeMap<u32, TicketReconciliation>>,
+    /// Registrations the owner permanently detached, keyed by their retired map
+    /// ID. Runs that named the map keep reading "detached map: <title>", and the
+    /// ID can never be registered again, so nothing rebinds to a later registration.
+    #[serde(default)]
+    pub detached: BTreeMap<String, DetachedMap>,
+}
+const MAX_DETACHED_MAPS: usize = 1024;
+const MAX_DETACHED_TITLE: usize = 200;
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetachedMap {
+    pub project_id: String,
+    pub title: String,
+    pub at_ms: u64,
+}
+/// Owner archive of a registration: reversible, hub state only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapArchive {
+    pub at_ms: u64,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MapAction {
+    Archive,
+    Restore,
+    Detach,
+}
+/// Mirrors the run archive blocker: `run_id` names the linked run (or the
+/// pending decision request) that must be settled first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapBlocker {
+    pub run_id: String,
+    pub reason: String,
+}
+pub const MAP_LIFECYCLE_NOTICE: &str =
+    "The source file is not touched. No pane receives input and no ticket changes.";
+/// What an owner action would affect, bound to the registration it was read from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapLifecyclePreview {
+    pub map_id: String,
+    pub action: MapAction,
+    pub registration_revision: u64,
+    pub title: String,
+    pub host: String,
+    pub source_path: String,
+    pub runs: usize,
+    pub attachments: usize,
+    pub claims: usize,
+    /// Claims on finished runs that Detach releases; zero for the other actions.
+    pub claims_released: usize,
+    /// Linked runs that are not finished; any entry blocks Archive and Detach.
+    pub blockers: Vec<MapBlocker>,
+    pub notice: String,
 }
 /// Evidence that a reused ticket number is a different ticket than the one
 /// existing work was started against. Nothing is rebound; history is kept.
@@ -67,6 +119,10 @@ pub struct TrackedMap {
     pub location_binding: Option<String>,
     #[serde(default)]
     pub registration_revision: u64,
+    /// An archived map is frozen: no refresh, dispatch or decision, and no
+    /// "Needs you" item. Everything else is kept as it was.
+    #[serde(default)]
+    pub archive: Option<MapArchive>,
 }
 impl TrackedMap {
     /// Backfill old records from their last valid observation, never from restart time.
@@ -1453,7 +1509,211 @@ pub fn same_source_host(a: &MapSource, b: &MapSource) -> bool {
         _ => false,
     }
 }
+/// The map a run was dispatched from, if any.
+fn run_map_id(run: &crate::state::Run) -> Option<&str> {
+    match run.source_preview.as_ref().map(|p| &p.source) {
+        Some(RunSource::Map { map_id, .. }) => Some(map_id),
+        _ => None,
+    }
+}
+/// A run that has not finished: its pane may still be working on the ticket.
+fn map_run_live(run: &crate::state::Run) -> bool {
+    run.archived_ms.is_none()
+        && run.exited_ms.is_none()
+        && run.status != crate::state::RunStatus::Failed
+}
+/// Whether Drover still believes this run holds a ticket claim.
+fn map_claim_held(run: &crate::state::Run) -> bool {
+    run.source_request_id.is_some()
+        && run.source_stage.is_some()
+        && run.source_stage != Some(SourceStage::Released)
+        && !run.claim_abandoned
+}
+impl StateData {
+    pub fn map_title(map: &TrackedMap) -> String {
+        map.snapshot
+            .as_ref()
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| map.source.path.clone())
+    }
+    fn map_attachment_count(&self, map: &TrackedMap) -> usize {
+        let mut locations = BTreeSet::new();
+        locations.extend(map.location_binding.clone());
+        locations.extend(map.snapshot.as_ref().map(|s| s.location.clone()));
+        locations.insert(
+            Path::new(&map.source.checkout)
+                .join(&map.source.path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        self.artifact_data
+            .attachments
+            .iter()
+            .filter(|a| a.active)
+            .filter(|a| {
+                a.scope
+                    .attribution(self)
+                    .is_ok_and(|(project, _)| project == map.project_id)
+            })
+            .filter(|a| {
+                self.artifact_data
+                    .artifacts
+                    .iter()
+                    .find(|artifact| artifact.id == a.artifact_id)
+                    .is_some_and(|artifact| {
+                        use crate::artifacts::ArtifactIdentity::{File, UnresolvedFile};
+                        matches!(&artifact.identity,
+                            File { host, path } | UnresolvedFile { host, path }
+                                if *host == map.source.host && locations.contains(path))
+                    })
+            })
+            .count()
+    }
+    /// State-only: this never reads the source file or contacts a host.
+    pub fn map_lifecycle_preview(
+        &self,
+        id: &str,
+        action: MapAction,
+    ) -> Result<MapLifecyclePreview> {
+        let map = self
+            .planning
+            .maps
+            .iter()
+            .find(|m| m.id == id)
+            .context("unknown map")?;
+        match action {
+            MapAction::Archive => ensure!(map.archive.is_none(), "map is already archived"),
+            MapAction::Restore => ensure!(map.archive.is_some(), "map is not archived"),
+            MapAction::Detach => {}
+        }
+        let runs: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|r| run_map_id(r) == Some(id))
+            .collect();
+        let mut blockers = Vec::new();
+        if action != MapAction::Restore {
+            for run in runs.iter().filter(|r| map_run_live(r)) {
+                blockers.push(MapBlocker {
+                    run_id: run.id.clone(),
+                    reason: "Linked run is still live; wait for it to finish or archive it first"
+                        .into(),
+                });
+            }
+            if action == MapAction::Detach {
+                for (request_id, _) in self
+                    .planning
+                    .decisions
+                    .iter()
+                    .filter(|(_, record)| record.map_id == id && record.unsettled())
+                {
+                    blockers.push(MapBlocker {
+                        run_id: request_id.clone(),
+                        reason: "Reconcile the pending owner decision before detaching".into(),
+                    });
+                }
+            }
+        }
+        let claims = runs.iter().filter(|r| map_claim_held(r)).count();
+        Ok(MapLifecyclePreview {
+            map_id: id.into(),
+            action,
+            registration_revision: map.registration_revision,
+            title: Self::map_title(map),
+            host: map.source.host.clone(),
+            source_path: Path::new(&map.source.checkout)
+                .join(&map.source.path)
+                .to_string_lossy()
+                .into_owned(),
+            runs: runs.len(),
+            attachments: self.map_attachment_count(map),
+            claims,
+            claims_released: if action == MapAction::Detach {
+                claims
+            } else {
+                0
+            },
+            blockers,
+            notice: MAP_LIFECYCLE_NOTICE.into(),
+        })
+    }
+}
 impl Store {
+    /// Archive, restore or detach one registration. State-only: the source is
+    /// never read, so a missing, unavailable, offline or remote source cannot
+    /// block it. `registration_revision` must still match the preview.
+    pub fn apply_map_lifecycle(
+        &mut self,
+        id: &str,
+        action: MapAction,
+        registration_revision: u64,
+    ) -> Result<()> {
+        self.planning_edit(|data| {
+            let preview = data.map_lifecycle_preview(id, action)?;
+            ensure!(
+                preview.registration_revision == registration_revision,
+                "map registration changed since the preview; preview again"
+            );
+            ensure!(
+                preview.blockers.is_empty(),
+                "{} blocked: {}",
+                match action {
+                    MapAction::Archive => "Archive",
+                    MapAction::Restore => "Restore",
+                    MapAction::Detach => "Detach",
+                },
+                preview
+                    .blockers
+                    .iter()
+                    .map(|b| format!("{}: {}", b.run_id, b.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            match action {
+                MapAction::Archive => {
+                    let map = data.planning.maps.iter_mut().find(|m| m.id == id).unwrap();
+                    map.archive = Some(MapArchive { at_ms: now_ms() });
+                }
+                MapAction::Restore => {
+                    let map = data.planning.maps.iter_mut().find(|m| m.id == id).unwrap();
+                    map.archive = None;
+                }
+                MapAction::Detach => {
+                    ensure!(
+                        data.planning.detached.len() < MAX_DETACHED_MAPS,
+                        "too many detached maps are remembered"
+                    );
+                    let index = data.planning.maps.iter().position(|m| m.id == id).unwrap();
+                    let map = data.planning.maps.remove(index);
+                    let mut title = StateData::map_title(&map);
+                    title.truncate(
+                        title
+                            .char_indices()
+                            .nth(MAX_DETACHED_TITLE)
+                            .map_or(title.len(), |(i, _)| i),
+                    );
+                    data.planning.detached.insert(
+                        id.into(),
+                        DetachedMap {
+                            project_id: map.project_id,
+                            title,
+                            at_ms: now_ms(),
+                        },
+                    );
+                    data.planning.reconciliations.remove(id);
+                    data.planning.decisions.retain(|_, r| r.map_id != id);
+                    // The claims stay written in the source; Drover just stops
+                    // believing it holds them, so nothing retries a release.
+                    for run in data.runs.iter_mut().filter(|r| run_map_id(r) == Some(id)) {
+                        if map_claim_held(run) {
+                            run.claim_abandoned = true;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
     pub fn prepare_decision(
         &mut self,
         request_id: &str,
@@ -1467,6 +1727,7 @@ impl Store {
                 .iter()
                 .find(|map| map.id == record.map_id)
                 .context("unknown map")?;
+            ensure!(map.archive.is_none(), "map is archived; Restore it first");
             data.ensure_active_project(&map.project_id)?;
             record.authority.validate(map)?;
             if let Some(old) = data.planning.decisions.get(request_id) {
@@ -1505,6 +1766,7 @@ impl Store {
                 .iter()
                 .find(|map| map.id == record.map_id)
                 .context("unknown map")?;
+            ensure!(map.archive.is_none(), "map is archived; Restore it first");
             data.ensure_active_project(&map.project_id)?;
             record.authority.validate(map)?;
             ensure!(
@@ -1635,6 +1897,7 @@ impl Store {
                 .iter_mut()
                 .find(|m| m.id == id)
                 .context("unknown map")?;
+            ensure!(m.archive.is_none(), "map is archived; Restore it to refresh");
             ensure!(
                 &m.source == expected_source,
                 "map registration changed during refresh"
@@ -1877,6 +2140,10 @@ pub(crate) fn preview_settings(
                 .iter()
                 .find(|m| &m.id == map_id)
                 .context("unknown map")?;
+            ensure!(
+                m.archive.is_none(),
+                "map is archived; Restore it before dispatching"
+            );
             ensure!(
                 m.unavailable.is_none(),
                 "map source cannot be verified; refresh before dispatch"
@@ -2160,6 +2427,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: Some(snapshot.location.clone()),
             registration_revision: 1,
+            archive: None,
         };
         let record = DecisionRecord::new(
             &map.id,
@@ -2824,6 +3092,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         let observed = store
             .observe_map("attention", &source, Ok(read(d.path())))
@@ -3012,6 +3281,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         let first = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         assert!(first.snapshot.unwrap().tickets[2]
@@ -3091,6 +3361,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         let three_days = 3 * 24 * 3600 * 1000;
@@ -3485,6 +3756,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         let before = std::fs::metadata(&state).unwrap().modified().unwrap();
@@ -3528,6 +3800,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         let ticket = d.path().join("issues/02-ticket.md");
@@ -3594,6 +3867,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         (s, source, p, w)
@@ -3799,6 +4073,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         s.observe_map("m", &source, Err(anyhow::anyhow!("unreadable")))
@@ -3861,6 +4136,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         let expected = preview(
@@ -4111,6 +4387,7 @@ mod tests {
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         store
             .observe_map(
@@ -4156,6 +4433,193 @@ mod tests {
             store.data.planning.maps[0].snapshot.as_ref().unwrap().title,
             "Synthetic plan"
         );
+    }
+
+    fn map_run(s: &mut Store, ticket: u32, id: &str) -> crate::state::Run {
+        let preview = preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        s.create_source_run(id, &preview, "demo").unwrap().0
+    }
+    fn finish(s: &mut Store, run: &str, claimed: bool) {
+        s.update_run(run, |r| {
+            r.status = crate::state::RunStatus::Failed;
+            r.exited_ms = Some(1);
+            if claimed {
+                r.source_stage = Some(SourceStage::Claimed);
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn lifecycle_preview_counts_and_binds_confirmation_to_the_registration_revision() {
+        let d = fixture();
+        let (mut s, _, _, _) = reuse_fixture(&d);
+        let run = map_run(&mut s, 2, "claim-2");
+        finish(&mut s, &run.id, true);
+        let preview = s
+            .data
+            .map_lifecycle_preview("m", MapAction::Archive)
+            .unwrap();
+        assert_eq!(
+            (preview.runs, preview.claims, preview.claims_released),
+            (1, 1, 0)
+        );
+        assert!(preview.blockers.is_empty());
+        assert_eq!(preview.notice, MAP_LIFECYCLE_NOTICE);
+        assert!(preview.source_path.ends_with("map.md"));
+        let detach = s
+            .data
+            .map_lifecycle_preview("m", MapAction::Detach)
+            .unwrap();
+        assert_eq!(detach.claims_released, 1);
+        s.data.planning.maps[0].registration_revision += 1;
+        let error = s
+            .apply_map_lifecycle("m", MapAction::Archive, preview.registration_revision)
+            .unwrap_err();
+        assert!(error.to_string().contains("preview again"), "{error}");
+        assert!(s.data.planning.maps[0].archive.is_none());
+        let fresh = s
+            .data
+            .map_lifecycle_preview("m", MapAction::Archive)
+            .unwrap();
+        s.apply_map_lifecycle("m", MapAction::Archive, fresh.registration_revision)
+            .unwrap();
+        assert!(s.data.planning.maps[0].archive.is_some());
+    }
+
+    #[test]
+    fn a_live_linked_run_blocks_archive_and_detach_until_it_finishes() {
+        let d = fixture();
+        let (mut s, _, _, _) = reuse_fixture(&d);
+        let run = map_run(&mut s, 2, "claim-2");
+        for action in [MapAction::Archive, MapAction::Detach] {
+            let preview = s.data.map_lifecycle_preview("m", action).unwrap();
+            assert_eq!(preview.blockers.len(), 1);
+            assert_eq!(preview.blockers[0].run_id, run.id);
+            let error = s
+                .apply_map_lifecycle("m", action, preview.registration_revision)
+                .unwrap_err();
+            assert!(error.to_string().contains("blocked"), "{error}");
+        }
+        assert!(s.data.planning.maps[0].archive.is_none());
+        finish(&mut s, &run.id, true);
+        let preview = s
+            .data
+            .map_lifecycle_preview("m", MapAction::Archive)
+            .unwrap();
+        s.apply_map_lifecycle("m", MapAction::Archive, preview.registration_revision)
+            .unwrap();
+    }
+
+    #[test]
+    fn archive_freezes_the_map_and_restore_unfreezes_it_keeping_everything() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        let run = map_run(&mut s, 2, "claim-2");
+        finish(&mut s, &run.id, true);
+        let before = s.data.planning.maps[0].clone();
+        s.apply_map_lifecycle("m", MapAction::Archive, 1).unwrap();
+        let archived = &s.data.planning.maps[0];
+        assert_eq!(archived.snapshot, before.snapshot);
+        assert_eq!(archived.retired_numbers, before.retired_numbers);
+        assert_eq!(s.data.runs.len(), 1);
+        assert!(
+            !s.data.runs[0].claim_abandoned,
+            "archive leaves claims in place"
+        );
+        let refused = super::preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 1,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("archived"), "{refused}");
+        let refresh = s.observe_map("m", &source, Ok(read(d.path()))).unwrap_err();
+        assert!(refresh.to_string().contains("archived"), "{refresh}");
+        assert!(s.apply_map_lifecycle("m", MapAction::Archive, 1).is_err());
+        s.apply_map_lifecycle("m", MapAction::Restore, 1).unwrap();
+        assert!(s.data.planning.maps[0].archive.is_none());
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(s.apply_map_lifecycle("m", MapAction::Restore, 1).is_err());
+    }
+
+    #[test]
+    fn detach_keeps_history_releases_finished_claims_and_never_reads_the_source() {
+        let d = fixture();
+        let (mut s, _, _, _) = reuse_fixture(&d);
+        let run = map_run(&mut s, 2, "claim-2");
+        finish(&mut s, &run.id, true);
+        let files: Vec<_> = std::fs::read_dir(d.path().join("issues"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .chain([d.path().join("map.md")])
+            .map(|p| (std::fs::read(&p).unwrap(), p))
+            .collect();
+        // A missing source cannot block the action: it is never consulted.
+        std::fs::remove_dir_all(d.path().join("issues")).unwrap();
+        s.data.planning.maps[0].unavailable = Some("source host unavailable".into());
+        assert!(s.data.runs[0].source_release_pending());
+        s.apply_map_lifecycle("m", MapAction::Detach, 1).unwrap();
+        assert!(s.data.planning.maps.is_empty());
+        assert_eq!(s.data.planning.detached["m"].title, "Synthetic plan");
+        assert_eq!(s.data.runs.len(), 1, "runs are history");
+        assert!(s.data.runs[0].claim_abandoned);
+        assert!(!s.data.runs[0].source_release_pending());
+        assert!(s.data.runs[0].source_preview.is_some());
+        let map_md = files.iter().find(|(_, p)| p.ends_with("map.md")).unwrap();
+        assert_eq!(
+            std::fs::read(&map_md.1).unwrap(),
+            map_md.0,
+            "source untouched"
+        );
+        assert!(s
+            .data
+            .map_lifecycle_preview("m", MapAction::Detach)
+            .is_err());
+    }
+
+    #[test]
+    fn detach_is_refused_while_an_owner_decision_is_unsettled() {
+        let d = fixture();
+        let (mut s, _, _, _) = reuse_fixture(&d);
+        let map = s.data.planning.maps[0].clone();
+        let revision = map.snapshot.as_ref().unwrap().revision.clone();
+        let record = DecisionRecord::new(
+            &map.id,
+            5,
+            DecisionAuthority::for_map(&map).unwrap(),
+            revision,
+            "Synthetic choice",
+        );
+        s.prepare_decision("decision-1", record).unwrap();
+        s.data
+            .planning
+            .decisions
+            .get_mut("decision-1")
+            .unwrap()
+            .phase = DecisionPhase::Uncertain;
+        let preview = s
+            .data
+            .map_lifecycle_preview("m", MapAction::Detach)
+            .unwrap();
+        assert_eq!(preview.blockers.len(), 1);
+        assert!(s
+            .apply_map_lifecycle("m", MapAction::Detach, preview.registration_revision)
+            .is_err());
+        assert_eq!(s.data.planning.maps.len(), 1);
     }
 }
 

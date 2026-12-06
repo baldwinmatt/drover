@@ -6796,6 +6796,177 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
             .contains("Status: claimed"));
     }
 }
+fn map_lifecycle(
+    h: &Hub,
+    cookie: &str,
+    map: &str,
+    action: &str,
+    revision: Option<u64>,
+) -> (u16, serde_json::Value) {
+    let revision = revision.unwrap_or_else(|| {
+        let (status, preview) = post(
+            h,
+            cookie,
+            &format!("/api/maps/{map}/lifecycle/preview"),
+            &serde_json::json!({"action":action}).to_string(),
+        );
+        assert_eq!(status, 200, "{preview}");
+        preview["lifecycle_preview"]["registration_revision"]
+            .as_u64()
+            .unwrap()
+    });
+    post(
+        h,
+        cookie,
+        &format!("/api/maps/{map}/lifecycle"),
+        &serde_json::json!({"action":action,"registration_revision":revision}).to_string(),
+    )
+}
+fn planning_maps(h: &Hub, cookie: &str) -> serde_json::Value {
+    get(h, cookie, "/api/planning")["planning"].clone()
+}
+
+#[test]
+fn map_archive_restore_and_detach_are_state_only_and_bound_to_the_preview() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "demo");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let files: Vec<_> = ["map.md", "issues/01-ticket.md", "issues/04-ticket.md"]
+        .iter()
+        .map(|f| (f, std::fs::read(root.path().join(f)).unwrap()))
+        .collect();
+    let (status, preview) = post(
+        &h,
+        &c,
+        &format!("/api/maps/{map}/lifecycle/preview"),
+        r#"{"action":"archive"}"#,
+    );
+    assert_eq!(status, 200, "{preview}");
+    let preview = &preview["lifecycle_preview"];
+    assert_eq!(preview["runs"], 0);
+    assert_eq!(preview["attachments"], 0);
+    assert_eq!(preview["claims"], 0);
+    assert!(preview["source_path"].as_str().unwrap().ends_with("map.md"));
+    assert!(preview["notice"]
+        .as_str()
+        .unwrap()
+        .contains("source file is not touched"));
+    // A confirmation bound to another registration revision refuses.
+    let (status, stale) = map_lifecycle(&h, &c, &map, "archive", Some(99));
+    assert_eq!(status, 400, "{stale}");
+    assert!(stale["error"].as_str().unwrap().contains("preview again"));
+    assert!(planning_maps(&h, &c)["maps"][0]["archive"].is_null());
+    let (status, v) = map_lifecycle(&h, &c, &map, "archive", None);
+    assert_eq!(status, 200, "{v}");
+    assert!(v["map"]["archive"]["at_ms"].is_u64());
+    // Frozen: no refresh, dispatch preview or duplicate registration.
+    assert_eq!(
+        post(&h, &c, &format!("/api/maps/{map}/refresh"), "{}").0,
+        400
+    );
+    assert_eq!(
+        post(
+            &h,
+            &c,
+            "/api/source-launches/preview",
+            &serde_json::json!({"request":{"kind":"map","map_id":map,"ticket":2},"options":{}})
+                .to_string()
+        )
+        .0,
+        400
+    );
+    let (status, duplicate) = post(
+        &h,
+        &c,
+        &format!("/api/projects/{p}/maps"),
+        &serde_json::json!({"host":"local","path":"map.md","workstream_id":w}).to_string(),
+    );
+    assert_eq!(status, 400, "{duplicate}");
+    assert!(duplicate["error"].as_str().unwrap().contains("Restore"));
+    let (status, v) = map_lifecycle(&h, &c, &map, "restore", None);
+    assert_eq!(status, 200, "{v}");
+    assert!(v["map"]["archive"].is_null());
+    assert!(v["map"]["unavailable"].is_null(), "{v}");
+    assert_eq!(
+        post(&h, &c, &format!("/api/maps/{map}/refresh"), "{}").0,
+        200
+    );
+    // Detach with the source gone: nothing reads it.
+    let moved = root.path().with_extension("away");
+    std::fs::rename(root.path(), &moved).unwrap();
+    let (status, v) = map_lifecycle(&h, &c, &map, "detach", None);
+    assert_eq!(status, 200, "{v}");
+    std::fs::rename(&moved, root.path()).unwrap();
+    for (file, bytes) in &files {
+        assert_eq!(&std::fs::read(root.path().join(file)).unwrap(), bytes);
+    }
+    let planning = planning_maps(&h, &c);
+    assert!(planning["maps"].as_array().unwrap().is_empty());
+    assert_eq!(planning["detached"][&map]["title"], "Synthetic map");
+    assert_eq!(map_lifecycle(&h, &c, &map, "detach", Some(1)).0, 400);
+    // Re-registering the same source is a fresh registration with a new ID.
+    let fresh = register_synthetic_map(&h, &c, &p, &w, "local");
+    assert_ne!(fresh, map);
+    let planning = planning_maps(&h, &c);
+    assert_eq!(planning["maps"][0]["registration_revision"], 1);
+    assert!(planning["maps"][0]["retired_numbers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_live_linked_run_blocks_map_archive_and_detach() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let panes = state.path().join("panes.json");
+    write_pane_snapshot(&panes,r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"source-session","agent_status":"idle"}]}"#).unwrap();
+    let h = start_with(
+        state.path(),
+        "demo",
+        &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+    );
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let expected = map_preview(&h, &c, &map, 1);
+    let body = serde_json::json!({"request_id":"lifecycle-live","expected":expected}).to_string();
+    let (status, v) = post(&h, &c, "/api/source-launches", &body);
+    assert_eq!(status, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_owned();
+    wait_until("source launch", || {
+        run_view(&h, &c, &id)["status"] == "running"
+    });
+    for action in ["archive", "detach"] {
+        let (status, preview) = post(
+            &h,
+            &c,
+            &format!("/api/maps/{map}/lifecycle/preview"),
+            &serde_json::json!({"action":action}).to_string(),
+        );
+        assert_eq!(status, 200, "{preview}");
+        let preview = &preview["lifecycle_preview"];
+        assert_eq!(preview["runs"], 1);
+        assert_eq!(preview["claims"], 1);
+        assert_eq!(preview["blockers"][0]["run_id"], id);
+        let (status, refused) = map_lifecycle(&h, &c, &map, action, None);
+        assert_eq!(status, 400, "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("blocked"));
+    }
+    let planning = planning_maps(&h, &c);
+    assert!(planning["maps"][0]["archive"].is_null());
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Drover claim: lifecycle-live")
+    );
+}
+
 #[test]
 fn map_read_timeout_does_not_start_another_blocking_read() {
     let dir = tempfile::tempdir().unwrap();

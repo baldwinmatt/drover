@@ -603,7 +603,7 @@ const uncertainInputIds = r => [...(r.launch_prompt_outcome==='delivery_unknown'
 const unacknowledgedInputs = r => uncertainInputIds(r).filter(id=>!(r.delivery_acknowledgements??[]).includes(id));
 function allNeeds() {
   const items = [];
-  for(const map of D.planning.maps) {
+  for(const map of D.planning.maps.filter(map=>!map.archive)) {
     const count=map.unavailable ? null : (map.snapshot?.tickets??[]).filter(mapTicketFrontier).length;
     if(map.unavailable || count) items.push({id:'map:'+map.id,kind:'map',map,count,project_id:map.project_id,ms:map.attention_since_ms ?? map.source_problem_since_ms ?? map.snapshot?.read_ms ?? map.last_checked_ms});
   }
@@ -663,9 +663,9 @@ function mapProgress(map) {
  const tickets=[...map.snapshot.tickets].sort((a,b)=>a.number-b.number);
  return {tickets,frontier:tickets.filter(mapTicketFrontier),resolved:tickets.filter(t=>t.status==='resolved').length,total:tickets.length};
 }
-function mapSummaryText(map) {const progress=mapProgress(map);return progress?`${progress.frontier.length} frontier · ${progress.resolved}/${progress.total} resolved${map.unavailable?' · stale':''}`:`${map.unavailable?'Source unavailable':'Not yet read'} · frontier unverified`;}
+function mapSummaryText(map) {if(map.archive)return 'Archived · frozen';const progress=mapProgress(map);return progress?`${progress.frontier.length} frontier · ${progress.resolved}/${progress.total} resolved${map.unavailable?' · stale':''}`:`${map.unavailable?'Source unavailable':'Not yet read'} · frontier unverified`;}
 function mapRows(maps,presentation) {return maps.map(map=>`<div class="row map" role="treeitem" tabindex="0" data-reading-key="${esc(presentation)}:map:${esc(map.id)}" data-sel="map:${esc(map.id)}" aria-selected="${sel==='map:'+map.id}"><span class="t">◇ ${esc(map.snapshot?.title??map.source.path)}</span><span class="meta" title="${esc(mapSummaryText(map))}">${esc(mapSummaryText(map))}</span></div>`).join('');}
-function workstreamMaps(w) {return D.planning.maps.filter(map=>map.project_id===w.project_id&&map.default_workstream_id===w.id);}
+function workstreamMaps(w) {return D.planning.maps.filter(map=>!map.archive&&map.project_id===w.project_id&&map.default_workstream_id===w.id);}
 
 function rail() {
   const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
@@ -682,7 +682,7 @@ function rail() {
   if (!D.projects.length) h += `<div class="row muted">No projects yet.</div>`;
   for (const p of D.projects.filter(p=>!p.archive||drafts.includeArchived)) {
     const wss = D.workstreams.filter(w => w.project_id === p.id && matchesWorkstream(w)).sort(byPriority);
-    const maps = D.planning.maps.filter(x=>x.project_id===p.id && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name) || hit(p.slug ?? '')));
+    const maps = D.planning.maps.filter(x=>x.project_id===p.id && (!x.archive||drafts.includeArchived) && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name) || hit(p.slug ?? '')));
     if (f && !hit(p.name) && !hit(p.slug ?? '') && !wss.length && !maps.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0) + N.filter(n=>n.project_id===p.id && !n.workstream_id && !n.run).length;
     h += `<div class="row proj" role="treeitem" tabindex="0" data-reading-key="desktop:project:${esc(p.id)}" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}${p.archive?' · Archived':''}</span><span class="meta">${esc(p.priority)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
@@ -853,6 +853,8 @@ function kindSelect(key, value='none', inherit=false) {
 function runCrumb(r) { const w = wsOf(r.workstream_id); if (!w) return ''; return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
 function sourceCrumb(r) {
   const source=r.source ?? r.source_preview?.source;if(!source) return '';
+  const detached=source.kind==='map'&&!mapOf(source.map_id)&&D.planning.detached?.[source.map_id];
+  if(detached)return `<p data-detached-map>From detached map: ${esc(detached.title)} · ticket ${esc(source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>`;
   return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
 }
 function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in 0.1.1' : ''}` : 'Unverified target; controls unavailable'; }
@@ -1096,14 +1098,15 @@ function sourcePendings() {const out=[];try{for(let i=0;i<localStorage.length;i+
 window.addEventListener('storage',e=>{if(e.key?.startsWith(sourcePendingPrefix)) render();});
 function sourceStillCurrent(expected) {
   const s=expected.source;
-  if(s.kind==='map') {const map=mapOf(s.map_id);return map && !map.unavailable && map.snapshot?.revision===s.revision;}
+  if(s.kind==='map') {const map=mapOf(s.map_id);return map && !map.archive && !map.unavailable && map.snapshot?.revision===s.revision;}
   const a=D.artifact_data?.attachments.find(a=>a.id===s.attachment_id);
   return a?.active && a.revision===s.attachment_revision;
 }
 function wsOptions(project,selected) {return D.workstreams.filter(w=>w.project_id===project&&!w.archive).map(w=>`<option value="${esc(w.id)}" ${w.id===selected?'selected':''}>${esc(w.name)}</option>`).join('');}
 function projectMaps(p) {
  const maps=D.planning.maps.filter(m=>m.project_id===p.id),ws=D.planning.project_workstreams[p.id] ?? D.workstreams.find(w=>w.project_id===p.id)?.id;
- return `<h3>Maps</h3>${maps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)}${m.unavailable?' · unavailable':''}</p>`).join('')||'<p class="muted">No maps registered.</p>'}<form class="card" data-register-map="${esc(p.id)}"><strong>Register a map</strong><label>Authoritative host<select data-key="map-host:${esc(p.id)}" data-default="local">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('map-path:'+p.id,'Checkout-relative map path (for example .scratch/feature/map.md)')}<label>Default workstream<select data-key="map-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}"><option value="">No default workstream</option>${wsOptions(p.id,ws)}</select></label><button class="b">Register map</button></form><form class="actions" data-default-workstream="${esc(p.id)}"><label>Project default workstream<select data-key="project-default-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}">${wsOptions(p.id,ws)}</select></label><button class="b" ${!ws?'disabled':''}>Save default workstream</button></form>`;
+ const activeMaps=maps.filter(m=>!m.archive),archivedMaps=maps.filter(m=>m.archive);
+ return `<h3>Maps</h3>${activeMaps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)}${m.unavailable?' · unavailable':''}</p>`).join('')||'<p class="muted">No maps registered.</p>'}${archivedMaps.length?`<details data-disclosure="archived-maps:${esc(p.id)}" data-archived-maps><summary>Archived maps (${archivedMaps.length})</summary>${archivedMaps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)} · <button class="b" data-map-lifecycle="${esc(m.id)}" data-action="restore">Restore map</button></p>`).join('')}</details>`:''}<form class="card" data-register-map="${esc(p.id)}"><strong>Register a map</strong><label>Authoritative host<select data-key="map-host:${esc(p.id)}" data-default="local">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('map-path:'+p.id,'Checkout-relative map path (for example .scratch/feature/map.md)')}<label>Default workstream<select data-key="map-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}"><option value="">No default workstream</option>${wsOptions(p.id,ws)}</select></label><button class="b">Register map</button></form><form class="actions" data-default-workstream="${esc(p.id)}"><label>Project default workstream<select data-key="project-default-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}">${wsOptions(p.id,ws)}</select></label><button class="b" ${!ws?'disabled':''}>Save default workstream</button></form>`;
 }
 async function saveMapForm(f) {const id=f.dataset.registerMap,read=s=>f.querySelector(`[data-key="${CSS.escape(s)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(id)+'/maps',{map_id:f.dataset.mapId||null,host:read('map-host:'+id),path:read('map-path:'+id),workstream_id:read('map-ws:'+id)||null}),'Map registration refused');}
 function sourceForm(request,project,defaultWs,requiredHost) {
@@ -1148,7 +1151,7 @@ function decisionPendings(map,ticket) {
 }
 async function decisionDigest(value){const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));return 'sha256:'+Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');}
 async function decisionBinding(authority,revision,answerHash){return decisionDigest(JSON.stringify([decisionAuthorityKey(authority),revision,answerHash]));}
-function decisionContextMatches(mapId,ticket,pending){const map=mapOf(mapId),snapshot=map?.snapshot,project=map&&proj(map.project_id);return !!snapshot&&!!project&&!map.unavailable&&!project.archive&&!map.retired_numbers?.includes(Number(ticket))&&sameDecisionAuthority(pending.authority,decisionAuthority(map))&&snapshot.revision===pending.revision&&snapshot.tickets.some(row=>row.number===Number(ticket)&&mapTicketFrontier(row));}
+function decisionContextMatches(mapId,ticket,pending){const map=mapOf(mapId),snapshot=map?.snapshot,project=map&&proj(map.project_id);return !!snapshot&&!!project&&!map.unavailable&&!map.archive&&!project.archive&&!map.retired_numbers?.includes(Number(ticket))&&sameDecisionAuthority(pending.authority,decisionAuthority(map))&&snapshot.revision===pending.revision&&snapshot.tickets.some(row=>row.number===Number(ticket)&&mapTicketFrontier(row));}
 async function applyDecisionStatus(mapId,ticket,requestId,pending,status){
  const metadata=unconfirmedMutations.get(requestId),record=status?.record;
  const expected=pending?await decisionBinding(pending.authority,pending.revision,await decisionDigest(pending.answer.trim())):metadata?.decision_binding;
@@ -1236,7 +1239,7 @@ document.addEventListener('toggle',event=>rememberMapGroup(event.target),true);
 function mapPanel(map,selectedTicket) {
  const snapshot=map.snapshot,progress=mapProgress(map),ws=map.default_workstream_id,tickets=progress?.tickets??[],frontier=progress?.frontier??[];
  const number=n=>String(n).padStart(2,'0');
- let h=`<div class="map-toolbar"><div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div><button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button></div><h2>${esc(snapshot?.title??map.source.path)}</h2><dl class="kv"><dt>Status</dt><dd>${progress?`<span data-map-summary>${progress.resolved}/${progress.total} resolved · Frontier: ${frontier.length?frontier.map(t=>number(t.number)).join(', '):'none'}${map.unavailable?' · stale — last valid snapshot':''}</span><small class="muted" data-map-frontier-count> · ${frontier.length} frontier</small>`:`<span data-map-summary>${esc(mapSummaryText(map))}</span>`}</dd><dt>Workstream</dt><dd>${wsOf(ws)?lnk('ws:'+ws,wsOf(ws).name):'No available default workstream'}</dd><dt>Source map</dt><dd class="mono">${esc(map.source.host)}:${esc(map.source.path)}</dd><dt>Observed</dt><dd>${snapshot?'Last valid '+ago(snapshot.read_ms)+' ago':'Not yet read'}</dd></dl>${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; ${progress?'last valid state is shown':'no valid snapshot is available'}.</div>`:''}`;
+ let h=`<div class="map-toolbar"><div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div>${map.archive?`<button class="b" data-map-lifecycle="${esc(map.id)}" data-action="restore">Restore map</button>`:`<button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="archive">Archive map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="detach">Detach map</button>`}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><dl class="kv"><dt>Status</dt><dd>${progress?`<span data-map-summary>${progress.resolved}/${progress.total} resolved · Frontier: ${frontier.length?frontier.map(t=>number(t.number)).join(', '):'none'}${map.unavailable?' · stale — last valid snapshot':''}</span><small class="muted" data-map-frontier-count> · ${frontier.length} frontier</small>`:`<span data-map-summary>${esc(mapSummaryText(map))}</span>`}</dd><dt>Workstream</dt><dd>${wsOf(ws)?lnk('ws:'+ws,wsOf(ws).name):'No available default workstream'}</dd><dt>Source map</dt><dd class="mono">${esc(map.source.host)}:${esc(map.source.path)}</dd><dt>Observed</dt><dd>${snapshot?'Last valid '+ago(snapshot.read_ms)+' ago':'Not yet read'}</dd></dl>${map.archive?`<div class="perr" data-map-archived>Archived ${ago(map.archive.at_ms)} ago. Refresh, dispatch and decisions are off, and this map is out of Needs you. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.</div>`:''}${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; ${progress?'last valid state is shown':'no valid snapshot is available'}.</div>`:''}`;
  for(const number of map.retired_numbers??[]){const rc=D.planning.reconciliations?.[map.id]?.[number];if(rc){h+=`<p data-reconcile="${number}">Ticket ${number} now reads <strong>${esc(rc.new_title)}</strong> (${esc(rc.new_path)}) but earlier work was started on <strong>${esc(rc.old_title)}</strong> (${esc(rc.old_path)}): ${plural(rc.run_ids.length,'run')} and ${plural(rc.decision_ids.length,'recorded decision')} keep that history and are not rebound. Dispatch and decisions are off for this ticket only. Review them, then <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Accept new ticket ${number}</button>.</p>`;continue;}h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;}
  for(const group of progress?['frontier','claimed','blocked','resolved']:[]) {
  const members=tickets.filter(t=>mapTicketGroup(t)===group);
@@ -1246,11 +1249,11 @@ function mapPanel(map,selectedTicket) {
  if(t.owner_decision)h+='<p>This ticket declares Owner decision: yes. Only the owner can supply this answer directly; an agent run cannot answer it.</p>';
  const sourcePending=sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}));
  if(sourcePending)h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
- else if(!map.unavailable&&eligible&&!t.owner_decision&&!map.retired_numbers?.includes(t.number))h+=panelGroup('ticket-launch:'+map.id+':'+t.number,'Start agent run',null,sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host),false,'ticket-launch');
+ else if(!map.unavailable&&!map.archive&&eligible&&!t.owner_decision&&!map.retired_numbers?.includes(t.number))h+=panelGroup('ticket-launch:'+map.id+':'+t.number,'Start agent run',null,sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host),false,'ticket-launch');
  const decisions=decisionPendings(map.id,t.number),authority=decisionAuthority(map);
  for(const decision of decisions)h+=pendingDecisionForm(map.id,t.number,decision);
  if(!decisions.some(p=>sameDecisionAuthority(p.authority,authority))&&t.status==='open') {
- const form=`<form data-map-decision="${esc(map.id)}:${t.number}" data-decision-authority="${esc(JSON.stringify(authority))}" data-decision-revision="${esc(snapshot.revision)}"><label>Decision<textarea data-key="${esc(decisionDraftKey(map.id,t.number,authority))}" required maxlength="4000"></textarea></label><button class="b ${t.owner_decision?'primary':''}" data-map-answer="${esc(map.id)}:${t.number}:new:${esc(decisionAuthorityKey(authority))}" ${map.unavailable||!eligible?'disabled':''}>Record decision</button></form>`;
+ const form=`<form data-map-decision="${esc(map.id)}:${t.number}" data-decision-authority="${esc(JSON.stringify(authority))}" data-decision-revision="${esc(snapshot.revision)}"><label>Decision<textarea data-key="${esc(decisionDraftKey(map.id,t.number,authority))}" required maxlength="4000"></textarea></label><button class="b ${t.owner_decision?'primary':''}" data-map-answer="${esc(map.id)}:${t.number}:new:${esc(decisionAuthorityKey(authority))}" ${map.unavailable||map.archive||!eligible?'disabled':''}>Record decision</button></form>`;
  h+=t.owner_decision?form:`<details data-disclosure="map-record:${esc(map.id)}:${t.number}"><summary data-reading-key="map-record-summary:${esc(map.id)}:${t.number}">Record decision</summary>${form}</details>`;
  }
  h+='</div>';}
@@ -1260,6 +1263,11 @@ function mapPanel(map,selectedTicket) {
  }
  h+=`<details data-disclosure="map-location:${esc(map.id)}"><summary>Update authoritative map location</summary><form class="card" data-update-map="${esc(map.id)}"><label>Host<select data-key="mapedit:${esc(map.id)}:host" data-default="${esc(map.source.host)}">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('mapedit:'+map.id+':path','Checkout-relative map path',map.source.path)}<label>Default workstream<select data-key="mapedit:${esc(map.id)}:workstream" data-default="${esc(map.default_workstream_id)}"><option value="">No default workstream</option>${wsOptions(map.project_id,map.default_workstream_id)}</select></label><button class="b">Update map source</button></form></details>`;
  return h;
+}
+function mapLifecycleConfirmation(p) {
+ const lead={archive:'Archive this map? It stops refreshing, leaves Needs you and cannot dispatch. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.',restore:'Restore this map? Drover re-reads its source and recomputes the frontier.',detach:'Detach this map permanently? Its runs, attachments and ledger history are kept, and their map links become "detached map: '+p.title+'". It cannot be restored; registering the source again starts a new, clean registration.'}[p.action];
+ const claims=p.action==='detach'?`${p.claims} claim${p.claims===1?'':'s'} held by finished runs will be released in Drover.`:`${p.claims} claim${p.claims===1?'':'s'} held stay in place.`;
+ return `${lead}\n\nMap: ${p.title}\nSource: ${p.host}:${p.source_path}\nLinked runs: ${p.runs}\nAttachments: ${p.attachments}\nClaims: ${claims}\n\n${p.notice}`;
 }
 function documentPanel(id) {
  const pending=sourcePendings().find(p=>p.origin===JSON.stringify({kind:'document',attachment_id:id}));if(pending)return sourceForm({kind:'document',attachment_id:id},'',pending.expected.settings.workstream_id,null);
@@ -1667,6 +1675,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-check-decision]'))){const [map,ticket,request]=t.dataset.checkDecision.split(':');return checkMapDecision(map,Number(ticket),request);}
   if((t=c('[data-discard-decision]'))) {if(confirm('Discard this saved answer? This removes local recovery text only. Inspect the original source before recording another decision.')) {localStorage.removeItem(t.dataset.discardDecision);render();}return;}
   if((t=c('[data-release-retired]'))) {const [id,number]=t.dataset.releaseRetired.split(':');return act(()=>post('/maps/'+encodeURIComponent(id)+'/retired/'+number+'/release',{registration_revision:Number(t.dataset.registration)}),'Ticket release refused');}
+  if((t=c('[data-map-lifecycle]'))) {const id=t.dataset.mapLifecycle,action=t.dataset.action,project=mapOf(id)?.project_id;return act(async()=>{const preview=(await post('/maps/'+encodeURIComponent(id)+'/lifecycle/preview',{action})).lifecycle_preview;if(preview.blockers.length)throw new Error('a linked run is still live or a decision is pending: '+preview.blockers.map(b=>b.run_id+' ('+b.reason+')').join('; '));if(!confirm(mapLifecycleConfirmation(preview)))return;invalidateSourcePreview();await post('/maps/'+encodeURIComponent(id)+'/lifecycle',{action,registration_revision:preview.registration_revision});if(action==='detach'&&project)go('proj:'+project);},{archive:'Map archive refused',restore:'Map restore refused',detach:'Map detach refused'}[action]);}
   if((t=c('[data-refresh-map]'))) {invalidateSourcePreview();return act(()=>post('/maps/'+encodeURIComponent(t.dataset.refreshMap)+'/refresh',{}),'Map refresh refused');}
   if(c('[data-confirm-source]')) return confirmSource(sourcePreview);
   if((t=c('[data-check-source]'))) return checkSource(t.dataset.checkSource);

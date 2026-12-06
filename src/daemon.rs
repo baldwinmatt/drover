@@ -90,6 +90,15 @@ pub enum Request {
     RefreshMap {
         map_id: String,
     },
+    PreviewMapLifecycle {
+        map_id: String,
+        action: crate::planning::MapAction,
+    },
+    ApplyMapLifecycle {
+        map_id: String,
+        action: crate::planning::MapAction,
+        registration_revision: u64,
+    },
     PrepareMapDecision {
         map_id: String,
         ticket: u32,
@@ -532,6 +541,10 @@ pub enum Response {
         map: Option<crate::planning::TrackedMap>,
         outcome: crate::planning::DecisionOutcome,
     },
+    MapLifecyclePreview {
+        ok: bool,
+        lifecycle_preview: crate::planning::MapLifecyclePreview,
+    },
     SourcePreview {
         ok: bool,
         source_preview: crate::planning::SourcePreview,
@@ -758,6 +771,17 @@ impl Drop for LocalMapRead {
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.map_id);
     }
+}
+
+/// A detached map's claims were released by the owner, so no exited run on it
+/// has a claim left to reconcile.
+fn claim_attention(data: &crate::state::StateData, run: &Run) -> bool {
+    let detached = matches!(
+        run.source_preview.as_ref().map(|p| &p.source),
+        Some(crate::planning::RunSource::Map { map_id, .. })
+            if data.planning.detached.contains_key(map_id)
+    );
+    !detached && crate::run_controls::claim_needs_attention(data, run)
 }
 
 type MapObservationLocks = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
@@ -2437,8 +2461,7 @@ impl Hub {
         } else {
             None
         };
-        let exit_claim_attention =
-            crate::run_controls::claim_needs_attention(&self.store.lock().unwrap().data, &run);
+        let exit_claim_attention = claim_attention(&self.store.lock().unwrap().data, &run);
         RunView {
             observation_ms: (panes.is_ok()
                 && endpoint.is_ok()
@@ -2952,8 +2975,7 @@ impl Hub {
             .as_ref()
             .map(|p| p.identity().clone())
             .unwrap_or_else(|| Identity::of(&run, "unverified running process".into()));
-        let claimed_work =
-            crate::run_controls::claim_needs_attention(&self.store.lock().unwrap().data, &run);
+        let claimed_work = claim_attention(&self.store.lock().unwrap().data, &run);
         let exited_approval_pending = run.pending_exited_approval();
         let native_request_pending = run.pending_native_approval();
         Ok(View {
@@ -4798,6 +4820,33 @@ impl Hub {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
             },
+            Request::PreviewMapLifecycle { map_id, action } => {
+                let preview = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .data
+                    .map_lifecycle_preview(&map_id, action);
+                match preview {
+                    Ok(lifecycle_preview) => Response::MapLifecyclePreview {
+                        ok: true,
+                        lifecycle_preview,
+                    },
+                    Err(e) => err(e),
+                }
+            }
+            Request::ApplyMapLifecycle {
+                map_id,
+                action,
+                registration_revision,
+            } => match self
+                .apply_map_lifecycle(&map_id, action, registration_revision)
+                .await
+            {
+                Ok(Some(map)) => Response::Map { ok: true, map },
+                Ok(None) => Response::Done { ok: true },
+                Err(e) => err(e),
+            },
             Request::PrepareMapDecision {
                 map_id,
                 ticket,
@@ -5609,7 +5658,7 @@ impl Hub {
                                     || r.awaiting_owner.is_some()
                                     || r.pending_native_approval()
                                     || r.controls_unsettled()
-                                    || crate::run_controls::claim_needs_attention(&store.data, r)
+                                    || claim_attention(&store.data, r)
                                     || !r.unacknowledged_input_ids().is_empty()
                                     || (affected_by_outage(
                                         r,
@@ -7077,6 +7126,7 @@ impl Hub {
             };
             if let Some(map) = maps.iter().find(|m| {
                 m.project_id == context.project_id
+                    && m.archive.is_none()
                     && m.unavailable.is_none()
                     && crate::planning::same_source_host(&m.source, &current)
                     && m.source.checkout == current.checkout
@@ -7381,6 +7431,7 @@ impl Hub {
                 .iter()
                 .find(|m| {
                     m.project_id == project
+                        && m.archive.is_none()
                         && crate::planning::same_source_host(&m.source, &source)
                         && m.source.checkout == source.checkout
                         && m.location_binding.as_deref() == Some(path)
@@ -7406,19 +7457,32 @@ impl Hub {
                         || m.source.path != source.path
                 });
             anyhow::ensure!(
-                !data.planning.maps.iter().any(|m| m.id != id
-                    && crate::planning::same_source_host(&m.source, &source)
-                    && ((m.source.checkout == source.checkout && m.source.path == path)
-                        || (accepts_location
-                            && observed
-                                .as_ref()
-                                .ok()
-                                .is_some_and(
-                                    |next| m.location_binding.as_ref() == Some(&next.location)
-                                )))),
-                "authoritative map source is already registered"
+                !data.planning.detached.contains_key(&id),
+                "that map ID belongs to a detached registration; register the source again for a fresh map"
             );
+            if let Some(existing) = data.planning.maps.iter().find(|m| m.id != id
+                && crate::planning::same_source_host(&m.source, &source)
+                && ((m.source.checkout == source.checkout && m.source.path == path)
+                    || (accepts_location
+                        && observed
+                            .as_ref()
+                            .ok()
+                            .is_some_and(
+                                |next| m.location_binding.as_ref() == Some(&next.location)
+                            ))))
+            {
+                anyhow::ensure!(
+                    existing.archive.is_none(),
+                    "authoritative map source is already registered as an archived map ({}); Restore it instead of registering it again",
+                    existing.id
+                );
+                anyhow::bail!("authoritative map source is already registered");
+            }
             if let Some(m) = data.planning.maps.iter_mut().find(|m| m.id == id) {
+                anyhow::ensure!(
+                    m.archive.is_none(),
+                    "map is archived; Restore it before changing its registration"
+                );
                 anyhow::ensure!(
                     m.project_id == project,
                     "a map cannot move to another project"
@@ -7473,6 +7537,7 @@ impl Hub {
                     retired_tickets: Default::default(),
                     location_binding: observed.as_ref().ok().map(|s| s.location.clone()),
                     registration_revision: 1,
+                    archive: None,
                 });
             }
             Ok(())
@@ -7524,7 +7589,13 @@ impl Hub {
         let mut hosts = BTreeMap::<String, Vec<String>>::new();
         match sweep {
             SourceSweep::RefreshMaps => {
-                for map in &store.data.planning.maps {
+                for map in store
+                    .data
+                    .planning
+                    .maps
+                    .iter()
+                    .filter(|map| map.archive.is_none())
+                {
                     hosts
                         .entry(map.source.host.clone())
                         .or_default()
@@ -7547,6 +7618,47 @@ impl Hub {
             }
         }
         hosts
+    }
+    /// Hub state only: the source is never read except by Restore's own refresh,
+    /// whose failure leaves the map restored and marked unavailable.
+    async fn apply_map_lifecycle(
+        &self,
+        id: &str,
+        action: crate::planning::MapAction,
+        registration_revision: u64,
+    ) -> Result<Option<crate::planning::TrackedMap>> {
+        self.require_map(id)?;
+        // Wait out any refresh or claim write that is mid-flight for this map.
+        let observation = self.observation_lock(id);
+        let _observation = observation.lock().await;
+        self.store
+            .lock()
+            .unwrap()
+            .apply_map_lifecycle(id, action, registration_revision)?;
+        let find = || {
+            self.store
+                .lock()
+                .unwrap()
+                .data
+                .planning
+                .maps
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+        };
+        match action {
+            crate::planning::MapAction::Detach => Ok(None),
+            crate::planning::MapAction::Archive => find().map(Some).context("unknown map"),
+            // Re-read the source to recompute the frontier. A failed read is
+            // recorded on the map; it must not undo the restore.
+            crate::planning::MapAction::Restore => self
+                .refresh_map_locked(id)
+                .await
+                .ok()
+                .or_else(find)
+                .map(Some)
+                .context("unknown map"),
+        }
     }
     fn require_map(&self, id: &str) -> Result<()> {
         crate::planning::valid_id(id)?;
@@ -7598,6 +7710,10 @@ impl Hub {
                 .find(|m| m.id == id)
                 .context("unknown map")?
                 .clone();
+            anyhow::ensure!(
+                map.archive.is_none(),
+                "map is archived; Restore it to refresh"
+            );
             let checkout = s
                 .data
                 .projects
@@ -11705,8 +11821,196 @@ for line in sys.stdin:
             retired_tickets: Default::default(),
             location_binding: None,
             registration_revision: 1,
+            archive: None,
         });
         ("m".into(), 1)
+    }
+
+    async fn registered_map(hub: &Hub, dir: &Path) -> crate::planning::TrackedMap {
+        std::fs::create_dir_all(dir.join("issues")).unwrap();
+        std::fs::write(dir.join("map.md"), "# Lifecycle map\n").unwrap();
+        std::fs::write(
+            dir.join("issues/01-first.md"),
+            "# First\nType: task\nStatus: open\n\n## Demo\nFixture only.\n",
+        )
+        .unwrap();
+        let project = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Lifecycle").unwrap();
+            store
+                .data
+                .projects
+                .iter_mut()
+                .find(|p| p.id == project.id)
+                .unwrap()
+                .checkouts
+                .insert(LOCAL_HOST.into(), dir.to_string_lossy().into());
+            store.save().unwrap();
+            project.id
+        };
+        hub.register_map(None, &project, LOCAL_HOST, "map.md", None)
+            .await
+            .unwrap()
+    }
+    async fn lifecycle(hub: &Arc<Hub>, map: &str, action: crate::planning::MapAction) -> Response {
+        let revision = hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .map_lifecycle_preview(map, action)
+            .unwrap()
+            .registration_revision;
+        hub.handle(Request::ApplyMapLifecycle {
+            map_id: map.into(),
+            action,
+            registration_revision: revision,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn archived_map_refuses_a_duplicate_registration_and_offers_restore() {
+        use crate::planning::MapAction;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let map = registered_map(&hub, dir.path()).await;
+        assert!(matches!(
+            lifecycle(&hub, &map.id, MapAction::Archive).await,
+            Response::Map { ok: true, .. }
+        ));
+        let error = hub
+            .register_map(None, &map.project_id, LOCAL_HOST, "map.md", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("archived") && error.contains("Restore"),
+            "{error}"
+        );
+        assert_eq!(hub.store.lock().unwrap().data.planning.maps.len(), 1);
+        // The archived registration cannot be edited or refreshed either.
+        assert!(hub.refresh_map(&map.id).await.is_err());
+        assert!(hub
+            .register_map(
+                Some(map.id.clone()),
+                &map.project_id,
+                LOCAL_HOST,
+                "map.md",
+                None
+            )
+            .await
+            .is_err());
+        match lifecycle(&hub, &map.id, MapAction::Restore).await {
+            Response::Map { map: restored, .. } => {
+                assert!(restored.archive.is_none());
+                assert_eq!(restored.unavailable, None, "restore re-read the source");
+                assert_eq!(restored.snapshot.unwrap().tickets.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_of_a_missing_source_still_restores_and_marks_it_unavailable() {
+        use crate::planning::MapAction;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let map = registered_map(&hub, dir.path()).await;
+        lifecycle(&hub, &map.id, MapAction::Archive).await;
+        std::fs::remove_file(dir.path().join("map.md")).unwrap();
+        match lifecycle(&hub, &map.id, MapAction::Restore).await {
+            Response::Map { map: restored, .. } => {
+                assert!(restored.archive.is_none());
+                assert!(restored.unavailable.is_some());
+                assert!(restored.snapshot.is_some(), "last valid snapshot kept");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_with_a_missing_source_then_re_register_starts_fresh() {
+        use crate::planning::MapAction;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let map = registered_map(&hub, dir.path()).await;
+        {
+            let mut store = hub.store.lock().unwrap();
+            store.data.planning.maps[0].retired_numbers.insert(7);
+            store.data.planning.maps[0]
+                .retired_tickets
+                .insert(7, ("issues/07.md".into(), "Old".into()));
+            store.save().unwrap();
+        }
+        std::fs::remove_file(dir.path().join("map.md")).unwrap();
+        assert!(matches!(
+            lifecycle(&hub, &map.id, MapAction::Detach).await,
+            Response::Done { ok: true }
+        ));
+        assert!(hub.store.lock().unwrap().data.planning.maps.is_empty());
+        std::fs::write(dir.path().join("map.md"), "# Lifecycle map\n").unwrap();
+        // The retired ID can never rebind to a later registration.
+        let error = hub
+            .register_map(
+                Some(map.id.clone()),
+                &map.project_id,
+                LOCAL_HOST,
+                "map.md",
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("detached"), "{error}");
+        let fresh = hub
+            .register_map(None, &map.project_id, LOCAL_HOST, "map.md", None)
+            .await
+            .unwrap();
+        assert_ne!(fresh.id, map.id);
+        assert!(fresh.retired_numbers.is_empty() && fresh.retired_tickets.is_empty());
+        assert_eq!(fresh.registration_revision, 1);
+        let store = hub.store.lock().unwrap();
+        assert_eq!(store.data.planning.detached[&map.id].title, "Lifecycle map");
+    }
+
+    #[test]
+    fn the_ledger_records_archive_restore_detach_and_released_claims() {
+        use crate::planning::{DetachedMap, MapArchive};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (id, _) = retired_map(&hub, dir.path());
+        let old = hub.store.lock().unwrap().data.clone();
+        let mut archived = old.clone();
+        archived.planning.maps[0].archive = Some(MapArchive { at_ms: 1 });
+        let kinds = |from: &crate::state::StateData, to: &crate::state::StateData| {
+            crate::ledger::changes(from, to)
+                .into_iter()
+                .map(|e| (e.kind, e.outcome))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(&old, &archived),
+            [("map_archived".to_string(), Some(id.clone()))]
+        );
+        assert_eq!(
+            kinds(&archived, &old),
+            [("map_restored".to_string(), Some(id.clone()))]
+        );
+        let mut detached = old.clone();
+        let project_id = detached.planning.maps.remove(0).project_id;
+        detached.planning.detached.insert(
+            id.clone(),
+            DetachedMap {
+                project_id,
+                title: "Title".into(),
+                at_ms: 1,
+            },
+        );
+        assert_eq!(
+            kinds(&old, &detached),
+            [("map_detached".to_string(), Some(id))]
+        );
     }
 
     #[tokio::test]

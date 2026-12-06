@@ -316,6 +316,24 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
             out.push(e);
         }
+        if previous.is_some_and(|p| p.archive.is_some() != m.archive.is_some()) {
+            out.push(event(
+                new,
+                if m.archive.is_some() {
+                    "map_archived"
+                } else {
+                    "map_restored"
+                },
+                "owner",
+                EventContext {
+                    ws: None,
+                    project: Some(&m.project_id),
+                    run: None,
+                    artifact: None,
+                },
+                Some(m.id.clone()),
+            ));
+        }
         if let Some(snapshot) = &m.snapshot {
             for t in &snapshot.tickets {
                 let before = previous
@@ -341,6 +359,22 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             }
         }
     }
+    for (id, detached) in &new.planning.detached {
+        if !old.planning.detached.contains_key(id) {
+            out.push(event(
+                new,
+                "map_detached",
+                "owner",
+                EventContext {
+                    ws: None,
+                    project: Some(&detached.project_id),
+                    run: None,
+                    artifact: None,
+                },
+                Some(id.clone()),
+            ));
+        }
+    }
     for r in &new.runs {
         let old = old.runs.iter().find(|o| o.id == r.id);
         let old_decisions = old.map(|r| r.auto_close.decisions.len()).unwrap_or(0);
@@ -360,6 +394,27 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             entry.at_ms = decision.at_ms;
             entry.auto_close = Some(decision.clone());
             out.push(entry);
+        }
+        if let (Some(before), Some(crate::planning::RunSource::Map { map_id, ticket, .. })) =
+            (old, r.source_preview.as_ref().map(|p| &p.source))
+        {
+            if !before.claim_abandoned
+                && r.claim_abandoned
+                && new.planning.detached.contains_key(map_id)
+            {
+                out.push(event(
+                    new,
+                    "map_claim_released",
+                    "owner",
+                    EventContext {
+                        ws: Some(&r.workstream_id),
+                        project: None,
+                        run: Some(&r.id),
+                        artifact: None,
+                    },
+                    Some(format!("{map_id}:{ticket}")),
+                ));
+            }
         }
         if old.is_none() {
             out.push(event(
