@@ -18,11 +18,16 @@ FAKE_SSH = '''#!/bin/sh
 echo "$@" >> "$FAKE_HOME/ssh-calls"
 [ -n "$FAKE_DOWN" ] && { echo "ssh: connect failed" >&2; exit 255; }
 case "$*" in *"cat >"*) [ -n "$FAKE_FAIL_UPLOAD" ] && { echo "disk full" >&2; exit 1; } ;; esac
+case "$*" in *"rm -f"*) [ -n "$FAKE_FAIL_RM" ] && { echo "rm lost" >&2; exit 1; } ;; esac
+[ -n "$FAKE_NOHASH_BIN" ] && PATH="$FAKE_NOHASH_BIN:$PATH"
 while [ "$#" -gt 0 ]; do
   case "$1" in --) shift; break ;; -o) shift 2 ;; -*) shift ;; *) break ;; esac
 done
 shift
-cd "$FAKE_HOME" && HOME="$FAKE_HOME" exec sh -c "$*"
+cd "$FAKE_HOME" || exit 1
+export HOME="$FAKE_HOME"
+case "$*" in *"cat >"*) [ -n "$FAKE_TRUNCATE" ] && { head -c 20 | sh -c "$*"; exit $?; } ;; esac
+exec sh -c "$*"
 '''
 
 
@@ -34,12 +39,14 @@ def binary(path, label, staged=None, installed=None, token='', mode=0o755):
             return 'sleep 30'
         if value == 'fail':
             return 'exit 1'
+        if value == 'status124':
+            return 'exit 124'
         return f'echo "drover {value}"'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         '#!/bin/sh\n# ' + token + '\n'
         'if [ "$1" = --version ]; then\n'
-        f'  case "$0" in *.new) {behave(staged or label)} ;; *) {behave(installed or label)} ;; esac\n'
+        f'  case "$0" in *.new*) {behave(staged or label)} ;; *) {behave(installed or label)} ;; esac\n'
         '  exit 0\nfi\necho spoke-running\n')
     path.chmod(mode)
 
@@ -73,7 +80,7 @@ class UpgradeTests(unittest.TestCase):
 
     def no_stage_files(self, folder=None):
         folder = folder or self.remote.parent
-        self.assertEqual([p.name for p in folder.iterdir() if p.name.endswith('.new')], [])
+        self.assertEqual([p.name for p in folder.iterdir() if '.new' in p.name], [])
 
     def test_fresh_install_reports_label_and_keeps_state(self):
         binary(self.new, '0.1.0 (abc1234 clean)')
@@ -162,6 +169,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('restored', result.stderr)
         self.assertIn('old0000', self.version(self.remote))
+        self.assertIn('old0000', result.stderr)
         self.no_stage_files()
 
     def test_first_install_that_breaks_after_swap_is_removed(self):
@@ -228,6 +236,70 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('abc1234', self.version(self.home / "my dir/it's $HOME;drover"))
         self.no_stage_files(self.home / 'my dir')
+
+    def test_directory_empty_or_slash_path_is_refused_before_staging(self):
+        (self.home / 'dd').mkdir()
+        binary(self.new, '0.1.0 (abc1234 clean)')
+        for path in ['dd', '', 'dd/', '~', '.']:
+            with self.subTest(path=path):
+                result = self.run_script('--remote-path', path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('nothing was changed', result.stderr)
+                self.assertNotIn('already broken', result.stderr)
+                self.assertEqual(sorted(p.name for p in (self.home / 'dd').iterdir()), [])
+                self.assertEqual([p.name for p in self.home.iterdir() if '.new' in p.name], [])
+
+    def test_another_runs_staged_file_is_not_touched(self):
+        other = Path(str(self.remote) + '.new')
+        other.parent.mkdir(parents=True)
+        other.write_text('another run staging')
+        binary(self.new, '0.1.0 (abc1234 clean)')
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(other.read_text(), 'another run staging')
+
+    def test_truncated_upload_is_detected_before_running_it(self):
+        binary(self.remote, '0.1.0 (old0000 clean)')
+        binary(self.new, '0.1.0 (abc1234 clean)')
+        result = self.run_script(env={'FAKE_TRUNCATE': '1'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not match', result.stderr)
+        self.assertIn('unchanged', result.stderr)
+        self.assertIn('old0000', self.version(self.remote))
+        self.no_stage_files()
+
+    def test_no_hash_tool_never_claims_up_to_date_on_the_label_alone(self):
+        stubs = self.root / 'stubs'
+        stubs.mkdir()
+        for name in ['sha256sum', 'shasum']:
+            (stubs / name).write_text('#!/bin/sh\nexit 1\n')
+            (stubs / name).chmod(0o755)
+        binary(self.remote, '0.1.0 (abc1234 dirty)', token='one')
+        binary(self.new, '0.1.0 (abc1234 dirty)', token='two')
+        result = self.run_script(env={'FAKE_NOHASH_BIN': str(stubs)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('already up to date', result.stdout)
+        self.assertIn('two', self.remote.read_text())
+
+    def test_remote_timeout_status_reads_as_timed_out(self):
+        binary(self.remote, '0.1.0 (old0000 clean)')
+        binary(self.new, '0.1.0 (abc1234 clean)', staged='status124')
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('timed out', result.stderr)
+
+    def test_failed_cleanup_after_a_good_install_is_a_warning(self):
+        binary(self.new, '0.1.0 (abc1234 clean)')
+        result = self.run_script(env={'FAKE_FAIL_RM': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('warning', result.stderr)
+        self.assertIn('abc1234', self.version(self.remote))
+
+    def test_path_keeps_trailing_space(self):
+        binary(self.new, '0.1.0 (abc1234 clean)')
+        result = self.run_script('--remote-path', 'sp ')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / 'sp ').exists())
 
     def test_no_host_key_options_are_added(self):
         binary(self.new, '0.1.0 (abc1234 clean)')
