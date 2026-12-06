@@ -34,7 +34,7 @@ try {
  // Help is static, covers the login field, and offers no token input.
  await activate(page,'[data-panel-group="github-help:p"] > summary');
  const help=await page.$eval('[data-github-help]',e=>e.textContent);
- for(const text of ['DROVER_GITHUB_TOKENS_FILE','0600','Pull requests','Commit statuses','Checks','Administration','Contents','Metadata','does not select the token'])assert(help.includes(text),text);
+ for(const text of ['DROVER_GITHUB_TOKENS_FILE','0600','Pull requests','Commit statuses','Checks','Administration','Contents','Metadata','does not select the token','resource owner','Your GitHub login','lowercase owner login','restart the hub','re-reads the file on each refresh','read-only token','only whether a credential is configured'])assert(help.includes(text),text);
  assert.equal(await page.$$eval('[data-github-help] input,[data-github-help] textarea',e=>e.length),0,'help must not accept a token');
  // Adding a watch checks once, automatically, and shows the typed result on the card.
  const before=hits;
