@@ -1709,7 +1709,18 @@ impl Store {
                         for t in &old.tickets {
                             if !next.tickets.iter().any(|n| n.number == t.number) {
                                 m.retired_numbers.insert(t.number);
-                                m.retired_tickets.insert(t.number, (t.path.clone(), t.title.clone()));
+                                // An unresolved reconciliation keeps the identity the old
+                                // work was started against, so a returning replacement is
+                                // never mistaken for it.
+                                let reconciled = data
+                                    .planning
+                                    .reconciliations
+                                    .get(id)
+                                    .is_some_and(|by_number| by_number.contains_key(&t.number));
+                                if !reconciled {
+                                    m.retired_tickets
+                                        .insert(t.number, (t.path.clone(), t.title.clone()));
+                                }
                             }
                         }
                         for t in &mut next.tickets {

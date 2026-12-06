@@ -100,6 +100,28 @@ try {
  // An owner-only frontier gets exactly one counted item and no dispatch authorization.
  ticket(6,'open','Owner decision: yes\n');await refresh();assert.equal((await mapNeeds()).all[0].count,1);assert((await mapNeeds()).all[0].ms>=originalAge);assert.equal(await page.$('[data-map-ticket="6"] [data-source-preview]'),null);if(evidence)await page.screenshot({path:join(evidence,'map-attention-owner-only.png'),fullPage:true});
  ticket(6,'resolved');await refresh();assert.equal((await mapNeeds()).all.length,0);
+ // Re-charting under reused numbers refreshes the map and reconciles only numbers with recorded history.
+ // Ticket 1 carries the committed owner decision recorded above; the other numbers carry none.
+ const recharted=n=>join(checkout,`issues/${String(n).padStart(2,'0')}-new.md`),original=n=>join(checkout,`issues/${String(n).padStart(2,'0')}-work.md`);
+ const savedOriginals=[];for(let n=1;n<=11;n++){savedOriginals[n]=readFileSync(original(n),'utf8');renameSync(original(n),join(dir,`parked-${n}.md`));}
+ await refresh();
+ for(let n=1;n<=11;n++)writeFileSync(recharted(n),`# Recharted ${n}\nType: task\nStatus: open\n`);
+ await refresh();
+ assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^0\/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11/,'the map shows the new frontier instead of a source problem');
+ const panel=await page.$eval('[data-reconcile="1"]',e=>e.textContent);
+ assert.match(panel,/Recharted 1/);assert.match(panel,/Work 1/);assert.match(panel,/0 runs/);assert.match(panel,/1 recorded decision/);
+ assert.equal(await page.$('[data-reconcile="2"]'),null,'numbers with no recorded work are simply refreshed');
+ assert.equal(await page.$('[data-map-ticket="1"] [data-source-preview]'),null,'dispatch is off for the reconciled ticket');
+ assert.notEqual(await page.$('[data-map-ticket="2"] [data-source-preview]'),null,'other tickets stay dispatchable');
+ assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).unavailable,null);
+ // A replacement that vanishes and returns is still not silently accepted.
+ const keep=readFileSync(recharted(1),'utf8');rmSync(recharted(1));await refresh();writeFileSync(recharted(1),keep);await refresh();
+ assert.notEqual(await page.$('[data-reconcile="1"]'),null,'still awaiting the owner after a second disappearance');
+ await page.click('[data-release-retired^="'+map+':1"]');await page.waitForFunction(()=>!document.querySelector('[data-reconcile="1"]'));
+ assert.notEqual(await page.$('[data-map-ticket="1"] [data-source-preview]'),null,'accepting restores dispatch for that ticket');
+ assert.deepEqual((await api('/planning')).planning.reconciliations[map]??{},{});
+ for(let n=1;n<=11;n++){rmSync(recharted(n));writeFileSync(original(n),savedOriginals[n]);}await refresh();
+ assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');
  // Denied browser storage falls back safely to in-memory disclosure state.
  await page.evaluate(()=>{Object.defineProperty(window,'localStorage',{configurable:true,get(){throw Error('Storage denied');}});render();document.querySelector('[data-map-group="resolved"]').open=true;});await new Promise(r=>setTimeout(r,50));await page.evaluate(()=>render());assert(await page.$eval('[data-map-group="resolved"]',e=>e.open));
  const denied=await browser.newPage();denied.on('pageerror',e=>errors.push(String(e)));await denied.evaluateOnNewDocument(()=>Object.defineProperty(window,'localStorage',{configurable:true,get(){throw Error('Storage denied at startup');}}));await denied.goto(`http://127.0.0.1:${port}/#map:${map}`);await denied.waitForSelector('[data-map-summary]');assert.equal(await denied.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');await denied.close();
