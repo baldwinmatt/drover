@@ -4611,15 +4611,15 @@ mod tests {
             .get_mut("decision-1")
             .unwrap()
             .phase = DecisionPhase::Uncertain;
-        let preview = s
-            .data
-            .map_lifecycle_preview("m", MapAction::Detach)
-            .unwrap();
-        assert_eq!(preview.blockers.len(), 1);
-        assert!(s
-            .apply_map_lifecycle("m", MapAction::Detach, preview.registration_revision)
-            .is_err());
-        assert_eq!(s.data.planning.maps.len(), 1);
+        for action in [MapAction::Detach, MapAction::Archive] {
+            let preview = s.data.map_lifecycle_preview("m", action).unwrap();
+            assert_eq!(preview.blockers.len(), 1, "{action:?}");
+            assert!(s
+                .apply_map_lifecycle("m", action, preview.registration_revision)
+                .is_err());
+            assert_eq!(s.data.planning.maps.len(), 1);
+            assert!(s.data.planning.maps[0].archive.is_none());
+        }
     }
 }
 

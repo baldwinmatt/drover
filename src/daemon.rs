@@ -11869,6 +11869,91 @@ for line in sys.stdin:
         .await
     }
 
+    /// A failed run on `map` whose ticket claim has not been released.
+    fn failed_run_on(hub: &Hub, map: &crate::planning::TrackedMap) -> String {
+        let id = failed_map_run(hub, "local");
+        let mut store = hub.store.lock().unwrap();
+        store
+            .update_run(&id, |r| {
+                r.exited_ms = Some(1);
+                if let Some(crate::planning::RunSource::Map {
+                    map_id,
+                    source,
+                    registration,
+                    ..
+                }) = r.source_preview.as_mut().map(|p| &mut p.source)
+                {
+                    *map_id = map.id.clone();
+                    *source = map.source.clone();
+                    **registration = map.source.clone();
+                }
+            })
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn archive_never_lets_a_pending_claim_release_write_the_source() {
+        use crate::planning::MapAction;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let map = registered_map(&hub, dir.path()).await;
+        let ticket = dir.path().join("issues/01-first.md");
+        std::fs::write(
+            &ticket,
+            "# First\nType: task\nStatus: claimed\nDrover claim: token\n\n## Demo\nFixture only.\n",
+        )
+        .unwrap();
+        let run = failed_run_on(&hub, &map);
+        assert!(matches!(
+            lifecycle(&hub, &map.id, MapAction::Archive).await,
+            Response::Map { ok: true, .. }
+        ));
+        let before = std::fs::read(&ticket).unwrap();
+        let work = hub.source_sweep_work(SourceSweep::ReleaseClaims);
+        assert!(!work.values().flatten().any(|id| *id == run), "{work:?}");
+        assert!(matches!(
+            hub.release_failed_source(&run).await,
+            ReleaseOutcome::Retained { .. }
+        ));
+        assert_eq!(std::fs::read(&ticket).unwrap(), before, "source untouched");
+        assert!(hub.recorded_run(&run).unwrap().source_release_pending());
+        // After Restore the release resumes.
+        lifecycle(&hub, &map.id, MapAction::Restore).await;
+        let work = hub.source_sweep_work(SourceSweep::ReleaseClaims);
+        assert!(work.values().flatten().any(|id| *id == run), "{work:?}");
+    }
+
+    #[tokio::test]
+    async fn claim_attention_is_quiet_for_archived_and_detached_maps_and_returns_on_restore() {
+        use crate::planning::MapAction;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let map = registered_map(&hub, dir.path()).await;
+        let id = failed_run_on(&hub, &map);
+        let attention = |hub: &Hub| {
+            let store = hub.store.lock().unwrap();
+            let run = store.data.runs.iter().find(|r| r.id == id).unwrap();
+            (
+                claim_attention(&store.data, run),
+                crate::run_controls::claim_needs_attention(&store.data, run),
+            )
+        };
+        assert_eq!(attention(&hub), (true, true));
+        lifecycle(&hub, &map.id, MapAction::Archive).await;
+        assert_eq!(attention(&hub), (false, true));
+        lifecycle(&hub, &map.id, MapAction::Restore).await;
+        assert_eq!(attention(&hub), (true, true));
+        // Detach releases the claim, so the reminder stays gone.
+        hub.store
+            .lock()
+            .unwrap()
+            .update_run(&id, |r| r.status = RunStatus::Failed)
+            .unwrap();
+        lifecycle(&hub, &map.id, MapAction::Detach).await;
+        assert_eq!(attention(&hub).0, false);
+    }
+
     #[tokio::test]
     async fn archived_map_refuses_a_duplicate_registration_and_offers_restore() {
         use crate::planning::MapAction;
