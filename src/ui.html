@@ -1242,7 +1242,7 @@ function decisionTicketNumbers(mapId) {
 }
 // Frontier includes direct owner decisions; dispatch is the narrower capability.
 function mapTicketFrontier(t) {return t.status==='open'&&t.claim==null&&(t.reason==null||t.reason==='needs owner decision');}
-function mapTicketDecisionPending(t) {return !!t.owner_decision&&(mapTicketFrontier(t)||(t.status==='claimed'&&t.claim!=null&&t.reason==='claimed'));}
+function mapTicketDecisionPending(t) {return !!t.owner_decision&&(mapTicketFrontier(t)||(t.drover_claim&&t.status==='claimed'&&t.claim!=null&&t.reason==='claimed'));}
 function mapTicketGroup(t) {return t.status==='resolved'?'resolved':t.status==='claimed'||t.claim!=null?'claimed':mapTicketFrontier(t)?'frontier':'blocked';}
 const mapGroupPreferences=new Map();
 function mapGroupKey(map,group) {return 'drover.mapGroup:'+map+':'+group;}

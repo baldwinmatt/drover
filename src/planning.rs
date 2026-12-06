@@ -325,6 +325,10 @@ pub struct MapTicket {
     pub claim: Option<String>,
     pub reason: Option<String>,
     pub decision_since_ms: Option<u64>,
+    /// Set by the hub when `claim` is the request ID of a linked run of this
+    /// map. A claim Drover cannot tie to a run is someone else's, or stale.
+    #[serde(default)]
+    pub drover_claim: bool,
 }
 impl MapTicket {
     /// True for a row Drover could not read in full: too large, not UTF-8 or past
@@ -344,11 +348,13 @@ impl MapTicket {
     }
 
     /// True while the owner's answer to this ticket is still owed: an unclaimed
-    /// frontier row, or one a Drover run holds. Only a recorded decision ends it.
+    /// frontier row, or one a linked Drover run of this map holds. An external or
+    /// stale claim is not ours to resolve over. Only a recorded decision ends it.
     pub fn decision_pending(&self) -> bool {
         self.owner_decision
             && (self.frontier()
-                || (self.status == "claimed"
+                || (self.drover_claim
+                    && self.status == "claimed"
                     && self.claim.is_some()
                     && self.reason.as_deref() == Some("claimed")))
     }
@@ -453,6 +459,11 @@ pub enum SourceOperation {
         revision: String,
         request_id: String,
         answer: String,
+        /// The claim token of a linked Drover run, set only by the hub. A ticket
+        /// claimed under any other token is refused. Old spokes ignore it and
+        /// refuse every claimed ticket.
+        #[serde(default)]
+        held_claim: Option<String>,
     },
     InspectDecision {
         checkout: String,
@@ -798,6 +809,7 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         claim: metadata(text, "Drover claim:")?.map(str::to_owned),
         reason: None,
         decision_since_ms: None,
+        drover_claim: false,
     })
 }
 fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
@@ -873,6 +885,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                     claim: held,
                     reason: Some(format!("unreadable: {error:#}")),
                     decision_since_ms: None,
+                    drover_claim: false,
                 });
                 continue;
             }
@@ -1322,6 +1335,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             revision,
             request_id,
             answer,
+            held_claim,
             ..
         } => {
             valid_id(request_id)?;
@@ -1333,7 +1347,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 .context("ticket no longer exists")?;
             let file = Path::new(checkout).join(&t.path);
             // A decision already begun can finish after the ticket outgrew the
-            // normal limit; a new one cannot (t.frontier() below).
+            // normal limit; a new one needs an unclaimed frontier ticket or our own claim.
             let text = if t.is_unreadable() {
                 read_recovery(&file)?
             } else {
@@ -1378,8 +1392,13 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         "tracker changed; refresh before answering"
                     );
                     ensure!(
-                        t.frontier() || t.decision_pending(),
-                        "ticket is not an unclaimed frontier ticket"
+                        t.frontier()
+                            || (t.owner_decision
+                                && t.status == "claimed"
+                                && t.reason.as_deref() == Some("claimed")
+                                && t.claim.is_some()
+                                && t.claim == *held_claim),
+                        "ticket is not an unclaimed frontier ticket or an owner decision claimed by a Drover run of this map"
                     );
                     ensure!(
                         !trimmed_answer.is_empty() && answer.chars().count() <= 4000,
@@ -1713,6 +1732,17 @@ fn map_run_live(run: &crate::state::Run) -> bool {
         && run.exited_ms.is_none()
         && run.status != crate::state::RunStatus::Failed
 }
+/// Claim tokens of this map's linked runs that are not confirmed released. A run
+/// whose claim was abandoned still counts: the claim line is Drover's own.
+pub fn held_run_tokens(runs: &[crate::state::Run], map_id: &str) -> BTreeSet<String> {
+    runs.iter()
+        .filter(|r| {
+            r.source_stage != Some(SourceStage::Released)
+                && run_map_id(r).is_some_and(|m| m == map_id)
+        })
+        .filter_map(|r| r.source_request_id.clone())
+        .collect()
+}
 /// Whether Drover still believes this run holds a ticket claim.
 fn map_claim_held(run: &crate::state::Run) -> bool {
     run.source_request_id.is_some()
@@ -1942,7 +1972,7 @@ impl Store {
             ensure!(
                 !map.retired_numbers.contains(&record.ticket)
                     && (ticket.frontier() || ticket.decision_pending()),
-                "ticket is not an unclaimed frontier ticket"
+                "ticket is not an unclaimed frontier ticket or an owner decision claimed by a Drover run of this map"
             );
             data.planning
                 .decisions
@@ -2175,6 +2205,10 @@ impl Store {
                         if let Some(by_number) = data.planning.reconciliations.get_mut(id) {
                             by_number.remove(&t.number);
                         }
+                    }
+                    let held = held_run_tokens(&data.runs, id);
+                    for t in &mut next.tickets {
+                        t.drover_claim = t.claim.as_ref().is_some_and(|c| held.contains(c));
                     }
                     if let Some(old) = &m.snapshot {
                         for t in &old.tickets {
@@ -2740,6 +2774,7 @@ mod tests {
             revision: snapshot.revision,
             request_id: "decide-claimed".into(),
             answer: answer.into(),
+            held_claim: None,
         })
     }
     #[test]
@@ -2795,6 +2830,23 @@ mod tests {
             .clone();
         assert!(t.decision_pending());
         assert!(t.decision_since_ms.is_some());
+        // Resolve needs the hub's matching token; the file's claim line is then dropped.
+        let snapshot = read(d.path());
+        let op = |held: Option<&str>| SourceOperation::Resolve {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            location: snapshot.location.clone(),
+            ticket: 5,
+            revision: snapshot.revision.clone(),
+            request_id: format!("decide-{}", held.unwrap_or("none")),
+            answer: "Use green".into(),
+            held_claim: held.map(str::to_owned),
+        };
+        assert!(execute_sync(op(None)).is_err());
+        assert!(execute_sync(op(Some("other"))).is_err());
+        execute_sync(op(Some("run-token"))).unwrap();
+        let text = std::fs::read_to_string(d.path().join("issues/05-ticket.md")).unwrap();
+        assert!(text.contains("Status: resolved") && !text.contains("Status: claimed"));
     }
     #[test]
     fn decision_preparation_preserves_frontier_claim_and_blocker_guards() {
@@ -2873,6 +2925,7 @@ mod tests {
             revision: record.revision.clone(),
             request_id: "read-only".into(),
             answer: "Private fixture choice never stored in hub state".into(),
+            held_claim: None,
         })
         .unwrap();
         assert_eq!(
@@ -3022,7 +3075,8 @@ mod tests {
             ticket: 5,
             revision: snapshot.revision,
             request_id: "legacy".into(),
-            answer: "Old refusal".into()
+            answer: "Old refusal".into(),
+            held_claim: None,
         })
         .unwrap_err()
         .is::<DecisionRefused>());
@@ -3058,6 +3112,7 @@ mod tests {
             revision: "old preview".into(),
             request_id: "legacy".into(),
             answer: "Use green".into(),
+            held_claim: None,
         })
         .unwrap();
         assert!(std::fs::read_to_string(old.path().join("map.md"))
@@ -3073,6 +3128,7 @@ mod tests {
             revision: snapshot.revision,
             request_id: "stable".into(),
             answer: "Use green".into(),
+            held_claim: None,
         })
         .unwrap();
         let marker="<!-- drover-decision:5:stable:sha256:532794f1571c02cdd8b4602200081220d9bd7eb1c0539be4a1a7c93bbc548ee6 -->";
@@ -3166,6 +3222,7 @@ mod tests {
             revision: snapshot.revision,
             request_id: "trimmed".into(),
             answer: "\n   Use green\n".into(),
+            held_claim: None,
         })
         .unwrap();
         assert!(
@@ -3341,6 +3398,7 @@ mod tests {
             revision: read(d.path()).revision,
             request_id: "original-source".into(),
             answer: "Keep original source".into(),
+            held_claim: None,
         };
         execute_sync(op.clone()).unwrap();
         let other = d.path().join("other");
@@ -3907,6 +3965,7 @@ mod tests {
             revision: read(d.path()).revision,
             request_id: "partial".into(),
             answer: "Use green".into(),
+            held_claim: None,
         };
         execute_sync(op.clone()).unwrap();
         std::fs::write(&map, &original_map).unwrap();
@@ -4196,6 +4255,7 @@ mod tests {
                 revision: read(d.path()).revision,
                 request_id: format!("size-{oversized_map}"),
                 answer: "a sufficiently long answer".into(),
+                held_claim: None,
             };
             assert!(execute_sync(op.clone())
                 .unwrap_err()
@@ -4254,6 +4314,7 @@ mod tests {
             revision: read(d.path()).revision,
             request_id: "mode".into(),
             answer: "Use green".into(),
+            held_claim: None,
         };
         execute_sync(op.clone()).unwrap();
         execute_sync(op).unwrap();
@@ -4348,33 +4409,10 @@ mod tests {
     #[test]
     fn owner_decision_ticket_dispatches_and_keeps_one_decision_item_until_recorded() {
         let d = fixture();
-        let mut store = Store::open(d.path().join("state.json")).unwrap();
-        let p = store.create_project("P").unwrap();
-        let source = MapSource {
-            host: "local".into(),
-            checkout: d.path().to_str().unwrap().into(),
-            path: "map.md".into(),
-            spoke_id: None,
-            herdr_session: "demo".into(),
-        };
-        store.data.planning.maps.push(TrackedMap {
-            id: "m".into(),
-            project_id: p.id.clone(),
-            source: source.clone(),
-            default_workstream_id: None,
-            snapshot: None,
-            unavailable: None,
-            last_checked_ms: 0,
-            attention_since_ms: None,
-            source_problem_since_ms: None,
-            retired_numbers: Default::default(),
-            retired_tickets: Default::default(),
-            location_binding: None,
-            registration_revision: 1,
-            archive: None,
-        });
-        let first = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let (mut store, source, _, _) = reuse_fixture(&d);
+        let first = store.data.planning.maps[0].clone();
         let before = first.snapshot.unwrap();
+        map_run(&mut store, 5, "run-1");
         let owner = before.tickets.iter().find(|t| t.number == 5).unwrap();
         assert!(owner.dispatch_eligible());
         let since = owner.decision_since_ms.unwrap();
@@ -4407,6 +4445,7 @@ mod tests {
             revision: after.revision.clone(),
             request_id: "decide-5".into(),
             answer: "Use green".into(),
+            held_claim: Some("run-1".into()),
         })
         .unwrap();
         let done = store
@@ -4446,6 +4485,7 @@ mod tests {
                     revision: snapshot.revision,
                     request_id: format!("{kind}-{frontier}-{dispatch}"),
                     answer: "Owner supplied the result".into(),
+                    held_claim: None,
                 });
                 assert_eq!(result.is_ok(), frontier, "{kind}: {extra}");
                 if !frontier {
@@ -4552,6 +4592,7 @@ mod tests {
             revision: read(d.path()).revision,
             request_id: "decision".into(),
             answer: "Use the synthetic choice".into(),
+            held_claim: None,
         };
         execute_sync(operation.clone()).unwrap();
         execute_sync(operation).unwrap();

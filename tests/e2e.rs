@@ -7571,6 +7571,7 @@ fn timed_out_decision_worker_cannot_write_after_confirmed_no_write_refusal() {
         revision: snapshot.revision,
         request_id: "late-decision".into(),
         answer: "Delayed answer".into(),
+        held_claim: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

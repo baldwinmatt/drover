@@ -102,8 +102,8 @@ try {
 
  // An owner-only frontier gets exactly one counted item and no dispatch authorization.
  ticket(6,'open','Owner decision: yes\n');await refresh();assert.equal((await mapNeeds()).all[0].count,1);assert((await mapNeeds()).all[0].ms>=originalAge);assert.equal((await page.$$('[data-map-ticket="6"] [data-source-preview]')).length,1);if(evidence)await page.screenshot({path:join(evidence,'map-attention-owner-only.png'),fullPage:true});
- // Synthetic proof: a Drover-claimed owner-decision ticket keeps its one counted item, age and Record decision form.
- {const age=(await mapNeeds()).all[0].ms;ticket(6,'claimed','Owner decision: yes\nDrover claim: synthetic-run\n');await refresh();const need=(await mapNeeds()).all[0];assert.equal(need.count,1);assert.equal(need.ms,age);assert.equal(await page.$eval('[data-map-ticket="6"]',e=>e.dataset.ticketState),'needs your decision');assert.equal((await page.$$('[data-map-ticket="6"] [data-map-answer]:not([disabled])')).length,1);assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.textContent),/Owner-decision ticket/);}
+ // Synthetic proof: an owner-decision ticket claimed by something that is not a linked run (external or stale) is neither counted nor resolvable here.
+ {ticket(6,'claimed','Owner decision: yes\nDrover claim: synthetic-external\n');await refresh();assert.equal((await mapNeeds()).all.length,0);assert.equal((await page.$$('[data-map-ticket="6"] [data-map-answer]:not([disabled])')).length,0);assert.equal(await page.$('[data-map-ticket="6"] [data-map-decision]'),null);}
  ticket(6,'resolved');await refresh();assert.equal((await mapNeeds()).all.length,0);
  // Re-charting under reused numbers refreshes the map and reconciles only numbers with recorded history.
  // Ticket 1 carries the committed owner decision recorded above; the other numbers carry none.

@@ -8299,13 +8299,24 @@ impl Hub {
                             }
                             Markers::Absent if record.phase == Phase::Prepared => {
                                 let snapshot = reply.snapshot.context("source returned no map")?;
+                                let held = crate::planning::held_run_tokens(
+                                    &self.store.lock().unwrap().data.runs,
+                                    id,
+                                );
                                 retry_allowed = active
                                     && map.unavailable.is_none()
                                     && !map.retired_numbers.contains(&ticket)
                                     && snapshot.revision == record.revision
                                     && snapshot.tickets.iter().any(|row| {
                                         row.number == ticket
-                                            && (row.frontier() || row.decision_pending())
+                                            && (row.frontier()
+                                                || (row.owner_decision
+                                                    && row.status == "claimed"
+                                                    && row.reason.as_deref() == Some("claimed")
+                                                    && row
+                                                        .claim
+                                                        .as_ref()
+                                                        .is_some_and(|c| held.contains(c))))
                                     });
                                 Outcome::NotSent
                             }
@@ -8376,6 +8387,21 @@ impl Hub {
             .to_str()
             .context("source path is not UTF-8")?
             .into();
+        // Only a claim tied to a linked run of this map may be resolved over.
+        let held_claim = {
+            let store = self.store.lock().unwrap();
+            let held = crate::planning::held_run_tokens(&store.data.runs, id);
+            store
+                .data
+                .planning
+                .maps
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.snapshot.as_ref())
+                .and_then(|s| s.tickets.iter().find(|t| t.number == ticket))
+                .and_then(|t| t.claim.clone())
+                .filter(|c| held.contains(c))
+        };
         let result = self
             .source_call(
                 &canonical_source,
@@ -8387,6 +8413,7 @@ impl Hub {
                     revision,
                     request_id: request_id.clone(),
                     answer,
+                    held_claim,
                 },
             )
             .await;
