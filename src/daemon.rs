@@ -1984,6 +1984,45 @@ impl Hub {
         }
     }
 
+    /// One bounded, read-only request for a watch that was just added.
+    async fn check_added_watch(&self, project_id: &str, repository: &str) {
+        let _observation = self.github_observations.lock().await;
+        let watch = {
+            let store = self.store.lock().unwrap();
+            store
+                .data
+                .artifact_data
+                .watches
+                .iter()
+                .find(|w| w.project_id == project_id && w.repository == repository)
+                .cloned()
+        };
+        let Some(watch) = watch else { return };
+        let check = match crate::github::GitHub::configured() {
+            Ok(client) => {
+                let client = client.with_session(self.github_session.clone());
+                match tokio::time::timeout(Duration::from_secs(10), client.check_watch(&watch))
+                    .await
+                {
+                    Ok(check) => check,
+                    Err(_) => crate::github::WatchCheck {
+                        code: Some(crate::github::HealthCode::Timeout),
+                        credential_configured: client.credential_configured(&watch.repository),
+                    },
+                }
+            }
+            Err(_) => crate::github::WatchCheck {
+                code: Some(crate::github::HealthCode::ConfigError),
+                credential_configured: false,
+            },
+        };
+        let _ = self
+            .store
+            .lock()
+            .unwrap()
+            .apply_watch_check(&watch.identity(), check);
+    }
+
     async fn refresh_github(&self) -> Result<()> {
         let _observation = self.github_observations.lock().await;
         let data = self.store.lock().unwrap().data.clone();
@@ -2009,7 +2048,15 @@ impl Hub {
                             .artifact_data
                             .watches
                             .iter()
-                            .map(|watch| (watch.identity(), Some(format!("{error:#}"))))
+                            .map(|watch| {
+                                (
+                                    watch.identity(),
+                                    crate::github::WatchCheck {
+                                        code: Some(crate::github::HealthCode::ConfigError),
+                                        credential_configured: false,
+                                    },
+                                )
+                            })
                             .collect(),
                     })?;
                 return Err(error);
@@ -2031,7 +2078,15 @@ impl Hub {
                             .artifact_data
                             .watches
                             .iter()
-                            .map(|watch| (watch.identity(), Some(message.into())))
+                            .map(|watch| {
+                                (
+                                    watch.identity(),
+                                    crate::github::WatchCheck {
+                                        code: Some(crate::github::HealthCode::Timeout),
+                                        credential_configured: watch.credential_configured,
+                                    },
+                                )
+                            })
                             .collect(),
                     })?;
                 anyhow::bail!(message);
@@ -5857,15 +5912,25 @@ impl Hub {
                 repository,
                 owner_login,
                 enabled,
-            } => match self.store.lock().unwrap().watch_repository(
-                &project_id,
-                &repository,
-                &owner_login,
-                enabled,
-            ) {
-                Ok(()) => Response::Done { ok: true },
-                Err(e) => err(e),
-            },
+            } => {
+                let added = self.store.lock().unwrap().watch_repository(
+                    &project_id,
+                    &repository,
+                    &owner_login,
+                    enabled,
+                );
+                match added {
+                    Ok(()) => {
+                        if enabled {
+                            if let Ok(repo) = crate::artifacts::repository(&repository) {
+                                self.check_added_watch(&project_id, &repo).await;
+                            }
+                        }
+                        Response::Done { ok: true }
+                    }
+                    Err(e) => err(e),
+                }
+            }
             Request::RefreshGitHub => match self.refresh_github().await {
                 Ok(()) => self.artifact_response(),
                 Err(e) => err(e),

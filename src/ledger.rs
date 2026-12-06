@@ -949,6 +949,31 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             out.push(entry);
         }
     }
+    // Health transitions only, with the fixed code; never provider text.
+    for watch in &new.artifact_data.watches {
+        let Some(previous) = old.artifact_data.watches.iter().find(|w| w.id == watch.id) else {
+            continue;
+        };
+        if previous.health_code != watch.health_code {
+            out.push(event(
+                new,
+                "github_watch_health",
+                "github",
+                EventContext {
+                    ws: None,
+                    project: Some(&watch.project_id),
+                    run: None,
+                    artifact: None,
+                },
+                Some(
+                    watch
+                        .health_code
+                        .map_or("ok", crate::github::HealthCode::as_str)
+                        .into(),
+                ),
+            ));
+        }
+    }
     for a in &new.artifact_data.artifacts {
         let identity_changed = old
             .artifact_data

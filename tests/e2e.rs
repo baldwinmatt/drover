@@ -9554,7 +9554,8 @@ fn one_github_sync_has_a_deadline_and_retains_watch_diagnostics() {
         .as_array()
         .unwrap()
     {
-        assert!(watch["error"].as_str().unwrap().contains("deadline"));
+        assert_eq!(watch["health_code"], "timeout");
+        assert_eq!(watch["error"], "GitHub did not respond in time");
     }
 }
 
@@ -9618,6 +9619,191 @@ fn loopback_github_fixtures_bypass_ambient_proxies() {
     assert!(observed, "isolated API fixture did not receive the request");
 }
 
+/// Synthetic loopback GitHub: serves the raw response currently selected, or
+/// drops the connection when it is empty. `{RESET}` becomes a reset two seconds out.
+fn github_health_fixture() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mode = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (served, halt) = (mode.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !halt.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = [0; 4096];
+                    let _ = stream.read(&mut request);
+                    let reset = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        + 2;
+                    let raw = served
+                        .lock()
+                        .unwrap()
+                        .replace("{RESET}", &reset.to_string());
+                    if !raw.is_empty() {
+                        let _ = stream.write_all(raw.as_bytes());
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    (base, mode, stop)
+}
+
+fn github_response(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Synthetic proof: typed failure and recovery per state, no credential configured.
+#[test]
+fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
+    let (base, mode, stop) = github_health_fixture();
+    let secret = "RAW_BODY_SECRET";
+    let body = format!(r#"{{"message":"{secret}"}}"#);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    drop(store);
+    let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
+    let cookie = login(&h);
+    let watch = |h: &Hub, cookie: &str| {
+        get(h, cookie, "/api/artifacts")["artifact_data"]["watches"][0].clone()
+    };
+    // Adding a watch makes the check automatically and shows it on the new card.
+    *mode.lock().unwrap() = github_response("404 Not Found", "", &body);
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/projects/{}/github/watches", project.id),
+            r#"{"repository":"https://github.com/example/repo","owner_login":"owner","enabled":true}"#
+        )
+        .0,
+        200
+    );
+    let card = watch(&h, &cookie);
+    assert_eq!(card["health_code"], "no_credential", "{card}");
+    assert_eq!(card["credential_configured"], false);
+    assert_eq!(
+        card["error"],
+        "No GitHub credential is configured for this repository owner"
+    );
+    let states: [(&str, String, &str); 8] = [
+        (
+            "401",
+            github_response("401 Unauthorized", "", &body),
+            "no_credential",
+        ),
+        (
+            "403",
+            github_response("403 Forbidden", "", &body),
+            "no_credential",
+        ),
+        (
+            "rate limit",
+            github_response(
+                "403 Forbidden",
+                "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {RESET}\r\n",
+                &body,
+            ),
+            "rate_limited",
+        ),
+        (
+            "429",
+            github_response(
+                "429 Too Many Requests",
+                "X-RateLimit-Reset: {RESET}\r\n",
+                &body,
+            ),
+            "rate_limited",
+        ),
+        (
+            "500",
+            github_response("500 Internal Server Error", "", &body),
+            "transport",
+        ),
+        ("dropped", String::new(), "transport"),
+        (
+            "moved",
+            github_response(
+                "302 Found",
+                "Location: https://elsewhere.example/\r\n",
+                &body,
+            ),
+            "moved",
+        ),
+        (
+            "404",
+            github_response("404 Not Found", "", &body),
+            "no_credential",
+        ),
+    ];
+    let mut expected = vec!["no_credential".to_string()];
+    let mut current = Some("no_credential");
+    for (name, raw, code) in states {
+        *mode.lock().unwrap() = raw;
+        assert_eq!(
+            post(&h, &cookie, "/api/github/refresh", "{}").0,
+            200,
+            "{name}"
+        );
+        let card = watch(&h, &cookie);
+        assert_eq!(card["health_code"], code, "{name}: {card}");
+        assert!(!card.to_string().contains(secret), "{name}: {card}");
+        // Steady failure writes no further ledger event.
+        assert_eq!(post(&h, &cookie, "/api/github/refresh", "{}").0, 200);
+        // Recovery clears the health failure on the next refresh.
+        std::thread::sleep(Duration::from_millis(2500));
+        *mode.lock().unwrap() = github_response("200 OK", "", "[]");
+        assert_eq!(post(&h, &cookie, "/api/github/refresh", "{}").0, 200);
+        let card = watch(&h, &cookie);
+        assert!(card["health_code"].is_null(), "{name} recovery: {card}");
+        assert!(card["error"].is_null(), "{name} recovery: {card}");
+        if current != Some(code) {
+            expected.push(code.to_string());
+        }
+        expected.push("ok".into());
+        current = None;
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let data = get(&h, &cookie, "/api/artifacts");
+    assert!(
+        data["artifact_data"]["attention"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a persistent failure must stay card-only"
+    );
+    let ledger = get(&h, &cookie, "/api/ledger");
+    let outcomes: Vec<String> = ledger["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "github_watch_health")
+        .map(|e| e["outcome"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!ledger.to_string().contains(secret));
+    assert_eq!(
+        outcomes, expected,
+        "ledger must hold health transitions only: {ledger}"
+    );
+}
+
 #[test]
 fn github_configuration_failures_are_visible_on_every_watch() {
     use std::os::unix::fs::PermissionsExt;
@@ -9645,7 +9831,8 @@ fn github_configuration_failures_are_visible_on_every_watch() {
         let error = watch["error"]
             .as_str()
             .expect("watch hid the configuration failure");
-        assert!(error.contains("0600"), "{error}");
+        assert_eq!(watch["health_code"], "config_error");
+        assert_eq!(error, "GitHub credential configuration is invalid");
         assert!(!error.contains("PRIVATE_TOKEN"));
         assert!(watch["last_sync_ms"].is_u64());
     }

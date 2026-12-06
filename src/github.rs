@@ -23,6 +23,106 @@ pub struct RepositoryWatch {
     #[serde(default)]
     pub check_baselines: BTreeMap<String, CheckBaseline>,
     pub error: Option<String>,
+    /// Typed health of the last bounded check; `None` means healthy or not yet checked.
+    #[serde(default)]
+    pub health_code: Option<HealthCode>,
+    #[serde(default)]
+    pub health_since_ms: Option<u64>,
+    /// Whether a token is configured for the repository owner. Never the token.
+    #[serde(default)]
+    pub credential_configured: bool,
+    /// Required checks could not be read for at least one observed pull request.
+    #[serde(default)]
+    pub checks_unavailable: bool,
+}
+/// Fixed failure codes for a watch. Their messages are the only failure text
+/// that reaches state, the ledger, logs and the UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCode {
+    NoCredential,
+    CredentialRejected,
+    InsufficientAccess,
+    Inaccessible,
+    RateLimited,
+    Transport,
+    Moved,
+    ConfigError,
+    Timeout,
+}
+impl HealthCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoCredential => "no_credential",
+            Self::CredentialRejected => "credential_rejected",
+            Self::InsufficientAccess => "insufficient_access",
+            Self::Inaccessible => "inaccessible",
+            Self::RateLimited => "rate_limited",
+            Self::Transport => "transport",
+            Self::Moved => "moved",
+            Self::ConfigError => "config_error",
+            Self::Timeout => "timeout",
+        }
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoCredential => "No GitHub credential is configured for this repository owner",
+            Self::CredentialRejected => "GitHub rejected the credential for this repository owner",
+            Self::InsufficientAccess => "The credential does not have access to this repository",
+            Self::Inaccessible => "Repository is inaccessible or unknown to GitHub",
+            Self::RateLimited => "GitHub rate limited; polling suspended",
+            Self::Transport => "Could not reach GitHub",
+            Self::Moved => "GitHub repository moved; attach the new PR URL or update its watch",
+            Self::ConfigError => "GitHub credential configuration is invalid",
+            Self::Timeout => "GitHub did not respond in time",
+        }
+    }
+}
+impl std::fmt::Display for HealthCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for HealthCode {}
+/// Result of one bounded watch check, applied by watch identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchCheck {
+    pub code: Option<HealthCode>,
+    pub credential_configured: bool,
+}
+impl WatchCheck {
+    pub fn healthy() -> Self {
+        Self {
+            code: None,
+            credential_configured: false,
+        }
+    }
+    pub fn failed(code: HealthCode) -> Self {
+        Self {
+            code: Some(code),
+            credential_configured: false,
+        }
+    }
+}
+/// Map a GitHub failure to a fixed code. "No credential" comes only from the
+/// local fact that no token is configured, and only where a token could matter.
+pub fn classify(error: &anyhow::Error, credential_configured: bool) -> HealthCode {
+    let code = error
+        .downcast_ref::<HealthCode>()
+        .copied()
+        .unwrap_or(HealthCode::Transport);
+    if !credential_configured
+        && matches!(
+            code,
+            HealthCode::CredentialRejected
+                | HealthCode::InsufficientAccess
+                | HealthCode::Inaccessible
+        )
+    {
+        HealthCode::NoCredential
+    } else {
+        code
+    }
 }
 fn watch_id() -> String {
     format!("watch_{}", crate::random_hex(12))
@@ -42,6 +142,15 @@ impl RepositoryWatch {
             repository: self.repository.clone(),
             owner_login: self.owner_login.clone(),
         }
+    }
+    fn apply_check(&mut self, check: &WatchCheck) {
+        // Only a transition moves the stamp, so steady refreshes stay unwritten.
+        if self.health_since_ms.is_none() || self.health_code != check.code {
+            self.health_since_ms = Some(now_ms());
+        }
+        self.health_code = check.code;
+        self.credential_configured = check.credential_configured;
+        self.error = check.code.map(|code| code.message().to_string());
     }
     fn matches(&self, id: &WatchIdentity) -> bool {
         self.id == id.id
@@ -141,7 +250,7 @@ pub struct PullUpdate {
 }
 pub struct SyncResult {
     pub pulls: Vec<PullUpdate>,
-    pub watches: Vec<(WatchIdentity, Option<String>)>,
+    pub watches: Vec<(WatchIdentity, WatchCheck)>,
 }
 fn provider_title(title: &str) -> String {
     let title: String = title
@@ -181,13 +290,8 @@ fn tokens_from_bytes(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
     }
     Ok(tokens)
 }
-fn rate_limit_error(until: u64) -> anyhow::Error {
-    let display = std::time::UNIX_EPOCH
-        .checked_add(Duration::from_secs(until))
-        .filter(|_| until <= 253402300799)
-        .map(httpdate::fmt_http_date)
-        .unwrap_or_else(|| format!("Unix time {until}"));
-    anyhow::anyhow!("GitHub rate limited until {display}; polling suspended")
+fn rate_limit_error(_until: u64) -> anyhow::Error {
+    anyhow::Error::new(HealthCode::RateLimited)
 }
 impl GitHub {
     pub fn configured() -> Result<Self> {
@@ -240,6 +344,24 @@ impl GitHub {
         self.session = session;
         self
     }
+    pub fn credential_configured(&self, repository: &str) -> bool {
+        self.tokens
+            .contains_key(repository.split('/').next().unwrap_or(""))
+    }
+    /// One bounded, read-only request used when a watch is added.
+    pub async fn check_watch(&self, watch: &RepositoryWatch) -> WatchCheck {
+        let credential = self.credential_configured(&watch.repository);
+        let result = self
+            .get(
+                &watch.repository,
+                &format!("/repos/{}/pulls?state=open&per_page=1", watch.repository),
+            )
+            .await;
+        WatchCheck {
+            code: result.err().map(|e| classify(&e, credential)),
+            credential_configured: credential,
+        }
+    }
     fn credential_scope(&self, repository: &str) -> String {
         let token = self
             .tokens
@@ -276,10 +398,13 @@ impl GitHub {
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
             request = request.bearer_auth(token);
         }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+        let mut response = request.send().await.map_err(|e| {
+            anyhow::Error::new(if e.is_timeout() {
+                HealthCode::Timeout
+            } else {
+                HealthCode::Transport
+            })
+        })?;
         // A secondary rate limit is a 403 whose only marker is its message.
         let mut secondary = false;
         if response.status() == reqwest::StatusCode::FORBIDDEN
@@ -290,10 +415,13 @@ impl GitHub {
                 .is_none_or(|v| v != "0")
         {
             let (status, headers) = (response.status(), response.headers().clone());
-            let body = response
-                .bytes()
-                .await
-                .map_err(|_| anyhow::anyhow!("GitHub connection failed"))?;
+            let body = response.bytes().await.map_err(|e| {
+                anyhow::Error::new(if e.is_timeout() {
+                    HealthCode::Timeout
+                } else {
+                    HealthCode::Transport
+                })
+            })?;
             secondary = String::from_utf8_lossy(&body[..body.len().min(64 * 1024)])
                 .to_ascii_lowercase()
                 .contains("rate limit");
@@ -347,11 +475,11 @@ impl GitHub {
                 return Err(rate_limit_error(until));
             }
         }
-        anyhow::ensure!(
-            !response.status().is_redirection()
-                || response.status() == reqwest::StatusCode::NOT_MODIFIED,
-            "GitHub repository moved; attach the new PR URL or update its watch"
-        );
+        if response.status().is_redirection()
+            && response.status() != reqwest::StatusCode::NOT_MODIFIED
+        {
+            return Err(anyhow::Error::new(HealthCode::Moved));
+        }
         Ok(response)
     }
     async fn json(&self, repository: &str, path: &str) -> Result<Option<Value>> {
@@ -371,11 +499,13 @@ impl GitHub {
             self.session.lock().unwrap().bodies.remove(&key);
             return Ok(None);
         }
-        anyhow::ensure!(
-            response.status().is_success(),
-            "GitHub returned HTTP {}",
-            response.status().as_u16()
-        );
+        if !response.status().is_success() {
+            return Err(anyhow::Error::new(match response.status().as_u16() {
+                401 => HealthCode::CredentialRejected,
+                403 => HealthCode::InsufficientAccess,
+                _ => HealthCode::Transport,
+            }));
+        }
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -400,7 +530,7 @@ impl GitHub {
     async fn get(&self, repository: &str, path: &str) -> Result<Value> {
         self.json(repository, path)
             .await?
-            .context("GitHub returned HTTP 404")
+            .ok_or_else(|| anyhow::Error::new(HealthCode::Inaccessible))
     }
     async fn policy(&self, repository: &str, path: &str) -> Result<Option<Value>> {
         self.json(repository, path).await
@@ -623,9 +753,24 @@ impl GitHub {
                                 });
                         }
                     }
-                    watches.push((watch.identity(), None));
+                    watches.push((
+                        watch.identity(),
+                        WatchCheck {
+                            code: None,
+                            credential_configured: self.credential_configured(&watch.repository),
+                        },
+                    ));
                 }
-                Err(e) => watches.push((watch.identity(), Some(e.to_string()))),
+                Err(e) => {
+                    let credential = self.credential_configured(&watch.repository);
+                    watches.push((
+                        watch.identity(),
+                        WatchCheck {
+                            code: Some(classify(&e, credential)),
+                            credential_configured: credential,
+                        },
+                    ))
+                }
             }
         }
         for a in &data.artifact_data.artifacts {
@@ -917,14 +1062,43 @@ impl Store {
                     baselined_artifacts: BTreeSet::new(),
                     check_baselines: BTreeMap::new(),
                     error: None,
+                    health_code: None,
+                    health_since_ms: None,
+                    credential_configured: false,
+                    checks_unavailable: false,
                 });
+            }
+            Ok(())
+        })
+    }
+    /// Apply a single add-time check. Observations and baselines are untouched.
+    pub fn apply_watch_check(&mut self, identity: &WatchIdentity, check: WatchCheck) -> Result<()> {
+        self.artifact_transaction(|s| {
+            if let Some(w) = s
+                .data
+                .artifact_data
+                .watches
+                .iter_mut()
+                .find(|w| w.matches(identity))
+            {
+                w.apply_check(&check);
             }
             Ok(())
         })
     }
     pub fn apply_github(&mut self, sync: SyncResult) -> Result<()> {
         self.artifact_transaction(|s| {
-            for (identity, error) in sync.watches {
+            for (identity, check) in sync.watches {
+                let unavailable = sync.pulls.iter().any(|update| {
+                    update
+                        .observation
+                        .as_ref()
+                        .is_ok_and(|o| !o.required_checks_known || o.check_access_error)
+                        && update
+                            .projects
+                            .iter()
+                            .any(|t| t.watch_id.as_deref() == Some(identity.id.as_str()))
+                });
                 if let Some(w) = s
                     .data
                     .artifact_data
@@ -933,10 +1107,11 @@ impl Store {
                     .find(|w| w.matches(&identity))
                 {
                     w.last_sync_ms = Some(now_ms());
-                    if error.is_none() {
+                    if check.code.is_none() {
                         w.last_success_ms = Some(now_ms());
+                        w.checks_unavailable = unavailable;
                     }
-                    w.error = error;
+                    w.apply_check(&check);
                 }
             }
             for mut update in sync.pulls {
@@ -1323,14 +1498,14 @@ mod tests {
         let identity = s.data.artifact_data.watches[0].identity();
         s.apply_github(SyncResult {
             pulls: vec![],
-            watches: vec![(identity.clone(), None)],
+            watches: vec![(identity.clone(), WatchCheck::healthy())],
         })
         .unwrap();
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         s.apply_github(SyncResult {
             pulls: vec![],
-            watches: vec![(identity, None)],
+            watches: vec![(identity, WatchCheck::healthy())],
         })
         .unwrap();
         assert_eq!(
@@ -1512,7 +1687,12 @@ mod tests {
                     .unwrap()
                     .clone();
                 s.apply_github(SyncResult {
-                    watches: vec![(w.identity(), list_error.map(str::to_string))],
+                    watches: vec![(
+                        w.identity(),
+                        list_error.map_or_else(WatchCheck::healthy, |_| {
+                            WatchCheck::failed(HealthCode::Transport)
+                        }),
+                    )],
                     pulls: vec![PullUpdate {
                         repository: "example/repo".into(),
                         number: 1,
@@ -1705,7 +1885,12 @@ mod tests {
         let sync = |s: &mut Store, error: Option<&str>, view: Result<PullObservation, String>| {
             let w = s.data.artifact_data.watches[0].clone();
             s.apply_github(SyncResult {
-                watches: vec![(w.identity(), error.map(str::to_string))],
+                watches: vec![(
+                    w.identity(),
+                    error.map_or_else(WatchCheck::healthy, |_| {
+                        WatchCheck::failed(HealthCode::Transport)
+                    }),
+                )],
                 pulls: vec![PullUpdate {
                     repository: "example/repo".into(),
                     number: 1,
@@ -1817,7 +2002,7 @@ mod tests {
             .unwrap();
         let new_id = s.data.artifact_data.watches[0].id.clone();
         let stale = || SyncResult {
-            watches: vec![(old.identity(), None)],
+            watches: vec![(old.identity(), WatchCheck::healthy())],
             pulls: vec![PullUpdate {
                 repository: old.repository.clone(),
                 number: 1,
@@ -1905,15 +2090,23 @@ mod tests {
             tokens: BTreeMap::new(),
             session: Default::default(),
         };
-        let error = github
-            .get("example/repo", "/pr")
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = github.get("example/repo", "/pr").await.unwrap_err();
         server.abort();
+        assert_eq!(
+            error.downcast_ref::<HealthCode>(),
+            Some(&HealthCode::RateLimited)
+        );
+        let until = *github
+            .session
+            .lock()
+            .unwrap()
+            .limited
+            .values()
+            .next()
+            .unwrap();
         assert!(
-            error.contains("2099"),
-            "HTTP-date Retry-After was ignored: {error}"
+            until > 4_000_000_000,
+            "HTTP-date Retry-After was ignored: {until}"
         );
     }
 
@@ -2026,8 +2219,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         server.abort();
-        assert!(first.contains("rate limited until"), "{first}");
-        assert!(second.contains("rate limited until"), "{second}");
+        assert!(first.contains("rate limited"), "{first}");
+        assert!(second.contains("rate limited"), "{second}");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -2113,9 +2306,215 @@ mod tests {
             .unwrap_err()
             .to_string();
         server.abort();
-        assert!(first.contains("rate limited until"), "{first}");
-        assert!(second.contains("rate limited until"), "{second}");
+        assert!(first.contains("rate limited"), "{first}");
+        assert!(second.contains("rate limited"), "{second}");
         assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Synthetic proof: every typed code, with and without a configured
+    /// credential, then recovery. Tokens are injected; loopback never gets one.
+    #[tokio::test]
+    async fn health_codes_are_fixed_per_state_and_recover() {
+        use axum::{extract::State, http::StatusCode, response::IntoResponse, Router};
+        use std::sync::{Arc, Mutex};
+        type Mode = Arc<Mutex<(u16, Vec<(&'static str, String)>)>>;
+        let mode: Mode = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = mode.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(|State(mode): State<Mode>| async move {
+                        let (status, headers) = mode.lock().unwrap().clone();
+                        let mut response =
+                            (StatusCode::from_u16(status).unwrap(), "RAW_BODY_SECRET")
+                                .into_response();
+                        for (name, value) in headers {
+                            response.headers_mut().insert(name, value.parse().unwrap());
+                        }
+                        if status == 200 {
+                            *response.body_mut() = axum::body::Body::from("[]");
+                        }
+                        response
+                    })
+                    .with_state(served),
+            )
+            .await
+            .unwrap()
+        });
+        let watch = |tokens: bool| {
+            let github = GitHub {
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_millis(500))
+                    .build()
+                    .unwrap(),
+                base: base.clone(),
+                tokens: if tokens {
+                    BTreeMap::from([("example".to_string(), "TOKEN_MUST_NOT_APPEAR".to_string())])
+                } else {
+                    BTreeMap::new()
+                },
+                session: Default::default(),
+            };
+            let watch = RepositoryWatch {
+                id: "watch_x".into(),
+                project_id: "prj".into(),
+                repository: "example/repo".into(),
+                owner_login: "owner".into(),
+                last_sync_ms: None,
+                last_success_ms: None,
+                baselined_artifacts: BTreeSet::new(),
+                check_baselines: BTreeMap::new(),
+                error: None,
+                health_code: None,
+                health_since_ms: None,
+                credential_configured: false,
+                checks_unavailable: false,
+            };
+            (github, watch)
+        };
+        let reset = (now_ms() / 1000 + 3600).to_string();
+        type Case<'a> = (
+            &'a str,
+            u16,
+            Vec<(&'static str, String)>,
+            HealthCode,
+            HealthCode,
+        );
+        let cases: [Case; 7] = [
+            (
+                "401",
+                401,
+                vec![],
+                HealthCode::CredentialRejected,
+                HealthCode::NoCredential,
+            ),
+            (
+                "403",
+                403,
+                vec![],
+                HealthCode::InsufficientAccess,
+                HealthCode::NoCredential,
+            ),
+            (
+                "404",
+                404,
+                vec![],
+                HealthCode::Inaccessible,
+                HealthCode::NoCredential,
+            ),
+            (
+                "403 rate limit header",
+                403,
+                vec![
+                    ("x-ratelimit-remaining", "0".into()),
+                    ("x-ratelimit-reset", reset.clone()),
+                ],
+                HealthCode::RateLimited,
+                HealthCode::RateLimited,
+            ),
+            (
+                "429",
+                429,
+                vec![("retry-after", "60".into())],
+                HealthCode::RateLimited,
+                HealthCode::RateLimited,
+            ),
+            (
+                "500",
+                500,
+                vec![],
+                HealthCode::Transport,
+                HealthCode::Transport,
+            ),
+            (
+                "moved",
+                301,
+                vec![("location", "https://other.example/x".into())],
+                HealthCode::Moved,
+                HealthCode::Moved,
+            ),
+        ];
+        for (name, status, headers, with_token, without_token) in cases {
+            for (tokens, expected) in [(true, with_token), (false, without_token)] {
+                *mode.lock().unwrap() = (status, headers.clone());
+                let (github, watch) = watch(tokens);
+                let check = github.check_watch(&watch).await;
+                assert_eq!(check.code, Some(expected), "{name} tokens={tokens}");
+                assert_eq!(check.credential_configured, tokens);
+                let message = check.code.unwrap().message();
+                assert!(!message.contains("SECRET") && !message.contains("TOKEN"));
+                // Recovery on the same client and session.
+                *mode.lock().unwrap() = (200, vec![]);
+                github.session.lock().unwrap().limited.clear();
+                assert_eq!(
+                    github.check_watch(&watch).await.code,
+                    None,
+                    "{name} recovery tokens={tokens}"
+                );
+            }
+        }
+        // Timeout: a server that outlives the client's deadline.
+        server.abort();
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_base = format!("http://{}", slow.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((stream, _)) = slow.accept().await {
+                held.push(stream);
+            }
+        });
+        let (mut github, watch) = watch(true);
+        github.base = slow_base;
+        assert_eq!(
+            github.check_watch(&watch).await.code,
+            Some(HealthCode::Timeout)
+        );
+        hold.abort();
+        // Transport: nothing is listening.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        github.base = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(
+            github.check_watch(&watch).await.code,
+            Some(HealthCode::Transport)
+        );
+    }
+
+    #[test]
+    fn checks_unavailable_is_watch_level_and_never_needs_you() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let w = s.data.artifact_data.watches[0].clone();
+        let mut observation = snapshot(false, &[], &[]);
+        observation.required_checks_known = false;
+        s.apply_github(SyncResult {
+            watches: vec![(w.identity(), WatchCheck::healthy())],
+            pulls: vec![PullUpdate {
+                repository: "example/repo".into(),
+                number: 1,
+                title: "PR".into(),
+                observation: Ok(observation),
+                projects: vec![ProjectTarget {
+                    project_id: p.id.clone(),
+                    owner_login: "owner".into(),
+                    discovered: true,
+                    watch_id: Some(w.id.clone()),
+                }],
+            }],
+        })
+        .unwrap();
+        let watch = &s.data.artifact_data.watches[0];
+        assert!(watch.checks_unavailable);
+        assert_eq!(watch.health_code, None);
+        assert!(s.data.artifact_data.attention.iter().all(|a| !a.active));
     }
 
     #[tokio::test]
@@ -2622,7 +3021,7 @@ mod tests {
         let observed = |s: &mut Store, view: PullObservation| {
             let watch = s.data.artifact_data.watches[0].clone();
             s.apply_github(SyncResult {
-                watches: vec![(watch.identity(), None)],
+                watches: vec![(watch.identity(), WatchCheck::healthy())],
                 pulls: vec![PullUpdate {
                     repository: "example/repo".into(),
                     number: 1,
