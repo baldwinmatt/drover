@@ -1621,18 +1621,26 @@ impl Hub {
             ));
         }
         let checks = if let Some(link) = &link {
-            // The spoke rejects more than MAX_CHECKOUTS; cap here and report the
+            // The spoke rejects the whole request for more than MAX_CHECKOUTS or
+            // any path over MAX_PATH_BYTES; filter and cap here and report each
             // omission as the local path does.
-            let omitted = checkouts.len() > crate::MAX_CHECKOUTS;
-            let requested = checkouts
+            let over_long = checkouts.iter().any(|p| p.len() > crate::MAX_PATH_BYTES);
+            let usable: Vec<String> = checkouts
                 .iter()
-                .take(crate::MAX_CHECKOUTS)
+                .filter(|p| p.len() <= crate::MAX_PATH_BYTES)
                 .cloned()
                 .collect();
+            let omitted = usable.len() > crate::MAX_CHECKOUTS;
+            let requested = usable.into_iter().take(crate::MAX_CHECKOUTS).collect();
             match link.diagnostic_copy().diagnostics(selected,requested).await {
                 Ok(mut checks)=>{
                     if omitted {
                         let mut limit = crate::doctor::checkout_limit_check();
+                        limit.target = Some(selected.clone());
+                        checks.push(limit);
+                    }
+                    if over_long {
+                        let mut limit = crate::doctor::checkout_path_length_check();
                         limit.target = Some(selected.clone());
                         checks.push(limit);
                     }
@@ -10934,9 +10942,12 @@ for line in sys.stdin:
                 .filter(|e| e.kind == "question_dismissed")
                 .count()
         };
-        assert!(hub.store.lock().unwrap().question(&question_ids[0]).is_some_and(|q| {
-            q.status == crate::state::QuestionStatus::Delivered
-        }));
+        assert!(hub
+            .store
+            .lock()
+            .unwrap()
+            .question(&question_ids[0])
+            .is_some_and(|q| { q.status == crate::state::QuestionStatus::Delivered }));
         assert!(matches!(
             hub.handle(Request::DismissQuestionBatch {
                 batch_id: batch.clone()

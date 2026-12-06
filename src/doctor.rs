@@ -570,6 +570,19 @@ fn checkout_checks(checkouts: Vec<PathBuf>) -> Vec<Check> {
 pub fn checkout_limit_check() -> Check {
     result("checkout limit",Outcome::UnableToDetermine,"Additional checkout paths were not observed because the 32-path bound was reached; narrow the requested scope","Bounded checkout selection",None)
 }
+/// The check reported when a requested checkout path exceeds the length bound.
+pub fn checkout_path_length_check() -> Check {
+    result(
+        "checkout path length",
+        Outcome::UnableToDetermine,
+        format!(
+            "A checkout path longer than {} bytes was not observed; shorten or reconfigure it",
+            crate::MAX_PATH_BYTES
+        ),
+        "Bounded checkout selection",
+        None,
+    )
+}
 fn resolve_executable(program: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let usable = |candidate: PathBuf| {

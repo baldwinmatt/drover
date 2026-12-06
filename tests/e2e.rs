@@ -7680,6 +7680,60 @@ fn remote_diagnostics_cap_checkouts_and_report_the_omission_like_the_local_path(
 }
 
 #[test]
+fn remote_diagnostics_skip_an_over_long_checkout_path_and_report_the_omission() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let normal = r._dir.path().join("normal-checkout");
+    std::fs::create_dir_all(&normal).unwrap();
+    let long = format!("/{}", "a".repeat(drover::MAX_PATH_BYTES));
+    for (name, checkout) in [
+        ("Normal", normal.to_str().unwrap()),
+        ("Long", long.as_str()),
+    ] {
+        let (_, project) = post(
+            &r.hub,
+            &r.cookie,
+            "/api/projects",
+            &serde_json::json!({"name": name}).to_string(),
+        );
+        let pid = project["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            post(
+                &r.hub,
+                &r.cookie,
+                &format!("/api/projects/{pid}/execution"),
+                &serde_json::json!({"default_host":"linux","checkouts":{"linux":checkout}})
+                    .to_string()
+            )
+            .0,
+            200
+        );
+    }
+    let response = get(&r.hub, &r.cookie, "/api/diagnostics/linux");
+    assert_eq!(response["ok"], true, "{response}");
+    let checks = response["diagnostics"]["checks"].as_array().unwrap();
+    let rendered = response.to_string();
+    assert!(
+        !rendered.contains("older spoke") && !rendered.contains("Older spokes"),
+        "{rendered}"
+    );
+    assert!(
+        checks.iter().any(|c| c["check"] == "claude version"),
+        "{rendered}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["check"].as_str() == Some(&format!("checkout {}", normal.display()))),
+        "{rendered}"
+    );
+    assert!(
+        checks.iter().any(|c| c["check"] == "checkout path length"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn web_doctor_has_structured_totals_exact_targets_and_refuses_unsupported_probes() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
