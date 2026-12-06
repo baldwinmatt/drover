@@ -650,7 +650,10 @@ mod tests {
         let reply = spoke.handle(SpokeRequest::Hello).await;
         let data = serde_json::to_value(&reply).unwrap();
         assert_eq!(data["data"]["build"], env!("DROVER_BUILD_LABEL"));
-        assert!(data["data"]["capabilities"].as_array().unwrap().len() >= 2);
+        assert_eq!(
+            data["data"]["capabilities"],
+            serde_json::json!(["hello-build", "hello-capabilities"])
+        );
         assert_eq!(data["data"]["protocol"], PROTOCOL);
     }
 

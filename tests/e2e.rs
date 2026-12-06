@@ -8293,6 +8293,9 @@ fn version_and_doctor_report_the_build_label() {
     let build = diagnostic(&checks, "Drover build");
     assert_eq!(build["ok"], true);
     assert!(build["detail"].as_str().unwrap().contains(label), "{build}");
+    assert!(build["target"].is_null(), "{build}");
+    let probe = diagnostic(&checks, "standalone TUI probe target");
+    assert_eq!(probe["target"]["session"], "demo", "{probe}");
 }
 
 fn diagnostic<'a>(checks: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
@@ -8603,6 +8606,15 @@ fn doctor_ssh_forces_host_verification_without_enrolling_or_updating_keys() {
         .unwrap();
     let checks: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(diagnostic(&checks, "SSH spoke connection")["ok"], true);
+    // Real spoke process from this same binary, over the synthetic ssh stand-in.
+    let detail = diagnostic(&checks, "SSH spoke connection")["detail"]
+        .as_str()
+        .unwrap();
+    let label = env!("DROVER_BUILD_LABEL");
+    assert!(
+        detail.contains(&format!("Spoke build: {label}; hub build: {label}")),
+        "{detail}"
+    );
     assert_eq!(diagnostic(&checks, "herdr version")["ok"], true);
     assert_eq!(
         diagnostic(&checks, "claude session integration")["ok"],

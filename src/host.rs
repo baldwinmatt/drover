@@ -1895,22 +1895,32 @@ done
     }
 
     #[tokio::test]
-    async fn the_skew_error_names_both_builds_and_unknown_peers_are_labeled() {
+    async fn the_skew_error_names_both_builds_and_bounds_untrusted_labels() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("ssh");
-        for (extra, expect) in [
+        let long = "x".repeat(300);
+        let cases: Vec<(String, String, &str)> = vec![
+            (r#","build":"v0.1.0 · abc1234 · dirty build""#.into(), "abc1234 · dirty".into(), "4"),
+            ("".into(), "unknown build".into(), "4"),
             (
-                r#","build":"v0.1.0 · abc1234 · dirty build""#,
-                "abc1234 · dirty",
+                format!(r#","build":"{long}""#),
+                "x".repeat(96),
+                "4",
             ),
-            ("", "unknown build"),
-        ] {
+            (
+                r#","build":"a\u0007b\u202Ec\u200Bd\u001b[31m""#.into(),
+                "abcd[31m".into(),
+                "4",
+            ),
+            ("".into(), "protocol unknown".into(), "null"),
+        ];
+        for (extra, expect, protocol) in cases {
             write_script(
                 &script,
                 &format!(
                     r#"#!/bin/sh
 while IFS= read -r line; do
- printf '%s\n' '{{"ok":true,"data":{{"protocol":4,"spoke_id":"s","herdr_session":"demo"{extra}}}}}'
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":{protocol},"spoke_id":"s","herdr_session":"demo"{extra}}}}}'
 done
 "#
                 ),
@@ -1920,11 +1930,25 @@ done
             let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
             let error = match link.connect().await {
                 Err(CallErr::NotSent(message)) => message,
-                _ => panic!("a protocol 4 spoke must be refused"),
+                _ => panic!("a skewed spoke must be refused"),
             };
-            assert!(error.contains(expect), "{error}");
+            assert!(error.contains(&expect), "{error}");
             assert!(error.contains(env!("DROVER_BUILD_LABEL")), "{error}");
+            assert!(!error.contains(&"x".repeat(97)), "{error}");
+            assert!(
+                !error.chars().any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200b}'),
+                "{error:?}"
+            );
         }
+    }
+
+    #[test]
+    fn peer_build_drops_control_and_format_characters_and_bounds_length() {
+        let v = |s: &str| peer_build(&serde_json::json!({"build": s}));
+        assert_eq!(v("a\u{202e}b\u{200b}c\u{2066}d\u{feff}e\n"), "abcde");
+        assert_eq!(v(&"y".repeat(500)).chars().count(), 96);
+        assert_eq!(v(""), "unknown build");
+        assert_eq!(peer_build(&serde_json::json!({"build": 7})), "unknown build");
     }
 
     #[tokio::test]
@@ -1953,15 +1977,33 @@ done
         }
     }
 
-    #[test]
-    fn a_new_hello_reads_as_an_old_hubs_hello() {
-        // The old hub read only protocol, spoke_id, herdr_session and herdr_target.
-        let new = serde_json::json!({"spoke_id":"s","protocol":crate::spoke::PROTOCOL,
-            "herdr_session":"demo","herdr_target":null,
-            "build":crate::spoke::BUILD_LABEL,"capabilities":crate::spoke::CAPABILITIES});
-        for key in ["spoke_id", "protocol", "herdr_session", "herdr_target"] {
-            assert!(new.get(key).is_some(), "{key}");
-        }
+    #[tokio::test]
+    async fn a_new_hello_reads_as_an_old_hubs_hello() {
+        // The old hub's reads, written out: protocol as u64, spoke_id and
+        // herdr_session as str, herdr_target as a HerdrTarget matching the session.
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = crate::spoke::Spoke::open(
+            dir.path(),
+            crate::herdr::HerdrClient::new("herdr-unused", "demo"),
+        )
+        .unwrap();
+        let reply = serde_json::to_value(spoke.handle(SpokeRequest::Hello).await).unwrap();
+        assert_eq!(reply["ok"], true);
+        let data = &reply["data"];
+        assert_eq!(
+            data.get("protocol").and_then(Value::as_u64),
+            Some(crate::spoke::PROTOCOL as u64)
+        );
+        assert!(data.get("spoke_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            data.get("herdr_session").and_then(Value::as_str),
+            Some("demo")
+        );
+        let target: HerdrTarget =
+            serde_json::from_value(data.get("herdr_target").unwrap().clone()).unwrap();
+        assert!(target.ensure_supported().is_ok());
+        assert_eq!(Some(target.session.as_str()), data.get("herdr_session").and_then(Value::as_str));
+        assert!(hello_target(data).is_some());
     }
 
     #[tokio::test]
