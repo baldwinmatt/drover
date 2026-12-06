@@ -3687,6 +3687,50 @@ mod tests {
     }
 
     #[test]
+    fn replacement_that_vanishes_and_returns_stays_reconciled_until_the_owner_accepts() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        let preview = preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 2,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        let (run, _) = s.create_source_run("claim-2", &preview, "demo").unwrap();
+        rechart(&d, &mut s, &source);
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let new_ticket = d.path().join("issues/02-new.md");
+        let text = std::fs::read_to_string(&new_ticket).unwrap();
+        std::fs::remove_file(&new_ticket).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::write(&new_ticket, text).unwrap();
+        let map = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(
+            map.retired_numbers.contains(&2),
+            "the old ticket's history must not attach to the replacement without the owner"
+        );
+        assert_eq!(s.data.planning.reconciliations["m"][&2].run_ids[0], run.id);
+        assert!(super::preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 2
+            },
+            &SourceOptions::default(),
+            "demo"
+        )
+        .is_err());
+        assert!(s.release_retired_ticket("m", 2, 99).is_err());
+        assert!(s.data.planning.reconciliations["m"].contains_key(&2));
+        s.release_retired_ticket("m", 2, 1).unwrap();
+        assert!(s.data.planning.reconciliations["m"].is_empty());
+    }
+
+    #[test]
     fn restored_original_ticket_clears_its_reconciliation() {
         let d = fixture();
         let (mut s, source, _, _) = reuse_fixture(&d);
