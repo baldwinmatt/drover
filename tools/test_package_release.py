@@ -1,6 +1,7 @@
 """Adversarial source archives at the release packaging boundary."""
 import io
 import importlib.util
+import gzip
 import hashlib
 import json
 import os
@@ -108,6 +109,59 @@ class SourceArchiveTests(unittest.TestCase):
             release.record_identity(source, repo, revision)
             self.assertEqual(git('rev-parse', 'HEAD', cwd=source), revision)
             self.assertEqual(git('status', '--porcelain', cwd=source), '')
+
+    def make_repo(self, root):
+        repo = root / 'repo'
+        repo.mkdir()
+        git = lambda *a, cwd=repo: subprocess.check_output(['git', *a], cwd=cwd, text=True).strip()
+        git('init', '-q')
+        (repo / 'a.txt').write_text('one')
+        git('add', '.')
+        git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'one')
+        return repo, git('rev-parse', 'HEAD')
+
+    def extract_with_identity(self, root, repo, revision, name):
+        source = root / name
+        source.mkdir()
+        raw = subprocess.check_output(['git', 'archive', revision], cwd=repo)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            release.extract(tar, source)
+        release.record_identity(source, repo, revision)
+        return source
+
+    def test_source_archive_has_no_git_data_and_is_deterministic(self):
+        # Synthetic repository.
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repo, revision = self.make_repo(root)
+            digests = []
+            for name in ['one', 'two']:
+                source = self.extract_with_identity(root, repo, revision, name)
+                out = root / (name + '.tgz')
+                release.archive(source, out)
+                with tarfile.open(out) as tar:
+                    self.assertEqual([n for n in tar.getnames() if n == '.git' or n.startswith('.git/')], [])
+                self.assertNotIn(str(repo).encode(), gzip.decompress(out.read_bytes()))
+                digests.append(hashlib.sha256(out.read_bytes()).hexdigest())
+            self.assertEqual(digests[0], digests[1])
+
+    def test_dirty_extracted_tree_is_refused_before_building(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repo, revision = self.make_repo(root)
+            source = root / 'source'
+            source.mkdir()
+            (source / 'a.txt').write_text('changed')
+            with self.assertRaises(RuntimeError):
+                release.record_identity(source, repo, revision)
+
+    def test_build_label_must_name_the_clean_revision(self):
+        revision = 'abcdef0123456789' * 2 + 'abcdef01'
+        release.check_build_label(revision, 'v0.1.0 \u00b7 abcdef0 \u00b7 clean build')
+        for label in ['v0.1.0 \u00b7 abcdef0 \u00b7 dirty build', 'v0.1.0 \u00b7 1234567 \u00b7 clean build',
+                      'version unknown \u00b7 source not recorded']:
+            with self.assertRaises(RuntimeError):
+                release.check_build_label(revision, label)
 
 
 if __name__ == '__main__':
