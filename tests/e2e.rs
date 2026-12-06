@@ -5971,6 +5971,62 @@ fn wayfinder_authentication_preview_and_read_only_confirmation_never_claim_or_la
 }
 
 #[test]
+fn owner_decision_ticket_dispatches_and_keeps_its_decision_item() {
+    // Synthetic Markdown and a fake Herdr: no live agent or owner state.
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let log = state.path().join("calls");
+    let panes = state.path().join("panes.json");
+    std::fs::write(&panes,r#"{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"owner-session","agent_status":"idle"}]}"#).unwrap();
+    let h = start_with(
+        state.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (p, w) = planning_project(&h, &cookie, root.path(), "local");
+    let map = register_synthetic_map(&h, &cookie, &p, &w, "local");
+    let ticket = |v: &serde_json::Value| {
+        let found = v["planning"]["maps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == map.as_str())
+            .unwrap()["snapshot"]["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["number"] == 5)
+            .unwrap()
+            .clone();
+        found
+    };
+    let before = ticket(&get(&h, &cookie, "/api/planning"));
+    assert!(before["decision_since_ms"].as_u64().is_some(), "{before}");
+    let preview = map_preview(&h, &cookie, &map, 5);
+    assert!(
+        preview["settings"]["final_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("This ticket is an owner decision"),
+        "{preview}"
+    );
+    let (ok, reply) = wayfinder_command(state.path(), &map, 5, "owner-decision-run");
+    assert!(ok, "{reply}");
+    let id = reply["run"]["id"].as_str().unwrap().to_owned();
+    wait_until("owner-decision run running", || {
+        run_view(&h, &cookie, &id)["status"] == "running"
+    });
+    let after = ticket(&get(&h, &cookie, "/api/planning"));
+    assert_eq!(after["status"], "claimed", "{after}");
+    assert_eq!(after["decision_since_ms"], before["decision_since_ms"]);
+}
+
+#[test]
 fn wayfinder_command_dispatches_once_and_routes_questions_to_that_run() {
     let root = tempfile::tempdir().unwrap();
     planning_fixture(root.path());
@@ -5996,7 +6052,7 @@ fn wayfinder_command_dispatches_once_and_routes_questions_to_that_run() {
     let cookie = login(&h);
     let (p, w) = planning_project(&h, &cookie, root.path(), "local");
     let map = register_synthetic_map(&h, &cookie, &p, &w, "local");
-    for ticket in [3, 4, 5, 6, 99] {
+    for ticket in [3, 4, 6, 99] {
         let (ok, reply) =
             wayfinder_command(state.path(), &map, ticket, &format!("refuse-{ticket}"));
         assert!(!ok, "{reply}");

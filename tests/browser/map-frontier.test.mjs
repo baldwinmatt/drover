@@ -76,9 +76,12 @@ try {
   await page.$eval(form,f=>f.requestSubmit());await page.waitForFunction((map,n)=>sourcePreview?.origin===JSON.stringify({kind:'map',map_id:map,ticket:n})&&document.querySelector(`[data-map-ticket="${n}"] [data-source-confirmation]`)?.textContent.includes('exact ticket '+String(n).padStart(2,'0')),{},map,n);
   assert.match(await page.$eval('[data-source-confirmation]',e=>e.textContent),new RegExp('exact ticket 0'+n));
  }
- assert.equal(await page.$('[data-map-ticket="6"] [data-source-preview]'),null);
+ // Synthetic proof: an owner-decision ticket shows the launch panel, a preview notice and a single confirmation.
+ assert.equal((await page.$$('[data-map-ticket="6"] [data-source-preview]')).length,1);
  assert.equal(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.classList.contains('primary')),true);
- assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.textContent),/Only the owner/);
+ assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.textContent),/Owner-decision ticket: only the owner/);
+ {const form='[data-map-ticket="6"] [data-source-preview]';await page.$eval(form,f=>{const group=f.closest('details[data-panel-group]');if(!group.open)group.querySelector('summary').click();});await page.$eval(form,f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-ticket="6"] [data-source-confirmation] [data-owner-decision-preview]'));
+ const text=await page.$eval('[data-map-ticket="6"] [data-source-confirmation]',e=>e.textContent);assert.match(text,/Owner-decision ticket\./);assert.match(text,/This ticket is an owner decision/);assert.equal((await page.$$('[data-map-ticket="6"] [data-confirm-source]')).length,1);}
  assert.match(await page.$eval('[data-map-ticket="5"]',e=>e.textContent),/fresh run.*Conversation fork is unavailable/);
  // A changed source invalidates the displayed preview before any claim or run.
  ticket(5,'open','\nChanged source wording.\n');await page.click('[data-confirm-source]');await page.waitForFunction(()=>document.getElementById('banner').textContent.includes('Source launch refused'));
@@ -98,7 +101,7 @@ try {
  for(let n=1;n<=11;n++)ticket(n,'resolved');await refresh();assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'resolved map has no empty frontier list');assert.equal((await mapNeeds()).all.length,0);assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).attention_since_ms,null);
 
  // An owner-only frontier gets exactly one counted item and no dispatch authorization.
- ticket(6,'open','Owner decision: yes\n');await refresh();assert.equal((await mapNeeds()).all[0].count,1);assert((await mapNeeds()).all[0].ms>=originalAge);assert.equal(await page.$('[data-map-ticket="6"] [data-source-preview]'),null);if(evidence)await page.screenshot({path:join(evidence,'map-attention-owner-only.png'),fullPage:true});
+ ticket(6,'open','Owner decision: yes\n');await refresh();assert.equal((await mapNeeds()).all[0].count,1);assert((await mapNeeds()).all[0].ms>=originalAge);assert.equal((await page.$$('[data-map-ticket="6"] [data-source-preview]')).length,1);if(evidence)await page.screenshot({path:join(evidence,'map-attention-owner-only.png'),fullPage:true});
  ticket(6,'resolved');await refresh();assert.equal((await mapNeeds()).all.length,0);
  // Re-charting under reused numbers refreshes the map and reconciles only numbers with recorded history.
  // Ticket 1 carries the committed owner decision recorded above; the other numbers carry none.

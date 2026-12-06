@@ -118,7 +118,7 @@ try{
  // Preserve unknown old answers while relocation permits only explicitly entered new-source decisions.
  writeFileSync(join(checkout,'independent/issues/02-pending.md'),'# Original pending choice\nType: task\nStatus: open\nOwner decision: yes\n');writeFileSync(join(checkout,'independent/issues/03-absent.md'),'# Original absent choice\nType: task\nStatus: open\nOwner decision: yes\n');await click('Refresh map');
  await page.waitForSelector('[data-map-ticket="2"]');const oldAuthorityMap=(await api('/planning')).planning.maps.find(m=>m.id===emptyMap.id);
- await page.type('[data-map-ticket="2"] textarea:not([readonly])','Unsent original text');
+ await page.type('[data-map-ticket="2"] [data-map-decision] textarea:not([readonly])','Unsent original text');
  // Hold a definitive old-authority refusal until a new-authority draft exists.
  await page.setRequestInterception(true);let heldRefusal;
  const holdRefusal=guardRequest(interceptionErrors,async req=>{if(req.url().endsWith('/decisions/2')&&req.method()==='POST'&&!heldRefusal){writeFileSync(join(checkout,'independent/map.md'),readFileSync(join(checkout,'independent/map.md'),'utf8')+'\nExternal update after preparation\n');const r=await fetch(req.url(),{method:'POST',headers:req.headers(),body:req.postData()}),body=await r.json();assert.equal(body.outcome.kind,'refused');heldRefusal={req,body};return;}await req.continue();});page.on('request',holdRefusal);

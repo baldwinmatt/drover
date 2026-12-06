@@ -8303,10 +8303,10 @@ impl Hub {
                                     && map.unavailable.is_none()
                                     && !map.retired_numbers.contains(&ticket)
                                     && snapshot.revision == record.revision
-                                    && snapshot
-                                        .tickets
-                                        .iter()
-                                        .any(|row| row.number == ticket && row.frontier());
+                                    && snapshot.tickets.iter().any(|row| {
+                                        row.number == ticket
+                                            && (row.frontier() || row.decision_pending())
+                                    });
                                 Outcome::NotSent
                             }
                             marker => {

@@ -7,3 +7,9 @@ Selecting a workflow fills its effective instructions. Editing them selects a on
 An empty owner task leaves the required context in place. The existing task/instructions size and whitespace validation still applies. Unknown launch or delivery results are reconciled by the existing request ID, never automatically submitted again.
 
 Run/claim/map/ticket identifiers are bootstrap metadata in the generated run-scoped MCP configuration and its initialize instructions. They are validated against that MCP run and never prepended to the confirmed pane task at delivery. Local Claude, Codex and OpenCode configurations and the existing remote Claude configuration carry the same context. This proves configuration/protocol behavior; it does not claim that an upstream client/model has consumed or acted on those instructions. The identifiers grant no additional tool authority.
+
+## Owner-decision tickets
+
+A ticket marked `Owner decision: yes` is dispatchable with the normal single confirmation. The confirmation shows an "owner-decision ticket" notice, and the generated task adds a paragraph saying the ticket is an owner decision: the agent discusses and proposes an answer in its pane (the question channel is available) but must not edit the ticket's status or record its answer. The owner records the decision through the existing Record decision form, which stays available while a run holds the claim. The run has ordinary run authority and agent-origin input carries no owner authority.
+
+Starting a run leaves the ticket's single "needs your decision" Needs-you item and its age (`decision_since_ms`) unchanged; its card lists the linked run, and the run's own attention items surface independently. Only a recorded decision, or an archived or detached map, removes the item.

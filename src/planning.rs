@@ -354,7 +354,7 @@ impl MapTicket {
     }
 
     pub fn dispatch_eligible(&self) -> bool {
-        self.frontier() && !self.owner_decision
+        self.frontier()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1377,7 +1377,10 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         &current.revision == revision,
                         "tracker changed; refresh before answering"
                     );
-                    ensure!(t.frontier(), "ticket is not an unclaimed frontier ticket");
+                    ensure!(
+                        t.frontier() || t.decision_pending(),
+                        "ticket is not an unclaimed frontier ticket"
+                    );
                     ensure!(
                         !trimmed_answer.is_empty() && answer.chars().count() <= 4000,
                         "decision answer must contain 1 to 4000 characters"
@@ -1937,7 +1940,8 @@ impl Store {
                 .find(|row| row.number == record.ticket)
                 .context("original decision ticket is unavailable")?;
             ensure!(
-                !map.retired_numbers.contains(&record.ticket) && ticket.frontier(),
+                !map.retired_numbers.contains(&record.ticket)
+                    && (ticket.frontier() || ticket.decision_pending()),
                 "ticket is not an unclaimed frontier ticket"
             );
             data.planning
@@ -2191,23 +2195,18 @@ impl Store {
                             }
                         }
                         for t in &mut next.tickets {
-                            if t.owner_decision && t.status == "open" && t.reason.as_deref() == Some("needs owner decision") {
+                            if t.decision_pending() {
                                 t.decision_since_ms = old
                                     .tickets
                                     .iter()
-                                    .find(|o| {
-                                        o.number == t.number
-                                            && o.owner_decision
-                                            && o.status == "open"
-                                            && o.reason.as_deref() == Some("needs owner decision")
-                                    })
+                                    .find(|o| o.number == t.number && o.decision_pending())
                                     .and_then(|o| o.decision_since_ms)
                                     .or(Some(now_ms()));
                             }
                         }
                     } else {
                         for t in &mut next.tickets {
-                            if t.owner_decision && t.status == "open" && t.reason.as_deref() == Some("needs owner decision") {
+                            if t.decision_pending() {
                                 t.decision_since_ms = Some(now_ms());
                             }
                         }
@@ -2224,7 +2223,11 @@ impl Store {
                     if m.snapshot.as_ref() != Some(&next) || m.unavailable.is_some() {
                         m.last_checked_ms = now_ms();
                     }
-                    if next.tickets.iter().any(MapTicket::frontier) {
+                    if next
+                        .tickets
+                        .iter()
+                        .any(|t| t.frontier() || t.decision_pending())
+                    {
                         m.attention_since_ms.get_or_insert_with(now_ms);
                     } else {
                         m.attention_since_ms = None;
@@ -2330,13 +2333,13 @@ pub fn preview(
     }
     Ok(preview)
 }
-fn map_dispatch_prompt(
-    path: &str,
-    ticket: u32,
-    ticket_path: &str,
-    _owner_decision: bool,
-) -> String {
-    format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it. Do not resolve the ticket until its requested result is achieved.", ticket_path)
+fn map_dispatch_prompt(path: &str, ticket: u32, ticket_path: &str, owner_decision: bool) -> String {
+    let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it. Do not resolve the ticket until its requested result is achieved.", ticket_path);
+    if owner_decision {
+        format!("{prompt} This ticket is an owner decision: only the owner can answer it. Discuss the question with the owner in this pane and propose an answer (drover_ask_question is available for that), but you must not edit the ticket's status or record its answer. The owner records the decision through Drover's Record decision form.")
+    } else {
+        prompt
+    }
 }
 pub(crate) fn preview_settings(
     data: &StateData,
