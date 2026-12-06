@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const MAX_NAME: usize = 200;
-const MAX_TEXT: usize = 4000;
-const MAX_CHOICES: usize = 10;
+pub(crate) const MAX_TEXT: usize = 4000;
+pub(crate) const MAX_CHOICES: usize = 10;
+/// The longest choice, in characters.
+pub(crate) const MAX_CHOICE_CHARS: usize = MAX_NAME;
+pub(crate) const MAX_BATCH_QUESTIONS: usize = 20;
+pub(crate) const MAX_REQUEST_ID_BYTES: usize = 120;
 
 /// Owned diagnostic retired atomically when the first task intent is saved.
 pub(crate) const FIRST_PROMPT_TIMEOUT: &str = "Workflow prompt was not sent: readiness deadline elapsed. Make the verified pane ready and restart the hub for guarded submission; do not enter the task manually.";
@@ -503,7 +507,7 @@ pub struct QuestionBatchView {
 pub(crate) fn request_identity(value: &str) -> Result<()> {
     anyhow::ensure!(
         !value.is_empty()
-            && value.len() <= 120
+            && value.len() <= MAX_REQUEST_ID_BYTES
             && value
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)),
@@ -521,14 +525,14 @@ fn batch_text(value: &str, what: &str, max: usize) -> Result<()> {
 }
 pub(crate) fn validate_batch_input(input: &[BatchQuestionInput]) -> Result<()> {
     anyhow::ensure!(
-        !input.is_empty() && input.len() <= 20,
-        "a batch needs 1 to 20 questions"
+        !input.is_empty() && input.len() <= MAX_BATCH_QUESTIONS,
+        "a batch needs 1 to {MAX_BATCH_QUESTIONS} questions"
     );
     for q in input {
         batch_text(&q.text, "question", MAX_TEXT)?;
         anyhow::ensure!(q.choices.len() <= MAX_CHOICES, "too many choices");
         for choice in &q.choices {
-            batch_text(choice, "choice", MAX_NAME)?;
+            batch_text(choice, "choice", MAX_CHOICE_CHARS)?;
             anyhow::ensure!(
                 choice.trim() == choice,
                 "choice must not have surrounding whitespace"

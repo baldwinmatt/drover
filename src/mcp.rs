@@ -5,7 +5,10 @@
 //! the hub daemon, scoped to that one run. The bridge holds no state.
 
 use crate::daemon::{call, Request};
-use crate::state::{Question, QuestionStatus};
+use crate::state::{
+    Question, QuestionStatus, MAX_BATCH_QUESTIONS, MAX_CHOICES, MAX_CHOICE_CHARS,
+    MAX_REQUEST_ID_BYTES, MAX_TEXT,
+};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -61,7 +64,7 @@ fn tools() -> Value {
             "name": "drover_report_status",
             "description": "Report your current status to the owner in Drover.",
             "inputSchema": {"type": "object", "properties": {
-                "message": {"type": "string", "description": "One or two sentences on what you are doing or have finished."},
+                "message": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT, "description": "One or two sentences on what you are doing or have finished."},
                 "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion and its outcome attestation."},
                 "completion_outcome": {"enum":["succeeded","blocked","failed","unknown"],"description":"Explicit current-phase outcome. Attest succeeded only when all required work/checks succeeded with no failure or blocker. Omitted/unknown evidence never enables auto-close; completed:true alone remains a legacy finished marker."},
                 "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
@@ -71,18 +74,20 @@ fn tools() -> Value {
             "name": "drover_ask_question",
             "description": "Ask the owner a question in Drover and wait for the answer. If the wait ends first, the question stays open: call drover_get_answer with the returned question_id.",
             "inputSchema": {"type": "object", "properties": {
-                "question": {"type": "string"},
-                "choices": {"type": "array", "items": {"type": "string"}, "description": "Optional. When given, the owner picks one of these."},
+                "question": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT},
+                "choices": {"type": "array", "maxItems": MAX_CHOICES, "items": {"type": "string", "minLength": 1, "maxLength": MAX_CHOICE_CHARS}, "description": "Optional. When given, the owner picks one of these."},
                 "wait_seconds": {"type": "integer", "description": format!("How long to wait for the answer. Default {DEFAULT_WAIT_SECS}, at most {MAX_WAIT_SECS}.")}
             }, "required": ["question"]}
         },
         {
             "name": "drover_ask_question_batch",
-            "description": "Submit 1–20 related questions together. Reuse request_id only for an exact retry. Recommendations are optional and require owner review. Retrieve with drover_get_question_batch; unanswered questions remain pending.",
+            "description": format!("Submit 1–{MAX_BATCH_QUESTIONS} related questions together. Reuse request_id only for an exact retry. Recommendations are optional and require owner review. When choices are given, each must be unique with no surrounding whitespace, and a recommendation must be exactly one of them. Retrieve with drover_get_question_batch; unanswered questions remain pending."),
             "inputSchema": {"type":"object","properties":{
-                "request_id":{"type":"string"},
-                "questions":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{
-                    "text":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}},"recommendation":{"type":"string"}
+                "request_id":{"type":"string","pattern":format!("^[A-Za-z0-9_-]{{1,{MAX_REQUEST_ID_BYTES}}}$"),"minLength":1,"maxLength":MAX_REQUEST_ID_BYTES},
+                "questions":{"type":"array","minItems":1,"maxItems":MAX_BATCH_QUESTIONS,"items":{"type":"object","properties":{
+                    "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT},
+                    "choices":{"type":"array","maxItems":MAX_CHOICES,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":MAX_CHOICE_CHARS}},
+                    "recommendation":{"type":"string","minLength":1,"maxLength":MAX_TEXT,"description":"Must be exactly one of choices when choices are given."}
                 },"required":["text"]}}
             },"required":["request_id","questions"]}
         },
@@ -979,6 +984,154 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(args).unwrap(),
             json!(["mcp", "--socket", socket, "--run", "r"])
+        );
+    }
+
+    /// Every limit the tool schemas advertise must be the limit the Rust
+    /// validators enforce: accepted at the schema value, refused one past it.
+    #[test]
+    fn tool_schema_limits_equal_the_enforced_limits() {
+        use crate::state::{request_identity, validate_batch_input, BatchQuestionInput, Store};
+        let tools = tools();
+        let schema = |name: &str| {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["inputSchema"]["properties"]
+                .clone()
+        };
+        let n = |v: &Value| v.as_u64().expect("schema limit is a number") as usize;
+        let input = |text: String, choices: Vec<String>, recommendation: Option<String>| {
+            vec![BatchQuestionInput {
+                text,
+                choices,
+                recommendation,
+            }]
+        };
+        let a = |len: usize| "a".repeat(len);
+        let at_limit = |ok: bool, bad: bool, what: &str| {
+            assert!(ok, "{what}: refused at the schema limit");
+            assert!(!bad, "{what}: accepted past the schema limit");
+        };
+
+        let batch = schema("drover_ask_question_batch");
+        let request = &batch["request_id"];
+        let max = n(&request["maxLength"]);
+        assert_eq!(n(&request["minLength"]), 1);
+        assert_eq!(request["pattern"], format!("^[A-Za-z0-9_-]{{1,{max}}}$"));
+        at_limit(
+            request_identity(&a(max)).is_ok(),
+            request_identity(&a(max + 1)).is_ok(),
+            "request_id length",
+        );
+        assert!(request_identity("").is_err());
+        assert!(request_identity("Az09_-").is_ok());
+        assert!(request_identity("a b").is_err() && request_identity("é").is_err());
+
+        let questions = &batch["questions"];
+        let count = n(&questions["maxItems"]);
+        assert_eq!(n(&questions["minItems"]), 1);
+        let many = |len: usize| {
+            (0..len)
+                .map(|_| BatchQuestionInput {
+                    text: "Q?".into(),
+                    choices: vec![],
+                    recommendation: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        at_limit(
+            validate_batch_input(&many(count)).is_ok(),
+            validate_batch_input(&many(count + 1)).is_ok(),
+            "questions",
+        );
+        assert!(validate_batch_input(&many(0)).is_err());
+        let item = &questions["items"]["properties"];
+        let text = n(&item["text"]["maxLength"]);
+        at_limit(
+            validate_batch_input(&input(a(text), vec![], None)).is_ok(),
+            validate_batch_input(&input(a(text + 1), vec![], None)).is_ok(),
+            "batch text",
+        );
+        let recommendation = n(&item["recommendation"]["maxLength"]);
+        at_limit(
+            validate_batch_input(&input("Q?".into(), vec![], Some(a(recommendation)))).is_ok(),
+            validate_batch_input(&input("Q?".into(), vec![], Some(a(recommendation + 1)))).is_ok(),
+            "recommendation",
+        );
+        let choices = &item["choices"];
+        let choice_count = n(&choices["maxItems"]);
+        let distinct = |len: usize| (0..len).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        at_limit(
+            validate_batch_input(&input("Q?".into(), distinct(choice_count), None)).is_ok(),
+            validate_batch_input(&input("Q?".into(), distinct(choice_count + 1), None)).is_ok(),
+            "batch choices",
+        );
+        let choice_len = n(&choices["items"]["maxLength"]);
+        at_limit(
+            validate_batch_input(&input("Q?".into(), vec![a(choice_len)], None)).is_ok(),
+            validate_batch_input(&input("Q?".into(), vec![a(choice_len + 1)], None)).is_ok(),
+            "batch choice length",
+        );
+        assert_eq!(choices["uniqueItems"], true);
+        assert!(
+            validate_batch_input(&input("Q?".into(), vec!["x".into(), "x".into()], None)).is_err()
+        );
+        let description = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "drover_ask_question_batch")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(description.contains("recommendation must be exactly one of"));
+        assert!(description.contains("no surrounding whitespace"));
+        assert!(
+            validate_batch_input(&input("Q?".into(), vec!["x".into()], Some("y".into()))).is_err()
+        );
+        assert!(validate_batch_input(&input("Q?".into(), vec![" x".into()], None)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("Schema").unwrap();
+        let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+        let run = store
+            .create_run(&workstream.id, "claude", "/tmp", "none")
+            .unwrap();
+        let single = schema("drover_ask_question");
+        let question = n(&single["question"]["maxLength"]);
+        at_limit(
+            store.ask_question(&run.id, &a(question), &[]).is_ok(),
+            store.ask_question(&run.id, &a(question + 1), &[]).is_ok(),
+            "question text",
+        );
+        let single_count = n(&single["choices"]["maxItems"]);
+        at_limit(
+            store
+                .ask_question(&run.id, "Q?", &distinct(single_count))
+                .is_ok(),
+            store
+                .ask_question(&run.id, "Q?", &distinct(single_count + 1))
+                .is_ok(),
+            "question choices",
+        );
+        let single_len = n(&single["choices"]["items"]["maxLength"]);
+        at_limit(
+            store.ask_question(&run.id, "Q?", &[a(single_len)]).is_ok(),
+            store
+                .ask_question(&run.id, "Q?", &[a(single_len + 1)])
+                .is_ok(),
+            "question choice length",
+        );
+        let status = n(&schema("drover_report_status")["message"]["maxLength"]);
+        at_limit(
+            store.report_status(&run.id, &a(status)).is_ok(),
+            store.report_status(&run.id, &a(status + 1)).is_ok(),
+            "status message",
         );
     }
 

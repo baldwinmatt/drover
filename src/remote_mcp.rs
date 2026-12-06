@@ -721,11 +721,14 @@ impl RemoteMcp {
                 text: raw, choices, ..
             } => {
                 self.capture(&run_id).await;
-                let question_text = text(&raw, 4000)?;
-                ensure!(choices.len() <= 10, "too many choices");
+                let question_text = text(&raw, crate::state::MAX_TEXT)?;
+                ensure!(
+                    choices.len() <= crate::state::MAX_CHOICES,
+                    "too many choices"
+                );
                 let choices = choices
                     .iter()
-                    .map(|s| text(s, 200))
+                    .map(|s| text(s, crate::state::MAX_CHOICE_CHARS))
                     .collect::<Result<Vec<_>>>()?;
                 let q = Question {
                     batch_id: None,
