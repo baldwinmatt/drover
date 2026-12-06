@@ -15,6 +15,13 @@ use std::path::{Component, Path, PathBuf};
 const MAX_FILE: u64 = 128 * 1024;
 /// Aggregate source bytes read for one snapshot; tickets past it are unreadable.
 const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+/// A claim adds `Drover claim: <token>` (token at most 100 bytes, CRLF) and turns
+/// `open` into `claimed`; a ticket must leave this much room to be claimable.
+const CLAIM_HEADROOM: u64 = 128;
+/// Hard ceiling for reading a ticket that already holds a claim or decision and
+/// has since outgrown `MAX_FILE`. Only release and decision completion use it,
+/// and they never write a file larger than the one they read.
+const RECOVERY_CEILING: u64 = 1024 * 1024;
 const MAX_TICKETS: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -506,26 +513,57 @@ impl std::fmt::Display for Unsupported {
     }
 }
 impl std::error::Error for Unsupported {}
-fn read_text(path: &Path) -> Result<String> {
-    let mut f = OpenOptions::new()
+fn open_regular(path: &Path) -> Result<File> {
+    let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .context("source is not readable")?;
     ensure!(f.metadata()?.is_file(), "source must be a regular file");
-    let mut text = String::new();
-    if let Err(e) = Read::by_ref(&mut f)
-        .take(MAX_FILE + 1)
-        .read_to_string(&mut text)
-    {
-        if e.kind() == std::io::ErrorKind::InvalidData {
-            return Err(Unsupported("source must be UTF-8 text").into());
-        }
-        return Err(anyhow::Error::from(e).context("source must be UTF-8 text"));
+    Ok(f)
+}
+/// Reads at most `limit` bytes; one byte more proves the source is too large,
+/// whatever its encoding at the cut.
+fn read_limited(f: &mut File, limit: u64, too_large: &'static str) -> Result<String> {
+    let mut bytes = vec![];
+    Read::by_ref(f)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .context("source is not readable")?;
+    if bytes.len() as u64 > limit {
+        return Err(Unsupported(too_large).into());
     }
-    if text.len() as u64 > MAX_FILE {
+    String::from_utf8(bytes).map_err(|_| Unsupported("source must be UTF-8 text").into())
+}
+fn read_text(path: &Path) -> Result<String> {
+    read_limited(&mut open_regular(path)?, MAX_FILE, "source exceeds 128 KiB")
+}
+/// Recovery read for a ticket that held a claim or decision before it grew.
+fn read_recovery(path: &Path) -> Result<String> {
+    read_limited(
+        &mut open_regular(path)?,
+        RECOVERY_CEILING,
+        "source exceeds the 1 MiB recovery ceiling",
+    )
+}
+/// Reads one ticket against what is left of the snapshot budget. Metadata
+/// decides first, so an oversized file or one that cannot fit is never read.
+fn read_ticket_budgeted(path: &Path, used: &mut u64) -> Result<String> {
+    let mut f = open_regular(path)?;
+    let len = f.metadata()?.len();
+    if len > MAX_FILE {
         return Err(Unsupported("source exceeds 128 KiB").into());
     }
+    let over = || Unsupported("snapshot source budget of 4 MiB exhausted");
+    if *used + len > MAX_SNAPSHOT_BYTES {
+        return Err(over().into());
+    }
+    let text = read_limited(&mut f, MAX_FILE, "source exceeds 128 KiB")?;
+    // A file that grew between the metadata and the read still counts in full.
+    if *used + text.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(over().into());
+    }
+    *used += text.len() as u64;
     Ok(text)
 }
 fn digest(bytes: &[u8]) -> String {
@@ -737,6 +775,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
     paths.sort();
     let mut tickets = vec![];
     let mut total_bytes = body.len() as u64;
+    let mut unclaimable = BTreeSet::new();
     let mut revision = map_path.to_string_lossy().as_bytes().to_vec();
     revision.extend_from_slice(body.as_bytes());
     for p in paths {
@@ -765,12 +804,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             number > 0 && !tickets.iter().any(|t: &MapTicket| t.number == number),
             "duplicate or zero ticket number in {name}"
         );
-        let read = if total_bytes >= MAX_SNAPSHOT_BYTES {
-            Err(Unsupported("snapshot source budget of 4 MiB exhausted").into())
-        } else {
-            read_text(&p)
-        };
-        let text = match read {
+        let text = match read_ticket_budgeted(&p, &mut total_bytes) {
             Ok(text) => text,
             Err(error) if error.downcast_ref::<Unsupported>().is_some() => {
                 // One unsupported ticket must not hide the others. It is shown
@@ -797,17 +831,21 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             }
             Err(error) => return Err(error.context(format!("reading ticket {name}"))),
         };
-        total_bytes += text.len() as u64;
         revision.extend_from_slice(name.as_bytes());
         revision.extend_from_slice(text.as_bytes());
-        tickets.push(
-            parse_ticket(
-                number,
-                p.strip_prefix(&root)?.to_string_lossy().into(),
-                &text,
-            )
-            .with_context(|| format!("parsing ticket {name}"))?,
-        );
+        let ticket = parse_ticket(
+            number,
+            p.strip_prefix(&root)?.to_string_lossy().into(),
+            &text,
+        )
+        .with_context(|| format!("parsing ticket {name}"))?;
+        if ticket.status == "open"
+            && !ticket.owner_decision
+            && text.len() as u64 + CLAIM_HEADROOM > MAX_FILE
+        {
+            unclaimable.insert(number);
+        }
+        tickets.push(ticket);
     }
     tickets.sort_by_key(|t| t.number);
     let states: BTreeMap<_, _> = tickets
@@ -826,6 +864,8 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             Some(t.status.clone())
         } else if t.claim.is_some() {
             Some("claimed".into())
+        } else if unclaimable.contains(&t.number) {
+            Some("too close to the 128 KiB size limit to claim".into())
         } else if let Some(b) = t.blockers.iter().find(|b| states[*b] == "unreadable") {
             Some(format!("blocked by unreadable ticket {b}"))
         } else if t.blockers.iter().any(|b| states[b] != "resolved") {
@@ -948,7 +988,12 @@ fn validate_size(text: &str) -> Result<()> {
     Ok(())
 }
 fn replace(path: &Path, text: &str) -> Result<()> {
-    validate_size(text)?;
+    replace_within(path, text, MAX_FILE)
+}
+/// Writes `text` only if it fits `limit`; releasing a grown ticket passes its
+/// own current size so the file can only get smaller.
+fn replace_within(path: &Path, text: &str, limit: u64) -> Result<()> {
+    ensure!(text.len() as u64 <= limit, "updated source exceeds 128 KiB");
     let permissions = std::fs::metadata(path)?.permissions();
     let tmp = path.with_extension(format!("md.{}.tmp", crate::random_hex(8)));
     let result = (|| -> Result<()> {
@@ -1069,7 +1114,11 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             .iter()
             .find(|row| row.number == *ticket)
             .context("original decision ticket is unavailable")?;
-        let text = read_text(&Path::new(checkout).join(&ticket.path))?;
+        let text = if ticket.status == "unreadable" {
+            read_recovery(&Path::new(checkout).join(&ticket.path))?
+        } else {
+            read_text(&Path::new(checkout).join(&ticket.path))?
+        };
         let body = read_text(&map)?;
         let prefix = format!("<!-- drover-decision:{}:{request_id}:", ticket.number);
         let markers = [
@@ -1198,6 +1247,19 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
             if t.status == "claimed" && t.claim.as_deref() == Some(token) {
                 let file = Path::new(checkout).join(&t.path);
                 replace(&file, &status_text(&read_text(&file)?, "open", None)?)?;
+            } else if t.status == "unreadable" {
+                // The claim may predate the growth that made this unreadable:
+                // never report a silent success while the marker could remain.
+                let file = Path::new(checkout).join(&t.path);
+                let text = read_recovery(&file).with_context(|| {
+                    format!("ticket {ticket} is unreadable; claimed work may remain in its source")
+                })?;
+                if metadata(&text, "Status:")? == Some("claimed")
+                    && metadata(&text, "Drover claim:")? == Some(token.as_str())
+                {
+                    let released = status_text(&text, "open", None)?;
+                    replace_within(&file, &released, (text.len() as u64).min(RECOVERY_CEILING))?;
+                }
             }
         }
         SourceOperation::Resolve {
@@ -1215,7 +1277,18 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 .find(|t| t.number == *ticket)
                 .context("ticket no longer exists")?;
             let file = Path::new(checkout).join(&t.path);
-            let text = read_text(&file)?;
+            // A decision already begun can finish after the ticket outgrew the
+            // normal limit; a new one cannot (t.frontier() below).
+            let text = if t.status == "unreadable" {
+                read_recovery(&file)?
+            } else {
+                read_text(&file)?
+            };
+            let ticket_title = if t.status == "unreadable" {
+                title(&text).unwrap_or_else(|_| t.title.clone())
+            } else {
+                t.title.clone()
+            };
             let prefix = format!("<!-- drover-decision:{ticket}:{request_id}:");
             let legacy = format!(
                 "{prefix}{} -->",
@@ -1274,7 +1347,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         .collect();
                     let pointer = format!(
                         "\n- [{}](<issues/{}>) · {} {marker}\n",
-                        t.title.replace('[', "\\[").replace(']', "\\]"),
+                        ticket_title.replace('[', "\\[").replace(']', "\\]"),
                         name,
                         gist
                     );
@@ -1289,7 +1362,9 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                     }
                 }
                 // Validate both final encodings before either source can change.
-                validate_size(updated_ticket.as_deref().unwrap_or(&text))?;
+                if let Some(updated) = &updated_ticket {
+                    validate_size(updated)?;
+                }
                 validate_size(&body)?;
                 Ok((updated_ticket, body))
             })();
@@ -1968,8 +2043,11 @@ impl Store {
                         return Ok(m.clone());
                     }
                     m.location_binding = Some(next.location.clone());
+                    // An unreadable row carries a synthetic title: it can neither
+                    // prove nor disprove that a returning number is the same ticket.
                     let reused: Vec<&MapTicket> = next.tickets.iter().filter(|t| {
-                        m.retired_numbers.contains(&t.number)
+                        t.status != "unreadable"
+                            && m.retired_numbers.contains(&t.number)
                             && m.retired_tickets.get(&t.number)
                                 != Some(&(t.path.clone(), t.title.clone()))
                     }).collect();
@@ -2018,7 +2096,7 @@ impl Store {
                         kept.insert(t.number);
                     }
                     for t in &next.tickets {
-                        if kept.contains(&t.number) {
+                        if kept.contains(&t.number) || t.status == "unreadable" {
                             continue;
                         }
                         m.retired_numbers.remove(&t.number);
@@ -2029,7 +2107,9 @@ impl Store {
                     }
                     if let Some(old) = &m.snapshot {
                         for t in &old.tickets {
-                            if !next.tickets.iter().any(|n| n.number == t.number) {
+                            if t.status != "unreadable"
+                                && !next.tickets.iter().any(|n| n.number == t.number)
+                            {
                                 m.retired_numbers.insert(t.number);
                                 // An unresolved reconciliation keeps the identity the old
                                 // work was started against, so a returning replacement is
@@ -3769,6 +3849,115 @@ mod tests {
                 row.reason
             );
         }
+    }
+    #[test]
+    fn unsafe_or_malformed_sources_still_fail_the_whole_map_beside_an_oversized_ticket() {
+        use std::ffi::CString;
+        type Make = Box<dyn Fn(&Path)>;
+        let cases: [(&str, Make); 4] = [
+            (
+                "symlink",
+                Box::new(|d| {
+                    std::os::unix::fs::symlink(d.join("map.md"), d.join("issues/07-link.md"))
+                        .unwrap()
+                }),
+            ),
+            (
+                "fifo",
+                Box::new(|d| {
+                    let c =
+                        CString::new(d.join("issues/07-fifo.md").as_os_str().as_encoded_bytes())
+                            .unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                }),
+            ),
+            (
+                "malformed",
+                Box::new(|d| {
+                    std::fs::write(
+                        d.join("issues/07-bad.md"),
+                        "# Bad\n\nType: nonsense\nStatus: open\n",
+                    )
+                    .unwrap()
+                }),
+            ),
+            (
+                "missing blocker",
+                Box::new(|d| {
+                    std::fs::write(
+                        d.join("issues/07-orphan.md"),
+                        "# Orphan\n\nType: task\nStatus: open\nBlocked by: 99\n",
+                    )
+                    .unwrap()
+                }),
+            ),
+        ];
+        for (name, make) in cases {
+            let d = fixture();
+            let (mut s, source, _, _) = reuse_fixture(&d);
+            big_ticket(d.path(), 6, "", 200 * 1024);
+            make(d.path());
+            let error = snapshot_at(d.path().to_str().unwrap(), "map.md");
+            assert!(error.is_err(), "{name}");
+            // The last valid snapshot stays, marked unavailable.
+            let map = s.observe_map("m", &source, error).unwrap();
+            assert!(map.unavailable.is_some(), "{name}");
+            assert_eq!(map.snapshot.as_ref().unwrap().tickets.len(), 5, "{name}");
+        }
+    }
+    #[test]
+    fn a_resolved_ticket_cut_by_the_budget_reblocks_its_dependents() {
+        let d = fixture();
+        std::fs::write(
+            d.path().join("issues/06-dep.md"),
+            "# Dep\n\nType: task\nStatus: open\nBlocked by: 99\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("issues/99-done.md"),
+            format!(
+                "# Done\n\nType: task\nStatus: resolved\n\n{}",
+                "x".repeat(30 * 1024)
+            ),
+        )
+        .unwrap();
+        assert!(read(d.path())
+            .tickets
+            .iter()
+            .any(|t| t.number == 6 && t.dispatch_eligible()));
+        for n in 10..=50 {
+            big_ticket(d.path(), n, "", MAX_FILE as usize - 200);
+        }
+        let snapshot = read(d.path());
+        let by = |n| snapshot.tickets.iter().find(|t| t.number == n).unwrap();
+        assert_eq!(by(99).status, "unreadable");
+        assert!(by(99).reason.as_deref().unwrap().contains("budget"));
+        assert!(!by(6).dispatch_eligible());
+        assert!(by(6)
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("unreadable ticket 99"));
+    }
+    #[test]
+    fn oversized_files_are_not_read_and_do_not_use_the_budget() {
+        let d = fixture();
+        for n in 6..=100 {
+            big_ticket(d.path(), n, "", 200 * 1024);
+        }
+        let snapshot = read(d.path());
+        assert_eq!(
+            snapshot
+                .tickets
+                .iter()
+                .filter(|t| t.status == "unreadable")
+                .count(),
+            95
+        );
+        assert!(snapshot
+            .tickets
+            .iter()
+            .all(|t| t.number > 5 || t.reason.as_deref().is_none_or(|r| !r.contains("budget"))));
     }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {

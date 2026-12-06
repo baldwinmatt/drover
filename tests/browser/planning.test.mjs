@@ -215,6 +215,18 @@ try{
  await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
  await page.waitForSelector('[data-map-ticket="3"][data-ticket-state="frontier"] [data-source-preview]');
  assert.doesNotMatch(await page.$eval('[data-map-ticket="3"]',e=>e.innerText),/blocked by/);
+ // Synthetic proof: one ticket over the 128 KiB source limit is identified and never dispatchable; its dependent stays blocked; an eligible ticket stays dispatchable.
+ writeFileSync(join(checkout,'issues/06-oversized.md'),'# Oversized\nType: build\nStatus: open\n\n## Body\n'+'x'.repeat(200*1024));writeFileSync(join(checkout,'issues/07-dependent.md'),'# Dependent\nType: task\nStatus: open\nBlocked by: 6\n');
+ await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
+ await page.waitForSelector('[data-map-ticket="6"]');
+ assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.getAttribute('data-ticket-state')),/^unreadable: .*128 KiB/);
+ assert.equal(await page.$$eval('[data-map-ticket="6"] [data-source-preview]',e=>e.length),0);
+ assert.match(await page.$eval('[data-map-ticket="7"]',e=>e.getAttribute('data-ticket-state')),/unreadable ticket 6/);
+ assert.equal(await page.$$eval('[data-map-ticket="7"] [data-source-preview]',e=>e.length),0);
+ assert.equal(await page.$$eval('[data-map-ticket="3"][data-ticket-state="frontier"] [data-source-preview]',e=>e.length),1);
+ assert.equal(readFileSync(join(checkout,'issues/06-oversized.md'),'utf8').length,'# Oversized\nType: build\nStatus: open\n\n## Body\n'.length+200*1024,'authoritative content is never truncated');
+ rmSync(join(checkout,'issues/06-oversized.md'));rmSync(join(checkout,'issues/07-dependent.md'));await click('Refresh map');
+ await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="6"]'));
  // Clearing a configured default sends null and retains the registered map.
  await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.select('[data-update-map] select[data-key$=":workstream"]','');await page.$eval('[data-update-map]',f=>f.requestSubmit());
  await page.waitForFunction(async mid=>(await(await fetch('/api/planning')).json()).planning.maps.find(m=>m.id===mid).default_workstream_id===null,{},map);
