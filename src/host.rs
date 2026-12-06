@@ -784,7 +784,7 @@ impl Link {
                     // An older spoke cannot deserialize an operation added after
                     // its build. Name the disabled operation with its build and
                     // capabilities, read from a fresh Hello on the same socket.
-                    if let Some(op) = skew_reason(&error.kind, &error.message) {
+                    if let Some(op) = skew_reason(&error.kind, &error.message, "outcome") {
                         let hello = Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT)
                             .await
                             .map(|h| h.data)
@@ -1011,7 +1011,7 @@ impl Link {
 }
 
 /// The operation an older spoke could not deserialize, from its `bad_request`.
-fn skew_reason(kind: &str, message: &str) -> Option<String> {
+fn skew_reason(kind: &str, message: &str, _sent: &str) -> Option<String> {
     if kind != "bad_request" {
         return None;
     }
@@ -2046,10 +2046,62 @@ done
         );
         // A bad request of any other shape is not reinterpreted.
         assert_eq!(
-            skew_reason("bad_request", "bad request: missing field `x`"),
+            skew_reason("bad_request", "bad request: missing field `x`", "outcome"),
             None
         );
-        assert_eq!(skew_reason("unavailable", "unknown variant `y`"), None);
+        assert_eq!(
+            skew_reason("unavailable", "unknown variant `outcome`", "outcome"),
+            None
+        );
+        // A nested payload enum with an unknown variant is not a missing operation.
+        assert_eq!(
+            skew_reason(
+                "bad_request",
+                "bad request: unknown variant `other`, expected one of `a`",
+                "outcome"
+            ),
+            None
+        );
+        assert_eq!(
+            skew_reason(
+                "bad_request",
+                "bad request: unknown variant `outcome`, expected one of `hello`",
+                "outcome"
+            ),
+            Some("outcome".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_hello_on_the_skew_path_does_not_leave_the_socket_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        // The second Hello on one connection gets a broken reply, so the socket is suspect.
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+ case "$line" in
+  *'"op":"hello"'*) n=$((n+1)); [ "$n" -ge 2 ] && {{ printf '%s\n' 'not json'; continue; }}; printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.0 · abc1234 · clean build"}}}}' ;;
+  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `outcome`, expected one of `hello`"}}}}' ;;
+ esac
+done
+"#,
+                crate::spoke::PROTOCOL
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        let error = link.outcome("r1").await.expect_err("must be refused");
+        assert_eq!(error.kind, "spoke_unsupported");
+        assert!(error.message.contains("unknown build"), "{}", error.message);
+        assert!(
+            link.idle.lock().unwrap().is_none(),
+            "a socket with an unread or failed Hello must not be reused"
+        );
     }
 
     #[test]
