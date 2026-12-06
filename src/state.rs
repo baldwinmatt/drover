@@ -699,6 +699,40 @@ pub struct StateData {
     /// and in single-run detail; summaries, logs and the ledger never carry them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
+    /// Edit history of queued owner prompts, by request ID. Absent means the
+    /// prompt was never edited. Pruned with its record.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub delivery_edits: std::collections::BTreeMap<String, DeliveryEdit>,
+}
+
+/// A queued prompt was edited: a new revision under the same request ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryEdit {
+    /// 0 is the original text; each edit adds one.
+    pub revision: u32,
+    pub edited_ms: u64,
+    /// The head is not claimed before this time, so an owner who is still
+    /// correcting a prompt is not overtaken by the send. Not shown to the owner.
+    pub hold_until_ms: u64,
+}
+
+/// A delivery record as the owner sees it: the record plus its revision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryView {
+    #[serde(flatten)]
+    pub delivery: Delivery,
+    /// Number of edits; 0 means "as first queued".
+    #[serde(default)]
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_ms: Option<u64>,
+}
+
+impl std::ops::Deref for DeliveryView {
+    type Target = Delivery;
+    fn deref(&self) -> &Delivery {
+        &self.delivery
+    }
 }
 
 /// Most prompts that may wait for one run.
@@ -708,6 +742,8 @@ pub const DELIVERY_QUEUE_CAP: usize = 5;
 pub const DELIVERY_TERMINAL_CAP: usize = 20;
 /// Largest accepted prompt body, in bytes.
 pub const DELIVERY_MAX_BYTES: usize = 8 * 1024;
+/// After an edit the head is held this long before it can be claimed.
+pub const DELIVERY_EDIT_HOLD_MS: u64 = 2_000;
 /// A prompt already submitted keeps the next one back this long, so a pane that
 /// has not yet shown its new turn is never mistaken for an idle one.
 pub const DELIVERY_SETTLE_MS: u64 = 4_000;
@@ -812,6 +848,7 @@ impl StateData {
 /// are never pruned.
 fn prune_deliveries(data: &mut StateData) {
     if data.deliveries.is_empty() {
+        data.delivery_edits.clear();
         return;
     }
     let runs: std::collections::HashSet<&str> = data.runs.iter().map(|r| r.id.as_str()).collect();
@@ -834,6 +871,30 @@ fn prune_deliveries(data: &mut StateData) {
     }
     let mut it = keep.into_iter();
     data.deliveries.retain(|_| it.next().unwrap_or(true));
+    let ids: std::collections::HashSet<&str> = data
+        .deliveries
+        .iter()
+        .map(|d| d.request_id.as_str())
+        .collect();
+    data.delivery_edits
+        .retain(|id, _| ids.contains(id.as_str()));
+}
+
+/// The size and character rules every owner prompt body obeys, new or edited.
+fn check_prompt_text(content: &str) -> Result<()> {
+    anyhow::ensure!(!content.trim().is_empty(), "The prompt is empty");
+    anyhow::ensure!(
+        content.len() <= DELIVERY_MAX_BYTES,
+        "The prompt is {} bytes; the limit is {DELIVERY_MAX_BYTES}",
+        content.len()
+    );
+    anyhow::ensure!(
+        content
+            .chars()
+            .all(|c| !c.is_control() || c == '\n' || c == '\t'),
+        "The prompt contains a control character; only newline and tab are allowed"
+    );
+    Ok(())
 }
 
 pub struct Store {
@@ -2932,12 +2993,19 @@ impl Store {
 /// Per-run delivery queue. Every transition is saved before it is acted on, so
 /// a crash leaves a record that says what may have happened.
 impl Store {
-    pub fn deliveries_for(&self, run_id: &str) -> Vec<Delivery> {
+    pub fn deliveries_for(&self, run_id: &str) -> Vec<DeliveryView> {
         self.data
             .deliveries
             .iter()
             .filter(|d| d.run_id == run_id)
-            .cloned()
+            .map(|d| {
+                let edit = self.data.delivery_edits.get(&d.request_id);
+                DeliveryView {
+                    delivery: d.clone(),
+                    revision: edit.map_or(0, |e| e.revision),
+                    edited_ms: edit.map(|e| e.edited_ms),
+                }
+            })
             .collect()
     }
 
@@ -3005,18 +3073,7 @@ impl Store {
             run.host == LOCAL_HOST,
             "Owner prompts reach local runs only in this release"
         );
-        anyhow::ensure!(!content.trim().is_empty(), "The prompt is empty");
-        anyhow::ensure!(
-            content.len() <= DELIVERY_MAX_BYTES,
-            "The prompt is {} bytes; the limit is {DELIVERY_MAX_BYTES}",
-            content.len()
-        );
-        anyhow::ensure!(
-            content
-                .chars()
-                .all(|c| !c.is_control() || c == '\n' || c == '\t'),
-            "The prompt contains a control character; only newline and tab are allowed"
-        );
+        check_prompt_text(content)?;
         anyhow::ensure!(
             run.exited_ms.is_none(),
             "The agent exited; resume it explicitly before sending a prompt"
@@ -3069,6 +3126,14 @@ impl Store {
         if head.state != DeliveryState::Queued {
             return None;
         }
+        if self
+            .data
+            .delivery_edits
+            .get(&head.request_id)
+            .is_some_and(|e| now < e.hold_until_ms)
+        {
+            return None;
+        }
         let settling = self.data.deliveries.iter().any(|d| {
             d.run_id == run_id
                 && matches!(d.state, DeliveryState::Submitted | DeliveryState::Delivered)
@@ -3079,6 +3144,11 @@ impl Store {
 
     /// Persist intent to send. Only the head can be claimed, and only once.
     pub fn claim_delivery(&mut self, run_id: &str, request_id: &str) -> Result<Delivery> {
+        let held_until = self
+            .data
+            .delivery_edits
+            .get(request_id)
+            .map_or(0, |e| e.hold_until_ms);
         self.with_deliveries(|all| {
             let head = all
                 .iter_mut()
@@ -3092,6 +3162,10 @@ impl Store {
             anyhow::ensure!(
                 head.state == DeliveryState::Queued,
                 "this prompt is already sending or needs review"
+            );
+            anyhow::ensure!(
+                now_ms() >= held_until,
+                "this prompt was just edited and is held briefly"
             );
             head.state = DeliveryState::Submitting;
             head.updated_ms = now_ms();
@@ -3318,6 +3392,75 @@ impl Store {
             Ok(())
         })?;
         Ok(count)
+    }
+
+    /// Replace the text of a queued prompt. The record keeps its place and its
+    /// request ID and gains a revision. It is atomic against the send claim
+    /// (both run under the store lock): a prompt already claimed is refused.
+    /// The same text again changes nothing, so a retried edit is harmless.
+    pub fn edit_delivery(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        content: &str,
+    ) -> Result<DeliveryView> {
+        let current = self
+            .data
+            .deliveries
+            .iter()
+            .find(|d| d.run_id == run_id && d.request_id == request_id)
+            .context("unknown prompt")?
+            .clone();
+        match current.state {
+            DeliveryState::Queued => {}
+            DeliveryState::Submitting => {
+                anyhow::bail!("Already sending; it can no longer be edited")
+            }
+            state => anyhow::bail!("This prompt is {state:?}; only queued prompts can be edited"),
+        }
+        check_prompt_text(content)?;
+        let view = |s: &Self| {
+            s.deliveries_for(run_id)
+                .into_iter()
+                .find(|d| d.request_id == request_id)
+                .context("unknown prompt")
+        };
+        if current.content == content {
+            return view(self);
+        }
+        let now = now_ms();
+        let revision = self
+            .data
+            .delivery_edits
+            .get(request_id)
+            .map_or(0, |e| e.revision)
+            + 1;
+        let previous_edits = self.data.delivery_edits.clone();
+        self.data.delivery_edits.insert(
+            request_id.to_string(),
+            DeliveryEdit {
+                revision,
+                edited_ms: now,
+                hold_until_ms: now + DELIVERY_EDIT_HOLD_MS,
+            },
+        );
+        let saved = self.with_deliveries(|all| {
+            let record = all
+                .iter_mut()
+                .find(|d| d.run_id == run_id && d.request_id == request_id)
+                .context("unknown prompt")?;
+            record.content = content.into();
+            record.content_hash =
+                crate::sha256_hex(format!("{}\0{content}", record.salt).as_bytes());
+            record.updated_ms = now;
+            record.detail = "Edited by the owner; queued until the run is verified idle".into();
+            Ok(())
+        });
+        if let Err(error) = saved {
+            self.data.delivery_edits = previous_edits;
+            return Err(error);
+        }
+        view(self)
     }
 
     /// Drop a queued prompt, or dismiss an unknown one. A prompt already

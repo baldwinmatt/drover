@@ -381,6 +381,12 @@ pub enum Request {
         request_id: String,
         content: String,
     },
+    /// Replace the text of a queued owner prompt; a new revision under the same request ID.
+    EditOwnerPrompt {
+        run_id: String,
+        request_id: String,
+        content: String,
+    },
     /// Drop a queued owner prompt, or dismiss an unknown one.
     DropOwnerPrompt {
         run_id: String,
@@ -526,7 +532,7 @@ pub struct RunView {
     pub owner_prompt_unknown: Vec<String>,
     /// Single-run detail only: frozen owner prompts, bodies included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub owner_prompts: Vec<crate::state::Delivery>,
+    pub owner_prompts: Vec<crate::state::DeliveryView>,
     /// Single-run detail only: whether the owner may send a prompt, and why not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_control: Option<Box<crate::run_controls::Capability>>,
@@ -617,7 +623,7 @@ pub enum Response {
     },
     OwnerPrompts {
         ok: bool,
-        owner_prompts: Vec<crate::state::Delivery>,
+        owner_prompts: Vec<crate::state::DeliveryView>,
         send: crate::run_controls::Capability,
     },
     Planning {
@@ -6742,6 +6748,24 @@ impl Hub {
                 Ok(response) => response,
                 Err(e) => err(e),
             },
+            Request::EditOwnerPrompt {
+                run_id,
+                request_id,
+                content,
+            } => {
+                let edited =
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .edit_delivery(&run_id, &request_id, &content);
+                match edited {
+                    Ok(_) => match self.owner_prompts(&run_id).await {
+                        Ok(response) => response,
+                        Err(e) => err(e),
+                    },
+                    Err(e) => err(e),
+                }
+            }
             Request::DropOwnerPrompt { run_id, request_id } => {
                 let dropped = self
                     .store
@@ -15040,7 +15064,7 @@ esac
                 .map(str::to_owned)
                 .collect()
         }
-        async fn send(&self, id: &str, text: &str) -> Result<Vec<crate::state::Delivery>> {
+        async fn send(&self, id: &str, text: &str) -> Result<Vec<crate::state::DeliveryView>> {
             match self.hub.queue_owner_prompt(&self.run, id, text).await? {
                 Response::OwnerPrompts { owner_prompts, .. } => Ok(owner_prompts),
                 _ => unreachable!(),
@@ -15053,7 +15077,7 @@ esac
                 .unwrap()
                 .deliveries_for(&self.run)
                 .into_iter()
-                .map(|d| (d.request_id, d.state))
+                .map(|d| (d.delivery.request_id, d.delivery.state))
                 .collect()
         }
         /// Let the settle window after a submission pass without sleeping.
@@ -15398,6 +15422,163 @@ esac
     async fn a_different_pane_id_settles_a_submitted_prompt_as_unknown_at_once() {
         let (_rig, state) = submitted_then(|r| r.pane_id = Some("p9".into()), 1_000).await;
         assert_eq!(state, DeliveryState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn editing_a_queued_prompt_keeps_its_place_revises_it_and_holds_the_head() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "first").await.unwrap();
+        rig.send("req-2", "second").await.unwrap();
+        let edited = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .edit_delivery(&rig.run, "req-1", "first, corrected")
+            .unwrap();
+        assert_eq!(edited.revision, 1);
+        assert_eq!(edited.request_id, "req-1");
+        assert_ne!(edited.content_hash, crate::sha256_hex(b"first"));
+        let all = rig.hub.store.lock().unwrap().deliveries_for(&rig.run);
+        assert_eq!(
+            all.iter()
+                .map(|d| d.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["req-1", "req-2"],
+            "position is kept"
+        );
+        assert_eq!(
+            all[1].revision, 0,
+            "a prompt never edited shows no revision"
+        );
+        // The run goes idle at once, yet the edited head is held before it is claimed.
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert!(rig.sends().is_empty(), "held after an edit");
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .delivery_edits
+            .get_mut("req-1")
+            .unwrap()
+            .hold_until_ms = 0;
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.sends().len(), 1);
+        assert!(
+            rig.sends()[0].ends_with("first, corrected"),
+            "{:?}",
+            rig.sends()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_refused_once_the_send_claimed_the_prompt() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .claim_delivery(&rig.run, "req-1")
+            .unwrap();
+        let error = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .edit_delivery(&rig.run, "req-1", "y")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Already sending"), "{error}");
+        let delivery = rig.hub.store.lock().unwrap().delivery("req-1").unwrap();
+        assert_eq!(delivery.content, "x", "the claimed text is untouched");
+        assert!(rig.hub.store.lock().unwrap().data.delivery_edits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_cannot_follow_a_claim_and_a_claim_cannot_skip_the_hold() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        let mut store = rig.hub.store.lock().unwrap();
+        store.edit_delivery(&rig.run, "req-1", "y").unwrap();
+        assert!(
+            store.claim_delivery(&rig.run, "req-1").is_err(),
+            "the hold applies to the claim itself"
+        );
+        store
+            .data
+            .delivery_edits
+            .get_mut("req-1")
+            .unwrap()
+            .hold_until_ms = 0;
+        let claimed = store.claim_delivery(&rig.run, "req-1").unwrap();
+        assert_eq!(claimed.content, "y", "the claim sends the edited text");
+        for state in [
+            DeliveryState::Submitted,
+            DeliveryState::Delivered,
+            DeliveryState::Unknown,
+        ] {
+            store.data.deliveries[0].state = state;
+            assert!(store.edit_delivery(&rig.run, "req-1", "z").is_err());
+        }
+        assert_eq!(store.data.deliveries[0].content, "y");
+    }
+
+    #[tokio::test]
+    async fn only_queued_prompts_can_be_edited_and_the_text_rules_still_apply() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        let mut store = rig.hub.store.lock().unwrap();
+        assert!(store.edit_delivery(&rig.run, "req-1", "  ").is_err());
+        assert!(store
+            .edit_delivery(&rig.run, "req-1", &"a".repeat(8 * 1024 + 1))
+            .is_err());
+        assert!(store
+            .edit_delivery(&rig.run, "req-1", "a\u{1b}[31m")
+            .is_err());
+        assert!(store.edit_delivery(&rig.run, "nope", "ok").is_err());
+        assert!(store.edit_delivery("other-run", "req-1", "ok").is_err());
+        assert_eq!(store.data.deliveries[0].content, "x");
+        assert!(
+            store.data.delivery_edits.is_empty(),
+            "a refusal changes nothing"
+        );
+        // The same text again is a no-op, so a retried edit adds no revision.
+        let same = store.edit_delivery(&rig.run, "req-1", "x").unwrap();
+        assert_eq!(same.revision, 0);
+        store.edit_delivery(&rig.run, "req-1", "x2").unwrap();
+        let again = store.edit_delivery(&rig.run, "req-1", "x2").unwrap();
+        assert_eq!(again.revision, 1);
+        store.edit_delivery(&rig.run, "req-1", "x3").unwrap();
+        assert_eq!(store.deliveries_for(&rig.run)[0].revision, 2);
+        store.drop_delivery(&rig.run, "req-1").unwrap();
+        assert!(store.edit_delivery(&rig.run, "req-1", "x4").is_err());
+        assert_eq!(store.data.deliveries[0].state, DeliveryState::Dropped);
+    }
+
+    #[tokio::test]
+    async fn an_edit_survives_restart_and_never_reaches_the_ledger_text() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .edit_delivery(&rig.run, "req-1", "SECRET_EDIT")
+            .unwrap();
+        let reopened = crate::state::Store::open(crate::state::state_path(rig.dir.path())).unwrap();
+        let view = reopened.deliveries_for(&rig.run);
+        assert_eq!(view[0].revision, 1);
+        assert_eq!(view[0].content, "SECRET_EDIT");
+        let ledger = std::fs::read_dir(rig.dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("ledger"))
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect::<String>();
+        assert!(!ledger.contains("SECRET_EDIT"));
     }
 
     #[tokio::test]

@@ -82,6 +82,40 @@ try {
  await page.waitForFunction(()=>!document.querySelector('[data-owner-prompt][data-owner-prompt-state="queued"]')&&document.querySelector('[data-owner-prompt][data-owner-prompt-state="dropped"]'));
  await type('');
 
+ // Edit a queued prompt: same request ID and place, shown as edited, held briefly, sent once with the new text.
+ snapshot('working');
+ await type('edit me');await readyToSend();await activate(page,'[data-send-prompt]');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="queued"]');
+ await type('');
+ const requestId=await page.$eval('[data-owner-prompt]',e=>e.dataset.ownerPrompt);
+ assert.equal(await page.$('[data-prompt-edited]'),null,'a prompt never edited is not marked');
+ await activate(page,'[data-edit-prompt]');
+ await page.waitForSelector('[data-save-prompt-edit]');
+ await page.evaluate(()=>{const t=document.querySelector('[data-owner-prompt] textarea');t.focus();t.value='edited instruction';t.dispatchEvent(new Event('input',{bubbles:true}));});
+ await pause(3500);
+ assert.equal(await page.$eval('[data-owner-prompt] textarea',e=>e.value),'edited instruction','an open edit survives refreshes');
+ await activate(page,'[data-save-prompt-edit]');
+ await page.waitForSelector('[data-prompt-edited]');
+ assert.equal(await page.$('[data-save-prompt-edit]'),null);
+ assert.match(await text('[data-owner-prompt]'),/edited instruction/);
+ assert.equal(await page.$eval('[data-owner-prompt]',e=>e.dataset.ownerPrompt),requestId,'same request ID');
+ // Cancel leaves the stored text alone.
+ await activate(page,'[data-edit-prompt]');
+ await page.evaluate(()=>{const t=document.querySelector('[data-owner-prompt] textarea');t.value='never saved';t.dispatchEvent(new Event('input',{bubbles:true}));});
+ await activate(page,'[data-cancel-prompt-edit]');
+ assert.match(await text('[data-owner-prompt]'),/edited instruction/);
+ const before=sent().length;
+ snapshot('idle');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="submitted"]',{timeout:20000});
+ assert.equal(sent().length,before+1);assert.match(sent().at(-1),/edited instruction/);assert(!sent().at(-1).includes('edit me'));
+ // The send claimed it first: the edit is refused with "Already sending"/not-queued and the text is unchanged.
+ const late=await page.evaluate(async()=>{const id=document.querySelector('[data-owner-prompt]').dataset.ownerPrompt;const r=await fetch('/api/runs/run-a/owner-prompts/'+encodeURIComponent(id)+'/edit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({content:'too late'})});return {ok:r.ok,body:await r.text()};});
+ assert.equal(late.ok,false);assert.match(late.body,/only queued prompts can be edited|Already sending/);
+ assert.equal(sent().length,before+1,'a refused edit sends nothing');
+ snapshot('working');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="delivered"]',{timeout:20000});
+ await pause(4500);
+
  // Text typed while a send is in flight is a new draft and survives the send.
  await readyToSend();
  const typedDuring=await page.evaluate(async()=>{const box=()=>document.querySelector('[data-owner-prompts] textarea');box().value='sent text';box().dispatchEvent(new Event('input',{bubbles:true}));const pending=sendOwnerPrompt('run-a','sent text');box().value='typed meanwhile';box().dispatchEvent(new Event('input',{bubbles:true}));await pending;await new Promise(r=>setTimeout(r,300));return {box:box().value,stored:localStorage.getItem('drover.draft:run-a')};});
@@ -122,5 +156,5 @@ try {
  assert(ledger.includes('owner_prompt')&&!ledger.includes('risky instruction')&&!ledger.includes('first instruction'),'ledger records transitions and hashes, never bodies');
 
  assert.deepEqual(errors,[]);assert.deepEqual(pageErrors,[]);
- console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','drop queued prompt','unknown never retried; copy to draft; dismiss','no bodies in summaries or ledger']}));
+ console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','drop queued prompt','edit queued prompt keeps request ID, shows edited, sends new text once; late edit refused','unknown never retried; copy to draft; dismiss','no bodies in summaries or ledger']}));
 } finally {await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}
