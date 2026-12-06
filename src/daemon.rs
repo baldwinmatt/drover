@@ -3585,6 +3585,13 @@ impl Hub {
             {
                 Ok(())
             }
+            // A refused start left an idle shell; an agent started in it blocks.
+            Err(_)
+                if matches!(absence, TerminalAbsence::GoneOrExitedShell)
+                    && crate::verify::idle_shell_in_recorded_terminal(run, &panes, &session) =>
+            {
+                Ok(())
+            }
             Err(v) => anyhow::bail!("reconcile run identity first: {}", v.reason),
         }
     }
@@ -3610,6 +3617,23 @@ impl Hub {
             {
                 permanent = Some(message);
             }
+        }
+        // A refused start left an idle shell tab: archiving must not hide an
+        // agent someone started in it.
+        let refused = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .filter(|r| r.start_refused_before_input && r.archived_ms.is_none())
+            .cloned();
+        if let Some(run) = refused {
+            self.check_terminal_absence(&run, TerminalAbsence::GoneOrExitedShell)
+                .await
+                .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
         }
         let run = {
             let mut store = self.store.lock().unwrap();
@@ -3765,11 +3789,7 @@ impl Hub {
     async fn verify_archive_absence(&self, run: &Run) -> Result<()> {
         // Scope actions still verify the recorded endpoint for failed runs with
         // no pane identity. Partial tab creation needs reconciliation.
-        // A start refused before input leaves only an idle shell tab behind.
-        if run.proven_never_started()
-            && (run.start_refused_before_input
-                || run.pane_id.is_none() && run.terminal_id.is_none())
-        {
+        if run.proven_never_started() && run.pane_id.is_none() && run.terminal_id.is_none() {
             self.endpoint_for_run(run)?;
             self.host_panes(&run.host)
                 .await
@@ -3777,8 +3797,10 @@ impl Hub {
             self.endpoint_for_run(run)?;
             return Ok(());
         }
+        // A start refused before input has a recorded idle shell tab; it is
+        // verified like any other terminal, so a later agent there blocks.
         anyhow::ensure!(
-            run.status == RunStatus::Running,
+            run.status == RunStatus::Running || run.start_refused_before_input,
             "run state is unknown or not reconciled"
         );
         self.check_terminal_absence(run, TerminalAbsence::GoneOrExitedShell)
@@ -4191,6 +4213,7 @@ impl Hub {
             self.set(&run.id, |r| {
                 r.status = RunStatus::Failed;
                 r.detail = detail;
+                r.start_refused_before_input = false;
                 r.no_herdr_launch_attempt = no_herdr_launch_attempt;
             })
         };
@@ -4199,6 +4222,16 @@ impl Hub {
             Err(e) => return fail(format!("{e:#}"), true),
         };
         let remote = matches!(herdr, Herdr::Remote(_));
+        let workspace = match herdr.panes().await {
+            Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
+            Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
+        };
+        let Some(workspace) = workspace else {
+            return fail(
+                "the Herdr session has no workspace to launch into".into(),
+                true,
+            );
+        };
         let (mut agent_args, mut env) = if remote {
             match herdr.prepare_run(&run).await {
                 Ok(args) => (args, Vec::new()),
@@ -4249,16 +4282,6 @@ impl Hub {
                 true,
             );
         }
-        let workspace = match herdr.panes().await {
-            Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
-            Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
-        };
-        let Some(workspace) = workspace else {
-            return fail(
-                "the Herdr session has no workspace to launch into".into(),
-                true,
-            );
-        };
         let label = continuation_label(&run);
         let tab = match herdr
             .create_tab(
@@ -4354,12 +4377,7 @@ impl Hub {
                 Err(error) if error.kind == "resume_refused" => return fail(error.message, false),
                 Err(error) if error.kind == "line_limit" => {
                     return self.set(&run.id, |r| {
-                        r.status = RunStatus::Failed;
-                        r.start_refused_before_input = true;
-                        r.detail = format!(
-                            "Resume refused before any input reached the shell: {}",
-                            error.message
-                        );
+                        record_line_limit_refusal(r, true, &error.message)
                     })
                 }
                 Err(error) => self.set(&run.id, |r| {
@@ -4405,14 +4423,7 @@ impl Hub {
             }
             Err(e) => {
                 if e.kind == "line_limit" {
-                    return self.set(&run.id, |r| {
-                        r.status = RunStatus::Failed;
-                        r.start_refused_before_input = true;
-                        r.detail = format!(
-                            "Launch refused before any input reached the shell: {}",
-                            e.message
-                        );
-                    });
+                    return self.set(&run.id, |r| record_line_limit_refusal(r, false, &e.message));
                 }
                 if e.kind == "agent_pane_busy" {
                     return self.set(&run.id, |r| {
@@ -6371,11 +6382,7 @@ impl Hub {
                             _ => String::new(),
                         };
                         self.set(&run.id, |r| {
-                            r.status = RunStatus::Failed;
-                            r.start_refused_before_input = true;
-                            r.detail = format!(
-                                "Launch refused before any input reached the shell: {message}"
-                            );
+                            record_line_limit_refusal(r, false, &message);
                             r.pane_id = Some(tab.pane_id.clone());
                             r.terminal_id = tab.terminal_id.clone();
                         });
@@ -6393,6 +6400,18 @@ impl Hub {
             }
         }
     }
+}
+
+/// Herdr refused the launch line before queuing input, so the command never ran.
+/// A fresh start is then proven never started. A resume reuses a run whose
+/// original agent did run, so it records the failure without that proof.
+fn record_line_limit_refusal(run: &mut Run, resumed: bool, message: &str) {
+    run.status = RunStatus::Failed;
+    run.start_refused_before_input = !resumed;
+    run.detail = format!(
+        "{} refused before any input reached the shell: {message}",
+        if resumed { "Resume" } else { "Launch" }
+    );
 }
 
 fn continuation_label(run: &Run) -> String {
@@ -8198,7 +8217,8 @@ impl Hub {
                         reply.snapshot.context("release returned no map"),
                     );
                     let _ = self.store.lock().unwrap().update_run(run_id, |r| {
-                        r.no_herdr_launch_attempt = r.proven_never_started();
+                        r.no_herdr_launch_attempt =
+                            r.proven_never_started() && !r.start_refused_before_input;
                         r.source_stage = Some(crate::planning::SourceStage::Released);
                         // A diagnostic from an earlier failed release is stale now.
                         r.detail = without_release_diagnostic(&r.detail);
@@ -11267,6 +11287,23 @@ for line in sys.stdin:
             .unwrap()
             .archived_ms
             .is_some());
+    }
+
+    #[test]
+    fn a_refused_resume_fails_without_the_never_started_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let mut run = store
+            .create_run(&workstream.id, "claude", "/tmp", "none")
+            .unwrap();
+        record_line_limit_refusal(&mut run, true, "canonical mode");
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.detail.starts_with("Resume refused"));
+        assert!(!run.start_refused_before_input && !run.proven_never_started());
+        record_line_limit_refusal(&mut run, false, "canonical mode");
+        assert!(run.start_refused_before_input && run.proven_never_started());
     }
 
     #[tokio::test]

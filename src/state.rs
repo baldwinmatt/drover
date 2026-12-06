@@ -1504,6 +1504,10 @@ impl Store {
             .find(|r| r.id == id)
             .with_context(|| format!("unknown run {id}"))?;
         f(r);
+        // The refusal proof belongs to the Failed status it was recorded with.
+        if r.status != RunStatus::Failed {
+            r.start_refused_before_input = false;
+        }
         let r = r.clone();
         self.save()?;
         Ok(r)
@@ -2781,8 +2785,12 @@ mod tests {
             .update_run(&run, |r| r.status = RunStatus::Unknown)
             .unwrap();
         assert!(!unknown.proven_never_started());
-        s.update_run(&run, |r| r.status = RunStatus::Failed)
-            .unwrap();
+        assert!(!unknown.start_refused_before_input, "cleared with Failed");
+        s.update_run(&run, |r| {
+            r.status = RunStatus::Failed;
+            r.start_refused_before_input = true;
+        })
+        .unwrap();
         drop(s);
         let s = Store::open(state_path(dir.path())).unwrap();
         let reloaded = s.data.runs.iter().find(|r| r.id == run).unwrap();

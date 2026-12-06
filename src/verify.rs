@@ -87,6 +87,21 @@ pub fn cli_absent_in_recorded_terminal(run: &Run, panes: &[Pane], session: &str)
         })
 }
 
+/// A start Herdr refused before input leaves an idle shell in the recorded
+/// terminal. True only when that exact pane and terminal still show no agent.
+pub fn idle_shell_in_recorded_terminal(run: &Run, panes: &[Pane], session: &str) -> bool {
+    run.status == RunStatus::Failed
+        && run.start_refused_before_input
+        && run.herdr_session == session
+        && run.herdr_target.as_ref() == Some(&crate::herdr::HerdrTarget::tui(session))
+        && run.terminal_id.is_some()
+        && panes.iter().any(|p| {
+            Some(&p.pane_id) == run.pane_id.as_ref()
+                && p.terminal_id == run.terminal_id
+                && p.agent.is_none()
+        })
+}
+
 /// Instance identity is independent of readiness. A launched CLI may report
 /// through MCP before Herdr's readiness wait finishes; that does not grant UI controls.
 pub fn matching_instance<'a>(

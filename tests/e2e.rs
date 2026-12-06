@@ -2317,7 +2317,10 @@ fn an_agent_started_in_the_leftover_tab_blocks_archive_after_a_line_limit_refusa
         &format!("/api/runs/{id}/archive"),
         r#"{"anyway":true}"#,
     );
-    assert_ne!(status, 200, "a live agent pane must not be archived: {body}");
+    assert_ne!(
+        status, 200,
+        "a live agent pane must not be archived: {body}"
+    );
 }
 
 #[test]
