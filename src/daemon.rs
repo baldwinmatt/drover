@@ -512,12 +512,15 @@ pub struct RunView {
     /// Restore: the process may still be running.
     #[serde(default)]
     pub unverified_archive: Option<Box<crate::state::UnverifiedArchive>>,
+    /// Request IDs of owner prompts with unknown, undismissed delivery. No bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_prompt_unknown: Vec<String>,
     /// Single-run detail only: frozen owner prompts, bodies included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_prompts: Vec<crate::state::Delivery>,
     /// Single-run detail only: whether the owner may send a prompt, and why not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub send_control: Option<crate::run_controls::Capability>,
+    pub send_control: Option<Box<crate::run_controls::Capability>>,
 }
 
 /// Why a run cannot be verified against its recorded Herdr session.
@@ -2578,6 +2581,16 @@ impl Hub {
             .get(&run.id)
             .cloned()
             .map(Box::new);
+        let owner_prompt_unknown: Vec<String> = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .deliveries
+            .iter()
+            .filter(|d| d.run_id == run.id && d.unresolved_unknown())
+            .map(|d| d.request_id.clone())
+            .collect();
         RunView {
             observation_ms: (panes.is_ok()
                 && endpoint.is_ok()
@@ -2597,6 +2610,7 @@ impl Hub {
             native_blocked,
             stale,
             unverified_archive,
+            owner_prompt_unknown,
             owner_prompts: Vec::new(),
             send_control: None,
         }
@@ -6445,7 +6459,7 @@ impl Hub {
                     let panes = self.host_panes(&run.host).await;
                     let mut view = self.view(run, &panes).await;
                     view.owner_prompts = self.store.lock().unwrap().deliveries_for(&run_id);
-                    view.send_control = Some(self.prompt_gate(&view.run, &panes));
+                    view.send_control = Some(Box::new(self.prompt_gate(&view.run, &panes)));
                     Response::RunView {
                         ok: true,
                         run: view,

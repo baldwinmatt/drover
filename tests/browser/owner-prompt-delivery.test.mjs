@@ -1,14 +1,10 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 installSyntheticAuthentication();
-// SYNTHETIC proof. A real hub process, the synthetic Herdr fixture and real Chrome.
-// The owner-prompt HTTP routes are not part of this slice, so the page's /api
-// calls for them are bridged to the hub socket's `owner_prompts`,
-// `queue_owner_prompt` and `drop_owner_prompt` requests. Nothing here is live
-// Herdr or live-agent evidence.
+// SYNTHETIC proof. A real hub process, the real /api owner-prompt routes, the
+// synthetic Herdr fixture and real Chrome. Nothing here is live Herdr or live-agent evidence.
 import puppeteer from 'puppeteer-core';
 import {activate} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
-import {guardRequest} from './request-interception.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync,chmodSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
@@ -37,15 +33,6 @@ try {
  for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(20000);
  const errors=[],pageErrors=[];page.on('pageerror',e=>pageErrors.push(String(e)));page.on('dialog',d=>d.accept());
- await page.setRequestInterception(true);
- page.on('request',guardRequest(errors,async request=>{
-  const url=new URL(request.url()),match=url.pathname.match(/^\/api\/runs\/([^/]+)\/owner-prompts(?:\/([^/]+)\/drop)?$/);
-  if(!match)return request.continue();
-  const [,run_id,drop]=match;
-  const body=request.method()==='POST'?JSON.parse(request.postData()||'{}'):{};
-  const reply=await rpc(drop?{op:'drop_owner_prompt',run_id,request_id:drop}:request.method()==='POST'?{op:'queue_owner_prompt',run_id,request_id:body.request_id,content:body.content}:{op:'owner_prompts',run_id});
-  return request.respond({status:reply.ok===false?400:200,contentType:'application/json',body:JSON.stringify(reply)});
- }));
  const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.evaluate(async()=>{await refresh(true);go('run:run-a');});await page.waitForSelector('[data-owner-prompts] textarea');};
  await login();
  const text=selector=>page.$eval(selector,e=>e.textContent);
@@ -102,6 +89,9 @@ try {
  await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="queued"]');
  snapshot('idle');
  await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="unknown"]',{timeout:20000});
+ const unknownSummary=(await page.evaluate(()=>fetch('/api/runs/run-a/summary/v1').then(r=>r.json()))).run;
+ assert.equal(unknownSummary.owner_prompt_unknown.length,1,'summary names the unknown prompt (no body)');
+ await page.waitForFunction(()=>allNeeds().some(n=>n.id==='t:run-a'),{},{timeout:20000});
  const attempts=sent().length;
  await pause(6500);assert.equal(sent().length,attempts,'an unknown prompt is never retried');
  await page.waitForFunction(()=>document.querySelector('[data-send-prompt]')?.disabled&&/uncertain input/i.test(document.querySelector('[data-send-reason]')?.textContent));

@@ -29,6 +29,9 @@ pub struct RunSummary {
     pub predecessor_run_id: Option<String>,
     pub launch_prompt_outcome: Option<InputOutcome>,
     pub delivery_acknowledgements: std::collections::BTreeSet<String>,
+    /// Request IDs of owner prompts whose delivery is unknown and not dismissed. No bodies.
+    #[serde(default)]
+    pub owner_prompt_unknown: Vec<String>,
     pub attention_since_ms: Option<u64>,
     pub id: String,
     pub workstream_id: String,
@@ -109,6 +112,7 @@ impl From<crate::daemon::RunView> for RunSummary {
             predecessor_run_id: r.predecessor_run_id,
             launch_prompt_outcome: r.launch_prompt_outcome,
             delivery_acknowledgements: r.delivery_acknowledgements,
+            owner_prompt_unknown: view.owner_prompt_unknown,
             attention_since_ms: r.attention_since_ms,
             id: r.id,
             workstream_id: r.workstream_id,

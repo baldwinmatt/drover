@@ -173,6 +173,14 @@ fn build_router(
         .route("/runs/:id/restore", post(restore_run))
         .route("/runs/:id/trust", post(decide_trust))
         .route(
+            "/runs/:id/owner-prompts",
+            get(owner_prompts).post(queue_owner_prompt),
+        )
+        .route(
+            "/runs/:id/owner-prompts/:request_id/drop",
+            post(drop_owner_prompt),
+        )
+        .route(
             "/runs/:id/uncertainty/ack",
             post(acknowledge_uncertain_input),
         )
@@ -1074,6 +1082,49 @@ async fn acknowledge_uncertain_input(
     )
     .await
 }
+async fn owner_prompts(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    forward(&app, Request::OwnerPrompts { run_id: id }).await
+}
+/// The owner endpoint carries no origin: every prompt it queues is an owner prompt.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerPromptBody {
+    request_id: String,
+    content: String,
+}
+async fn queue_owner_prompt(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<OwnerPromptBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::QueueOwnerPrompt {
+            run_id: id,
+            request_id: b.request_id,
+            content: b.content,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyBody {}
+async fn drop_owner_prompt(
+    State(app): State<Shared>,
+    Path((id, request_id)): Path<(String, String)>,
+    Json(_): Json<EmptyBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::DropOwnerPrompt {
+            run_id: id,
+            request_id,
+        },
+    )
+    .await
+}
+
 #[derive(Deserialize)]
 struct TrustBody {
     request_id: String,

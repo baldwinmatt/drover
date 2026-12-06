@@ -11297,4 +11297,138 @@ mod owner_prompts {
             "{ledger}"
         );
     }
+
+    #[test]
+    fn the_owner_prompt_routes_need_login_and_cannot_name_an_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let panes = dir.path().join("panes.json");
+        std::fs::write(
+            &panes,
+            serde_json::json!({"panes":[{"pane_id":"w1:p1","terminal_id":"term_a","agent":"claude","agent_session":"sess-1","agent_status":"working"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("state.json"),
+            serde_json::json!({
+                "projects":[{"id":"p","name":"P"}],
+                "workstreams":[{"id":"w","project_id":"p","name":"W"}],
+                "runs":[{"id":"run-a","workstream_id":"w","cli":"claude","cwd":"/tmp","status":"running","detail":"Fixture","herdr_session":"demo","pane_id":"w1:p1","terminal_id":"term_a","agent_session":"sess-1","created_ms":1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let hub = start_with(
+            dir.path(),
+            "demo",
+            &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+        );
+        let host = format!("127.0.0.1:{}", hub.port);
+        let path = "/api/runs/run-a/owner-prompts";
+        let (status, _, _) = req(hub.port, "GET", path, &host, None, None);
+        assert_eq!(status, 401, "owner prompts need the owner session");
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            None,
+            Some(r#"{"request_id":"r1","content":"x"}"#),
+        );
+        assert_eq!(status, 401);
+        let cookie = login(&hub);
+        let body = |extra: &str| format!(r#"{{"request_id":"r1","content":"hello"{extra}}}"#);
+        // The endpoint takes no origin, so naming one is refused and creates nothing.
+        for extra in [
+            r#","origin":"agent""#,
+            r#","origin":"owner""#,
+            r#","state":"delivered""#,
+        ] {
+            let (status, _, reply) = req(
+                hub.port,
+                "POST",
+                path,
+                &host,
+                Some(&cookie),
+                Some(&body(extra)),
+            );
+            assert!((400..500).contains(&status), "{status} {reply}");
+        }
+        let (_, _, listed) = req(hub.port, "GET", path, &host, Some(&cookie), None);
+        assert_eq!(
+            json(&listed)["owner_prompts"].as_array().unwrap().len(),
+            0,
+            "{listed}"
+        );
+        let (status, _, reply) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(&body("")),
+        );
+        assert_eq!(status, 200, "{reply}");
+        let record = &json(&reply)["owner_prompts"][0];
+        assert_eq!(
+            (record["origin"].as_str(), record["state"].as_str()),
+            (Some("owner"), Some("queued"))
+        );
+        assert_eq!(json(&reply)["send"]["enabled"], true);
+        // A repeated request ID returns the existing record.
+        let (status, _, again) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(&body("")),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(json(&again)["owner_prompts"].as_array().unwrap().len(), 1);
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(r#"{"request_id":"r1","content":"different"}"#),
+        );
+        assert!((400..500).contains(&status));
+        // The summary list carries no bodies; run detail does.
+        let (_, _, summaries) = req(
+            hub.port,
+            "GET",
+            "/api/run-summaries/v1",
+            &host,
+            Some(&cookie),
+            None,
+        );
+        assert!(!summaries.contains("hello"), "{summaries}");
+        let (_, _, detail) = req(
+            hub.port,
+            "GET",
+            "/api/runs/run-a/detail/v1",
+            &host,
+            Some(&cookie),
+            None,
+        );
+        assert_eq!(
+            json(&detail)["run"]["owner_prompts"][0]["content"],
+            "hello",
+            "{detail}"
+        );
+        let drop = format!("{path}/r1/drop");
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            &drop,
+            &host,
+            Some(&cookie),
+            Some(r#"{"origin":"agent"}"#),
+        );
+        assert!((400..500).contains(&status));
+        let (status, _, reply) = req(hub.port, "POST", &drop, &host, Some(&cookie), Some("{}"));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(json(&reply)["owner_prompts"][0]["state"], "dropped");
+    }
 }
