@@ -159,6 +159,15 @@ pub enum Request {
         attachment_id: String,
         expected_revision: u64,
     },
+    /// Open (or reuse) an owned local Markview session for a file artifact.
+    OpenMarkview {
+        artifact_id: String,
+        #[serde(default)]
+        review: bool,
+    },
+    StopMarkview {
+        session_id: String,
+    },
     ReportPush {
         run_id: String,
         report_id: String,
@@ -656,6 +665,12 @@ pub enum Response {
     Artifact {
         ok: bool,
         artifact: crate::artifacts::Artifact,
+    },
+    MarkviewSession {
+        ok: bool,
+        session: crate::artifacts::MarkviewSession,
+        url: String,
+        reused: bool,
     },
     DeletionBlocked {
         ok: bool,
@@ -5855,6 +5870,22 @@ impl Hub {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
             },
+            Request::OpenMarkview {
+                artifact_id,
+                review,
+            } => match self.open_markview(&artifact_id, review).await {
+                Ok((session, reused)) => Response::MarkviewSession {
+                    ok: true,
+                    url: session.url(),
+                    session,
+                    reused,
+                },
+                Err(e) => err(anyhow::anyhow!("{e:#}")),
+            },
+            Request::StopMarkview { session_id } => match self.stop_markview(&session_id).await {
+                Ok(()) => Response::Done { ok: true },
+                Err(e) => err(anyhow::anyhow!("{e:#}")),
+            },
             Request::DetachArtifact {
                 attachment_id,
                 expected_revision,
@@ -7691,6 +7722,13 @@ pub async fn run_configured(
             closing.auto_close_tick().await;
         }
     });
+    let markview = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            markview.markview_sweep().await;
+        }
+    });
     tokio::spawn(monitor(hub.clone()));
     loop {
         let (stream, _) = crate::accept_unix(&listener).await;
@@ -7701,6 +7739,12 @@ pub async fn run_configured(
             }
         });
     }
+}
+
+/// Reviews whose exit code this process is still waiting to read.
+fn markview_waiters() -> &'static Mutex<HashSet<String>> {
+    static WAITERS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    WAITERS.get_or_init(Default::default)
 }
 
 /// Prepare and lock a daemon state directory for its full lifetime.
@@ -8088,6 +8132,320 @@ impl Hub {
             ok: true,
             artifact_data,
             map_associations,
+        }
+    }
+    fn markview_log_dir(&self) -> std::path::PathBuf {
+        self.settings.lock().unwrap().state_dir.join("markview")
+    }
+    /// Open an owned Markview session for a local file artifact, reusing a
+    /// verified live one. Every start re-verifies the source and its root.
+    async fn open_markview(
+        self: &Arc<Self>,
+        artifact_id: &str,
+        review: bool,
+    ) -> Result<(crate::artifacts::MarkviewSession, bool)> {
+        use crate::artifacts::{self as av, MarkviewKind};
+        let kind = if review {
+            MarkviewKind::Review
+        } else {
+            MarkviewKind::Serve
+        };
+        let (artifact, host, path) = {
+            let store = self.store.lock().unwrap();
+            let (host, path) = store.markview_source(artifact_id)?;
+            let id = store
+                .canonical_artifact_id(artifact_id)
+                .context("unknown artifact")?;
+            (id, host, path)
+        };
+        let target = tokio::task::spawn_blocking(move || av::markview_target(&host, &path))
+            .await
+            .context("source check failed")??;
+        let bin = av::markview_binary();
+        {
+            let bin = bin.clone();
+            tokio::task::spawn_blocking(move || av::markview_probe(&bin))
+                .await
+                .context("Markview probe failed")??;
+        }
+        let root = target.root.to_string_lossy().into_owned();
+        let location = target.target.to_string_lossy().into_owned();
+        // Reuse a verified session; stop any that no longer match this source.
+        let existing: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .markview_sessions()
+            .iter()
+            .filter(|s| s.running() && s.artifact_id == artifact)
+            .cloned()
+            .collect();
+        for session in existing {
+            let same = session.kind == kind
+                && session.target == location
+                && session.root == root
+                && session.collection == target.collection;
+            let checked = {
+                let session = session.clone();
+                tokio::task::spawn_blocking(move || {
+                    (
+                        av::check_markview_process(&session),
+                        av::markview_port_open(session.port),
+                    )
+                })
+                .await?
+            };
+            match checked {
+                (av::ProcessCheck::Match, true) if same => {
+                    self.store.lock().unwrap().markview_touch(&session.id)?;
+                    let session = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .markview_session(&session.id)
+                        .context("session ended")?;
+                    return Ok((session, true));
+                }
+                (av::ProcessCheck::Match, _) => {
+                    // Either the source changed or the listener is dead: replace it.
+                    let stale = session.clone();
+                    let _ = tokio::task::spawn_blocking(move || av::stop_markview_process(&stale))
+                        .await?;
+                    self.store.lock().unwrap().markview_end(
+                        &session.id,
+                        "source changed or listener lost",
+                        None,
+                    )?;
+                }
+                (av::ProcessCheck::Gone, _) => {
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .markview_end(&session.id, "exited", None)?;
+                }
+                (av::ProcessCheck::Mismatch(why), _) => {
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .markview_end(&session.id, &why, None)?;
+                }
+            }
+        }
+        let comments = {
+            let root = target.root.clone();
+            tokio::task::spawn_blocking(move || av::prepare_comment_store(&root)).await?
+        };
+        if review {
+            if let Some(why) = &comments.read_only {
+                anyhow::bail!("Review needs to save comments, but {why}. Make the directory writable, or open it read-only instead.");
+            }
+        }
+        let annotate = comments.read_only.is_none();
+        let mut notice = comments
+            .read_only
+            .as_ref()
+            .map(|why| format!("Read-only session: {why}."));
+        let created_before = self.store.lock().unwrap().markview_created_dir(&root);
+        if comments.created || (created_before && annotate) {
+            notice = Some(format!(
+                "Comments are saved in {root}/.markview, which Drover created. Drover never deletes it."
+            ));
+        }
+        let id = format!("mv_{}", crate::random_hex(6));
+        let port = av::markview_free_port()?;
+        let args = av::markview_args(kind, &target, annotate, port);
+        let log_dir = self.markview_log_dir();
+        let now = crate::state::now_ms();
+        let mut session = av::MarkviewSession {
+            id: id.clone(),
+            artifact_id: artifact,
+            kind,
+            root,
+            target: location,
+            collection: target.collection,
+            annotate,
+            read_only: !annotate,
+            notice,
+            port,
+            pid: 0,
+            process: None,
+            started_ms: now,
+            last_used_ms: now,
+            ended_ms: None,
+            ended_reason: None,
+            verdict: None,
+            output: None,
+        };
+        let (pid, child) = match kind {
+            MarkviewKind::Serve => {
+                let (bin, log_dir) = (bin.clone(), log_dir.clone());
+                let pid =
+                    tokio::task::spawn_blocking(move || av::start_serve(&bin, &log_dir, &args))
+                        .await
+                        .context("Markview start failed")??;
+                (pid, None)
+            }
+            MarkviewKind::Review => {
+                std::fs::create_dir_all(&log_dir)
+                    .context("cannot create the Markview log directory")?;
+                let output = log_dir.join(format!("review-{id}.out"));
+                let file = std::fs::File::create(&output).context("cannot create review output")?;
+                let mut command = tokio::process::Command::new(&bin);
+                command
+                    .args(&args)
+                    .current_dir(&log_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(file)
+                    .stderr(std::process::Stdio::null())
+                    .process_group(0);
+                let child = command
+                    .spawn()
+                    .map_err(|e| anyhow::anyhow!("Markview did not start: {e}"))?;
+                session.output = Some(output.to_string_lossy().into_owned());
+                (
+                    child.id().context("Markview exited immediately")?,
+                    Some(child),
+                )
+            }
+        };
+        session.pid = pid;
+        session.process = crate::process_identity::ProcessIdentity::read(pid).ok();
+        let ready = tokio::task::spawn_blocking({
+            let port = session.port;
+            move || av::wait_for_port(port, Duration::from_secs(5))
+        })
+        .await?;
+        if !ready {
+            let dead = session.clone();
+            let _ = tokio::task::spawn_blocking(move || av::stop_markview_process(&dead)).await;
+            let log = std::fs::read_to_string(av::markview_log_path(&log_dir, port))
+                .or_else(|_| std::fs::read_to_string(session.output.clone().unwrap_or_default()))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Markview started but did not answer on port {port}. {}",
+                av::bounded_text(log.trim())
+            );
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .markview_record(session.clone(), comments.created)?;
+        if let Some(mut child) = child {
+            let hub = self.clone();
+            let (bin, id, target) = (bin, session.id.clone(), target.target.clone());
+            let output = session.output.clone().unwrap_or_default();
+            markview_waiters().lock().unwrap().insert(id.clone());
+            tokio::spawn(async move {
+                let code = child.wait().await.ok().and_then(|s| s.code());
+                let verdict = tokio::task::spawn_blocking(move || {
+                    let stdout = std::fs::read_to_string(&output).unwrap_or_default();
+                    av::review_verdict(&stdout, code, || av::markview_annotations(&bin, &target))
+                })
+                .await;
+                if let Ok(verdict) = verdict {
+                    let _ = hub.store.lock().unwrap().markview_end(
+                        &id,
+                        "review finished",
+                        Some(verdict),
+                    );
+                }
+                markview_waiters().lock().unwrap().remove(&id);
+            });
+        }
+        Ok((session, false))
+    }
+    async fn stop_markview(&self, session_id: &str) -> Result<()> {
+        let session = self
+            .store
+            .lock()
+            .unwrap()
+            .markview_session(session_id)
+            .context("unknown Markview session")?;
+        let stopping = session.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || crate::artifacts::stop_markview_process(&stopping))
+                .await?;
+        let reason = match &outcome {
+            Ok(true) => "stopped by owner",
+            Ok(false) => "exited",
+            Err(_) => "process no longer verified",
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .markview_end(session_id, reason, None)?;
+        outcome.map(|_| ())
+    }
+    /// End sessions whose process left, no longer verifies, or has been idle too long.
+    async fn markview_sweep(self: &Arc<Self>) {
+        use crate::artifacts as av;
+        let idle = std::env::var("DROVER_MARKVIEW_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|s| s * 1000)
+            .unwrap_or(av::MARKVIEW_IDLE_MS);
+        let sessions: Vec<_> = self
+            .store
+            .lock()
+            .unwrap()
+            .markview_sessions()
+            .iter()
+            .filter(|s| s.running())
+            .cloned()
+            .collect();
+        for session in sessions {
+            let checked = {
+                let session = session.clone();
+                tokio::task::spawn_blocking(move || av::check_markview_process(&session)).await
+            };
+            let Ok(checked) = checked else { continue };
+            let tracked = markview_waiters().lock().unwrap().contains(&session.id);
+            let result = match checked {
+                av::ProcessCheck::Gone if tracked => continue,
+                av::ProcessCheck::Gone => {
+                    // A review that outlived the hub: its exit code is lost.
+                    let verdict = (session.kind == av::MarkviewKind::Review).then(|| {
+                        let stdout = session
+                            .output
+                            .as_deref()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .unwrap_or_default();
+                        av::review_verdict(&stdout, None, || {
+                            av::markview_annotations(
+                                &av::markview_binary(),
+                                Path::new(&session.target),
+                            )
+                        })
+                    });
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .markview_end(&session.id, "exited", verdict)
+                }
+                av::ProcessCheck::Mismatch(why) => {
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .markview_end(&session.id, &why, None)
+                }
+                av::ProcessCheck::Match
+                    if crate::state::now_ms().saturating_sub(session.last_used_ms) >= idle =>
+                {
+                    let stopping = session.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || av::stop_markview_process(&stopping))
+                            .await;
+                    self.store.lock().unwrap().markview_end(
+                        &session.id,
+                        "stopped after the idle timeout",
+                        None,
+                    )
+                }
+                av::ProcessCheck::Match => continue,
+            };
+            if let Err(e) = result {
+                eprintln!("Markview session bookkeeping failed: {e:#}");
+            }
         }
     }
     async fn prepare_artifact(

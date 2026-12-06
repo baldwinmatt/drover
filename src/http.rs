@@ -117,6 +117,8 @@ fn build_router(
         .route("/artifacts/:id/type", post(set_artifact_type))
         .route("/artifacts/:id/register-map", post(register_artifact_map))
         .route("/artifacts/:id/map-preview", post(preview_artifact_map))
+        .route("/artifacts/:id/markview", post(open_markview))
+        .route("/markview/:id/stop", post(stop_markview))
         .route("/attachments/:id/detach", post(detach_artifact))
         .route("/artifact-attention/:id/ack", post(acknowledge_artifact))
         .route("/projects/:id/github/watches", post(watch_repository))
@@ -1327,6 +1329,28 @@ async fn register_artifact_map(
         },
     )
     .await
+}
+#[derive(Deserialize, Default)]
+struct OpenMarkviewBody {
+    #[serde(default)]
+    review: bool,
+}
+async fn open_markview(
+    State(app): State<Shared>,
+    Path(artifact_id): Path<String>,
+    body: Option<Json<OpenMarkviewBody>>,
+) -> Response {
+    forward(
+        &app,
+        Request::OpenMarkview {
+            artifact_id,
+            review: body.map(|Json(b)| b.review).unwrap_or_default(),
+        },
+    )
+    .await
+}
+async fn stop_markview(State(app): State<Shared>, Path(session_id): Path<String>) -> Response {
+    forward(&app, Request::StopMarkview { session_id }).await
 }
 #[derive(Deserialize)]
 struct DetachBody {
