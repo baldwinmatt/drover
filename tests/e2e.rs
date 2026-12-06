@@ -2274,6 +2274,53 @@ fn line_limit_refusal_marks_failed_and_offers_launch_again() {
 }
 
 #[test]
+fn an_agent_started_in_the_leftover_tab_blocks_archive_after_a_line_limit_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let panes = dir.path().join("panes.json");
+    let idle = r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9"}]}}"#;
+    write_pane_snapshot(&panes, idle).unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LINE_LIMIT", "1"),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{response}");
+    let id = response["run"]["id"].as_str().unwrap();
+    let run = line_limit_refusal_settles(&h, &cookie, id);
+    assert_eq!(run["status"], "failed", "{run}");
+    // The tab shows no agent: Launch again stays offered.
+    let continuations = get(&h, &cookie, &format!("/api/runs/{id}/continuations"));
+    assert_eq!(
+        continuations["continuation"]["launch_again"]["enabled"], true,
+        "{continuations}"
+    );
+    // Someone starts an agent in the leftover idle shell.
+    write_pane_snapshot(
+        &panes,
+        r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent":"claude","agent_status":"working","agent_session":{"value":"other"}}]}}"#,
+    )
+    .unwrap();
+    let continuations = get(&h, &cookie, &format!("/api/runs/{id}/continuations"));
+    assert_eq!(
+        continuations["continuation"]["launch_again"]["enabled"], false,
+        "{continuations}"
+    );
+    let (status, body) = post(
+        &h,
+        &cookie,
+        &format!("/api/runs/{id}/archive"),
+        r#"{"anyway":true}"#,
+    );
+    assert_ne!(status, 200, "a live agent pane must not be archived: {body}");
+}
+
+#[test]
 fn a_normal_claude_launch_stays_under_the_terminal_line_limit() {
     // Synthetic: the fixture refuses a submitted line over 1024 bytes, as a
     // canonical-mode terminal does. The default Claude command used to be 1,138+ bytes.
