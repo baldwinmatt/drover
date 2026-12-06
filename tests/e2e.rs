@@ -380,7 +380,10 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
 /// A generated MCP config is created and then written, so it can exist while
 /// still empty or partial. Ready means the whole JSON document is readable.
 fn mcp_config_ready(path: &std::path::Path) -> bool {
-    path.exists()
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some()
 }
 
 #[test]
