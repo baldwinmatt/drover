@@ -10,7 +10,14 @@ on:
       - "src/host.rs"
       - "src/spoke.rs"
       - "src/doctor.rs"
+      - "src/daemon.rs"
+      - "src/main.rs"
+      - "tests/fixtures/**"
+      - "Cargo.toml"
       - "Cargo.lock"
+
+permissions:
+  contents: read
 
 # Live proof of the hub's SSH relay against a real sshd on loopback. Every key
 # and config is generated into a temp directory; nothing depends on an owner's

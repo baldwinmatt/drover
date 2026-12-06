@@ -6,6 +6,11 @@
 //! behind the relay uses the synthetic Herdr fixture, so only the SSH
 //! transport and the handshake are real.
 //!
+//! Remaining limit: sshd runs the remote `drover relay` through the current
+//! user's login shell with the passwd HOME, so that user's shell startup files
+//! can run. `HOME`, `XDG_*` and `SSH_AUTH_SOCK` are overridden or removed for
+//! the sshd and doctor processes, but sshd resets HOME for its sessions.
+//!
 //! Without `sshd` the tests skip, unless `DROVER_REQUIRE_REAL_SSHD=1` (set in
 //! CI), where a missing `sshd` is a failure.
 
@@ -45,13 +50,30 @@ fn keygen(path: &Path) {
     );
 }
 
+// Fields drop in declaration order: kill sshd and the spoke before the temp
+// directory they use is removed.
 struct Env {
-    _dir: tempfile::TempDir,
-    dir: PathBuf,
     _sshd: Guard,
     _spoke: Guard,
+    _dir: tempfile::TempDir,
+    dir: PathBuf,
+    user: String,
     socket: PathBuf,
     port: u16,
+}
+
+/// USER, then LOGNAME, then `id -un`; fails with a clear message, not a bare unwrap.
+fn current_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            let out = Command::new("id").arg("-un").output().ok()?;
+            let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (!name.is_empty()).then_some(name)
+        })
+        .expect("cannot determine the current user: USER and LOGNAME are unset and `id -un` failed")
 }
 
 fn free_port() -> u16 {
@@ -80,9 +102,7 @@ fn start() -> Option<Env> {
     let dir = tmp.path().canonicalize().unwrap();
     keygen(&dir.join("host_key"));
     keygen(&dir.join("client_key"));
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .expect("USER or LOGNAME");
+    let user = current_user();
     std::fs::copy(dir.join("client_key.pub"), dir.join("authorized_keys")).unwrap();
     let host_pub = std::fs::read_to_string(dir.join("host_key.pub")).unwrap();
     let mut parts = host_pub.split_whitespace();
@@ -111,6 +131,13 @@ fn start() -> Option<Env> {
         let mut child = Command::new(&sshd)
             .args(["-D", "-e", "-f"])
             .arg(dir.join("sshd_config"))
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("HOME", &dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -162,10 +189,11 @@ fn start() -> Option<Env> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Some(Env {
-        _dir: tmp,
-        dir,
         _sshd: sshd_guard,
         _spoke: spoke_guard,
+        _dir: tmp,
+        dir,
+        user,
         socket,
         port,
     })
@@ -255,10 +283,7 @@ fn real_sshd_refuses_a_changed_host_key() {
         ),
     )
     .unwrap();
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap();
-    write_client_config(&env.dir, &user, env.port, "wrong_hosts");
+    write_client_config(&env.dir, &env.user, env.port, "wrong_hosts");
     let check = doctor(&env);
     let detail = check["detail"].as_str().unwrap();
     assert_ne!(check["outcome"], "pass", "{detail}");
@@ -274,10 +299,7 @@ fn real_sshd_refuses_a_changed_host_key() {
 fn real_sshd_refuses_an_unknown_host_key() {
     let Some(env) = start() else { return };
     std::fs::write(env.dir.join("empty_hosts"), "").unwrap();
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap();
-    write_client_config(&env.dir, &user, env.port, "empty_hosts");
+    write_client_config(&env.dir, &env.user, env.port, "empty_hosts");
     let check = doctor(&env);
     let detail = check["detail"].as_str().unwrap();
     assert_ne!(check["outcome"], "pass", "{detail}");
