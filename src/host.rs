@@ -875,7 +875,7 @@ impl Link {
         if observation.target != *target
             || observation.cli != cli
             || observation.reason.len() > 1200
-            || observation.context.len() > 1200
+            || observation.context.len() > crate::cli_auth::MAX_CONTEXT_BYTES
             || observation.context_id.len() > 128
             || observation
                 .executable

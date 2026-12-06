@@ -24,6 +24,8 @@ pub struct Selection {
     pub executable_image: Option<crate::process_identity::ImageIdentity>,
     pub arguments: Vec<String>,
 }
+/// The most bytes of `Observation::context` the hub accepts from a spoke.
+pub const MAX_CONTEXT_BYTES: usize = 1200;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -243,14 +245,14 @@ impl Cache {
             cli: selection.cli.clone(),
             host: host.into(),
             target: target.clone(),
-            context: format!(
-                "CLI-owned status in selected checkout {}; invoking process environment{}",
-                selection.cwd,
+            context: bounded_context(
+                "CLI-owned status in selected checkout ",
+                &selection.cwd,
                 if alternative {
-                    "; verified executable outside captured PATH"
+                    "; invoking process environment; verified executable outside captured PATH"
                 } else {
-                    ""
-                }
+                    "; invoking process environment"
+                },
             ),
             context_id: crate::random_hex(16),
             executable: executable
@@ -347,6 +349,19 @@ impl Cache {
     }
 }
 
+/// Builds `prefix + cwd + suffix`, shortening only the path (on a char
+/// boundary, marked) so the whole string fits the hub's bound.
+fn bounded_context(prefix: &str, cwd: &str, suffix: &str) -> String {
+    const MARK: &str = "...(truncated)";
+    if prefix.len() + cwd.len() + suffix.len() <= MAX_CONTEXT_BYTES {
+        return format!("{prefix}{cwd}{suffix}");
+    }
+    let mut keep = MAX_CONTEXT_BYTES.saturating_sub(prefix.len() + suffix.len() + MARK.len());
+    while !cwd.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{prefix}{}{MARK}{suffix}", &cwd[..keep])
+}
 fn unavailable(
     selection: &Selection,
     host: &str,
@@ -358,9 +373,10 @@ fn unavailable(
         cli: selection.cli.clone(),
         host: host.into(),
         target: target.clone(),
-        context: format!(
-            "Selected checkout {}; process context not established",
-            selection.cwd
+        context: bounded_context(
+            "Selected checkout ",
+            &selection.cwd,
+            "; process context not established",
         ),
         context_id: crate::random_hex(16),
         executable: None,
@@ -900,6 +916,43 @@ pub(crate) fn owned_claude_status_script(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn context_stays_within_the_hub_bound_for_a_long_checkout_path() {
+        let cwd = format!("/{}", "é".repeat(750));
+        assert!(cwd.len() > 1400 && cwd.len() <= crate::MAX_PATH_BYTES);
+        let target = HerdrTarget::tui("long");
+        for (cli, host) in [("claude", "local"), ("claude", "linux"), ("other", "local")] {
+            let selection = Selection {
+                cli: cli.into(),
+                cwd: cwd.clone(),
+                model: None,
+                executable: None,
+                executable_image: None,
+                arguments: vec![],
+            };
+            let observed = Cache::default()
+                .observe(&selection, host, &target, Some("/nonexistent"), false)
+                .await;
+            assert!(
+                observed.context.len() <= MAX_CONTEXT_BYTES,
+                "{cli}/{host}: {}",
+                observed.context.len()
+            );
+            assert!(observed.context.contains("truncated"));
+        }
+        let short = Selection {
+            cli: "other".into(),
+            cwd: "/short".into(),
+            model: None,
+            executable: None,
+            executable_image: None,
+            arguments: vec![],
+        };
+        let observed = Cache::default()
+            .observe(&short, "local", &target, None, false)
+            .await;
+        assert!(observed.context.contains("/short") && !observed.context.contains("truncated"));
+    }
     #[test]
     fn parser_never_promotes_provider_lists_errors_or_configured_keys() {
         assert_eq!(
