@@ -735,11 +735,29 @@ pub(crate) fn launch_args_with_context(
         .open(&path)?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
+    // The guidance is 1 KiB; on the command line it alone exceeds Herdr's
+    // 1,024-byte terminal line limit, so Claude reads it from a private file.
+    let guidance_path = dir.join(format!("{run_id}.guidance.txt"));
+    let guidance_arg = guidance_path
+        .to_str()
+        .context("MCP guidance path is not UTF-8")?
+        .to_owned();
+    let mut guidance = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&guidance_path)?;
+    std::fs::set_permissions(
+        &guidance_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+    guidance.write_all(AGENT_GUIDANCE.as_bytes())?;
     Ok(vec![
         "--mcp-config".into(),
         config_path.to_owned(),
-        "--append-system-prompt".into(),
-        AGENT_GUIDANCE.into(),
+        "--append-system-prompt-file".into(),
+        guidance_arg,
         "--allowedTools".into(),
         format!("mcp__{SERVER_NAME}"),
     ])
@@ -1230,6 +1248,62 @@ mod tests {
             assert!(
                 error.to_string().contains("hub daemon unreachable"),
                 "null option failed parsing before transport: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_guidance_travels_by_private_file_not_the_command_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let (args, _) = launch_setup(
+            &dir.path().join("mcp"),
+            Path::new("/usr/bin/drover"),
+            &socket,
+            "run_0123456789abcdef",
+            "claude",
+        )
+        .unwrap();
+        assert!(!args.iter().any(|a| a == "--append-system-prompt"));
+        assert!(!args.iter().any(|a| a.contains("drover_report_status")));
+        let at = args
+            .iter()
+            .position(|a| a == "--append-system-prompt-file")
+            .unwrap();
+        let path = Path::new(&args[at + 1]);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), AGENT_GUIDANCE);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let line = crate::herdr::launch_line_len("claude", &args);
+        assert!(
+            line < 400 + 2 * dir.path().as_os_str().len(),
+            "unexpected {line}-byte Claude line"
+        );
+        assert!(
+            AGENT_GUIDANCE.len() > 1024,
+            "the guidance alone is over the limit"
+        );
+    }
+
+    #[test]
+    fn launch_line_budget_leaves_room_for_every_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        for cli in ["claude", "codex", "opencode"] {
+            let (args, _) = launch_setup(
+                dir.path(),
+                Path::new("/usr/local/bin/drover"),
+                &socket,
+                "run_0123456789abcdef",
+                cli,
+            )
+            .unwrap();
+            assert!(
+                crate::herdr::launch_line_len(cli, &args) < crate::herdr::LAUNCH_LINE_BUDGET,
+                "{cli}"
             );
         }
     }

@@ -3765,7 +3765,11 @@ impl Hub {
     async fn verify_archive_absence(&self, run: &Run) -> Result<()> {
         // Scope actions still verify the recorded endpoint for failed runs with
         // no pane identity. Partial tab creation needs reconciliation.
-        if run.proven_never_started() && run.pane_id.is_none() && run.terminal_id.is_none() {
+        // A start refused before input leaves only an idle shell tab behind.
+        if run.proven_never_started()
+            && (run.start_refused_before_input
+                || run.pane_id.is_none() && run.terminal_id.is_none())
+        {
             self.endpoint_for_run(run)?;
             self.host_panes(&run.host)
                 .await
@@ -4195,16 +4199,6 @@ impl Hub {
             Err(e) => return fail(format!("{e:#}"), true),
         };
         let remote = matches!(herdr, Herdr::Remote(_));
-        let workspace = match herdr.panes().await {
-            Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
-            Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
-        };
-        let Some(workspace) = workspace else {
-            return fail(
-                "the Herdr session has no workspace to launch into".into(),
-                true,
-            );
-        };
         let (mut agent_args, mut env) = if remote {
             match herdr.prepare_run(&run).await {
                 Ok(args) => (args, Vec::new()),
@@ -4243,6 +4237,28 @@ impl Hub {
                 }
             }
         }
+        // Nothing reaches Herdr for a command its terminal would refuse.
+        let line = crate::herdr::launch_line_len(&run.cli, &agent_args);
+        if line > crate::herdr::LAUNCH_LINE_BUDGET {
+            return fail(
+                format!(
+                    "the {} launch command is about {line} bytes, over the {}-byte limit for a terminal line; nothing was sent to Herdr. Shorten the Drover state directory path or the model name",
+                    cli_label(&run.cli),
+                    crate::herdr::LAUNCH_LINE_BUDGET
+                ),
+                true,
+            );
+        }
+        let workspace = match herdr.panes().await {
+            Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
+            Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
+        };
+        let Some(workspace) = workspace else {
+            return fail(
+                "the Herdr session has no workspace to launch into".into(),
+                true,
+            );
+        };
         let label = continuation_label(&run);
         let tab = match herdr
             .create_tab(
@@ -4336,6 +4352,16 @@ impl Hub {
                     self.set(&run.id,|r|{r.status=RunStatus::Unknown;r.detail="Resume outcome unknown: no current process-bound original UUID. Inspect the provisional pane; nothing will be repeated".into();});
                 }
                 Err(error) if error.kind == "resume_refused" => return fail(error.message, false),
+                Err(error) if error.kind == "line_limit" => {
+                    return self.set(&run.id, |r| {
+                        r.status = RunStatus::Failed;
+                        r.start_refused_before_input = true;
+                        r.detail = format!(
+                            "Resume refused before any input reached the shell: {}",
+                            error.message
+                        );
+                    })
+                }
                 Err(error) => self.set(&run.id, |r| {
                     r.status = RunStatus::Unknown;
                     r.detail = format!(
@@ -4378,6 +4404,16 @@ impl Hub {
                 });
             }
             Err(e) => {
+                if e.kind == "line_limit" {
+                    return self.set(&run.id, |r| {
+                        r.status = RunStatus::Failed;
+                        r.start_refused_before_input = true;
+                        r.detail = format!(
+                            "Launch refused before any input reached the shell: {}",
+                            e.message
+                        );
+                    });
+                }
                 if e.kind == "agent_pane_busy" {
                     return self.set(&run.id, |r| {
                         r.status = RunStatus::Failed;
@@ -6328,6 +6364,21 @@ impl Hub {
                             format!("Agent was not started: {message}"),
                             Some(tab),
                         );
+                    } else if matches!(&start, Outcome::Done(Err(e)) if e.kind == "line_limit") {
+                        // Herdr refused the line before queuing input; same mapping as live.
+                        let message = match &start {
+                            Outcome::Done(Err(e)) => e.message.clone(),
+                            _ => String::new(),
+                        };
+                        self.set(&run.id, |r| {
+                            r.status = RunStatus::Failed;
+                            r.start_refused_before_input = true;
+                            r.detail = format!(
+                                "Launch refused before any input reached the shell: {message}"
+                            );
+                            r.pane_id = Some(tab.pane_id.clone());
+                            r.terminal_id = tab.terminal_id.clone();
+                        });
                     } else {
                         let detail = match &start {
                             Outcome::Done(Err(error)) if error.kind != "link_lost" => {

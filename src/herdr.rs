@@ -31,8 +31,9 @@ pub struct HerdrError {
     /// Local command failures use `not_installed`, `unavailable`, `timeout`,
     /// `bad_output`, or `signal` (the Herdr child was killed by a signal).
     /// After tab creation, a timeout, signal, or unreadable reply leaves the
-    /// outcome uncertain. `cwd_mismatch` and `agent_pane_busy` establish that
-    /// no agent started. Remote errors can carry additional transport kinds.
+    /// outcome uncertain. `cwd_mismatch`, `agent_pane_busy` and `line_limit`
+    /// (Herdr refused an over-long line before queuing any input) establish
+    /// that no agent started. Remote errors can carry additional transport kinds.
     pub kind: String,
     pub message: String,
 }
@@ -375,6 +376,9 @@ impl HerdrClient {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let detail = &error_message(stderr.trim());
+            let line_limit = (args.starts_with(&["agent", "start"])
+                || args.starts_with(&["pane", "run"]))
+                && is_line_limit_refusal(detail);
             let pane_busy = serde_json::from_str::<Value>(stderr.trim())
                 .ok()
                 .is_some_and(|error| {
@@ -383,6 +387,8 @@ impl HerdrClient {
             return Err(HerdrError::new(
                 if out.status.code().is_none() {
                     "signal"
+                } else if line_limit {
+                    "line_limit"
                 } else if pane_busy && args.starts_with(&["agent", "start"]) {
                     "agent_pane_busy"
                 } else {
@@ -401,6 +407,34 @@ impl HerdrClient {
         }
         Ok(out.stdout)
     }
+}
+
+/// Largest launch line Drover will hand to Herdr. Herdr refuses over 1,024
+/// bytes on a canonical-mode terminal; the margin covers quoting differences.
+pub const LAUNCH_LINE_BUDGET: usize = 960;
+
+/// Herdr's refusal of an over-long line. Its JSON error code has not been
+/// observed, so the message identifies it. Herdr documents that it rejects
+/// such input before queuing it, so nothing reached the shell.
+pub fn is_line_limit_refusal(message: &str) -> bool {
+    message.contains("canonical mode with a") && message.contains("-byte limit")
+}
+
+/// Upper-bound estimate of the line `herdr agent start` submits to the shell:
+/// the executable name plus each argument, single-quoted when it needs quoting.
+pub fn launch_line_len(kind: &str, agent_args: &[String]) -> usize {
+    let quoted = |arg: &str| {
+        let plain = !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@%+".contains(&b));
+        if plain {
+            arg.len()
+        } else {
+            arg.len() + 2 + 3 * arg.matches('\'').count()
+        }
+    };
+    kind.len() + agent_args.iter().map(|a| 1 + quoted(a)).sum::<usize>() + 1
 }
 
 /// True when `screen` shows Claude Code's "trust this folder" dialog.
@@ -705,6 +739,57 @@ esac
         assert_eq!(panes[0].agent_session.as_deref(), Some("sess-1"));
         assert_eq!(panes[1].agent_session, None);
         assert!(panes[0].focused && !panes[1].focused);
+    }
+
+    #[test]
+    fn line_limit_refusal_is_recognized_by_its_message() {
+        let real = "input contains a 1207-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry";
+        assert!(is_line_limit_refusal(real));
+        assert!(!is_line_limit_refusal("agent is blocked"));
+        assert!(!is_line_limit_refusal("input contains a 9-byte line"));
+    }
+
+    #[test]
+    fn launch_line_estimate_counts_quoting_and_stays_an_upper_bound() {
+        let args = vec!["--a".to_string(), "it's here".to_string(), "".to_string()];
+        // claude --a 'it'\''s here' '' + newline
+        assert_eq!(
+            launch_line_len("claude", &args),
+            6 + 4 + (9 + 2 + 3 + 1) + 3 + 1
+        );
+        assert_eq!(launch_line_len("claude", &[]), 7);
+    }
+
+    #[tokio::test]
+    async fn exec_classifies_only_a_start_refusal_message_as_line_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        std::fs::write(&bin, r#"#!/bin/sh
+echo '{"error":{"code":"whatever","message":"input contains a 1207-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry"}}' >&2
+exit 1
+"#).unwrap();
+        let client = HerdrClient::fixture_script(&bin, "demo");
+        let err = client
+            .start_agent("n", "claude", "w1:p1", &[], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "line_limit", "{err:?}");
+        // The same text from a command that does not start an agent is not a start refusal.
+        let err = client.read_agent("w1:p1").await.unwrap_err();
+        assert_eq!(err.kind, "unavailable", "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn exec_keeps_other_start_failures_unclassified() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        std::fs::write(&bin, "#!/bin/sh\necho '{\"error\":{\"code\":\"agent_not_ready\",\"message\":\"agent is blocked\"}}' >&2\nexit 1\n").unwrap();
+        let client = HerdrClient::fixture_script(&bin, "demo");
+        let err = client
+            .start_agent("n", "claude", "w1:p1", &[], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "unavailable");
     }
 
     #[test]

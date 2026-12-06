@@ -162,6 +162,10 @@ pub struct Run {
     /// Recorded by code paths that stopped before requesting a Herdr launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_herdr_launch_attempt: bool,
+    /// Herdr refused the start command's line before queuing any input, so the
+    /// agent never started. Set only with the Failed status.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_refused_before_input: bool,
     /// The owner explicitly gave up on releasing this failed run's ticket
     /// claim because the release can never succeed (replaced spoke, removed
     /// host, missing checkout). The ticket stays claimed in its map.
@@ -236,6 +240,7 @@ impl Run {
         use crate::planning::SourceStage::{Claimed, Preparing};
         self.status == RunStatus::Failed
             && (self.no_herdr_launch_attempt
+                || self.start_refused_before_input
                 || matches!(self.source_stage, Some(Preparing | Claimed)))
     }
 
@@ -1186,6 +1191,7 @@ impl Store {
             archived_ms: None,
             completed_ms: None,
             no_herdr_launch_attempt: false,
+            start_refused_before_input: false,
             claim_abandoned: false,
             agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
             kind_number: 0,
@@ -2761,6 +2767,36 @@ mod tests {
             shared_note: Some("PRIVATE_SHARED".into()),
         }
     }
+    #[test]
+    fn a_refused_start_is_proven_never_started_only_while_failed_and_survives_restart() {
+        let (dir, mut s, run, _) = batch_fixture();
+        let failed = s
+            .update_run(&run, |r| {
+                r.status = RunStatus::Failed;
+                r.start_refused_before_input = true;
+            })
+            .unwrap();
+        assert!(failed.proven_never_started());
+        let unknown = s
+            .update_run(&run, |r| r.status = RunStatus::Unknown)
+            .unwrap();
+        assert!(!unknown.proven_never_started());
+        s.update_run(&run, |r| r.status = RunStatus::Failed)
+            .unwrap();
+        drop(s);
+        let s = Store::open(state_path(dir.path())).unwrap();
+        let reloaded = s.data.runs.iter().find(|r| r.id == run).unwrap();
+        assert!(reloaded.proven_never_started());
+        // Old state files carry no such field.
+        let mut value = serde_json::to_value(reloaded).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("start_refused_before_input");
+        let old: Run = serde_json::from_value(value).unwrap();
+        assert!(!old.start_refused_before_input);
+    }
+
     #[test]
     fn batch_atomic_subset_receipts_version_and_privacy_survive_restart() {
         let (dir, mut s, run, view) = batch_fixture();
