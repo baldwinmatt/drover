@@ -35,7 +35,7 @@ struct Bridge {
     worker_context: Option<crate::planning::WorkerContext>,
 }
 
-fn tools() -> Value {
+pub(crate) fn tools() -> Value {
     let reference = json!({
         "type":"object","properties":{
             "kind":{"enum":["url","file"]},
@@ -1029,6 +1029,20 @@ mod tests {
         assert!(request_identity("").is_err());
         assert!(request_identity("Az09_-").is_ok());
         assert!(request_identity("a b").is_err() && request_identity("é").is_err());
+        // The pattern's character class is exactly what request_identity allows.
+        let pattern = request["pattern"].as_str().unwrap();
+        assert!(pattern.contains("[A-Za-z0-9_-]"), "{pattern}");
+        for c in ('\u{21}'..='\u{7e}').filter(char::is_ascii_punctuation) {
+            let id = format!("a{c}b");
+            assert_eq!(
+                request_identity(&id).is_ok(),
+                c == '_' || c == '-',
+                "request_id {id:?}"
+            );
+        }
+        for c in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
+            assert!(request_identity(&format!("a{c}b")).is_ok(), "{c}");
+        }
 
         let questions = &batch["questions"];
         let count = n(&questions["maxItems"]);
@@ -1076,6 +1090,23 @@ mod tests {
             "batch choice length",
         );
         assert_eq!(choices["uniqueItems"], true);
+        // Every minLength the schemas carry, and the validators agree on empty
+        // and whitespace-only values.
+        for min in [
+            &item["text"]["minLength"],
+            &item["recommendation"]["minLength"],
+            &choices["items"]["minLength"],
+            &schema("drover_ask_question")["choices"]["items"]["minLength"],
+            &schema("drover_ask_question")["question"]["minLength"],
+            &schema("drover_report_status")["message"]["minLength"],
+        ] {
+            assert_eq!(n(min), 1);
+        }
+        for blank in ["", " ", " \t\n"] {
+            assert!(validate_batch_input(&input(blank.into(), vec![], None)).is_err());
+            assert!(validate_batch_input(&input("Q?".into(), vec![blank.into()], None)).is_err());
+            assert!(validate_batch_input(&input("Q?".into(), vec![], Some(blank.into()))).is_err());
+        }
         assert!(
             validate_batch_input(&input("Q?".into(), vec!["x".into(), "x".into()], None)).is_err()
         );
@@ -1109,6 +1140,8 @@ mod tests {
             store.ask_question(&run.id, &a(question + 1), &[]).is_ok(),
             "question text",
         );
+        // Only the batch tool promises distinct choices.
+        assert!(single["choices"].get("uniqueItems").is_none());
         let single_count = n(&single["choices"]["maxItems"]);
         at_limit(
             store
@@ -1133,6 +1166,13 @@ mod tests {
             store.report_status(&run.id, &a(status + 1)).is_ok(),
             "status message",
         );
+        for blank in ["", " ", " \t\n"] {
+            assert!(store.ask_question(&run.id, blank, &[]).is_err());
+            assert!(store
+                .ask_question(&run.id, "Q?", &[blank.to_string()])
+                .is_err());
+            assert!(store.report_status(&run.id, blank).is_err());
+        }
     }
 
     #[tokio::test]

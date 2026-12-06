@@ -2487,6 +2487,95 @@ mod tests {
         assert_eq!(saved(&ids[5]).as_deref(), Some("ok"));
     }
 
+    /// The remote validators enforce the same single-question and status
+    /// limits the schemas advertise.
+    #[tokio::test]
+    async fn remote_validators_enforce_the_single_question_schema_limits() {
+        let tools = crate::mcp::tools();
+        let schema = |name: &str| {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["inputSchema"]["properties"]
+                .clone()
+        };
+        let n = |v: &Value| v.as_u64().expect("schema limit is a number") as usize;
+        let single = schema("drover_ask_question");
+        let question = n(&single["question"]["maxLength"]);
+        let choice = n(&single["choices"]["items"]["maxLength"]);
+        let choices = n(&single["choices"]["maxItems"]);
+        let status = n(&schema("drover_report_status")["message"]["maxLength"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("hub.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run(&workstream.id, "claude", "/tmp", "demo")
+            .unwrap();
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let a = |len: usize| "a".repeat(len);
+        let ask = |text: String, choices: Vec<String>| Request::AskQuestion {
+            run_id: run.id.clone(),
+            text,
+            choices,
+        };
+        let distinct = |len: usize| (0..len).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        for (ok, bad, what) in [
+            (
+                ask(a(question), vec![]),
+                ask(a(question + 1), vec![]),
+                "question",
+            ),
+            (
+                ask("Q?".into(), vec![a(choice)]),
+                ask("Q?".into(), vec![a(choice + 1)]),
+                "choice",
+            ),
+            (
+                ask("Q?".into(), distinct(choices)),
+                ask("Q?".into(), distinct(choices + 1)),
+                "choices",
+            ),
+            (
+                Request::ReportStatus {
+                    run_id: run.id.clone(),
+                    message: a(status),
+                    completed: false,
+                    completion_outcome: None,
+                },
+                Request::ReportStatus {
+                    run_id: run.id.clone(),
+                    message: a(status + 1),
+                    completed: false,
+                    completion_outcome: None,
+                },
+                "status",
+            ),
+        ] {
+            assert!(mcp.agent(&token, ok).await.is_ok(), "{what}: at limit");
+            assert!(mcp.agent(&token, bad).await.is_err(), "{what}: over limit");
+        }
+        for blank in ["", " ", " \t\n"] {
+            assert!(mcp.agent(&token, ask(blank.into(), vec![])).await.is_err());
+            assert!(mcp
+                .agent(&token, ask("Q?".into(), vec![blank.into()]))
+                .await
+                .is_err());
+        }
+    }
+
     #[tokio::test]
     async fn capabilities_scope_questions_and_owner_actions_and_outbox_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
