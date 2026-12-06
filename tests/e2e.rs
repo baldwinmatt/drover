@@ -377,6 +377,28 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// A generated MCP config is created and then written, so it can exist while
+/// still empty or partial. Ready means the whole JSON document is readable.
+fn mcp_config_ready(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
+#[test]
+fn a_partially_written_mcp_config_is_not_ready() {
+    // Captured flake: remote_map_operations_claim_only_the_authoritative_spoke_checkout
+    // panicked in McpClient::from_config with "EOF while parsing a value" because
+    // the test started the client as soon as the file existed, before it was written.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("run.json");
+    assert!(!mcp_config_ready(&config));
+    std::fs::write(&config, "").unwrap();
+    assert!(!mcp_config_ready(&config), "an empty config is not ready");
+    std::fs::write(&config, "{\"mcpServers\": {").unwrap();
+    assert!(!mcp_config_ready(&config), "a partial config is not ready");
+    std::fs::write(&config, "{\"mcpServers\":{}}").unwrap();
+    assert!(mcp_config_ready(&config));
+}
+
 fn start(dir: &std::path::Path, session: &str) -> Hub {
     start_with(dir, session, &[])
 }
@@ -6464,7 +6486,9 @@ fn remote_map_operations_claim_only_the_authoritative_spoke_checkout() {
         .contains("Drover claim: remote-map"));
     let id = v["run"]["id"].as_str().unwrap();
     let config = spoke_dir.path().join(format!("mcp/{id}.json"));
-    wait_until("remote generated worker MCP config", || config.exists());
+    wait_until("remote generated worker MCP config", || {
+        mcp_config_ready(&config)
+    });
     let mut mcp = McpClient::from_config(config.to_str().unwrap());
     assert_eq!(
         mcp.worker_context(),
