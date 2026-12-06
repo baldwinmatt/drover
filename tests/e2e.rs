@@ -11007,3 +11007,49 @@ fn source_worker_context_reaches_real_bridge_for_each_local_cli_without_task_rew
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("another run"));
 }
+
+#[test]
+fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
+    // Synthetic: a run recorded on `drover-demo`, a hub on `demo`. The POST body is
+    // exactly what the UI sends; map Markdown stays byte-identical.
+    let dir = tempfile::tempdir().unwrap();
+    let markdown = dir.path().join("map.md");
+    std::fs::write(&markdown, "# Map\nStatus: claimed\n").unwrap();
+    let before = std::fs::read(&markdown).unwrap();
+    let run = |id: &str| {
+        serde_json::json!({"id":id,"workstream_id":"w","cli":"claude","cwd":"/tmp","status":"running",
+        "detail":"Fixture","herdr_session":"drover-demo","herdr_target":{"backend":"tui","session":"drover-demo"},
+        "pane_id":"w1:p1","terminal_id":"t-demo","created_ms":1})
+    };
+    std::fs::write(
+        dir.path().join("state.json"),
+        serde_json::json!({"projects":[{"id":"p","name":"P"}],"workstreams":[{"id":"w","project_id":"p","name":"W"}],
+        "runs":[run("stale"),run("stale2")]})
+        .to_string(),
+    )
+    .unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let (status, body) = post(&h, &cookie, "/api/runs/stale/archive", r#"{"anyway":true}"#);
+    assert_ne!(status, 200, "plain archive refuses: {body}");
+    let (status, body) = post(
+        &h,
+        &cookie,
+        "/api/runs/stale/archive",
+        r#"{"anyway":true,"unverified_ack":true}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body["run"]["archived_ms"].is_number(), "{body}");
+    let (status, body) = post(
+        &h,
+        &cookie,
+        "/api/scopes/lifecycle",
+        r#"{"scope":{"kind":"workstream","id":"w"},"archived":true,"anyway":true,"unverified_ack":true}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let state = json(&std::fs::read_to_string(dir.path().join("state.json")).unwrap());
+    assert!(state["unverified_archives"]["stale"].is_object(), "{state}");
+    assert!(state["unverified_archives"]["stale2"].is_object(), "{state}");
+    assert_eq!(std::fs::read(&markdown).unwrap(), before);
+}
