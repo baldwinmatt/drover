@@ -10,7 +10,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-const MAX_FILE: u64 = 64 * 1024;
+/// Supported size of any one map or ticket source; covers reads, claim/decision
+/// writes and launch preparation. Larger files are never truncated.
+const MAX_FILE: u64 = 128 * 1024;
+/// Aggregate source bytes read for one snapshot; tickets past it are unreadable.
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TICKETS: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -492,6 +496,16 @@ fn source_path(checkout: &str, raw: &str) -> Result<PathBuf> {
     );
     Ok(path)
 }
+/// A readable regular file this tracker supports no further: only these
+/// failures isolate one ticket; unsafe or unreadable sources still fail the map.
+#[derive(Debug)]
+struct Unsupported(&'static str);
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unsupported {}
 fn read_text(path: &Path) -> Result<String> {
     let mut f = OpenOptions::new()
         .read(true)
@@ -500,11 +514,18 @@ fn read_text(path: &Path) -> Result<String> {
         .context("source is not readable")?;
     ensure!(f.metadata()?.is_file(), "source must be a regular file");
     let mut text = String::new();
-    Read::by_ref(&mut f)
+    if let Err(e) = Read::by_ref(&mut f)
         .take(MAX_FILE + 1)
         .read_to_string(&mut text)
-        .context("source must be UTF-8 text")?;
-    ensure!(text.len() as u64 <= MAX_FILE, "source exceeds 64 KiB");
+    {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            return Err(Unsupported("source must be UTF-8 text").into());
+        }
+        return Err(anyhow::Error::from(e).context("source must be UTF-8 text"));
+    }
+    if text.len() as u64 > MAX_FILE {
+        return Err(Unsupported("source exceeds 128 KiB").into());
+    }
     Ok(text)
 }
 fn digest(bytes: &[u8]) -> String {
@@ -715,6 +736,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort();
     let mut tickets = vec![];
+    let mut total_bytes = body.len() as u64;
     let mut revision = map_path.to_string_lossy().as_bytes().to_vec();
     revision.extend_from_slice(body.as_bytes());
     for p in paths {
@@ -743,7 +765,39 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             number > 0 && !tickets.iter().any(|t: &MapTicket| t.number == number),
             "duplicate or zero ticket number in {name}"
         );
-        let text = read_text(&p).with_context(|| format!("reading ticket {name}"))?;
+        let read = if total_bytes >= MAX_SNAPSHOT_BYTES {
+            Err(Unsupported("snapshot source budget of 4 MiB exhausted").into())
+        } else {
+            read_text(&p)
+        };
+        let text = match read {
+            Ok(text) => text,
+            Err(error) if error.downcast_ref::<Unsupported>().is_some() => {
+                // One unsupported ticket must not hide the others. It is shown
+                // as unreadable, never dispatchable, and never counts as resolved.
+                let size = std::fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+                revision.extend_from_slice(name.as_bytes());
+                revision.extend_from_slice(format!("\0unreadable:{size}").as_bytes());
+                tickets.push(MapTicket {
+                    has_answer: false,
+                    review_before_close: false,
+                    content_hash: String::new(),
+                    number,
+                    title: format!("Ticket {number} ({name}) is unreadable"),
+                    path: p.strip_prefix(&root)?.to_string_lossy().into(),
+                    kind: "unknown".into(),
+                    status: "unreadable".into(),
+                    blockers: vec![],
+                    owner_decision: false,
+                    claim: None,
+                    reason: Some(format!("unreadable: {error:#}")),
+                    decision_since_ms: None,
+                });
+                continue;
+            }
+            Err(error) => return Err(error.context(format!("reading ticket {name}"))),
+        };
+        total_bytes += text.len() as u64;
         revision.extend_from_slice(name.as_bytes());
         revision.extend_from_slice(text.as_bytes());
         tickets.push(
@@ -766,10 +820,14 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
             "ticket {} names a missing blocker",
             t.number
         );
-        t.reason = if t.status != "open" {
+        t.reason = if t.status == "unreadable" {
+            t.reason.take()
+        } else if t.status != "open" {
             Some(t.status.clone())
         } else if t.claim.is_some() {
             Some("claimed".into())
+        } else if let Some(b) = t.blockers.iter().find(|b| states[*b] == "unreadable") {
+            Some(format!("blocked by unreadable ticket {b}"))
         } else if t.blockers.iter().any(|b| states[b] != "resolved") {
             Some("blocked by unresolved tickets".into())
         } else if t.owner_decision {
@@ -885,7 +943,7 @@ impl Drop for SourceLock {
 fn validate_size(text: &str) -> Result<()> {
     ensure!(
         text.len() as u64 <= MAX_FILE,
-        "updated source exceeds 64 KiB"
+        "updated source exceeds 128 KiB"
     );
     Ok(())
 }
@@ -3442,16 +3500,14 @@ mod tests {
         assert!(by(6).dispatch_eligible());
         assert!(by(2).dispatch_eligible());
         let before = std::fs::read(&big).unwrap();
-        for token in ["big-claim"] {
-            execute_sync(SourceOperation::Claim {
-                checkout: d.path().to_str().unwrap().into(),
-                path: "map.md".into(),
-                ticket: 6,
-                revision: snapshot.revision.clone(),
-                token: token.into(),
-            })
-            .unwrap();
-        }
+        execute_sync(SourceOperation::Claim {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 6,
+            revision: snapshot.revision.clone(),
+            token: "big-claim".into(),
+        })
+        .unwrap();
         let claimed = std::fs::read_to_string(&big).unwrap();
         assert!(claimed.len() > before.len() && claimed.contains("Drover claim: big-claim"));
         execute_sync(SourceOperation::Release {
@@ -3518,7 +3574,10 @@ mod tests {
         })
         .is_err());
         assert_eq!(std::fs::read(&big).unwrap(), before);
-        assert!(read(d.path()).tickets.iter().any(|t| t.number == 2 && t.dispatch_eligible()));
+        assert!(read(d.path())
+            .tickets
+            .iter()
+            .any(|t| t.number == 2 && t.dispatch_eligible()));
     }
     #[test]
     fn aggregate_source_budget_marks_later_tickets_unreadable() {
@@ -3527,9 +3586,14 @@ mod tests {
             big_ticket(d.path(), n, "", MAX_FILE as usize - 16);
         }
         let snapshot = read(d.path());
-        assert!(snapshot.tickets.iter().any(|t| t.status == "unreadable"
-            && t.reason.as_deref().unwrap().contains("budget")));
-        assert!(snapshot.tickets.iter().any(|t| t.number == 1 && t.dispatch_eligible()));
+        assert!(snapshot
+            .tickets
+            .iter()
+            .any(|t| t.status == "unreadable" && t.reason.as_deref().unwrap().contains("budget")));
+        assert!(snapshot
+            .tickets
+            .iter()
+            .any(|t| t.number == 1 && t.dispatch_eligible()));
     }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
@@ -3560,7 +3624,7 @@ mod tests {
             assert!(execute_sync(op.clone())
                 .unwrap_err()
                 .to_string()
-                .contains("64 KiB"));
+                .contains("128 KiB"));
             assert!(execute_sync(op).is_err());
             assert_eq!(std::fs::read(&ticket).unwrap(), before_ticket);
             assert_eq!(std::fs::read(&map).unwrap(), before_map);
