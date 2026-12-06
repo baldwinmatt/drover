@@ -784,11 +784,23 @@ impl Link {
                     // An older spoke cannot deserialize an operation added after
                     // its build. Name the disabled operation with its build and
                     // capabilities, read from a fresh Hello on the same socket.
-                    if let Some(op) = skew_reason(&error.kind, &error.message, "outcome") {
-                        let hello = Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT)
-                            .await
-                            .map(|h| h.data)
-                            .unwrap_or(Value::Null);
+                    let sent = serde_json::to_value(req)
+                        .ok()
+                        .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    let mut keep = true;
+                    if let Some(op) = skew_reason(&error.kind, &error.message, &sent) {
+                        let hello =
+                            match Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT)
+                                .await
+                            {
+                                Ok(h) => h.data,
+                                Err(_) => {
+                                    // A late or broken reply could desync the socket.
+                                    keep = false;
+                                    Value::Null
+                                }
+                            };
                         let capabilities = peer_capabilities(&hello);
                         error = HerdrError {
                             kind: "spoke_unsupported".into(),
@@ -804,7 +816,9 @@ impl Link {
                             ),
                         };
                     }
-                    self.cache_reply(conn);
+                    if keep {
+                        self.cache_reply(conn);
+                    }
                     Err(CallErr::Remote(error))
                 }
                 // A timeout means the peer is slow, not that the cached pipe was
@@ -1011,18 +1025,15 @@ impl Link {
 }
 
 /// The operation an older spoke could not deserialize, from its `bad_request`.
-fn skew_reason(kind: &str, message: &str, _sent: &str) -> Option<String> {
+fn skew_reason(kind: &str, message: &str, sent: &str) -> Option<String> {
     if kind != "bad_request" {
         return None;
     }
     let rest = message.split_once("unknown variant `")?.1;
-    let op: String = rest
-        .chars()
-        .take_while(|c| *c != '`')
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(48)
-        .collect();
-    (!op.is_empty()).then_some(op)
+    let named = rest.split('`').next()?;
+    // Only the operation the hub sent counts; a nested payload enum can emit
+    // the same serde text for a different name.
+    (!sent.is_empty() && named == sent).then(|| sent.to_string())
 }
 
 /// The peer's capability names from Hello: at most 16 printable names of at

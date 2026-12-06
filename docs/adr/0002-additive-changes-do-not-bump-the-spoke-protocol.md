@@ -9,7 +9,7 @@ A real incompatibility is a change an older peer would mishandle without knowing
 
 ## Older peer behaviour
 
-An older spoke that receives an operation it cannot deserialize answers `{"ok":false,"error":{"kind":"bad_request","message":"bad request: unknown variant ..."}}` and keeps the connection open. The hub turns that reply into the error `spoke_unsupported`, naming the operation, the spoke's build label and its capabilities (read from a fresh Hello), so the owner sees why the feature is disabled and what to upgrade. A spoke without `build` or `capabilities` reads as an unknown build with none reported. An older hub ignores new Hello fields. A new hub should still prefer to check a capability before sending a new operation.
+An older spoke that receives an operation it cannot deserialize answers `{"ok":false,"error":{"kind":"bad_request","message":"bad request: unknown variant ..."}}` and keeps the connection open. The hub turns that reply into the error `spoke_unsupported`, naming the operation, the spoke's build label and its capabilities (read from a fresh Hello), so the owner sees why the feature is disabled and what to upgrade. A spoke without `build` or `capabilities` reads as an unknown build with none reported. An older hub ignores new Hello fields. No operation is gated by a capability yet; once one is, a new hub should check the capability before sending it, and this reply is the fallback.
 
 ## Compatibility floor
 
@@ -19,4 +19,4 @@ No floor binds today: nothing is public and no spokes run, so the protocol may c
 
 - Installs stay owner-run. The hub never pushes binaries or restarts spokes; it reports build and skew.
 - Reviewers check each protocol change against the list above before accepting a `PROTOCOL` bump.
-- Additive changes to the `Agent` request's inner payload fail with their own error shape (`{"ok":false,"error":"<text>"}`), not `bad_request`; the disabled-reason mapping covers top-level operations only.
+- The disabled-reason mapping covers top-level operations only, and only when the unknown variant is the operation the hub sent. The `Agent` request's inner payload fails with a different error shape that is not covered or verified here.
