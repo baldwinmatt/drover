@@ -776,8 +776,14 @@ struct ScopeLifecycleBody {
     archived: bool,
     #[serde(default)]
     anyway: bool,
+    /// The owner acknowledged that a process may still be running.
+    #[serde(default)]
+    unverified_ack: bool,
 }
 async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycleBody>) -> Response {
+    if b.unverified_ack && b.archived {
+        return forward(&app, Request::ArchiveScopeUnverified { scope: b.scope }).await;
+    }
     forward(
         &app,
         Request::SetScopeArchived {
@@ -793,12 +799,17 @@ async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycle
 struct ArchiveBody {
     #[serde(default)]
     anyway: bool,
+    #[serde(default)]
+    unverified_ack: bool,
 }
 async fn archive_run(
     State(app): State<Shared>,
     Path(id): Path<String>,
     Json(b): Json<ArchiveBody>,
 ) -> Response {
+    if b.unverified_ack {
+        return forward(&app, Request::ArchiveRunUnverified { run_id: id }).await;
+    }
     forward(
         &app,
         Request::ArchiveRun {

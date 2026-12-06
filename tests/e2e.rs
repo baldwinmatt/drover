@@ -11050,6 +11050,9 @@ fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
     assert_eq!(body["ok"], true, "{body}");
     let state = json(&std::fs::read_to_string(dir.path().join("state.json")).unwrap());
     assert!(state["unverified_archives"]["stale"].is_object(), "{state}");
-    assert!(state["unverified_archives"]["stale2"].is_object(), "{state}");
+    assert!(
+        state["unverified_archives"]["stale2"].is_object(),
+        "{state}"
+    );
     assert_eq!(std::fs::read(&markdown).unwrap(), before);
 }

@@ -30,7 +30,7 @@ const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1'
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const target=session=>({backend:'tui',session});
 const run=(id,ws,session)=>({id,workstream_id:ws,cli:'claude',cwd:'/tmp',status:'running',detail:'Fixture',herdr_session:session,herdr_target:target(session),pane_id:'w1:p1',terminal_id:'t-demo',created_ms:1});
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Stale project'}],workstreams:[{id:'w',project_id:'p',name:'Stale workstream'}],runs:[run('stale','w','drover-demo')]}));
+writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Stale project'}],workstreams:[{id:'w',project_id:'p',name:'Stale workstream'}],runs:[run('stale','w','drover-demo'),{...run('stale2','w','drover-demo'),terminal_id:'t-two'}]}));
 let hub,browser,page;
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
 const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','default','--herdr-bin',bin,'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
@@ -49,17 +49,17 @@ try {
  assert(await page.$('[data-archive-unverified="stale"]'),'run page offers Archive unverified');
  for(const id of ['ws:w','proj:p']){await navigate(id);await page.waitForSelector('[data-scope-stale] [data-stale-run="stale"]');text=await page.$eval('[data-scope-stale]',e=>e.textContent);assert(text.includes('drover-demo'),text);assert(await page.$('[data-archive-scope-unverified]'),id);}
  // The acknowledgement modal warns a process may still be running; cancelling changes nothing.
- await navigate('run:stale');const dialogs=[];page.on('dialog',async d=>{dialogs.push(d.message());await d.dismiss();});
+ await navigate('run:stale');const dialogs=[];let accept=false;page.on('dialog',async d=>{dialogs.push(d.message());await (accept?d.accept():d.dismiss());});
  await activate(page,'[data-archive-unverified="stale"]');await pause(300);
  assert.equal(dialogs.length,1);assert(dialogs[0].includes('may still be running')&&dialogs[0].includes('drover-demo'),dialogs[0]);
  // Archive: records only. Evidence is one read-only snapshot of the recorded session.
- const archived=await rpc({op:'archive_run_unverified',run_id:'stale'});assert.equal(archived.ok,true,JSON.stringify(archived));
+ accept=true;await activate(page,'[data-archive-unverified="stale"]');assert.equal(dialogs.length,2);
  await navigate('run:stale');await page.waitForSelector('[data-unverified-banner="stale"]');
  text=await page.$eval('[data-unverified-banner="stale"]',e=>e.textContent);assert(text.includes('may still be running')&&text.includes('drover-demo'),text);
  await page.waitForSelector('[data-restore-run="stale"]');
  for(const call of calls())assert(/^--session (drover-demo|default) api snapshot$/.test(call),`only read-only snapshots: ${call}`);
  // Archive the project so the containing scope shows the persistent banner too.
- const scope=await rpc({op:'archive_scope_unverified',scope:{kind:'project',id:'p'}});assert.equal(scope.ok,true,JSON.stringify(scope));
+ await navigate('proj:p');await page.waitForSelector('[data-scope-stale] [data-stale-run="stale2"]');await activate(page,'[data-archive-scope-unverified]');await page.waitForFunction(()=>!!D.projects.find(p=>p.id==='p').archive);assert.equal(dialogs.length,3);assert(dialogs[2].includes('may still be running'),dialogs[2]);
  for(const id of ['proj:p','ws:w']){await navigate(id);await page.waitForSelector('[data-scope-unverified-banner]');assert((await page.$eval('[data-scope-unverified-banner]',e=>e.textContent)).includes('may still be running'));}
  // Deletion stays archive-then-delete and lists what needs separate handling.
  await navigate('proj:p');await activate(page,'[data-delete-preview="p"]');await page.waitForSelector('[data-unverified-run="stale"]');
