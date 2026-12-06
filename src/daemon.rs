@@ -1615,8 +1615,22 @@ impl Hub {
             ));
         }
         let checks = if let Some(link) = &link {
-            match link.diagnostic_copy().diagnostics(selected,checkouts.clone()).await {
-                Ok(mut checks)=>{checks.push(crate::doctor::connection_observation(true));bind(checks,host,Some(selected),Some(&link.cfg.target))},
+            // The spoke rejects more than MAX_CHECKOUTS; cap here and report the
+            // omission as the local path does.
+            let omitted = checkouts.len() > crate::MAX_CHECKOUTS;
+            let requested = checkouts
+                .iter()
+                .take(crate::MAX_CHECKOUTS)
+                .cloned()
+                .collect();
+            match link.diagnostic_copy().diagnostics(selected,requested).await {
+                Ok(mut checks)=>{
+                    if omitted {
+                        let mut limit = crate::doctor::checkout_limit_check();
+                        limit.target = Some(selected.clone());
+                        checks.push(limit);
+                    }
+                    checks.push(crate::doctor::connection_observation(true));bind(checks,host,Some(selected),Some(&link.cfg.target))},
                 Err(error)=>return Ok(unavailable(host,Some(selected),&format!("{}; remote diagnostics were not established. Older spokes may lack this read-only operation; no Local probe or authentication command was substituted",error.message),remedy)),
             }
         } else {

@@ -562,9 +562,13 @@ fn checkout_checks(checkouts: Vec<PathBuf>) -> Vec<Check> {
         ));
     }
     if omitted {
-        checks.push(result("checkout limit",Outcome::UnableToDetermine,"Additional checkout paths were not observed because the 32-path bound was reached; narrow the requested scope","Bounded checkout selection",None));
+        checks.push(checkout_limit_check());
     }
     checks
+}
+/// The check reported when more checkouts were requested than the bound allows.
+pub fn checkout_limit_check() -> Check {
+    result("checkout limit",Outcome::UnableToDetermine,"Additional checkout paths were not observed because the 32-path bound was reached; narrow the requested scope","Bounded checkout selection",None)
 }
 fn resolve_executable(program: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;

@@ -7627,6 +7627,59 @@ fn web_doctor_uses_the_existing_remote_spoke_route_and_claude_only_context() {
 }
 
 #[test]
+fn remote_diagnostics_cap_checkouts_and_report_the_omission_like_the_local_path() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    for n in 0..(drover::MAX_CHECKOUTS + 1) {
+        let checkout = r._dir.path().join(format!("checkout-{n:02}"));
+        std::fs::create_dir_all(&checkout).unwrap();
+        let (_, project) = post(
+            &r.hub,
+            &r.cookie,
+            "/api/projects",
+            &serde_json::json!({"name": format!("P{n}")}).to_string(),
+        );
+        let pid = project["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            post(
+                &r.hub,
+                &r.cookie,
+                &format!("/api/projects/{pid}/execution"),
+                &serde_json::json!({"default_host":"linux","checkouts":{"linux":checkout}})
+                    .to_string()
+            )
+            .0,
+            200
+        );
+    }
+    let response = get(&r.hub, &r.cookie, "/api/diagnostics/linux");
+    assert_eq!(response["ok"], true, "{response}");
+    let checks = response["diagnostics"]["checks"].as_array().unwrap();
+    let rendered = response.to_string();
+    assert!(
+        !rendered.contains("older spoke") && !rendered.contains("Older spokes"),
+        "{rendered}"
+    );
+    assert!(
+        checks.iter().any(|c| c["check"] == "claude version"),
+        "{rendered}"
+    );
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|c| c["check"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("checkout /")))
+            .count(),
+        drover::MAX_CHECKOUTS
+    );
+    assert!(
+        checks.iter().any(|c| c["check"] == "checkout limit"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn web_doctor_has_structured_totals_exact_targets_and_refuses_unsupported_probes() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
