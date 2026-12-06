@@ -2965,7 +2965,7 @@ impl Hub {
             self.hold_owner_prompt(run_id, "Host outage; waiting for Herdr");
             return;
         };
-        self.observe_prompt_delivery(&run, &panes);
+        self.observe_prompt_delivery(&run, &panes, crate::state::now_ms());
         self.store
             .lock()
             .unwrap()
@@ -3083,7 +3083,7 @@ impl Hub {
     }
 
     /// A working turn seen after submission is the only delivery evidence.
-    fn observe_prompt_delivery(&self, run: &Run, panes: &[Pane]) {
+    fn observe_prompt_delivery(&self, run: &Run, panes: &[Pane], _snapshot_ms: u64) {
         if !self.wake_eligible(run) {
             return;
         }
@@ -14644,6 +14644,148 @@ esac
             !rig.hub.wake_eligible(&run),
             "no typing into a pane with uncertain owner input"
         );
+    }
+
+    #[tokio::test]
+    async fn a_delivered_prompt_is_not_expired_while_a_control_suppresses_wakes() {
+        use crate::run_controls::{Action, Attempt, Identity, Outcome};
+        let rig = PromptRig::new("idle");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| {
+                r.control_actions.push(Attempt {
+                    request_id: "c".into(),
+                    action: Action::Exit,
+                    identity: Identity::of(r, "unverified".into()),
+                    method: "/exit".into(),
+                    outcome: Outcome::Uncertain,
+                    at_ms: 1,
+                    detail: "Unknown delivery".into(),
+                    owner_confirmed_running_ms: None,
+                    observed_absent_ms: None,
+                });
+            })
+            .unwrap();
+        rig.status("working");
+        rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
+            crate::state::now_ms() - 61_000;
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(
+            rig.states()[0].1,
+            DeliveryState::Delivered,
+            "a seen turn is delivery evidence even with an unsettled control"
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_does_not_run_while_the_pane_cannot_be_observed() {
+        let rig = PromptRig::new("idle");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| r.terminal_id = Some("t-other".into()))
+            .unwrap();
+        rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
+            crate::state::now_ms() - 61_000;
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(
+            rig.states()[0].1,
+            DeliveryState::Submitted,
+            "the 60 s clock runs only while the pane is observed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_after_submission_settles_the_prompt_as_unknown_at_once() {
+        let rig = PromptRig::new("idle");
+        rig.send("req-1", "x").await.unwrap();
+        rig.status("working");
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| r.exited_ms = Some(1))
+            .unwrap();
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Unknown);
+        assert!(rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .unresolved_prompt(&rig.run));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_taken_before_the_submission_is_not_delivery_evidence() {
+        let rig = PromptRig::new("idle");
+        let before = crate::state::now_ms() - 5_000;
+        rig.send("req-1", "x").await.unwrap();
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        let panes: Vec<Pane> = serde_json::from_value(serde_json::json!([{"pane_id":"p0","terminal_id":"t0","agent":"claude","agent_session":"s0","agent_status":"working"}])).unwrap();
+        rig.hub.observe_prompt_delivery(&run, &panes, before);
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        rig.hub
+            .observe_prompt_delivery(&run, &panes, crate::state::now_ms() + 1);
+        assert_eq!(rig.states()[0].1, DeliveryState::Delivered);
+    }
+
+    #[tokio::test]
+    async fn wakes_do_not_type_while_a_prompt_is_in_flight_or_settling() {
+        let rig = PromptRig::new("idle");
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        rig.send("req-1", "x").await.unwrap();
+        assert!(!rig.hub.wake_eligible(&run), "submitted");
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Submitting;
+        assert!(!rig.hub.wake_eligible(&run), "submitting");
+        {
+            let mut s = rig.hub.store.lock().unwrap();
+            s.data.deliveries[0].state = DeliveryState::Delivered;
+            s.data.deliveries[0].updated_ms = crate::state::now_ms();
+        }
+        assert!(!rig.hub.wake_eligible(&run), "inside the settle window");
+        rig.settle();
+        assert!(rig.hub.wake_eligible(&run), "after the settle window");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_still_settles_when_the_store_mutex_is_poisoned() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .claim_delivery(&rig.run, "req-1")
+            .unwrap();
+        let hub = rig.hub.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = hub.store.lock().unwrap();
+            panic!("poison the store");
+        })
+        .join();
+        assert!(rig.hub.store.is_poisoned());
+        drop(PromptDelivery {
+            store: &rig.hub.store,
+            run_id: &rig.run,
+            request_id: "req-1",
+            armed: true,
+        });
+        let state = rig
+            .hub
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .data
+            .deliveries[0]
+            .state;
+        assert_eq!(state, DeliveryState::Unknown);
     }
 
     #[tokio::test]
