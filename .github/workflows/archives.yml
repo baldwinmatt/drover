@@ -40,7 +40,9 @@ jobs:
           set -eu
           dir="$RUNNER_TEMP/check"
           mkdir "$dir"
-          tar -xzf "$RUNNER_TEMP"/candidate/drover-*-${{ matrix.target }}.tar.gz -C "$dir"
+          set -- "$RUNNER_TEMP"/candidate/drover-*-"${{ matrix.target }}".tar.gz
+          test "$#" -eq 1
+          tar -xzf "$1" -C "$dir"
           "$dir/drover" --version
           "$dir/drover" --version | grep -q 'clean build'
           if [ "$RUNNER_OS" = Linux ]; then

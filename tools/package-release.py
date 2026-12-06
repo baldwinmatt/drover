@@ -32,6 +32,9 @@ def archive(source, path):
     with path.open('xb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0, filename='') as gz:
         with tarfile.open(fileobj=gz, mode='w') as tar:
             for item in sorted(source.rglob('*')):
+                # Identity metadata (and the local path it records) never ships.
+                if item.relative_to(source).parts[0] == '.git':
+                    continue
                 info = tar.gettarinfo(str(item), str(item.relative_to(source)))
                 if info.islnk() or (info.issym() and not item.resolve().is_relative_to(source.resolve())):
                     raise RuntimeError('candidate link escapes its source tree')
@@ -125,13 +128,23 @@ def record_identity(source, repo, revision):
     stay exactly those of `git archive`. The reserved identity file is excluded
     so it does not make the tree look dirty.
     """
+    # Ignore user and system Git configuration.
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+
     def git(*args):
-        subprocess.check_call(['git', *args], cwd=source, stdout=subprocess.DEVNULL)
+        subprocess.check_call(['git', *args], cwd=source, env=env, stdout=subprocess.DEVNULL)
     git('init', '-q')
     git('fetch', '-q', '--no-tags', '--depth', '1', str(repo), revision)
     git('reset', '-q', '--mixed', revision)
     with (source / '.git/info/exclude').open('a') as exclude:
         exclude.write('/release-source.json\n')
+    if subprocess.check_output(['git', 'status', '--porcelain'], cwd=source, env=env, text=True).strip():
+        raise RuntimeError('Extracted source differs from the committed revision')
+
+
+def check_build_label(revision, label):
+    if revision[:7] not in label or 'clean build' not in label:
+        raise RuntimeError('Binary build label does not name the clean revision: ' + label)
 
 
 def extract(tar, destination):
@@ -241,8 +254,8 @@ def main():
         shutil.copyfile(build_dir / target / 'release/drover', stage / 'drover')
         (stage / 'drover').chmod(0o755)
         build_label = run(str(stage / 'drover'), '--version').removeprefix('drover ')
-        if not args.source_archive and (revision[:7] not in build_label or 'clean build' not in build_label):
-            raise RuntimeError('Binary build label does not name the clean revision: ' + build_label)
+        if not args.source_archive:
+            check_build_label(revision, build_label)
         for name in ['LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md']:
             shutil.copyfile(source / name, stage / name)
         shutil.copytree(source / 'docs', stage / 'docs')
