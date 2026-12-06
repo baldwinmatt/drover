@@ -621,6 +621,35 @@ mod tests {
         (s, run)
     }
     #[test]
+    fn an_unknown_owner_prompt_blocks_continuation_preview_and_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let (mut s, old) = fixture(&path);
+        let expected = preview(&s.data, &old, Action::LaunchAgain).unwrap();
+        let now = crate::state::now_ms();
+        s.data.deliveries.push(crate::state::Delivery {
+            request_id: "unknown-1".into(),
+            run_id: old.id.clone(),
+            origin: crate::state::DeliveryOrigin::Owner,
+            state: crate::state::DeliveryState::Unknown,
+            content: "body".into(),
+            content_hash: "h".into(),
+            created_ms: now,
+            updated_ms: now,
+            detail: String::new(),
+            dismissed_ms: None,
+        });
+        let error = preview(&s.data, &old, Action::LaunchAgain)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uncertain input"), "{error}");
+        assert!(s.begin_continuation("blocked", &expected).is_err());
+        assert_eq!(s.data.runs.len(), 1, "no run was created");
+        // Dismissing it releases the block; the delivery stays unknown.
+        s.data.deliveries[0].dismissed_ms = Some(1);
+        assert!(preview(&s.data, &old, Action::LaunchAgain).is_ok());
+    }
+    #[test]
     fn new_conversation_freezes_history_and_retries_after_restart_without_duplicate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");

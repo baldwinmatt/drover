@@ -271,6 +271,34 @@ mod tests {
         s.set_scope_archived(scope, true, true, &runs).unwrap();
     }
     #[test]
+    fn an_unknown_owner_prompt_blocks_scope_archive_until_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(state_path(dir.path())).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let run = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let now = crate::state::now_ms();
+        s.data.deliveries.push(crate::state::Delivery {
+            request_id: "unknown-1".into(),
+            run_id: run.id.clone(),
+            origin: crate::state::DeliveryOrigin::Owner,
+            state: crate::state::DeliveryState::Unknown,
+            content: "body".into(),
+            content_hash: "h".into(),
+            created_ms: now,
+            updated_ms: now,
+            detail: String::new(),
+            dismissed_ms: None,
+        });
+        let scope = Scope::Workstream(w.id.clone());
+        let runs = s.data.scope_runs(&scope).unwrap();
+        assert_eq!(s.data.archive_pending_blockers(&runs, true).len(), 1);
+        assert!(s.set_scope_archived(&scope, true, true, &runs).is_err());
+        assert!(s.data.workstreams[0].archive.is_none());
+        s.data.deliveries[0].dismissed_ms = Some(1);
+        s.set_scope_archived(&scope, true, true, &runs).unwrap();
+    }
+    #[test]
     fn nested_cascades_restore_only_their_children_and_persist_provenance() {
         let dir = tempfile::tempdir().unwrap();
         let path = state_path(dir.path());
