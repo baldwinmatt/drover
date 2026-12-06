@@ -663,6 +663,9 @@ pub struct Store {
     path: PathBuf,
     committed: StateData,
     ledger_purge_error: Option<String>,
+    /// In memory only: set while the last state write landed but its directory
+    /// sync failed. Cleared by the next write whose sync succeeds.
+    durability_warning: Option<String>,
     history_deleted: std::sync::Arc<std::collections::BTreeSet<String>>,
     pub data: StateData,
 }
@@ -750,6 +753,7 @@ impl Store {
         let mut store = Self {
             path,
             ledger_purge_error: None,
+            durability_warning: None,
             committed: data.clone(),
             history_deleted: std::sync::Arc::new(data.ledger_deleted.clone()),
             data,
@@ -862,7 +866,17 @@ impl Store {
         self.flush_ledger();
         Ok(())
     }
-    fn write_state(&self) -> Result<()> {
+    /// The owner-visible storage warning: the ledger status plus any
+    /// unconfirmed state-file durability. Not persisted.
+    pub fn storage_warning(&self) -> Option<String> {
+        match (&self.data.ledger_error, &self.durability_warning) {
+            (None, None) => None,
+            (Some(ledger), None) => Some(ledger.clone()),
+            (None, Some(durability)) => Some(durability.clone()),
+            (Some(ledger), Some(durability)) => Some(format!("{ledger}; {durability}")),
+        }
+    }
+    fn write_state(&mut self) -> Result<()> {
         use std::io::Write;
         let tmp = self.path.with_extension("json.tmp");
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -876,14 +890,22 @@ impl Store {
         f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
-        // Rename has committed; a real sync failure fails this save so callers
-        // roll back memory and the owner is told durability was not confirmed.
-        crate::sync_parent(&self.path).with_context(|| {
-            format!(
-                "state {} was written but its directory sync failed; durability is not confirmed",
-                self.path.display()
-            )
-        })
+        // The rename landed, so disk now holds the new state. Rolling memory
+        // back would make them disagree: keep the change and report that its
+        // durability is unconfirmed until a later write syncs. (Settings and
+        // service records instead restore the old file, so they roll back.)
+        self.durability_warning = match crate::sync_parent(&self.path) {
+            Ok(()) => None,
+            Err(error) => {
+                let message = format!(
+                    "Durability not confirmed: state {} was written but its directory sync failed ({error:#}); recent changes may not survive a power loss",
+                    self.path.display()
+                );
+                eprintln!("{message}");
+                Some(message)
+            }
+        };
+        Ok(())
     }
     fn flush_ledger(&mut self) {
         if self.data.ledger_outbox.is_empty()
@@ -3522,20 +3544,53 @@ mod slug_tests {
 mod durability_tests {
     use super::*;
     #[test]
-    fn a_real_directory_sync_error_fails_the_save_and_rolls_back_memory() {
+    fn a_real_directory_sync_error_after_the_rename_keeps_the_change_and_reports_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(path.clone()).unwrap();
         store.create_project("Before").unwrap();
+        assert_eq!(store.storage_warning(), None);
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-            let error = store.create_project("Lost").unwrap_err();
-            assert!(format!("{error:#}").contains("durability is not confirmed"));
+            store.create_project("Kept").unwrap();
         }
-        assert_eq!(store.data.projects.len(), 1, "memory must roll back");
+        assert_eq!(store.data.projects.len(), 2, "memory keeps the change");
+        assert_eq!(store.committed.projects.len(), 2, "committed is updated");
+        let warning = store.storage_warning().expect("durability status is set");
+        assert!(warning.contains("Durability not confirmed"), "{warning}");
+        assert!(warning.contains("directory sync failed"), "{warning}");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains("Durability not confirmed"),
+            "not persisted"
+        );
+        assert_eq!(
+            Store::open(path).unwrap().data.projects.len(),
+            2,
+            "survives restart"
+        );
+        store.create_project("Cleared").unwrap();
+        assert_eq!(
+            store.storage_warning(),
+            None,
+            "a later synced save clears it"
+        );
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EINVAL);
             store.create_project("Tolerated").unwrap();
         }
-        assert_eq!(store.data.projects.len(), 2);
+        assert_eq!(store.data.projects.len(), 4);
+        assert_eq!(store.storage_warning(), None);
+    }
+
+    #[test]
+    fn a_failure_before_the_rename_still_rolls_back_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        store.create_project("Before").unwrap();
+        std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+        store.create_project("Lost").unwrap_err();
+        assert_eq!(store.data.projects.len(), 1, "memory must roll back");
+        assert_eq!(store.storage_warning(), None);
     }
 }

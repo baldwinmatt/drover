@@ -5055,7 +5055,7 @@ impl Hub {
                 let s = self.store.lock().unwrap();
                 Response::Overview {
                     ok: true,
-                    ledger_error: s.data.ledger_error.clone(),
+                    ledger_error: s.storage_warning(),
                     herdr_session: self.herdr.session.clone(),
                     projects: s.data.projects.clone(),
                     workstreams: s.data.workstreams.clone(),

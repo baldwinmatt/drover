@@ -9349,7 +9349,7 @@ fn adopting_a_pane_mid_launch_is_refused() {
 }
 
 #[test]
-fn a_real_directory_sync_failure_fails_the_priority_change_and_rolls_back_memory() {
+fn a_real_directory_sync_failure_keeps_the_priority_change_and_reports_unconfirmed_durability() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("directory-fault");
@@ -9365,10 +9365,9 @@ fn a_real_directory_sync_failure_fails_the_priority_change_and_rolls_back_memory
         ),
         ("TEST_FAIL_DIR_SYNC", armed.to_str().unwrap()),
     ];
-    let h = start_with(&state, "demo", &env);
+    let mut h = start_with(&state, "demo", &env);
     let c = login(&h);
     let w = workstream(&h, &c);
-    let before = get(&h, &c, "/api/overview")["workstreams"][0]["priority"].clone();
     std::fs::write(&armed, "fail directory syncs").unwrap();
     let (status, reply) = post(
         &h,
@@ -9376,33 +9375,44 @@ fn a_real_directory_sync_failure_fails_the_priority_change_and_rolls_back_memory
         &format!("/api/workstreams/{w}/priority"),
         r#"{"priority":"now"}"#,
     );
-    assert_ne!(
+    assert_eq!(
         status, 200,
-        "a persistent EIO must not be swallowed: {reply}"
+        "the rename landed, so the change is kept: {reply}"
     );
+    let overview = get(&h, &c, "/api/overview");
+    assert_eq!(overview["workstreams"][0]["priority"], "now");
     assert!(
-        reply["error"]
+        overview["ledger_error"]
             .as_str()
             .unwrap()
-            .contains("durability is not confirmed"),
-        "{reply}"
-    );
-    assert_eq!(
-        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
-        before,
-        "memory rolled back"
+            .contains("Durability not confirmed"),
+        "{overview}"
     );
     std::fs::remove_file(&armed).unwrap();
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    h = start_with(&state, "demo", &env);
+    let c = login(&h);
+    assert_eq!(
+        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
+        "now",
+        "the landed change survives a restart"
+    );
     let (status, _) = post(
         &h,
         &c,
         &format!("/api/workstreams/{w}/priority"),
-        r#"{"priority":"now"}"#,
+        r#"{"priority":"next"}"#,
     );
     assert_eq!(status, 200);
-    assert_eq!(
-        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
-        "now"
+    let overview = get(&h, &c, "/api/overview");
+    assert_eq!(overview["workstreams"][0]["priority"], "next");
+    assert!(
+        !overview["ledger_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Durability not confirmed"),
+        "{overview}"
     );
 }
 

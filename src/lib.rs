@@ -114,6 +114,8 @@ impl Drop for DirectorySyncFault {
 /// The one parent-directory sync used after every tmp+rename or create. It
 /// tolerates only "directory fsync unsupported" errors; a real I/O error is
 /// returned for the caller to roll back, or to report that the change landed.
+/// Rule: state.json: rename landed, keep + report; settings/service: restore
+/// the old file so disk and memory agree.
 pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
     let directory = path
         .parent()
