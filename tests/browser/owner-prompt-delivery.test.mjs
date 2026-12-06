@@ -1,0 +1,127 @@
+import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+installSyntheticAuthentication();
+// SYNTHETIC proof. A real hub process, the synthetic Herdr fixture and real Chrome.
+// The owner-prompt HTTP routes are not part of this slice, so the page's /api
+// calls for them are bridged to the hub socket's `owner_prompts`,
+// `queue_owner_prompt` and `drop_owner_prompt` requests. Nothing here is live
+// Herdr or live-agent evidence.
+import puppeteer from 'puppeteer-core';
+import {activate} from './actions.mjs';
+import {loginWhenReady} from './login.mjs';
+import {guardRequest} from './request-interception.mjs';
+import {spawn} from 'node:child_process';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync,chmodSync} from 'node:fs';
+import {join,resolve,dirname} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const dir=mkdtempSync(join(realpathSync(tmpdir()),'owner-prompt-')),state=join(dir,'state'),panes=join(dir,'panes'),fail=join(dir,'fail'),log=join(dir,'calls'),wrapper=join(dir,'herdr.sh');mkdirSync(state);
+const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
+const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const snapshot=status=>writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:status}]}));
+snapshot('working');
+writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Prompts'}],workstreams:[{id:'w',project_id:'p',name:'Prompt demo'}],runs:[{id:'run-a',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:1}]}));
+// A lost acknowledgment makes the send outcome unknown.
+writeFileSync(wrapper,`#!/bin/sh\nif [ "$3 $4" = "agent prompt" ] && [ -e '${fail}' ]; then echo lost >&2; exit 1; fi\nexec '${join(root,'tests/fixtures/fake-herdr.sh')}' "$@"\n`);chmodSync(wrapper,0o755);
+let hub,browser,page;
+const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
+const rpc=op=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const sent=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(l=>l.includes('agent prompt')):[];
+const states=async()=>(await rpc({op:'owner_prompts',run_id:'run-a'})).owner_prompts.map(p=>p.state);
+const until=async(check,what)=>{for(let i=0;i<150;i++){if(await check())return;await pause(100);}assert.fail('timed out: '+what);};
+try {
+ hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:log}});
+ for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(20000);
+ const errors=[],pageErrors=[];page.on('pageerror',e=>pageErrors.push(String(e)));page.on('dialog',d=>d.accept());
+ await page.setRequestInterception(true);
+ page.on('request',guardRequest(errors,async request=>{
+  const url=new URL(request.url()),match=url.pathname.match(/^\/api\/runs\/([^/]+)\/owner-prompts(?:\/([^/]+)\/drop)?$/);
+  if(!match)return request.continue();
+  const [,run_id,drop]=match;
+  const body=request.method()==='POST'?JSON.parse(request.postData()||'{}'):{};
+  const reply=await rpc(drop?{op:'drop_owner_prompt',run_id,request_id:drop}:request.method()==='POST'?{op:'queue_owner_prompt',run_id,request_id:body.request_id,content:body.content}:{op:'owner_prompts',run_id});
+  return request.respond({status:reply.ok===false?400:200,contentType:'application/json',body:JSON.stringify(reply)});
+ }));
+ const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.evaluate(async()=>{await refresh(true);go('run:run-a');});await page.waitForSelector('[data-owner-prompts] textarea');};
+ await login();
+ const text=selector=>page.$eval(selector,e=>e.textContent);
+ const slot=()=>text('[data-owner-send-slot]');
+ const draftBox='[data-owner-prompts] textarea';
+ const type=value=>page.evaluate(v=>{const t=document.querySelector('[data-owner-prompts] textarea');t.focus();t.value=v;t.dispatchEvent(new Event('input',{bubbles:true}));},value);
+ const readyToSend=()=>page.waitForFunction(()=>{const b=document.querySelector('[data-send-prompt]');return b&&!b.disabled;});
+ await readyToSend();
+
+ // A draft survives a reload and is kept until a send is accepted.
+ await type('first instruction');
+ await page.reload();await login();
+ assert.equal(await page.$eval(draftBox,e=>e.value),'first instruction','draft survives reload');
+
+ // Busy run: the prompt queues, the draft clears only now, nothing is sent.
+ await readyToSend();await activate(page,'[data-send-prompt]');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="queued"]');
+ assert.equal(await page.$eval(draftBox,e=>e.value),'','draft cleared on submit');
+ assert.equal(await page.evaluate(()=>localStorage.getItem('drover.draft:run-a')),null);
+ assert.deepEqual(sent(),[]);
+ assert.match(await text('[data-owner-prompt]'),/first instruction/,'run detail shows the body');
+ assert.match(await text('[data-owner-prompt]'),/Queued/);
+
+ // A native approval holds the queue and disables the send control with its reason.
+ snapshot('blocked');
+ await page.waitForFunction(()=>document.querySelector('[data-send-prompt]')?.disabled&&/native approval/i.test(document.querySelector('[data-send-reason]')?.textContent));
+ await type('typed while blocked');
+ const refused=await page.evaluate(async()=>{const before=document.querySelector('[data-owner-prompts] textarea').value;await sendOwnerPrompt('run-a',before);await new Promise(r=>setTimeout(r,500));return {before,after:document.querySelector('[data-owner-prompts] textarea').value,banner:document.getElementById('banner').textContent};});
+ assert.equal(refused.after,'typed while blocked','refusal keeps the draft');
+ assert.match(refused.banner,/Prompt refused/);
+ assert.match(refused.banner,/native approval/i);
+ assert.equal((await states()).length,1,'a refused send creates no record');
+ assert.deepEqual(sent(),[],'nothing is sent into an approval');
+
+ // Idle: the head is sent exactly once; the pane showing a turn is the only delivery evidence.
+ snapshot('idle');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="submitted"]',{timeout:20000});
+ assert.equal(sent().length,1);assert.match(sent()[0],/first instruction/);
+ snapshot('working');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="delivered"]',{timeout:20000});
+ assert.equal(sent().length,1,'delivered evidence never resends');
+
+ // Queue, then drop one while it is still queued; a dropped prompt is never sent.
+ await readyToSend();await activate(page,'[data-send-prompt]');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="queued"]');
+ await activate(page,'[data-drop-prompt]');
+ await page.waitForFunction(()=>!document.querySelector('[data-owner-prompt][data-owner-prompt-state="queued"]')&&document.querySelector('[data-owner-prompt][data-owner-prompt-state="dropped"]'));
+ await type('');
+
+ // A lost acknowledgment leaves an unknown prompt that is never retried and blocks later sends.
+ writeFileSync(fail,'');
+ await type('risky instruction');
+ await readyToSend();await activate(page,'[data-send-prompt]');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="queued"]');
+ snapshot('idle');
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="unknown"]',{timeout:20000});
+ const attempts=sent().length;
+ await pause(6500);assert.equal(sent().length,attempts,'an unknown prompt is never retried');
+ await page.waitForFunction(()=>document.querySelector('[data-send-prompt]')?.disabled&&/uncertain input/i.test(document.querySelector('[data-send-reason]')?.textContent));
+ assert.match(await page.$eval('[data-owner-prompt-state="unknown"]',e=>e.textContent),/Delivery unknown/);
+ // Copy to draft returns the text to the owner without sending it.
+ await activate(page,'[data-copy-prompt]');
+ await page.waitForFunction(()=>document.querySelector('[data-owner-prompts] textarea').value==='risky instruction');
+ assert.equal(sent().length,attempts);
+ // Dismissing keeps the record, never sends it, and re-enables the control.
+ await activate(page,'[data-drop-prompt][data-dismiss]');
+ await readyToSend();
+ assert.match(await page.$eval('[data-owner-prompts]',e=>e.textContent),/dismissed/);
+ assert.equal(sent().length,attempts,'dismissal sends nothing');
+
+ // Bodies appear in run detail only, never in the compact summary list.
+ const summary=JSON.stringify(await page.evaluate(()=>fetch('/api/run-summaries/v1').then(r=>r.json())));
+ assert(!summary.includes('risky instruction')&&!summary.includes('first instruction'),'summaries never carry prompt bodies');
+ const ledger=readFileSync(join(state,'ledger.jsonl'),'utf8');
+ assert(ledger.includes('owner_prompt')&&!ledger.includes('risky instruction')&&!ledger.includes('first instruction'),'ledger records transitions and hashes, never bodies');
+
+ assert.deepEqual(errors,[]);assert.deepEqual(pageErrors,[]);
+ console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','drop queued prompt','unknown never retried; copy to draft; dismiss','no bodies in summaries or ledger']}));
+} finally {await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}

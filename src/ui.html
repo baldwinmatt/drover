@@ -523,7 +523,7 @@ function archiveControls(r) {
  let reason;
  if(pending.some(q=>q.status==='waiting')) reason='Answer the pending questions and let the original agent retrieve the answers before archiving.';
  else if(pending.length) reason='The original agent needs to retrieve the saved answer before you can archive. If the run stopped, resume it if possible.';
- else if(r.native_blocked||r.native_request_pending||r.awaiting_owner||unacknowledgedInputs(r).length) reason='Resolve pending approvals or uncertain input first.';
+ else if(r.native_blocked||r.native_request_pending||r.awaiting_owner||unacknowledgedInputs(r).length||promptUnknown(r)) reason='Resolve pending approvals or uncertain input first.';
  else if(r.proven_never_started&&r.claim_release_pending) return `<p class="muted" data-archive-blocker>The ticket claim has not been released yet, and Drover keeps retrying. If the host, spoke or checkout is gone for good, Archive anyway abandons the claim; the ticket stays claimed in its map until you free it there.</p><button class="b" data-archive-run="${esc(r.id)}" data-anyway="true">Archive anyway…</button>`;
  else if(r.proven_never_started) return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="false">Archive</button>`;
  else if(r.status==='failed') reason='Archive is unavailable for failed launches.';
@@ -638,7 +638,7 @@ function allNeeds() {
   }
   for (const r of D.runs) {
     if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
-    const uncertain = unacknowledgedInputs(r).length>0, reported=!!r.completion_problem;
+    const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
     if (uncertain || reported || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : reported ? 'reported' : 'native', run: r, ms: r.attention_since_ms ?? r.reported_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
@@ -908,6 +908,59 @@ function controlPanel(r) {
  if(view.error)return `<p class="muted">Controls unavailable: ${esc(view.error)}</p><button class="b" data-check-control="${esc(r.id)}">Re-check controls</button>`;
  return `<section data-native-controls><h3>Conversation controls</h3><p class="muted">${esc(view.identity.cli_version)} · ${esc(view.identity.host)}</p>${['interrupt','exit'].map(action=>{const cap=view[action];return `<button class="b" data-control-run="${esc(r.id)}" data-action="${action}" ${!cap.enabled||pending?'disabled':''}>${action==='exit'?'Exit…':'Interrupt'}</button><p class="muted">${esc(cap.method??cap.reason)}</p>`;}).join('')}${pending?'<p>Control outcome needs checking. Nothing will be resent.</p>':''}<button class="b" data-check-control="${esc(r.id)}">Check outcome</button>${view.exited_ms?'<p>Agent exited. Questions and saved answers remain for explicit verified resume.</p>':''}${view.native_request_pending&&!view.exited_ms?'<p>A previously verified native request remains pending. Reconcile the run or open its pane before archiving.</p>':''}${view.exited_approval_pending?`<p>Agent exited with a native request pending. The request cannot be answered in the exited agent.</p><button class="b" data-dismiss-exited-approval="${esc(r.id)}" data-exited-ms="${view.exited_ms}">Dismiss exited request record</button>`:''}${view.claimed_work?'<p class="warn">Dispatched map work may still be claimed. Open the source ticket to review it; Drover did not release or resolve it.</p>':''}${view.attempts.map(a=>`<p data-control-action="${esc(a.action)}" data-control-outcome="${esc(a.outcome)}">${esc(a.action)} · ${esc(a.outcome)} · ${esc(a.detail)}</p>${['sending','submitted','uncertain'].includes(a.outcome)&&!a.owner_confirmed_running_ms&&!a.observed_absent_ms&&!view.exited_ms?`<button class="b" data-control-still-running="${esc(r.id)}" data-request="${esc(a.request_id)}">I inspected: same conversation still running</button>`:''}`).join('')}</section>`;
 }
+// ---- owner prompts: a per-run draft, a durable queue and a send control ----------
+const promptViews=new Map(),promptReads=new Set();
+const promptDraftStore=id=>'drover.draft:'+id,promptDraftKey=id=>'owner-draft:'+id,promptRequestStore=id=>'drover.prompt-request:'+id;
+const promptDraft=id=>{try{return localStorage.getItem(promptDraftStore(id))??'';}catch{return '';}};
+const promptUnknown=r=>(r.owner_prompt_unknown??[]).length>0||(r.owner_prompts??[]).some(p=>p.state==='unknown'&&!p.dismissed_ms);
+const PROMPT_STATE={queued:['Queued','warn'],submitting:['Sending…','warn'],submitted:['Submitted (receipt not confirmed)',''],delivered:['Delivered',''],failed:['Failed; nothing was sent','bad'],unknown:['Delivery unknown; inspect the pane','bad'],dropped:['Dropped','']};
+async function loadPrompts(id) {
+ if(promptReads.has(id))return;promptReads.add(id);
+ try{const value=await api('/runs/'+encodeURIComponent(id)+'/owner-prompts');promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});}
+ catch(error){promptViews.set(id,{error:error.message,read_ms:Date.now()});}
+ finally{promptReads.delete(id);updatePromptPanel(id);}
+}
+function promptRow(id,p) {
+ const [label,tone]=PROMPT_STATE[p.state]??[p.state,''];
+ const unresolved=p.state==='unknown'&&!p.dismissed_ms;
+ return `<div class="card" data-owner-prompt="${esc(p.request_id)}" data-owner-prompt-state="${esc(p.state)}"><span class="chip ${tone}">${esc(label)}${p.state==='unknown'&&p.dismissed_ms?' · dismissed':''}</span> <span class="muted">${esc(p.origin)} · ${ago(p.updated_ms)} ago</span><pre style="white-space:pre-wrap">${esc(p.content)}</pre><p class="muted">${esc(p.detail)}</p>${p.state==='queued'?`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Drop</button>`:''}${p.state==='unknown'?`${unresolved?`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}" data-dismiss="true">Dismiss</button> `:''}<button class="b" data-copy-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Copy to draft</button>`:''}</div>`;
+}
+function promptSend(id,view) {
+ const send=view?.send,pending=localStorage.getItem(promptRequestStore(id));
+ if(!view)return '<p class="muted">Checking whether a prompt can be sent…</p>';
+ if(view.error)return `<p class="muted">Prompts unavailable: ${esc(view.error)}</p>`;
+ return `<button class="b primary" data-send-prompt="${esc(id)}" ${send.enabled?'':'disabled'}>Send prompt</button><p class="muted" data-send-reason>${esc(send.enabled?send.method??'':send.reason)}</p>${pending&&send.enabled?'<p class="muted">An earlier send is unconfirmed. Sending the same text again reuses its request, so it is queued at most once.</p>':''}`;
+}
+function promptList(id,view) {
+ const prompts=view?.prompts??[],active=prompts.filter(p=>['queued','submitting'].includes(p.state)||(p.state==='unknown'&&!p.dismissed_ms)),rest=prompts.filter(p=>!active.includes(p));
+ return `${active.length?`<h4>Queue (${prompts.filter(p=>p.state==='queued').length} of 5 waiting)</h4>${active.map(p=>promptRow(id,p)).join('')}`:''}${rest.length?`<details data-disclosure="prompt-history:${esc(id)}"><summary>Sent and closed prompts (${rest.length})</summary>${rest.map(p=>promptRow(id,p)).join('')}</details>`:''}${prompts.length?'':'<p class="muted">No prompts sent to this run.</p>'}`;
+}
+function updatePromptPanel(id) {
+ const view=promptViews.get(id),root=document.querySelector(`[data-owner-prompts="${CSS.escape(id)}"]`);
+ if(!root)return;
+ if(pointerRenderHeld){deferredRender=true;return;}
+ root.querySelector('[data-owner-send-slot]').innerHTML=promptSend(id,view);
+ root.querySelector('[data-owner-prompt-list]').innerHTML=promptList(id,view);
+}
+function ownerPromptPanel(r) {
+ const view=promptViews.get(r.id);
+ if(!view||Date.now()-view.read_ms>3000)void loadPrompts(r.id);
+ return `<section class="card" data-owner-prompts="${esc(r.id)}"><h3>Send a prompt</h3><form data-owner-prompt-form="${esc(r.id)}"><label>Prompt<textarea rows="3" aria-label="Prompt to this run" data-key="${esc(promptDraftKey(r.id))}" data-default="${esc(promptDraft(r.id))}"></textarea></label><span data-owner-send-slot>${promptSend(r.id,view)}</span></form><div data-owner-prompt-list>${promptList(r.id,view)}</div></section>`;
+}
+async function sendOwnerPrompt(id,text) {
+ if(!text.trim()){banner('Write a prompt first.');return false;}
+ const key=promptRequestStore(id);let pending=null;
+ try{pending=JSON.parse(localStorage.getItem(key)||'null');}catch{}
+ if(!pending||pending.content!==text){pending={request_id:crypto.randomUUID(),content:text};localStorage.setItem(key,JSON.stringify(pending));}
+ return act(async()=>{
+  let value;
+  try{value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts',{request_id:pending.request_id,content:text});}
+  catch(error){if(error.definitive)localStorage.removeItem(key);throw error;}
+  // The draft is cleared only once the hub has accepted the prompt.
+  localStorage.removeItem(key);localStorage.removeItem(promptDraftStore(id));delete drafts[promptDraftKey(id)];
+  promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});
+ },'Prompt refused; your draft is kept','prompt:'+id);
+}
 async function sendControl(id,action) {
  if(!mutationsAvailable()){showConnectionBlock();return;}
  const view=controlViews.get(id);if(!view?.[action]?.enabled||controlPending(id))return;
@@ -989,7 +1042,7 @@ function runPanel(r) {
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
    ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
-   ${autoClosePanel(r)}${controlPanel(r)}${continuationPanel(r)}<p class="mono" data-herdr-target>${esc(targetLabel(r.herdr_target))}</p>
+   ${autoClosePanel(r)}${controlPanel(r)}${ownerPromptPanel(r)}${continuationPanel(r)}<p class="mono" data-herdr-target>${esc(targetLabel(r.herdr_target))}</p>
    <section data-run-details="${esc(r.id)}">${savedRunDetails(r)}</section>
    <h3>Verification</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd></dl>
    <h3>Reported artifacts</h3>${[...new Set((D.artifact_data?.reports ?? []).filter(a=>a.run_id===r.id).map(a=>a.artifact_id))].map(id=>'<p class="muted">Reported</p>'+artifactCard(artifactOf(id),null)).join('') || '<p class="muted">None reported.</p>'}
@@ -1640,6 +1693,7 @@ async function refresh(force) {
     const [controlKind,...controlParts]=sel.split(':');const controlId=controlParts.join(':');
     if(recovering&&['run','t','control'].includes(controlKind)&&runOf(controlId))requestRunDetail(controlId,true);
     if(['run','t','control'].includes(controlKind)&&runOf(controlId)&&(!controlViews.has(controlId)||Date.now()-controlViews.get(controlId).read_ms>5000))void loadControls(controlId);
+    if(['run','t'].includes(controlKind)&&runOf(controlId)&&(!promptViews.has(controlId)||Date.now()-promptViews.get(controlId).read_ms>3000))void loadPrompts(controlId);
     void refreshHistory();
   } catch (err) { if (generation===refreshGeneration && epoch===connectionEpoch && err.message !== 'not authenticated') { if (/restart pagination/.test(err.message)) {
       runPageCount=1; searchPageCount=1;
@@ -1683,6 +1737,8 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-control-still-running]'))) {const id=t.dataset.controlStillRunning,view=controlViews.get(id);if(!view||!confirm('Confirm you inspected the same conversation and it is still running? This does not prove prior delivery or resend the request.'))return;return act(async()=>{await post('/runs/'+encodeURIComponent(id)+'/controls/still-running',{request_id:t.dataset.request,expected:view.identity});await loadControls(id);},'Reconciliation refused');}
   if((t=c('[data-dismiss-exited-approval]'))) {const id=t.dataset.dismissExitedApproval;if(!confirm('Dismiss the record of this exited native request? No approval or input will be sent.'))return;return act(async()=>{await post('/runs/'+encodeURIComponent(id)+'/exited-approval/dismiss',{expected_exited_ms:Number(t.dataset.exitedMs)});await loadControls(id);},'Dismissal refused');}
   if((t=c('[data-check-control]')))return loadControls(t.dataset.checkControl);
+  if((t=c('[data-drop-prompt]'))) {const id=t.dataset.dropPrompt,request=t.dataset.request,dismiss=t.dataset.dismiss==='true';if(dismiss&&!confirm('Dismiss this unknown prompt? Delivery stays unknown and it is never sent again. Inspect the pane first.'))return;return act(async()=>{const value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts/'+encodeURIComponent(request)+'/drop',{});promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});},dismiss?'Dismissal refused':'Drop refused','prompt:'+id);}
+  if((t=c('[data-copy-prompt]'))) {const id=t.dataset.copyPrompt,p=promptViews.get(id)?.prompts?.find(x=>x.request_id===t.dataset.request);if(!p)return;const key=promptDraftKey(id),current=Object.hasOwn(drafts,key)?drafts[key]:promptDraft(id),next=current.trim()?current+'\n\n'+p.content:p.content;drafts[key]=next;localStorage.setItem(promptDraftStore(id),next);render();return;}
   if((t=c('[data-control-run]')))return sendControl(t.dataset.controlRun,t.dataset.action);
   if((t=c('[data-run-group]'))) {const key=t.dataset.runGroup;runGroupPrefs[key]=String(!runGroupOpen(key));try{localStorage.setItem('drover.run-group:'+key,runGroupPrefs[key]);}catch{}return render();}
   if((t=c('[data-include-archived]'))) {drafts.includeArchived=t.checked;return render();}
@@ -1749,6 +1805,7 @@ document.addEventListener('submit', (e) => {
   if (f.id === 'login-form') return login();
   if(f.hasAttribute('data-settings-form'))return saveSettingsForm(f);
   if(f.dataset.batchForm) return submitBatch(f.dataset.batchForm);
+  if(f.dataset.ownerPromptForm) return sendOwnerPrompt(f.dataset.ownerPromptForm,f.querySelector('textarea').value);
 
   if(f.dataset.registerMap) return saveMapForm(f);
   if(f.dataset.updateMap) {const map=mapOf(f.dataset.updateMap),read=n=>f.querySelector(`[data-key="${CSS.escape('mapedit:'+map.id+':'+n)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(map.project_id)+'/maps',{map_id:map.id,host:read('host'),path:read('path'),workstream_id:read('workstream')||null}),'Map update refused');}
@@ -1777,7 +1834,7 @@ document.addEventListener('submit', (e) => {
   if ((t = f.dataset.launch)) { const w=wsOf(t),scope='direct:'+t,host=drafts[scope+'|host']||null,cwd=drafts[scope+':'+directHost(w)+'|cwd']||'';return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { agent_kind:drafts['launch-kind:'+t] || null, cwd, cli: drafts[scope+'|cli'] || null, host, prompt:drafts['direct-prompt:'+t]||null }); }, 'Launch refused','launch:'+t); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
-document.addEventListener('input', (e) => { const bi=e.target;if(bi.dataset.batchInput) {const draft=batchDraft(bi.dataset.batchInput);if(bi.dataset.field==='shared')draft.shared=bi.value;else draft[bi.dataset.field][bi.dataset.questionId]=bi.value;persistBatchDrafts();} const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[dk(e.target)] = e.target.value; if(k==='host'&&e.target.dataset.scope) render(); if(k.startsWith('source:')) {invalidateSourcePreview();const form=e.target.closest('[data-source-preview]'),prefix=k.slice(0,k.lastIndexOf(':')+1);if(k.endsWith(':instructions')) {drafts[prefix+'instructions-mode']='replace';const mode=form?.querySelector('[data-key$=":instructions-mode"]');if(mode)mode.value='replace';}else if(k.endsWith(':instructions-mode')&&e.target.value==='inherit') {delete drafts[prefix+'instructions'];render();}else if(k.endsWith(':workflow')) {if(valueOf(prefix+'instructions-mode','inherit')==='inherit')delete drafts[prefix+'instructions'];render();}} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') {render();searchPageCount=1;clearTimeout(runFilterTimer);runFilterTimer=setTimeout(()=>refresh(true),200);} });
+document.addEventListener('input', (e) => { const bi=e.target;if(bi.dataset.batchInput) {const draft=batchDraft(bi.dataset.batchInput);if(bi.dataset.field==='shared')draft.shared=bi.value;else draft[bi.dataset.field][bi.dataset.questionId]=bi.value;persistBatchDrafts();} const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[dk(e.target)] = e.target.value; if(k.startsWith('owner-draft:')){try{if(e.target.value)localStorage.setItem(promptDraftStore(k.slice('owner-draft:'.length)),e.target.value);else localStorage.removeItem(promptDraftStore(k.slice('owner-draft:'.length)));}catch{}} if(k==='host'&&e.target.dataset.scope) render(); if(k.startsWith('source:')) {invalidateSourcePreview();const form=e.target.closest('[data-source-preview]'),prefix=k.slice(0,k.lastIndexOf(':')+1);if(k.endsWith(':instructions')) {drafts[prefix+'instructions-mode']='replace';const mode=form?.querySelector('[data-key$=":instructions-mode"]');if(mode)mode.value='replace';}else if(k.endsWith(':instructions-mode')&&e.target.value==='inherit') {delete drafts[prefix+'instructions'];render();}else if(k.endsWith(':workflow')) {if(valueOf(prefix+'instructions-mode','inherit')==='inherit')delete drafts[prefix+'instructions'];render();}} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') {render();searchPageCount=1;clearTimeout(runFilterTimer);runFilterTimer=setTimeout(()=>refresh(true),200);} });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else {previewGeneration++;launchPreview=null;m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem],[role=button][data-sel]');

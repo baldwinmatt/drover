@@ -57,3 +57,27 @@ What it does:
 - Permanent deletion still requires archive first. The deletion preview lists runs archived unverified (their processes are not stopped by deleting records) and held ticket claims.
 
 Verified native Exit stays available for live conversations. To remove the process itself, close the pane in Herdr.
+
+## Owner prompts
+
+An **owner prompt** is a follow-up instruction the owner sends to an existing local run. It is one record in a per-run delivery queue: frozen content, a request ID, the recipient run, an origin and a state. `owner` is the only origin created. The enum also reserves `agent`, `event` and `handoff`, which carry no owner authority, and the owner endpoint takes no origin and can never create them.
+
+**States.** `queued`, `submitting`, `submitted` (sent to the terminal; receipt not confirmed), `delivered`, `failed`, `unknown`, `dropped`.
+
+- `delivered` only with conversation evidence: the run's verified pane is seen `working` after the prompt was submitted. A turn too short to be observed leaves the prompt `submitted`. Drover never invents `delivered`, and does not promise arrival between turns: if the run went busy between the idle check and the send, the text may land in the agent's input buffer, which still counts as `submitted`.
+- `failed` only when nothing was sent: the run was archived or its agent exited while the prompt waited, or Herdr refused the send before any input (`not_installed`, `line_limit`, `agent_pane_busy`).
+- `unknown` when an attempt may have reached the terminal (a lost or errored reply). It is never retried. The owner can dismiss it (it stays `unknown` in history) or copy its text back to the draft.
+
+**Queue.** Strict FIFO per run. At most 5 prompts may be `queued` for a run; a sixth is refused with a visible reason and the draft is kept. Each prompt is at most 8 KB. Only the head is attempted. A later prompt waits behind a head that is `submitting` or `unknown`, and for 4 seconds after a submission so a pane that has not yet shown its turn is not mistaken for idle. The owner can drop a queued prompt; if the send claimed it first, the drop is refused with "Already sending". A repeated request ID returns the existing record and never queues or sends a second copy.
+
+**Idle and identity.** A prompt is sent only when the pane is verified idle from Herdr's `agent_status` (`idle` or `done`). Anything unverifiable counts as busy, so the prompt waits. Immediately before sending, under the same input gate as trust, wake and control input, the hub reads a fresh snapshot and reverifies the host, Herdr target, terminal and conversation identity, then saves `submitting` before any input. A prompt stays `queued`, with its reason on the record, while a native approval, trust or control prompt is pending; text is never sent into one.
+
+**Send control.** The send control is disabled, with its reason, when the run is archived, exited, not pinned and running, not local, has an unverified or mismatched target, is on a host in outage, has a native approval pending, or has uncertain input outstanding (an `unknown` prompt, an unsettled control, or an unacknowledged uncertain input). A busy run is not a reason: it queues. The browser keeps the draft per run (and across reloads); it is cleared only when a send is accepted, and survives refusals.
+
+**Restart.** `queued` resumes. A prompt `submitting` at restart becomes `unknown`. `submitted` and `delivered` stay. Attempted input is never sent again.
+
+**Attention.** An `unknown` prompt counts as the existing uncertain-input condition: it appears in the attention filter, disables conversation controls and blocks archive until the owner dismisses it. `queued`, `submitted` and `delivered` create no attention; `failed` and `dropped` show only on run detail.
+
+**Privacy.** Bodies appear only in single-run detail and `owner-prompts` responses. Summaries, logs and the ledger never carry them. The ledger event `owner_prompt` records the request ID (as the reference), the origin (as the actor), each state transition with its time, and the SHA-256 of the content. Records follow run deletion.
+
+Not part of this slice: remote runs, editing a queued prompt, agent messaging, wakes, handoffs, discovery and watchers.

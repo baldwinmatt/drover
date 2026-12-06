@@ -5,6 +5,7 @@ use crate::herdr::NewTab;
 use crate::herdr::{is_trust_dialog, trust_keys, HerdrClient, HerdrError, HerdrTarget, Pane};
 use crate::host::{Herdr, HostState, Link, RemoteConfig};
 use crate::spoke::{tab_from, Outcome};
+use crate::state::DeliveryState;
 use crate::state::LOCAL_HOST;
 use crate::state::{
     InputOutcome, Priority, Project, Question, QuestionStatus, Run, RunStatus, Store, Workstream,
@@ -361,6 +362,21 @@ pub enum Request {
         run_id: String,
         expected: Vec<String>,
     },
+    /// The run's owner prompts and whether the owner may send another.
+    OwnerPrompts {
+        run_id: String,
+    },
+    /// Queue one owner prompt. The origin is always `owner`; no request can name another.
+    QueueOwnerPrompt {
+        run_id: String,
+        request_id: String,
+        content: String,
+    },
+    /// Drop a queued owner prompt, or dismiss an unknown one.
+    DropOwnerPrompt {
+        run_id: String,
+        request_id: String,
+    },
     DecideTrust {
         run_id: String,
         request_id: String,
@@ -496,6 +512,12 @@ pub struct RunView {
     /// Restore: the process may still be running.
     #[serde(default)]
     pub unverified_archive: Option<Box<crate::state::UnverifiedArchive>>,
+    /// Single-run detail only: frozen owner prompts, bodies included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_prompts: Vec<crate::state::Delivery>,
+    /// Single-run detail only: whether the owner may send a prompt, and why not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_control: Option<crate::run_controls::Capability>,
 }
 
 /// Why a run cannot be verified against its recorded Herdr session.
@@ -580,6 +602,11 @@ pub enum Response {
     RunControls {
         ok: bool,
         controls: crate::run_controls::View,
+    },
+    OwnerPrompts {
+        ok: bool,
+        owner_prompts: Vec<crate::state::Delivery>,
+        send: crate::run_controls::Capability,
     },
     Planning {
         ok: bool,
@@ -2570,6 +2597,8 @@ impl Hub {
             native_blocked,
             stale,
             unverified_archive,
+            owner_prompts: Vec::new(),
+            send_control: None,
         }
     }
 
@@ -2783,6 +2812,241 @@ impl Hub {
                     r.pin_session(Some(session));
                 }
             });
+        }
+    }
+
+    /// The send control for one run, from the same evidence the dispatcher uses.
+    fn prompt_gate(
+        &self,
+        run: &Run,
+        panes: &Result<Vec<Pane>, HerdrError>,
+    ) -> crate::run_controls::Capability {
+        let (outage, unresolved) = {
+            let store = self.store.lock().unwrap();
+            (
+                store.data.host_outages.contains_key(&self.herdr.session),
+                store.data.unresolved_prompt(&run.id),
+            )
+        };
+        crate::run_controls::prompt_capability(
+            run,
+            &crate::run_controls::PromptInputs {
+                unresolved_prompt: unresolved,
+                host_outage: outage,
+                endpoint: self
+                    .endpoint_for_run(run)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}")),
+                panes: panes
+                    .as_ref()
+                    .map(Vec::as_slice)
+                    .map_err(|e| e.message.clone()),
+                session: &self.herdr.session,
+            },
+        )
+    }
+
+    async fn owner_prompts(&self, run_id: &str) -> Result<Response> {
+        let run = self.recorded_run(run_id)?;
+        let panes = self.host_panes(&run.host).await;
+        let owner_prompts = self.store.lock().unwrap().deliveries_for(run_id);
+        let send = self.prompt_gate(&run, &panes);
+        Ok(Response::OwnerPrompts {
+            ok: true,
+            owner_prompts,
+            send,
+        })
+    }
+
+    /// Freeze the prompt and queue it, then try the head at once. A refusal
+    /// leaves nothing behind, so the caller keeps its draft.
+    async fn queue_owner_prompt(
+        &self,
+        run_id: &str,
+        request_id: &str,
+        content: &str,
+    ) -> Result<Response> {
+        let existing = self.store.lock().unwrap().delivery(request_id);
+        if existing.is_none() {
+            let run = self.recorded_run(run_id)?;
+            let panes = self.host_panes(&run.host).await;
+            let gate = self.prompt_gate(&run, &panes);
+            anyhow::ensure!(gate.enabled, "{}", gate.reason);
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .enqueue_owner_prompt(run_id, request_id, content)?;
+        if existing.is_none() {
+            self.deliver_owner_prompt(run_id).await;
+        }
+        self.owner_prompts(run_id).await
+    }
+
+    /// Attempt each run's head once. Called on a timer and after every enqueue.
+    async fn deliver_owner_prompts(&self) {
+        let runs: Vec<String> = {
+            let store = self.store.lock().unwrap();
+            let mut ids: Vec<String> = Vec::new();
+            for d in &store.data.deliveries {
+                if matches!(d.state, DeliveryState::Queued | DeliveryState::Submitted)
+                    && !ids.contains(&d.run_id)
+                {
+                    ids.push(d.run_id.clone());
+                }
+            }
+            ids
+        };
+        for run_id in runs {
+            self.deliver_owner_prompt(&run_id).await;
+        }
+    }
+
+    /// Send the head prompt only to a verified idle instance of the recorded
+    /// conversation, and never more than once.
+    async fn deliver_owner_prompt(&self, run_id: &str) {
+        let Ok(run) = self.recorded_run(run_id) else {
+            return;
+        };
+        if run.archived_ms.is_some() || run.exited_ms.is_some() {
+            let reason = if run.archived_ms.is_some() {
+                "The run was archived; nothing was sent"
+            } else {
+                "The agent exited; nothing was sent"
+            };
+            let _ = self
+                .store
+                .lock()
+                .unwrap()
+                .fail_queued_deliveries(run_id, reason);
+            return;
+        }
+        let Ok(panes) = self.herdr.panes().await else {
+            self.hold_owner_prompt(run_id, "Host outage; waiting for Herdr");
+            return;
+        };
+        self.observe_prompt_delivery(&run, &panes);
+        let Some(head) = self
+            .store
+            .lock()
+            .unwrap()
+            .next_deliverable(run_id, crate::state::now_ms())
+        else {
+            return;
+        };
+        if let Some(reason) = self.prompt_wait_reason(&run, &panes) {
+            self.hold_owner_prompt(run_id, &reason);
+            return;
+        }
+        // Re-observe under the same input gate as trust, wakes and controls so
+        // no other send can stale the evidence between check and input.
+        let _guard = self.interactions.lock().await;
+        let Ok(run) = self.recorded_run(run_id) else {
+            return;
+        };
+        let Ok(panes) = self.herdr.panes().await else {
+            self.hold_owner_prompt(run_id, "Host outage; waiting for Herdr");
+            return;
+        };
+        if let Some(reason) = self.prompt_wait_reason(&run, &panes) {
+            self.hold_owner_prompt(run_id, &reason);
+            return;
+        }
+        let Some(pane) = self.wake_pane(&run, &panes) else {
+            return;
+        };
+        let claimed = {
+            let mut store = self.store.lock().unwrap();
+            if self.validate_recorded_endpoint(&store.data, &run).is_err()
+                || store
+                    .next_deliverable(run_id, crate::state::now_ms())
+                    .is_none_or(|d| d.request_id != head.request_id)
+            {
+                return;
+            }
+            store.claim_delivery(run_id, &head.request_id)
+        };
+        let Ok(claimed) = claimed else {
+            return;
+        };
+        let (state, detail) = match self.herdr.prompt(&pane.pane_id, &claimed.content).await {
+            Ok(()) => (
+                DeliveryState::Submitted,
+                "Sent to the terminal; receipt is not confirmed".to_string(),
+            ),
+            Err(e) if matches!(e.kind.as_str(), "not_installed" | "line_limit" | "agent_pane_busy") => (
+                DeliveryState::Failed,
+                format!("Nothing was sent: {}", e.message),
+            ),
+            Err(_) => (
+                DeliveryState::Unknown,
+                "The send did not report a result; the prompt may have reached the pane and will not be sent again"
+                    .to_string(),
+            ),
+        };
+        if let Err(error) =
+            self.store
+                .lock()
+                .unwrap()
+                .settle_delivery(run_id, &claimed.request_id, state, &detail)
+        {
+            eprintln!("could not save prompt outcome: {error:#}");
+        }
+    }
+
+    /// Why the head cannot be sent right now; `None` when the run is verified idle.
+    fn prompt_wait_reason(&self, run: &Run, panes: &[Pane]) -> Option<String> {
+        let host_outage = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .host_outages
+            .contains_key(&self.herdr.session);
+        let gate = crate::run_controls::prompt_capability(
+            run,
+            &crate::run_controls::PromptInputs {
+                // The head itself holds the queue; only other uncertain input counts here.
+                unresolved_prompt: false,
+                host_outage,
+                endpoint: self
+                    .endpoint_for_run(run)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}")),
+                panes: Ok(panes),
+                session: &self.herdr.session,
+            },
+        );
+        if !gate.enabled {
+            return Some(gate.reason);
+        }
+        let idle = self.wake_pane(run, panes).is_some();
+        (!idle).then(|| "Waiting for the run to be verified idle".to_string())
+    }
+
+    fn hold_owner_prompt(&self, run_id: &str, reason: &str) {
+        let mut store = self.store.lock().unwrap();
+        if let Some(head) = store.next_deliverable(run_id, u64::MAX) {
+            store.note_delivery_wait(run_id, &head.request_id, reason);
+        }
+    }
+
+    /// A working turn seen after submission is the only delivery evidence.
+    fn observe_prompt_delivery(&self, run: &Run, panes: &[Pane]) {
+        if !self.wake_eligible(run) {
+            return;
+        }
+        let working = crate::verify::matching_instance(run, panes, &self.herdr.session)
+            .is_ok_and(|p| p.agent_status.as_deref() == Some("working"));
+        if working {
+            if let Err(error) = self
+                .store
+                .lock()
+                .unwrap()
+                .mark_delivered(&run.id, crate::state::now_ms())
+            {
+                eprintln!("could not save prompt delivery: {error:#}");
+            }
         }
     }
 
@@ -3069,15 +3333,23 @@ impl Hub {
         let claimed_work = claim_attention(&self.store.lock().unwrap().data, &run);
         let exited_approval_pending = run.pending_exited_approval();
         let native_request_pending = run.pending_native_approval();
+        // An owner prompt whose delivery is unknown is uncertain input too.
+        let uncertain_prompt = self.store.lock().unwrap().data.unresolved_prompt(&run.id);
+        let gated = |action| {
+            if uncertain_prompt {
+                crate::run_controls::Capability {
+                    enabled: false,
+                    method: None,
+                    reason: "Reconcile uncertain input before another control action".into(),
+                }
+            } else {
+                crate::run_controls::capability(&run, pane, proof.as_ref(), action)
+            }
+        };
         Ok(View {
             identity,
-            interrupt: crate::run_controls::capability(
-                &run,
-                pane,
-                proof.as_ref(),
-                Action::Interrupt,
-            ),
-            exit: crate::run_controls::capability(&run, pane, proof.as_ref(), Action::Exit),
+            interrupt: gated(Action::Interrupt),
+            exit: gated(Action::Exit),
             attempts: run.control_actions,
             exited_ms: run.exited_ms,
             claimed_work,
@@ -6051,6 +6323,7 @@ impl Hub {
                                     || r.controls_unsettled()
                                     || claim_attention(&store.data, r)
                                     || !r.unacknowledged_input_ids().is_empty()
+                                    || store.data.unresolved_prompt(&r.id)
                                     || (affected_by_outage(
                                         r,
                                         LOCAL_HOST,
@@ -6170,13 +6443,45 @@ impl Hub {
             Request::RunDetailV1 { run_id } => match self.recorded_run(&run_id) {
                 Ok(run) => {
                     let panes = self.host_panes(&run.host).await;
+                    let mut view = self.view(run, &panes).await;
+                    view.owner_prompts = self.store.lock().unwrap().deliveries_for(&run_id);
+                    view.send_control = Some(self.prompt_gate(&view.run, &panes));
                     Response::RunView {
                         ok: true,
-                        run: self.view(run, &panes).await,
+                        run: view,
                     }
                 }
                 Err(e) => err(e),
             },
+            Request::OwnerPrompts { run_id } => match self.owner_prompts(&run_id).await {
+                Ok(response) => response,
+                Err(e) => err(e),
+            },
+            Request::QueueOwnerPrompt {
+                run_id,
+                request_id,
+                content,
+            } => match self
+                .queue_owner_prompt(&run_id, &request_id, &content)
+                .await
+            {
+                Ok(response) => response,
+                Err(e) => err(e),
+            },
+            Request::DropOwnerPrompt { run_id, request_id } => {
+                let dropped = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .drop_delivery(&run_id, &request_id);
+                match dropped {
+                    Ok(_) => match self.owner_prompts(&run_id).await {
+                        Ok(response) => response,
+                        Err(e) => err(e),
+                    },
+                    Err(e) => err(e),
+                }
+            }
             Request::AdoptPane {
                 agent_kind,
                 workstream_id,
@@ -7131,6 +7436,7 @@ pub async fn run_configured(
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             waking.wake_saved_answers().await;
+            waking.deliver_owner_prompts().await;
         }
     });
     let closing = hub.clone();
@@ -13966,5 +14272,407 @@ esac
             .await
             .unwrap();
         assert!(hub.recorded_run(&run).is_err());
+    }
+
+    /// A hub with one verified run whose pane status and prompt failures the
+    /// test controls through files next to a fixture `herdr` script.
+    struct PromptRig {
+        hub: Arc<Hub>,
+        dir: tempfile::TempDir,
+        run: String,
+    }
+    impl PromptRig {
+        fn new(status: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let mut hub = hub(dir.path());
+            let run = {
+                let mut s = hub.store.lock().unwrap();
+                let p = s.create_project("P").unwrap();
+                let w = s.create_workstream(&p.id, "W").unwrap();
+                let run = s.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+                s.update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.agent_session = Some("s0".into());
+                    r.pane_id = Some("p0".into());
+                    r.terminal_id = Some("t0".into());
+                })
+                .unwrap();
+                run.id
+            };
+            let bin = dir.path().join("herdr");
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}]}}\\n' \"$(cat '{d}/status')\"\nelse\n echo \"$*\" >> '{d}/calls'\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
+                    d = dir.path().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
+            let rig = Self { hub, dir, run };
+            rig.status(status);
+            rig
+        }
+        fn status(&self, status: &str) {
+            std::fs::write(self.dir.path().join("status"), status).unwrap();
+        }
+        fn fail_sends(&self) {
+            std::fs::write(self.dir.path().join("fail"), "").unwrap();
+        }
+        fn sends(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("agent prompt"))
+                .map(str::to_owned)
+                .collect()
+        }
+        async fn send(&self, id: &str, text: &str) -> Result<Vec<crate::state::Delivery>> {
+            match self.hub.queue_owner_prompt(&self.run, id, text).await? {
+                Response::OwnerPrompts { owner_prompts, .. } => Ok(owner_prompts),
+                _ => unreachable!(),
+            }
+        }
+        fn states(&self) -> Vec<(String, DeliveryState)> {
+            self.hub
+                .store
+                .lock()
+                .unwrap()
+                .deliveries_for(&self.run)
+                .into_iter()
+                .map(|d| (d.request_id, d.state))
+                .collect()
+        }
+        /// Let the settle window after a submission pass without sleeping.
+        fn settle(&self) {
+            for d in &mut self.hub.store.lock().unwrap().data.deliveries {
+                d.updated_ms = 0;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verified_idle_run_sends_once_and_a_duplicate_request_returns_the_record() {
+        let rig = PromptRig::new("idle");
+        let first = rig.send("req-1", "do the thing").await.unwrap();
+        assert_eq!(first[0].state, DeliveryState::Submitted);
+        assert_eq!(first[0].origin, crate::state::DeliveryOrigin::Owner);
+        let again = rig.send("req-1", "do the thing").await.unwrap();
+        assert_eq!(again.len(), 1);
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.sends().len(), 1, "attempted input is never repeated");
+        assert!(rig.send("req-1", "something else").await.is_err());
+        assert_eq!(rig.states(), [("req-1".into(), DeliveryState::Submitted)]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_run_queues_and_a_turn_start_is_the_only_delivery_evidence() {
+        let rig = PromptRig::new("working");
+        let queued = rig.send("req-1", "later").await.unwrap();
+        assert_eq!(queued[0].state, DeliveryState::Queued);
+        assert!(rig.sends().is_empty());
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(
+            rig.states()[0].1,
+            DeliveryState::Submitted,
+            "idle proves nothing"
+        );
+        rig.status("working");
+        rig.settle();
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Delivered);
+    }
+
+    #[tokio::test]
+    async fn only_the_head_is_attempted_and_order_is_strict() {
+        let rig = PromptRig::new("working");
+        for n in 1..=3 {
+            rig.send(&format!("req-{n}"), &format!("prompt {n}"))
+                .await
+                .unwrap();
+        }
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.sends().len(), 1);
+        assert!(rig.sends()[0].ends_with("prompt 1"));
+        // The next prompt waits out the settle window even though the pane reads idle.
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.sends().len(), 1);
+        rig.settle();
+        rig.hub.deliver_owner_prompts().await;
+        assert!(rig.sends()[1].ends_with("prompt 2"));
+        assert_eq!(
+            rig.states().iter().map(|s| s.1).collect::<Vec<_>>(),
+            [
+                DeliveryState::Submitted,
+                DeliveryState::Submitted,
+                DeliveryState::Queued
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sixth_queued_prompt_is_refused_with_a_reason() {
+        let rig = PromptRig::new("working");
+        for n in 1..=5 {
+            rig.send(&format!("req-{n}"), "x").await.unwrap();
+        }
+        let error = rig.send("req-6", "x").await.unwrap_err().to_string();
+        assert!(error.contains("Queue full"), "{error}");
+        assert_eq!(rig.states().len(), 5);
+        let error = rig
+            .send("req-7", &"y".repeat(crate::state::DELIVERY_MAX_BYTES + 1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("limit"), "{error}");
+        assert!(rig.send("req-8", "   ").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_native_approval_holds_the_queue_and_disables_new_sends() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "after approval").await.unwrap();
+        rig.status("blocked");
+        rig.hub.deliver_owner_prompts().await;
+        assert!(
+            rig.sends().is_empty(),
+            "text is never sent into an approval"
+        );
+        let held = rig.hub.store.lock().unwrap().delivery("req-1").unwrap();
+        assert!(held.detail.contains("native approval"), "{}", held.detail);
+        let error = rig.send("req-2", "more").await.unwrap_err().to_string();
+        assert!(error.contains("native approval"), "{error}");
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+    }
+
+    #[tokio::test]
+    async fn an_unverifiable_pane_counts_as_busy() {
+        let rig = PromptRig::new("idle");
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| r.terminal_id = Some("other".into()))
+            .unwrap();
+        let error = rig.send("req-1", "x").await.unwrap_err().to_string();
+        assert!(error.contains("unverified"), "{error}");
+        assert!(rig.sends().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_send_is_never_retried_and_holds_later_prompts_until_dismissed() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "first").await.unwrap();
+        rig.send("req-2", "second").await.unwrap();
+        rig.status("idle");
+        rig.fail_sends();
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Unknown);
+        for _ in 0..3 {
+            rig.settle();
+            rig.hub.deliver_owner_prompts().await;
+        }
+        assert_eq!(
+            rig.sends().len(),
+            1,
+            "an unknown head is never retried and blocks the next"
+        );
+        assert_eq!(rig.states()[1].1, DeliveryState::Queued);
+        // The existing uncertain-input attention condition applies.
+        assert!(rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .unresolved_prompt(&rig.run));
+        let gate = rig.hub.prompt_gate(
+            &rig.hub.recorded_run(&rig.run).unwrap(),
+            &rig.hub.host_panes(LOCAL_HOST).await,
+        );
+        assert!(
+            !gate.enabled && gate.reason.contains("uncertain"),
+            "{}",
+            gate.reason
+        );
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(!controls.exit.enabled && !controls.interrupt.enabled);
+        let archive = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .set_run_archived(&rig.run, true, false);
+        assert!(archive.is_err(), "unknown input blocks archiving");
+        // Dismissing keeps the evidence and lets the next prompt go.
+        std::fs::remove_file(rig.dir.path().join("fail")).unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .drop_delivery(&rig.run, "req-1")
+            .unwrap();
+        assert_eq!(rig.states()[0].1, DeliveryState::Unknown);
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[1].1, DeliveryState::Submitted);
+    }
+
+    #[tokio::test]
+    async fn an_edit_or_drop_loses_to_a_send_that_already_claimed_the_prompt() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .claim_delivery(&rig.run, "req-1")
+            .unwrap();
+        let error = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .drop_delivery(&rig.run, "req-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Already sending"), "{error}");
+        let again = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .claim_delivery(&rig.run, "req-1");
+        assert!(again.is_err(), "a claimed prompt cannot be claimed twice");
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_can_be_dropped_and_is_never_sent() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .drop_delivery(&rig.run, "req-1")
+            .unwrap();
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert!(rig.sends().is_empty());
+        assert_eq!(rig.states()[0].1, DeliveryState::Dropped);
+    }
+
+    #[tokio::test]
+    async fn an_exited_run_fails_its_queue_with_proof_nothing_was_sent() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| r.exited_ms = Some(1))
+            .unwrap();
+        rig.hub.deliver_owner_prompts().await;
+        let record = rig.hub.store.lock().unwrap().delivery("req-1").unwrap();
+        assert_eq!(record.state, DeliveryState::Failed);
+        assert!(record.detail.contains("nothing was sent"));
+    }
+
+    #[tokio::test]
+    async fn bodies_appear_only_in_run_detail_never_in_summaries_or_the_ledger() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "SECRET-BODY-TEXT").await.unwrap();
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        let panes = rig.hub.host_panes(&run.host).await;
+        let summary = serde_json::to_string(&crate::run_list::RunSummary::from(
+            rig.hub.view(run.clone(), &panes).await,
+        ))
+        .unwrap();
+        assert!(!summary.contains("SECRET-BODY-TEXT"));
+        let plain = serde_json::to_string(&rig.hub.view(run, &panes).await).unwrap();
+        assert!(
+            !plain.contains("SECRET-BODY-TEXT"),
+            "only detail carries bodies"
+        );
+        let ledger = rig.hub.store.lock().unwrap().ledger_events().unwrap();
+        let text = serde_json::to_string(&ledger).unwrap();
+        assert!(!text.contains("SECRET-BODY-TEXT"));
+        let events: Vec<_> = ledger.iter().filter(|e| e.kind == "owner_prompt").collect();
+        assert!(events.len() >= 2, "queued and submitted are both recorded");
+        let hash = crate::sha256_hex(b"SECRET-BODY-TEXT");
+        assert!(events
+            .iter()
+            .all(|e| e.reference.as_deref() == Some("req-1")
+                && e.actor == "owner"
+                && e.outcome.as_deref().unwrap().contains(&hash)));
+        let detail = rig.hub.owner_prompts(&rig.run).await.unwrap();
+        assert!(serde_json::to_string(&detail)
+            .unwrap()
+            .contains("SECRET-BODY-TEXT"));
+    }
+
+    #[tokio::test]
+    async fn the_owner_endpoint_cannot_create_other_origins() {
+        let rig = PromptRig::new("working");
+        let queued = rig.send("req-1", "x").await.unwrap();
+        assert_eq!(queued[0].origin, crate::state::DeliveryOrigin::Owner);
+        let body = serde_json::json!({"op":"queue_owner_prompt","run_id":rig.run,"request_id":"r","content":"x","origin":"agent"});
+        let parsed: Request = serde_json::from_value(body).unwrap();
+        let Request::QueueOwnerPrompt { .. } = parsed else {
+            panic!()
+        };
+        // An extra origin field is ignored: the record is still an owner record.
+        let record = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_owner_prompt(&rig.run, "r", "x")
+            .unwrap();
+        assert_eq!(record.origin, crate::state::DeliveryOrigin::Owner);
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_queued_and_turns_submitting_into_unknown() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "a").await.unwrap();
+        rig.send("req-2", "b").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .claim_delivery(&rig.run, "req-1")
+            .unwrap();
+        let reopened = Store::open(rig.dir.path().join("state.json")).unwrap();
+        let states: Vec<_> = reopened
+            .deliveries_for(&rig.run)
+            .iter()
+            .map(|d| d.state)
+            .collect();
+        assert_eq!(states, [DeliveryState::Unknown, DeliveryState::Queued]);
+        assert!(reopened.data.unresolved_prompt(&rig.run));
+        assert!(
+            reopened.next_deliverable(&rig.run, u64::MAX).is_none(),
+            "attempted input is never re-sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_records_follow_run_deletion() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "a").await.unwrap();
+        let mut store = rig.hub.store.lock().unwrap();
+        store.data.runs.retain(|r| r.id != rig.run);
+        store.save().unwrap();
+        assert!(store.data.deliveries.is_empty());
     }
 }

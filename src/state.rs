@@ -695,6 +695,89 @@ pub struct StateData {
     pub questions: Vec<Question>,
     #[serde(default)]
     pub hosts: Vec<HostRecord>,
+    /// Recipient-run delivery records in arrival order. Bodies live only here
+    /// and in single-run detail; summaries, logs and the ledger never carry them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<Delivery>,
+}
+
+/// Most prompts that may wait for one run.
+pub const DELIVERY_QUEUE_CAP: usize = 5;
+/// Largest accepted prompt body, in bytes.
+pub const DELIVERY_MAX_BYTES: usize = 8 * 1024;
+/// A prompt already submitted keeps the next one back this long, so a pane that
+/// has not yet shown its new turn is never mistaken for an idle one.
+pub const DELIVERY_SETTLE_MS: u64 = 4_000;
+
+/// Who authored a delivery. The set is closed: only `Owner` is ever created,
+/// and no owner endpoint can mint the others, which carry no owner authority.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOrigin {
+    Owner,
+    Agent,
+    Event,
+    Handoff,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    /// Intent is saved; input may already be on its way.
+    Submitting,
+    /// Sent to the terminal. Receipt is not confirmed.
+    Submitted,
+    /// A turn was observed after submission.
+    Delivered,
+    /// Proven that nothing was sent.
+    Failed,
+    /// An attempt may have reached the terminal. Never retried.
+    Unknown,
+    Dropped,
+}
+
+/// One frozen prompt for one recipient run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Delivery {
+    pub request_id: String,
+    pub run_id: String,
+    pub origin: DeliveryOrigin,
+    pub state: DeliveryState,
+    pub content: String,
+    pub content_hash: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    /// Why the record is in this state, or why it waits.
+    #[serde(default)]
+    pub detail: String,
+    /// The owner dismissed an `unknown` record; it stays unknown but no longer blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_ms: Option<u64>,
+}
+
+impl Delivery {
+    /// An unknown attempt the owner has not dismissed.
+    pub fn unresolved_unknown(&self) -> bool {
+        self.state == DeliveryState::Unknown && self.dismissed_ms.is_none()
+    }
+    /// Records that hold everything behind them in strict FIFO order.
+    fn holds_queue(&self) -> bool {
+        matches!(
+            self.state,
+            DeliveryState::Queued | DeliveryState::Submitting
+        ) || self.unresolved_unknown()
+    }
+}
+
+impl StateData {
+    /// An unknown owner prompt the owner has not dismissed: the existing
+    /// uncertain-input attention condition.
+    pub fn unresolved_prompt(&self, run_id: &str) -> bool {
+        self.deliveries
+            .iter()
+            .any(|d| d.run_id == run_id && d.unresolved_unknown())
+    }
 }
 
 pub struct Store {
@@ -883,6 +966,18 @@ impl Store {
                 dirty = true;
             }
         }
+        // Queued prompts resume. One that was being sent may have reached the
+        // terminal, and attempted input is never sent again.
+        for d in &mut store.data.deliveries {
+            if d.state == DeliveryState::Submitting {
+                d.state = DeliveryState::Unknown;
+                d.updated_ms = now_ms();
+                d.detail =
+                    "The hub stopped while sending; the prompt may have reached the pane and will not be sent again"
+                        .into();
+                dirty = true;
+            }
+        }
         if dirty {
             store.save()?;
         }
@@ -891,6 +986,11 @@ impl Store {
 
     /// State and its event outbox commit atomically. Ledger failure never loses an outcome.
     pub(crate) fn save(&mut self) -> Result<()> {
+        // Terminal records follow the run they were sent to.
+        let runs = &self.data.runs;
+        self.data
+            .deliveries
+            .retain(|d| runs.iter().any(|r| r.id == d.run_id));
         let old_pending = self.data.ledger_outbox.clone();
         self.data
             .ledger_outbox
@@ -1577,7 +1677,8 @@ impl Store {
                         .control_actions
                         .iter()
                         .all(|a| !a.unsettled())
-                    && self.data.runs[i].unacknowledged_input_ids().is_empty(),
+                    && self.data.runs[i].unacknowledged_input_ids().is_empty()
+                    && !self.data.unresolved_prompt(id),
                 "Resolve pending approvals and uncertain input before archiving"
             );
             anyhow::ensure!(
@@ -2773,6 +2874,300 @@ impl Store {
             self.data = previous;
         }
         update
+    }
+}
+
+/// Per-run delivery queue. Every transition is saved before it is acted on, so
+/// a crash leaves a record that says what may have happened.
+impl Store {
+    pub fn deliveries_for(&self, run_id: &str) -> Vec<Delivery> {
+        self.data
+            .deliveries
+            .iter()
+            .filter(|d| d.run_id == run_id)
+            .cloned()
+            .collect()
+    }
+
+    pub fn delivery(&self, request_id: &str) -> Option<Delivery> {
+        self.data
+            .deliveries
+            .iter()
+            .find(|d| d.request_id == request_id)
+            .cloned()
+    }
+
+    /// Apply `f` to the records and save; any error restores the previous records.
+    fn with_deliveries<T>(&mut self, f: impl FnOnce(&mut Vec<Delivery>) -> Result<T>) -> Result<T> {
+        let previous = self.data.deliveries.clone();
+        let out = match f(&mut self.data.deliveries) {
+            Ok(out) => out,
+            Err(error) => {
+                self.data.deliveries = previous;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.save() {
+            self.data.deliveries = previous;
+            return Err(error);
+        }
+        Ok(out)
+    }
+
+    /// Freeze an owner prompt behind the run's earlier ones. A repeated request
+    /// ID returns the existing record and never queues a second copy.
+    pub fn enqueue_owner_prompt(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        content: &str,
+    ) -> Result<Delivery> {
+        anyhow::ensure!(
+            !request_id.is_empty()
+                && request_id.len() <= 200
+                && request_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)),
+            "invalid prompt request ID"
+        );
+        if let Some(existing) = self.delivery(request_id) {
+            anyhow::ensure!(
+                existing.run_id == run_id
+                    && existing.origin == DeliveryOrigin::Owner
+                    && existing.content == content,
+                "prompt request ID is bound to a different prompt"
+            );
+            return Ok(existing);
+        }
+        let run = self
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .context("unknown run")?;
+        anyhow::ensure!(
+            run.archived_ms.is_none(),
+            "Restore this archived run before sending it a prompt"
+        );
+        anyhow::ensure!(
+            run.host == LOCAL_HOST,
+            "Owner prompts reach local runs only in this release"
+        );
+        anyhow::ensure!(!content.trim().is_empty(), "The prompt is empty");
+        anyhow::ensure!(
+            content.len() <= DELIVERY_MAX_BYTES,
+            "The prompt is {} bytes; the limit is {DELIVERY_MAX_BYTES}",
+            content.len()
+        );
+        anyhow::ensure!(!content.contains('\0'), "The prompt contains a NUL byte");
+        let queued = self
+            .data
+            .deliveries
+            .iter()
+            .filter(|d| d.run_id == run_id && d.state == DeliveryState::Queued)
+            .count();
+        anyhow::ensure!(
+            queued < DELIVERY_QUEUE_CAP,
+            "Queue full: {DELIVERY_QUEUE_CAP} prompts already wait for this run. Drop one or wait for them to send"
+        );
+        let now = now_ms();
+        let record = Delivery {
+            request_id: request_id.into(),
+            run_id: run_id.into(),
+            origin: DeliveryOrigin::Owner,
+            state: DeliveryState::Queued,
+            content: content.into(),
+            content_hash: crate::sha256_hex(content.as_bytes()),
+            created_ms: now,
+            updated_ms: now,
+            detail: "Queued until the run is verified idle".into(),
+            dismissed_ms: None,
+        };
+        self.with_deliveries(|all| {
+            all.push(record.clone());
+            Ok(record)
+        })
+    }
+
+    /// The head that may be attempted now: the first record that holds the
+    /// queue, only while it is still `queued`, nothing was submitted a moment
+    /// ago, and no earlier uncertain attempt stands in front of it.
+    pub fn next_deliverable(&self, run_id: &str, now: u64) -> Option<Delivery> {
+        let head = self
+            .data
+            .deliveries
+            .iter()
+            .filter(|d| d.run_id == run_id)
+            .find(|d| d.holds_queue())?;
+        if head.state != DeliveryState::Queued {
+            return None;
+        }
+        let settling = self.data.deliveries.iter().any(|d| {
+            d.run_id == run_id
+                && d.state == DeliveryState::Submitted
+                && now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
+        });
+        (!settling).then(|| head.clone())
+    }
+
+    /// Persist intent to send. Only the head can be claimed, and only once.
+    pub fn claim_delivery(&mut self, run_id: &str, request_id: &str) -> Result<Delivery> {
+        self.with_deliveries(|all| {
+            let head = all
+                .iter_mut()
+                .filter(|d| d.run_id == run_id)
+                .find(|d| d.holds_queue())
+                .context("no queued prompt")?;
+            anyhow::ensure!(
+                head.request_id == request_id,
+                "an earlier prompt is still ahead of this one"
+            );
+            anyhow::ensure!(
+                head.state == DeliveryState::Queued,
+                "this prompt is already sending or needs review"
+            );
+            head.state = DeliveryState::Submitting;
+            head.updated_ms = now_ms();
+            head.detail = "Sending; input may already be on its way".into();
+            Ok(head.clone())
+        })
+    }
+
+    pub fn settle_delivery(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        to: DeliveryState,
+        detail: &str,
+    ) -> Result<Delivery> {
+        self.with_deliveries(|all| {
+            let record = all
+                .iter_mut()
+                .find(|d| d.run_id == run_id && d.request_id == request_id)
+                .context("unknown prompt")?;
+            use DeliveryState::*;
+            anyhow::ensure!(
+                matches!(
+                    (record.state, to),
+                    (Submitting, Submitted | Failed | Unknown)
+                        | (Queued, Failed)
+                        | (Submitted, Delivered)
+                ),
+                "a {:?} prompt cannot become {:?}",
+                record.state,
+                to
+            );
+            record.state = to;
+            record.updated_ms = now_ms();
+            record.detail = detail.into();
+            Ok(record.clone())
+        })
+    }
+
+    /// Say why the head waits. Saved only when the reason changed.
+    pub fn note_delivery_wait(&mut self, run_id: &str, request_id: &str, detail: &str) {
+        let changed = self.data.deliveries.iter().any(|d| {
+            d.run_id == run_id
+                && d.request_id == request_id
+                && d.state == DeliveryState::Queued
+                && d.detail != detail
+        });
+        if !changed {
+            return;
+        }
+        let _ = self.with_deliveries(|all| {
+            if let Some(d) = all
+                .iter_mut()
+                .find(|d| d.run_id == run_id && d.request_id == request_id)
+            {
+                d.detail = detail.into();
+            }
+            Ok(())
+        });
+    }
+
+    /// Nothing was sent and nothing will be: every queued prompt fails.
+    pub fn fail_queued_deliveries(&mut self, run_id: &str, reason: &str) -> Result<usize> {
+        let count = self
+            .data
+            .deliveries
+            .iter()
+            .filter(|d| d.run_id == run_id && d.state == DeliveryState::Queued)
+            .count();
+        if count == 0 {
+            return Ok(0);
+        }
+        self.with_deliveries(|all| {
+            for d in all
+                .iter_mut()
+                .filter(|d| d.run_id == run_id && d.state == DeliveryState::Queued)
+            {
+                d.state = DeliveryState::Failed;
+                d.updated_ms = now_ms();
+                d.detail = reason.into();
+            }
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// A turn observed after submission is the only evidence of delivery.
+    pub fn mark_delivered(&mut self, run_id: &str, observed_ms: u64) -> Result<usize> {
+        let count = self
+            .data
+            .deliveries
+            .iter()
+            .filter(|d| {
+                d.run_id == run_id
+                    && d.state == DeliveryState::Submitted
+                    && d.updated_ms < observed_ms
+            })
+            .count();
+        if count == 0 {
+            return Ok(0);
+        }
+        self.with_deliveries(|all| {
+            for d in all.iter_mut().filter(|d| {
+                d.run_id == run_id
+                    && d.state == DeliveryState::Submitted
+                    && d.updated_ms < observed_ms
+            }) {
+                d.state = DeliveryState::Delivered;
+                d.updated_ms = observed_ms;
+                d.detail = "A turn started after the prompt was submitted".into();
+            }
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// Drop a queued prompt, or dismiss an unknown one. A prompt already
+    /// claimed for sending can no longer be changed.
+    pub fn drop_delivery(&mut self, run_id: &str, request_id: &str) -> Result<Delivery> {
+        self.with_deliveries(|all| {
+            let record = all
+                .iter_mut()
+                .find(|d| d.run_id == run_id && d.request_id == request_id)
+                .context("unknown prompt")?;
+            match record.state {
+                DeliveryState::Queued => {
+                    record.state = DeliveryState::Dropped;
+                    record.detail = "Dropped by the owner; never sent".into();
+                }
+                DeliveryState::Unknown if record.dismissed_ms.is_none() => {
+                    record.dismissed_ms = Some(now_ms());
+                    record.detail = "Dismissed by the owner; delivery stays unknown".into();
+                }
+                DeliveryState::Submitting => {
+                    anyhow::bail!("Already sending; it can no longer be dropped")
+                }
+                state => anyhow::bail!(
+                    "This prompt is {state:?}; only queued or unknown prompts can be dropped"
+                ),
+            }
+            record.updated_ms = now_ms();
+            Ok(record.clone())
+        })
     }
 }
 

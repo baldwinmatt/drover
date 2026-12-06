@@ -493,6 +493,71 @@ fn capability_on_platform(
     }
 }
 
+/// What the daemon observed about the run's execution endpoint, for deciding
+/// whether the owner may send a prompt.
+pub struct PromptInputs<'a> {
+    /// An owner prompt whose delivery is unknown and not yet dismissed.
+    pub unresolved_prompt: bool,
+    /// The local Herdr session is in a recorded outage.
+    pub host_outage: bool,
+    /// The run's recorded target matches the execution endpoint, or why not.
+    pub endpoint: std::result::Result<(), String>,
+    /// A fresh snapshot of the host's panes, or why there is none.
+    pub panes: std::result::Result<&'a [Pane], String>,
+    pub session: &'a str,
+}
+
+/// Whether the owner may add a prompt for this run now. Busy is not a reason to
+/// refuse: a busy run queues the prompt. Every refusal says why, so the draft
+/// stays on screen with its reason.
+pub fn prompt_capability(run: &Run, input: &PromptInputs<'_>) -> Capability {
+    if run.archived_ms.is_some() {
+        return Capability::disabled("Restore this archived run first");
+    }
+    if run.host != crate::state::LOCAL_HOST {
+        return Capability::disabled("Owner prompts reach local runs only in this release");
+    }
+    if run.exited_ms.is_some() {
+        return Capability::disabled("Agent exited; resume it explicitly first");
+    }
+    if run.status != RunStatus::Running || run.agent_session.as_deref().is_none_or(str::is_empty) {
+        return Capability::disabled("A running, pinned conversation is required");
+    }
+    if input.unresolved_prompt
+        || run.controls_unsettled()
+        || !run.unacknowledged_input_ids().is_empty()
+    {
+        return Capability::disabled(
+            "Earlier input may have reached the pane. Inspect it and resolve the uncertain input first",
+        );
+    }
+    if input.host_outage {
+        return Capability::disabled("Host outage: the Herdr session is unavailable");
+    }
+    if let Err(reason) = &input.endpoint {
+        return Capability::disabled(format!("Target unverified: {reason}"));
+    }
+    let panes = match &input.panes {
+        Ok(panes) => *panes,
+        Err(reason) => return Capability::disabled(format!("Host outage: {reason}")),
+    };
+    let verification = crate::verify::verify(run, panes, input.session);
+    if verification.state != crate::verify::VerificationState::Verified {
+        return Capability::disabled(format!("Target unverified: {}", verification.reason));
+    }
+    let blocked = panes.iter().any(|p| {
+        Some(&p.pane_id) == run.pane_id.as_ref() && p.agent_status.as_deref() == Some("blocked")
+    });
+    if blocked || run.pending_native_approval() || run.awaiting_owner.is_some() {
+        return Capability::disabled("Waiting on a native approval, trust or control prompt");
+    }
+    Capability {
+        enabled: true,
+        method: Some("Queue this prompt; it is sent once the run is verified idle".into()),
+        reason: String::new(),
+    }
+}
+
 /// Cached source state can clear the reminder only after a trustworthy read.
 /// An unavailable source keeps the exited dispatch visible for reconciliation.
 pub fn claim_needs_attention(data: &crate::state::StateData, run: &Run) -> bool {

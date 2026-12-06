@@ -714,6 +714,44 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
     }
+    // Delivery history records identity, origin, transitions and a content
+    // hash. The prompt body never leaves state.
+    for d in &new.deliveries {
+        let Some(r) = new.runs.iter().find(|r| r.id == d.run_id) else {
+            continue;
+        };
+        let previous = old.deliveries.iter().find(|o| o.request_id == d.request_id);
+        if previous.is_some_and(|o| o.state == d.state && o.dismissed_ms == d.dismissed_ms) {
+            continue;
+        }
+        let state = serde_json::to_value(d.state)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let origin = serde_json::to_value(d.origin)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let dismissed = if d.dismissed_ms.is_some() {
+            "; dismissed"
+        } else {
+            ""
+        };
+        let mut e = event(
+            new,
+            "owner_prompt",
+            &origin,
+            EventContext {
+                ws: Some(&r.workstream_id),
+                project: None,
+                run: Some(&r.id),
+                artifact: None,
+            },
+            Some(format!("{state}{dismissed}; sha256:{}", d.content_hash)),
+        );
+        e.reference = Some(d.request_id.clone());
+        out.push(e);
+    }
     for q in &new.questions {
         let Some(r) = new.runs.iter().find(|r| r.id == q.run_id) else {
             continue;

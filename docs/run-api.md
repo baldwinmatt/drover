@@ -45,3 +45,17 @@ Runs cannot be moved between workstreams in 0.1.0: no request, route or control 
 `POST /api/questions/{id}/dismiss` requires an authenticated owner session and a fresh Herdr snapshot showing the recorded terminal is absent. Verification reports this as `terminal_absent`; an exited conversation can have status `gone` while its terminal still holds a shell. The operation closes a waiting or saved-answer question as `dismissed`, retains its text and any saved answer, and records an owner-attributed `question_dismissed` ledger event. A dismissed question leaves the attention queue and no longer blocks archive. The run-scoped MCP tools remain agent-facing. A local agent retrieving a dismissed question receives its dismissal status. A spoke may already hold a copy of an answer sent before dismissal.
 
 `POST /api/question-batches/{id}/dismiss` closes every open question of one question batch under the same proof: an authenticated owner session and a fresh Herdr snapshot showing the recorded terminal is absent (`terminal_absent`). All open questions in the batch become `dismissed` in one atomic save, so a failed save leaves every question as it was. Question text and saved answers are retained, the batch version advances so an unsent reviewed draft must be reviewed again, and each closed question records an owner-attributed `question_dismissed` ledger event. Repeating the request after the batch is closed returns its recorded state and records nothing. The browser offers a confirmed Dismiss batch control only while the run's absence is verified.
+
+## Owner prompts
+
+Owner prompts go to one existing local run through a durable per-run queue; see [Owner prompts](run-controls.md#owner-prompts) for the states and rules.
+
+| HTTP | Hub request `op` | Result |
+| --- | --- | --- |
+| `GET /api/runs/:id/owner-prompts` | `owner_prompts`, with `run_id` | `{ok, owner_prompts, send}` |
+| `POST /api/runs/:id/owner-prompts` body `{request_id, content}` | `queue_owner_prompt`, with `run_id`, `request_id`, `content` | `{ok, owner_prompts, send}` |
+| `POST /api/runs/:id/owner-prompts/:request_id/drop` | `drop_owner_prompt`, with `run_id`, `request_id` | `{ok, owner_prompts, send}` |
+
+`owner_prompts` lists the run's records in queue order: `request_id`, `run_id`, `origin`, `state`, `content`, `content_hash`, `created_ms`, `updated_ms`, `detail` and, for a dismissed unknown prompt, `dismissed_ms`. `send` is `{enabled, method, reason}`: when `enabled` is false, `reason` says why. A refused queue request returns the reason as the error and creates nothing. The request has no origin field; the origin is always `owner`. HTTP bodies should reject unknown fields. `drop` drops a `queued` prompt or dismisses an `unknown` one.
+
+`GET /api/runs/:id/detail/v1` (`RunView`) additionally carries `owner_prompts` (omitted when empty) and `send_control` (the same `{enabled, method, reason}`). Only this detail response and the owner-prompts responses carry bodies. `RunSummary` and the plain `RunView` returned elsewhere do not, and `attention=true` matches a run with an undismissed `unknown` owner prompt.
