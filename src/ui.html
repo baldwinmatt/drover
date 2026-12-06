@@ -958,6 +958,8 @@ function updatePromptPanel(id) {
  if(!root)return;
  if(pointerRenderHeld){deferredRender=true;return;}
  root.querySelector('[data-owner-send-slot]').innerHTML=promptSend(id,view);
+ // An open edit is not rewritten under the owner's caret; Save or Cancel refreshes it.
+ if([...promptEditing].some(k=>k.startsWith(id+'|')))return;
  const list=root.querySelector('[data-owner-prompt-list]');
  list.innerHTML=promptList(id,view);
  for(const i of list.querySelectorAll('[data-key]'))i.value=valueOf(dk(i),i.dataset.default??'');
@@ -1762,7 +1764,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-check-control]')))return loadControls(t.dataset.checkControl);
   if((t=c('[data-edit-prompt]'))) {promptEditing.add(t.dataset.editPrompt+'|'+t.dataset.request);return render();}
   if((t=c('[data-cancel-prompt-edit]'))) {const id=t.dataset.cancelPromptEdit;promptEditing.delete(id+'|'+t.dataset.request);delete drafts[promptEditKey(id,t.dataset.request)];return render();}
-  if((t=c('[data-save-prompt-edit]'))) {const id=t.dataset.savePromptEdit,request=t.dataset.request,key=promptEditKey(id,request),p=promptViews.get(id)?.prompts?.find(x=>x.request_id===request);if(!p)return;const text=Object.hasOwn(drafts,key)?drafts[key]:p.content;if(!text.trim()){banner('A prompt cannot be empty.');return;}return act(async()=>{let value;try{value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts/'+encodeURIComponent(request)+'/edit',{content:text});}catch(error){promptReads.delete(id);void loadPrompts(id);throw error;}promptEditing.delete(id+'|'+request);delete drafts[key];promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});},'Edit refused; the prompt is unchanged','prompt:'+id);}
+  if((t=c('[data-save-prompt-edit]'))) {const id=t.dataset.savePromptEdit,request=t.dataset.request,key=promptEditKey(id,request),p=promptViews.get(id)?.prompts?.find(x=>x.request_id===request);if(!p)return;const text=Object.hasOwn(drafts,key)?drafts[key]:p.content;if(!text.trim()){banner('A prompt cannot be empty.');return;}return act(async()=>{let value;try{value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts/'+encodeURIComponent(request)+'/edit',{content:text});}catch(error){promptEditing.delete(id+'|'+request);promptReads.delete(id);void loadPrompts(id);throw error;}promptEditing.delete(id+'|'+request);delete drafts[key];promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});},'Edit refused; the prompt is unchanged','prompt:'+id);}
   if((t=c('[data-drop-prompt]'))) {const id=t.dataset.dropPrompt,request=t.dataset.request,dismiss=t.dataset.dismiss==='true';if(dismiss&&!confirm('Dismiss this unknown prompt? Delivery stays unknown and it is never sent again. Inspect the pane first.'))return;return act(async()=>{const value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts/'+encodeURIComponent(request)+'/drop',{});promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});},dismiss?'Dismissal refused':'Drop refused','prompt:'+id);}
   if((t=c('[data-copy-prompt]'))) {const id=t.dataset.copyPrompt,p=promptViews.get(id)?.prompts?.find(x=>x.request_id===t.dataset.request);if(!p)return;const key=promptDraftKey(id),current=Object.hasOwn(drafts,key)?drafts[key]:promptDraft(id),next=current.trim()?current+'\n\n'+p.content:p.content;drafts[key]=next;lsSet(promptDraftStore(id),next);render();return;}
   if((t=c('[data-control-run]')))return sendControl(t.dataset.controlRun,t.dataset.action);

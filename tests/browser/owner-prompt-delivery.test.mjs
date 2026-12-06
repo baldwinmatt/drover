@@ -92,8 +92,9 @@ try {
  await activate(page,'[data-edit-prompt]');
  await page.waitForSelector('[data-save-prompt-edit]');
  await page.evaluate(()=>{const t=document.querySelector('[data-owner-prompt] textarea');t.focus();t.value='edited instruction';t.dispatchEvent(new Event('input',{bubbles:true}));});
+ await page.evaluate(()=>{const t=document.querySelector('[data-owner-prompt] textarea');t.focus();t.setSelectionRange(6,6);});
  await pause(3500);
- assert.equal(await page.$eval('[data-owner-prompt] textarea',e=>e.value),'edited instruction','an open edit survives refreshes');
+ assert.deepEqual(await page.evaluate(()=>{const t=document.querySelector('[data-owner-prompt] textarea');return {value:t.value,focused:document.activeElement===t,caret:t.selectionStart};}),{value:'edited instruction',focused:true,caret:6},'an open edit keeps its text, focus and caret across polls');
  await activate(page,'[data-save-prompt-edit]');
  await page.waitForSelector('[data-prompt-edited]');
  assert.equal(await page.$('[data-save-prompt-edit]'),null);
@@ -110,7 +111,7 @@ try {
  assert.equal(sent().length,before+1);assert.match(sent().at(-1),/edited instruction/);assert(!sent().at(-1).includes('edit me'));
  // The send claimed it first: the edit is refused with "Already sending"/not-queued and the text is unchanged.
  const late=await page.evaluate(async()=>{const id=document.querySelector('[data-owner-prompt]').dataset.ownerPrompt;const r=await fetch('/api/runs/run-a/owner-prompts/'+encodeURIComponent(id)+'/edit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({content:'too late'})});return {ok:r.ok,body:await r.text()};});
- assert.equal(late.ok,false);assert.match(late.body,/only queued prompts can be edited|Already sending/);
+ assert.equal(late.ok,false);assert.match(late.body,/Already sent|Already sending/);
  assert.equal(sent().length,before+1,'a refused edit sends nothing');
  snapshot('working');
  await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="delivered"]',{timeout:20000});
@@ -156,5 +157,5 @@ try {
  assert(ledger.includes('owner_prompt')&&!ledger.includes('risky instruction')&&!ledger.includes('first instruction'),'ledger records transitions and hashes, never bodies');
 
  assert.deepEqual(errors,[]);assert.deepEqual(pageErrors,[]);
- console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','drop queued prompt','edit queued prompt keeps request ID, shows edited, sends new text once; late edit refused','unknown never retried; copy to draft; dismiss','no bodies in summaries or ledger']}));
+ console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','open edit keeps focus and caret across polls','drop queued prompt','edit queued prompt keeps request ID, shows edited, sends new text once; late edit refused','unknown never retried; copy to draft; dismiss','no bodies in summaries or ledger']}));
 } finally {await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}

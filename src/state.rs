@@ -714,6 +714,10 @@ pub struct DeliveryEdit {
     /// The head is not claimed before this time, so an owner who is still
     /// correcting a prompt is not overtaken by the send. Not shown to the owner.
     pub hold_until_ms: u64,
+    /// Salted hash of the text first queued under this ID, never the text:
+    /// a retry whose reply was lost still finds its record after an edit.
+    #[serde(default)]
+    pub original_hash: String,
 }
 
 /// A delivery record as the owner sees it: the record plus its revision.
@@ -3051,10 +3055,16 @@ impl Store {
             "invalid prompt request ID"
         );
         if let Some(existing) = self.delivery(request_id) {
+            // The text now stored, or the text first queued under this ID (a
+            // retry whose reply was lost after an edit), is the same prompt.
+            let original = self.data.delivery_edits.get(request_id).is_some_and(|e| {
+                e.original_hash
+                    == crate::sha256_hex(format!("{}\0{content}", existing.salt).as_bytes())
+            });
             anyhow::ensure!(
                 existing.run_id == run_id
                     && existing.origin == DeliveryOrigin::Owner
-                    && existing.content == content,
+                    && (existing.content == content || original),
                 "prompt request ID is bound to a different prompt"
             );
             return Ok(existing);
@@ -3416,7 +3426,18 @@ impl Store {
             DeliveryState::Submitting => {
                 anyhow::bail!("Already sending; it can no longer be edited")
             }
-            state => anyhow::bail!("This prompt is {state:?}; only queued prompts can be edited"),
+            DeliveryState::Submitted | DeliveryState::Delivered => {
+                anyhow::bail!("Already sent; it can no longer be edited")
+            }
+            DeliveryState::Unknown => {
+                anyhow::bail!("Delivery is unknown; dismiss it first, then send a new prompt")
+            }
+            DeliveryState::Failed => {
+                anyhow::bail!("Nothing was sent and this prompt failed; send a new prompt instead")
+            }
+            DeliveryState::Dropped => {
+                anyhow::bail!("This prompt was dropped; send a new prompt instead")
+            }
         }
         check_prompt_text(content)?;
         let view = |s: &Self| {
@@ -3436,12 +3457,18 @@ impl Store {
             .map_or(0, |e| e.revision)
             + 1;
         let previous_edits = self.data.delivery_edits.clone();
+        let original_hash = self
+            .data
+            .delivery_edits
+            .get(request_id)
+            .map_or_else(|| current.content_hash.clone(), |e| e.original_hash.clone());
         self.data.delivery_edits.insert(
             request_id.to_string(),
             DeliveryEdit {
                 revision,
                 edited_ms: now,
                 hold_until_ms: now + DELIVERY_EDIT_HOLD_MS,
+                original_hash,
             },
         );
         let saved = self.with_deliveries(|all| {
@@ -3539,6 +3566,72 @@ mod tests {
             shared_note: Some("PRIVATE_SHARED".into()),
         }
     }
+    fn delivery_fixture(id: &str, run: &str, state: DeliveryState) -> Delivery {
+        Delivery {
+            request_id: id.into(),
+            run_id: run.into(),
+            origin: DeliveryOrigin::Owner,
+            state,
+            content: "body".into(),
+            content_hash: "h".into(),
+            salt: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            detail: String::new(),
+            dismissed_ms: None,
+        }
+    }
+    fn edit_fixture() -> DeliveryEdit {
+        DeliveryEdit {
+            revision: 1,
+            edited_ms: 1,
+            hold_until_ms: 1,
+            original_hash: "o".into(),
+        }
+    }
+    #[test]
+    fn a_state_file_without_delivery_edits_loads() {
+        let (dir, mut s, run, _) = batch_fixture();
+        s.data
+            .deliveries
+            .push(delivery_fixture("old", &run, DeliveryState::Queued));
+        s.save().unwrap();
+        let path = state_path(dir.path());
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            json.get("delivery_edits").is_none(),
+            "empty map is not written"
+        );
+        json.as_object_mut().unwrap().remove("delivery_edits");
+        std::fs::write(&path, json.to_string()).unwrap();
+        let s = Store::open(path).unwrap();
+        assert_eq!(s.deliveries_for(&run)[0].revision, 0);
+        assert!(s.data.delivery_edits.is_empty());
+    }
+    #[test]
+    fn pruning_removes_the_edit_entry_of_a_pruned_record() {
+        let (_dir, mut s, run, _) = batch_fixture();
+        s.data
+            .deliveries
+            .push(delivery_fixture("keep", &run, DeliveryState::Queued));
+        s.data.deliveries.push(delivery_fixture(
+            "gone",
+            "no-such-run",
+            DeliveryState::Queued,
+        ));
+        s.data.delivery_edits.insert("keep".into(), edit_fixture());
+        s.data.delivery_edits.insert("gone".into(), edit_fixture());
+        s.data
+            .delivery_edits
+            .insert("never-existed".into(), edit_fixture());
+        prune_deliveries(&mut s.data);
+        assert_eq!(s.data.delivery_edits.keys().collect::<Vec<_>>(), ["keep"]);
+        s.data.deliveries.clear();
+        prune_deliveries(&mut s.data);
+        assert!(s.data.delivery_edits.is_empty());
+    }
+
     #[test]
     fn a_refused_start_is_proven_never_started_only_while_failed_and_survives_restart() {
         let (dir, mut s, run, _) = batch_fixture();

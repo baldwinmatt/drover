@@ -15582,6 +15582,54 @@ esac
     }
 
     #[tokio::test]
+    async fn a_lost_reply_retry_of_the_original_text_returns_the_edited_record() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "ORIG_BODY_7").await.unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .edit_delivery(&rig.run, "req-1", "edited")
+            .unwrap();
+        // The client never saw the first reply and retries the original text.
+        let again = rig.send("req-1", "ORIG_BODY_7").await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].content, "edited", "the record is unchanged");
+        assert_eq!(again[0].revision, 1);
+        // The edited text under the same ID is the existing record too.
+        assert_eq!(rig.send("req-1", "edited").await.unwrap().len(), 1);
+        // Text never sent under this ID is still refused.
+        let error = rig.send("req-1", "something else").await.unwrap_err();
+        assert!(error.to_string().contains("different prompt"), "{error}");
+        assert!(rig.sends().is_empty());
+        // No earlier body is kept: only a salted hash of the original.
+        let state = std::fs::read_to_string(crate::state::state_path(rig.dir.path())).unwrap();
+        assert!(!state.contains("ORIG_BODY_7"), "{state}");
+    }
+
+    #[tokio::test]
+    async fn each_state_refuses_an_edit_with_its_own_reason() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        let mut store = rig.hub.store.lock().unwrap();
+        for (state, want) in [
+            (DeliveryState::Submitting, "Already sending"),
+            (DeliveryState::Submitted, "Already sent"),
+            (DeliveryState::Delivered, "Already sent"),
+            (DeliveryState::Unknown, "dismiss it first"),
+            (DeliveryState::Failed, "Nothing was sent"),
+            (DeliveryState::Dropped, "was dropped"),
+        ] {
+            store.data.deliveries[0].state = state;
+            let error = store
+                .edit_delivery(&rig.run, "req-1", "y")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(want), "{state:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn dismissing_twice_returns_the_existing_record() {
         let rig = PromptRig::new("working");
         rig.send("req-1", "x").await.unwrap();
