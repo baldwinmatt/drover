@@ -405,6 +405,11 @@ pub enum Request {
     DismissQuestion {
         question_id: String,
     },
+    /// Owner: close every open question of a batch together, under the same
+    /// verified terminal absence as a single dismissal.
+    DismissQuestionBatch {
+        batch_id: String,
+    },
     /// Owner: every host and its state.
     Settings,
     SaveSettings {
@@ -3657,6 +3662,45 @@ impl Hub {
         Ok(())
     }
 
+    async fn dismiss_question_batch(
+        &self,
+        batch_id: &str,
+    ) -> Result<crate::state::QuestionBatchView> {
+        let run_id = {
+            let store = self.store.lock().unwrap();
+            let batch = store
+                .data
+                .question_batches
+                .iter()
+                .find(|b| b.id == batch_id)
+                .context("unknown batch")?;
+            let open = batch
+                .question_ids
+                .iter()
+                .any(|id| store.question(id).is_some_and(|q| q.status.is_open()));
+            if !open {
+                // Already closed: report the recorded state (or refuse a batch
+                // with nothing to dismiss) without any proof.
+                return store.question_batch(&batch.run_id, batch_id);
+            }
+            batch.run_id.clone()
+        };
+        let run = self.recorded_run(&run_id)?;
+        self.check_terminal_absence(&run, TerminalAbsence::Gone)
+            .await
+            .map_err(|error| anyhow::anyhow!("Dismiss refused: {error:#}"))?;
+        let _guard = self.interactions.lock().await;
+        self.endpoint_for_run(&run)?;
+        let view = {
+            let mut store = self.store.lock().unwrap();
+            Self::recheck_run_identity(&store, &run)?;
+            self.validate_recorded_endpoint(&store.data, &run)?;
+            store.dismiss_question_batch(batch_id)?
+        };
+        self.answered.notify_waiters();
+        Ok(view)
+    }
+
     async fn dismiss_question(&self, id: &str) -> Result<Question> {
         let run_id = {
             let store = self.store.lock().unwrap();
@@ -5756,6 +5800,12 @@ impl Hub {
             Request::DismissQuestion { question_id } => {
                 match self.dismiss_question(&question_id).await {
                     Ok(question) => Response::Question { ok: true, question },
+                    Err(e) => err(e),
+                }
+            }
+            Request::DismissQuestionBatch { batch_id } => {
+                match self.dismiss_question_batch(&batch_id).await {
+                    Ok(view) => Response::QuestionBatch { ok: true, view },
                     Err(e) => err(e),
                 }
             }
@@ -10714,6 +10764,120 @@ for line in sys.stdin:
         assert_eq!(matching[0].actor, "owner");
         assert_eq!(matching[0].outcome.as_deref(), Some(question.id.as_str()));
         assert!(matching[0].at_ms >= question.answered_ms.unwrap());
+    }
+
+    #[tokio::test]
+    async fn batch_dismissal_requires_verified_absence_rolls_back_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        let panes = dir.path().join("panes");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", panes.display())).unwrap();
+        std::fs::write(
+            &panes,
+            r#"{"panes":[{"pane_id":"w2:p2","terminal_id":"recorded"}]}"#,
+        )
+        .unwrap();
+        let mut hub = hub(dir.path());
+        Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
+        let (run_id, batch) = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Archive").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let run = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.pane_id = Some("w1:p1".into());
+                    r.terminal_id = Some("recorded".into());
+                    r.agent_session = Some("original-conversation".into());
+                    r.exited_ms = Some(1);
+                })
+                .unwrap();
+            let input = |text: &str| crate::state::BatchQuestionInput {
+                text: text.into(),
+                choices: vec![],
+                recommendation: None,
+            };
+            let view = store
+                .ask_question_batch(&run.id, "batch-request", vec![input("One?"), input("Two?")])
+                .unwrap();
+            // One question is answered and saved; its answer must be retained.
+            let view = store
+                .answer_question_batch(
+                    &view.batch.id,
+                    crate::state::BatchSubmission {
+                        request_id: "answer-one".into(),
+                        version: view.batch.version,
+                        answers: vec![crate::state::BatchAnswer {
+                            question_id: view.questions[0].id.clone(),
+                            answer: "Keep this answer".into(),
+                            note: None,
+                        }],
+                        shared_note: None,
+                    },
+                )
+                .unwrap();
+            (run.id, view.batch.id)
+        };
+        let request = || Request::DismissQuestionBatch {
+            batch_id: batch.clone(),
+        };
+        let open = |hub: &Hub| {
+            hub.store
+                .lock()
+                .unwrap()
+                .data
+                .questions
+                .iter()
+                .filter(|q| q.run_id == run_id && q.status.is_open())
+                .count()
+        };
+        // Live terminal, then same terminal id: absence is not verified.
+        assert!(matches!(hub.handle(request()).await, Response::Err { .. }));
+        assert_eq!(open(&hub), 2);
+        std::fs::write(&panes, r#"{"panes":[]}"#).unwrap();
+        // A failed save rolls back every question and the batch version.
+        let before = hub.store.lock().unwrap().data.clone();
+        let fault = dir.path().join("state.json.tmp");
+        std::fs::create_dir(&fault).unwrap();
+        assert!(matches!(hub.handle(request()).await, Response::Err { .. }));
+        assert_eq!(hub.store.lock().unwrap().data.questions, before.questions);
+        assert_eq!(
+            hub.store.lock().unwrap().data.question_batches,
+            before.question_batches
+        );
+        std::fs::remove_dir(&fault).unwrap();
+        assert!(matches!(
+            hub.handle(request()).await,
+            Response::QuestionBatch { ok: true, .. }
+        ));
+        assert_eq!(open(&hub), 0);
+        // Repeating is idempotent and records no second event.
+        assert!(matches!(
+            hub.handle(request()).await,
+            Response::QuestionBatch { ok: true, .. }
+        ));
+        drop(hub);
+        let store = Store::open(dir.path().join("state.json")).unwrap();
+        let view = store.question_batch(&run_id, &batch).unwrap();
+        assert!(view
+            .questions
+            .iter()
+            .all(|q| q.status == crate::state::QuestionStatus::Dismissed));
+        assert_eq!(
+            view.questions[0].answer.as_deref(),
+            Some("Keep this answer")
+        );
+        assert_eq!(view.questions[0].text, "One?");
+        let events = store.ledger_events().unwrap();
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "question_dismissed")
+            .collect();
+        assert_eq!(matching.len(), 2);
+        assert!(matching.iter().all(|e| e.actor == "owner" && e.at_ms > 0));
     }
 
     #[tokio::test]

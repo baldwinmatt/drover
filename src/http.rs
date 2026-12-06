@@ -178,6 +178,10 @@ fn build_router(
         .route("/questions/:id/answer", post(answer_question))
         .route("/questions/:id/dismiss", post(dismiss_question))
         .route("/question-batches/:id/answer", post(answer_question_batch))
+        .route(
+            "/question-batches/:id/dismiss",
+            post(dismiss_question_batch),
+        )
         .route_layer(middleware::from_fn_with_state(app.clone(), require_auth));
     Router::new()
         .route("/", get(|| async { Html(index_html()) }))
@@ -938,6 +942,13 @@ async fn questions(State(app): State<Shared>) -> Response {
 
 async fn dismiss_question(State(app): State<Shared>, Path(question_id): Path<String>) -> Response {
     forward(&app, Request::DismissQuestion { question_id }).await
+}
+
+async fn dismiss_question_batch(
+    State(app): State<Shared>,
+    Path(batch_id): Path<String>,
+) -> Response {
+    forward(&app, Request::DismissQuestionBatch { batch_id }).await
 }
 
 async fn answer_question_batch(

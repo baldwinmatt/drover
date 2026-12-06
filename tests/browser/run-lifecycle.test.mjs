@@ -65,12 +65,17 @@ try {
  await click('#detail [data-run-group="ws:w:Finished"]');await page.waitForSelector('#detail [data-run="finished"]');
  await page.waitForFunction(()=>document.querySelector('[data-workstream-history]')?.innerText.includes('Run restored'));assert.match(await page.$eval('[data-workstream-history]',e=>e.innerText),/Run archived/);
  const dismissSelector = '[data-dismiss-question="'+q.id+'"]';
- assert((await api('/runs/pending/summary/v1')).run.exited_ms,'pending run has a durable exit');
+ // An exit needs two consecutive absent observations from the background monitor; summary GETs never record one.
+ for(let i=0;!(await api('/runs/pending/summary/v1')).run.exited_ms;i++){assert(i<100,'pending run has a durable exit');await pause(100);}
  writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term_a',workspace_id:'w1'}]}));
  await navigate('run:pending');
  await page.waitForFunction(()=>runOf('pending')?.verification.state==='gone'&&!runOf('pending').verification.terminal_absent);
  assert.equal(await page.$(dismissSelector),null,'the same terminal shell cannot offer question dismissal');
  assert.equal((await api('/questions/'+q.id+'/dismiss',{})).ok,false,'the endpoint requires actual terminal disappearance');
+ const asked=await rpc({op:'ask_question_batch',run_id:'pending',request_id:'lifecycle-batch',questions:[{text:'Batch one?',choices:[]},{text:'Batch two?',choices:[]}]});assert(asked.ok,JSON.stringify(asked));const batchId=asked.view.batch.id;
+ await navigate('run:pending');await page.waitForSelector('[data-batch="'+batchId+'"]');
+ assert.equal(await page.$('[data-dismiss-batch]'),null,'no batch dismissal while the same terminal shell remains');
+ assert.equal((await api('/question-batches/'+batchId+'/dismiss',{})).ok,false,'batch dismissal requires actual terminal disappearance');
  snapshot(false);
  await navigate('run:pending');
  await page.waitForSelector(dismissSelector);
@@ -82,6 +87,13 @@ try {
  await click('[data-confirm-question-dismissal="'+q.id+'"]');
  await page.waitForSelector('[data-question="'+q.id+'"][data-status="dismissed"]');
  assert.match(await page.$eval('[data-question="'+q.id+'"]',e=>e.innerText),/Answer: Yes/);
+ assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'an open question batch still blocks archive');
+ const batchDismiss='[data-dismiss-batch="'+batchId+'"]';await navigate('run:pending');await page.waitForSelector(batchDismiss);
+ await click(batchDismiss);await page.waitForSelector('[data-batch-dismissal]');await click('[data-cancel-question-dismissal]');assert.equal(await page.$('[data-batch-dismissal]'),null);
+ await click(batchDismiss);await click('[data-confirm-batch-dismissal="'+batchId+'"]');
+ await page.waitForFunction(id=>D.questions.filter(q=>q.batch_id===id).every(q=>q.status==='dismissed'),{},batchId);
+ assert.equal(await page.$(batchDismiss),null,'no control once the batch is closed');
+ await stop();await start();await login();assert((await api('/questions')).questions.filter(q=>q.batch_id===batchId).every(q=>q.status==='dismissed'),'batch dismissal persists across restart');
  assert((await api('/runs/pending/archive',{anyway:true})).ok,'dismissed question does not block archive');
  await mcp('finished',{message:'Follow-up work'});assert.equal((await api('/run-summaries/v1')).runs.find(r=>r.id==='finished').completed_ms,null,'new progress clears completion');
  assert(!/agent (start|prompt|send-keys)|tab create/.test(readFileSync(log,'utf8')),'archive/restore executed native input');assert.deepEqual(errors,[]);

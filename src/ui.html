@@ -779,7 +779,14 @@ function batchcard(id, withRun) {
     ${q.status==='waiting'?`<label>Answer ${q.choices.length?`<select data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="answers" data-key="batch-answer:${esc(q.id)}" data-default="${esc(draft.answers[q.id]??'')}"><option value="">Unanswered</option>${q.choices.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>`:`<input maxlength="4000" data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="answers" data-key="batch-answer:${esc(q.id)}" data-default="${esc(draft.answers[q.id]??'')}" placeholder="Unanswered">`}</label><label>Individual note (optional)<textarea maxlength="4000" data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="notes" data-key="batch-note:${esc(q.id)}" data-default="${esc(draft.notes[q.id]??'')}"></textarea></label>`:`<p>Answer: ${esc(q.answer)}</p>${q.note?`<p>Individual note: ${esc(q.note)}</p>`:''}${q.shared_note?`<p>Shared note for this answer: ${esc(q.shared_note)}</p>`:''}<p class="muted">${q.status==='delivered'?'Delivered to this run.':q.wake_outcome==='submitted'?'Saved. A wake-up was submitted; retrieval is not yet confirmed.':q.wake_outcome?'Saved. Wake-up delivery is unknown; inspect the pane before acting.':'Saved. Waiting for this run to retrieve it.'}</p>`}</div>`).join('')}
     ${waiting.length?`<label>Shared note for the answers submitted together (optional)<textarea maxlength="4000" data-batch-input="${esc(id)}" data-field="shared" data-key="batch-shared:${esc(id)}" data-default="${esc(draft.shared)}"></textarea></label><p class="muted">Questions without an answer stay pending. Take recommended only fills explicit recommendations for your review.</p><button class="b primary" data-batch-save="${esc(id)}" ${stale?'disabled':''}>Save answered questions together</button>`:''}
     </fieldset></form>${pending?`<p role="status">${draft.checked_missing?'No accepted submission is recorded.':'Submission outcome unknown. Check the existing outcome; nothing is resent.'}</p><button class="b" data-check-batch="${esc(id)}">Check submission outcome</button>${retryable?`<button class="b primary" data-batch-retry="${esc(id)}">Retry not-sent submission ${esc(draft.pending.request_id)}</button>`:''}`:''}
-    ${(stale||pending)&&(!pending||draft.checked_missing)?`<button class="b" data-batch-review="${esc(id)}">Review and edit remaining answers</button>`:''}</section>`;
+    ${(stale||pending)&&(!pending||draft.checked_missing)?`<button class="b" data-batch-review="${esc(id)}">Review and edit remaining answers</button>`:''}${batchDismissal(id,batch,qs)}</section>`;
+}
+// Offered only while the recorded terminal is verifiably gone, as for one question.
+function batchDismissal(id,batch,qs) {
+  if(!qs.some(questionOpen)||!runOf(batch.run_id)?.verification.terminal_absent)return '';
+  return dismissingQuestion==='batch:'+id
+    ? `<div class="card warn" data-batch-dismissal><h3>Dismiss this batch?</h3><p>The questions and any saved answers stay in run history. Drover will close every open question in this batch without requiring delivery.</p><button class="b" data-confirm-batch-dismissal="${esc(id)}">Dismiss batch</button> <button class="b" data-cancel-question-dismissal>Cancel</button></div>`
+    : `<button class="b" data-dismiss-batch="${esc(id)}">Dismiss batch…</button>`;
 }
 async function submitBatch(id) {
   if(!mutationsAvailable()){showConnectionBlock();return;}
@@ -1672,6 +1679,11 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
   if ((t = c('[data-dismiss-question]'))) {dismissingQuestion=t.dataset.dismissQuestion;return render();}
+  if ((t = c('[data-dismiss-batch]'))) {dismissingQuestion='batch:'+t.dataset.dismissBatch;return render();}
+  if ((t = c('[data-confirm-batch-dismissal]'))) {
+    const id=t.dataset.confirmBatchDismissal;
+    return act(async()=>{await post('/question-batches/'+encodeURIComponent(id)+'/dismiss',{});dismissingQuestion=null;},'Dismiss refused','dismiss-batch:'+id);
+  }
   if (c('[data-cancel-question-dismissal]')) {dismissingQuestion=null;return render();}
   if ((t = c('[data-confirm-question-dismissal]'))) {
     const id=t.dataset.confirmQuestionDismissal;

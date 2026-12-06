@@ -1877,6 +1877,47 @@ impl Store {
         Ok(self.data.questions[index].clone())
     }
 
+    /// Close every open question of one batch together, retaining text and saved
+    /// answers. The caller proves verified terminal absence first. One save: a
+    /// failure restores the whole previous state, never half a batch.
+    pub fn dismiss_question_batch(&mut self, batch_id: &str) -> Result<QuestionBatchView> {
+        let index = self
+            .data
+            .question_batches
+            .iter()
+            .position(|b| b.id == batch_id)
+            .context("unknown batch")?;
+        let run_id = self.data.question_batches[index].run_id.clone();
+        let ids = self.data.question_batches[index].question_ids.clone();
+        let open: Vec<_> = ids
+            .iter()
+            .filter(|id| self.question(id).is_some_and(|q| q.status.is_open()))
+            .cloned()
+            .collect();
+        if open.is_empty() {
+            anyhow::ensure!(
+                ids.iter().any(|id| self
+                    .question(id)
+                    .is_some_and(|q| q.status == QuestionStatus::Dismissed)),
+                "batch has no open question"
+            );
+            return self.question_batch(&run_id, batch_id);
+        }
+        let previous = self.data.clone();
+        for question in &mut self.data.questions {
+            if open.contains(&question.id) {
+                question.status = QuestionStatus::Dismissed;
+            }
+        }
+        // A reviewed draft for the old version must be reviewed again.
+        self.data.question_batches[index].version += 1;
+        if let Err(error) = self.save() {
+            self.data = previous;
+            return Err(error);
+        }
+        self.question_batch(&run_id, batch_id)
+    }
+
     /// Mark a saved answer delivered once the agent's tool call has returned it.
     pub fn confirm_delivery(&mut self, id: &str) -> Result<Question> {
         let q = self
