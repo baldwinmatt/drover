@@ -911,6 +911,7 @@ function controlPanel(r) {
 // ---- owner prompts: a per-run draft, a durable queue and a send control ----------
 const promptViews=new Map(),promptReads=new Set();
 const promptDraftStore=id=>'drover.draft:'+id,promptDraftKey=id=>'owner-draft:'+id,promptRequestStore=id=>'drover.prompt-request:'+id;
+const lsSet=(k,v)=>{try{localStorage.setItem(k,v);}catch{}},lsDel=k=>{try{localStorage.removeItem(k);}catch{}};
 const promptDraft=id=>{try{return localStorage.getItem(promptDraftStore(id))??'';}catch{return '';}};
 const promptUnknown=r=>(r.owner_prompt_unknown??[]).length>0||(r.owner_prompts??[]).some(p=>p.state==='unknown'&&!p.dismissed_ms);
 const PROMPT_STATE={queued:['Queued','warn'],submitting:['Sending…','warn'],submitted:['Submitted (receipt not confirmed)',''],delivered:['Delivered',''],failed:['Failed; nothing was sent','bad'],unknown:['Delivery unknown; inspect the pane','bad'],dropped:['Dropped','']};
@@ -951,16 +952,16 @@ async function sendOwnerPrompt(id,text) {
  if(!text.trim()){banner('Write a prompt first.');return false;}
  const key=promptRequestStore(id);let pending=null;
  try{pending=JSON.parse(localStorage.getItem(key)||'null');}catch{}
- if(!pending||pending.content!==text){pending={request_id:crypto.randomUUID(),content:text};localStorage.setItem(key,JSON.stringify(pending));}
+ if(!pending||pending.content!==text){pending={request_id:crypto.randomUUID(),content:text};lsSet(key,JSON.stringify(pending));}
  return act(async()=>{
   let value;
   try{value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts',{request_id:pending.request_id,content:text});}
-  catch(error){if(error.definitive)localStorage.removeItem(key);throw error;}
+  catch(error){if(error.definitive)lsDel(key);throw error;}
   // The draft is cleared only once the hub has accepted the prompt.
   // Text typed while the send was in flight is a new draft and is kept.
-  localStorage.removeItem(key);
+  lsDel(key);
   const current=Object.hasOwn(drafts,promptDraftKey(id))?drafts[promptDraftKey(id)]:promptDraft(id);
-  if(current===text){localStorage.removeItem(promptDraftStore(id));delete drafts[promptDraftKey(id)];}
+  if(current===text){lsDel(promptDraftStore(id));delete drafts[promptDraftKey(id)];}
   promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});
  },'Prompt refused; your draft is kept','prompt:'+id);
 }
@@ -1741,7 +1742,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-dismiss-exited-approval]'))) {const id=t.dataset.dismissExitedApproval;if(!confirm('Dismiss the record of this exited native request? No approval or input will be sent.'))return;return act(async()=>{await post('/runs/'+encodeURIComponent(id)+'/exited-approval/dismiss',{expected_exited_ms:Number(t.dataset.exitedMs)});await loadControls(id);},'Dismissal refused');}
   if((t=c('[data-check-control]')))return loadControls(t.dataset.checkControl);
   if((t=c('[data-drop-prompt]'))) {const id=t.dataset.dropPrompt,request=t.dataset.request,dismiss=t.dataset.dismiss==='true';if(dismiss&&!confirm('Dismiss this unknown prompt? Delivery stays unknown and it is never sent again. Inspect the pane first.'))return;return act(async()=>{const value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts/'+encodeURIComponent(request)+'/drop',{});promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});},dismiss?'Dismissal refused':'Drop refused','prompt:'+id);}
-  if((t=c('[data-copy-prompt]'))) {const id=t.dataset.copyPrompt,p=promptViews.get(id)?.prompts?.find(x=>x.request_id===t.dataset.request);if(!p)return;const key=promptDraftKey(id),current=Object.hasOwn(drafts,key)?drafts[key]:promptDraft(id),next=current.trim()?current+'\n\n'+p.content:p.content;drafts[key]=next;localStorage.setItem(promptDraftStore(id),next);render();return;}
+  if((t=c('[data-copy-prompt]'))) {const id=t.dataset.copyPrompt,p=promptViews.get(id)?.prompts?.find(x=>x.request_id===t.dataset.request);if(!p)return;const key=promptDraftKey(id),current=Object.hasOwn(drafts,key)?drafts[key]:promptDraft(id),next=current.trim()?current+'\n\n'+p.content:p.content;drafts[key]=next;lsSet(promptDraftStore(id),next);render();return;}
   if((t=c('[data-control-run]')))return sendControl(t.dataset.controlRun,t.dataset.action);
   if((t=c('[data-run-group]'))) {const key=t.dataset.runGroup;runGroupPrefs[key]=String(!runGroupOpen(key));try{localStorage.setItem('drover.run-group:'+key,runGroupPrefs[key]);}catch{}return render();}
   if((t=c('[data-include-archived]'))) {drafts.includeArchived=t.checked;return render();}

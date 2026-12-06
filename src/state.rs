@@ -787,6 +787,22 @@ impl StateData {
             .iter()
             .any(|d| d.run_id == run_id && d.unresolved_unknown())
     }
+
+    /// An owner prompt is being typed, awaits its first turn, or was delivered
+    /// so recently that the pane may still read idle. No other input source may
+    /// type into the pane meanwhile.
+    pub fn prompt_in_flight(&self, run_id: &str, now: u64) -> bool {
+        self.deliveries.iter().any(|d| {
+            d.run_id == run_id
+                && match d.state {
+                    DeliveryState::Submitting | DeliveryState::Submitted => true,
+                    DeliveryState::Delivered => {
+                        now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
+                    }
+                    _ => false,
+                }
+        })
+    }
 }
 
 /// Drop records of deleted runs, then keep only the newest
@@ -3147,6 +3163,26 @@ impl Store {
     /// A submission whose turn was never observed is uncertain: it blocks the
     /// queue until the owner dismisses it and is never sent again.
     pub fn expire_submitted(&mut self, run_id: &str, now: u64) -> usize {
+        self.unknown_submitted(
+            run_id,
+            now,
+            DELIVERY_OBSERVE_MS,
+            "No turn was observed within 60 seconds of submission; delivery is unknown and the prompt will not be sent again",
+        )
+    }
+
+    /// The run ended or was archived after a submission: whether the turn ran
+    /// can no longer be observed, so the prompt is unknown now.
+    pub fn settle_submitted_unknown(&mut self, run_id: &str, now: u64) -> usize {
+        self.unknown_submitted(
+            run_id,
+            now,
+            0,
+            "The run ended before a turn was observed; delivery is unknown and the prompt will not be sent again",
+        )
+    }
+
+    fn unknown_submitted(&mut self, run_id: &str, now: u64, min_age: u64, why: &str) -> usize {
         let due: Vec<String> = self
             .data
             .deliveries
@@ -3154,19 +3190,18 @@ impl Store {
             .filter(|d| {
                 d.run_id == run_id
                     && d.state == DeliveryState::Submitted
-                    && now.saturating_sub(d.updated_ms) >= DELIVERY_OBSERVE_MS
+                    && now.saturating_sub(d.updated_ms) >= min_age
             })
             .map(|d| d.request_id.clone())
             .collect();
         if due.is_empty() {
             return 0;
         }
-        const WHY: &str = "No turn was observed within 60 seconds of submission; delivery is unknown and the prompt will not be sent again";
         let saved = self.with_deliveries(|all| {
             for d in all.iter_mut().filter(|d| due.contains(&d.request_id)) {
                 d.state = DeliveryState::Unknown;
                 d.updated_ms = now_ms();
-                d.detail = WHY.into();
+                d.detail = why.into();
             }
             Ok(())
         });
@@ -3179,7 +3214,7 @@ impl Store {
                 .filter(|d| due.contains(&d.request_id))
             {
                 d.state = DeliveryState::Unknown;
-                d.detail = WHY.into();
+                d.detail = why.into();
             }
         }
         due.len()

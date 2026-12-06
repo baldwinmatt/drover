@@ -1011,14 +1011,15 @@ struct PromptDelivery<'a> {
 impl Drop for PromptDelivery<'_> {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(mut store) = self.store.lock() {
-                store.settle_delivery_forced(
+            self.store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settle_delivery_forced(
                     self.run_id,
                     self.request_id,
                     DeliveryState::Unknown,
                     "The request was interrupted while sending; the prompt may have reached the pane and will not be sent again",
                 );
-            }
         }
     }
 }
@@ -2948,7 +2949,7 @@ impl Hub {
             self.store
                 .lock()
                 .unwrap()
-                .expire_submitted(run_id, crate::state::now_ms());
+                .settle_submitted_unknown(run_id, crate::state::now_ms());
             let reason = if run.archived_ms.is_some() {
                 "The run was archived; nothing was sent"
             } else {
@@ -2961,15 +2962,19 @@ impl Hub {
                 .fail_queued_deliveries(run_id, reason);
             return;
         }
+        // Evidence is only as new as the snapshot, not the moment it is read.
+        let snapshot_ms = crate::state::now_ms();
         let Ok(panes) = self.herdr.panes().await else {
             self.hold_owner_prompt(run_id, "Host outage; waiting for Herdr");
             return;
         };
-        self.observe_prompt_delivery(&run, &panes, crate::state::now_ms());
-        self.store
-            .lock()
-            .unwrap()
-            .expire_submitted(run_id, crate::state::now_ms());
+        // The 60 s clock runs only on ticks that actually observed the pane.
+        if self.observe_prompt_delivery(&run, &panes, snapshot_ms) {
+            self.store
+                .lock()
+                .unwrap()
+                .expire_submitted(run_id, crate::state::now_ms());
+        }
         let Some(head) = self
             .store
             .lock()
@@ -3026,9 +3031,14 @@ impl Hub {
                 DeliveryState::Submitted,
                 "Sent to the terminal; receipt is not confirmed".to_string(),
             ),
+            // Fixed text per kind: Herdr's own message could echo the argv.
             Err(e) if matches!(e.kind.as_str(), "not_installed" | "line_limit" | "agent_pane_busy") => (
                 DeliveryState::Failed,
-                format!("Nothing was sent: {}", e.message),
+                match e.kind.as_str() {
+                    "not_installed" => "Nothing was sent: Herdr is not installed".to_string(),
+                    "agent_pane_busy" => "Nothing was sent: the agent pane was busy".to_string(),
+                    _ => "Nothing was sent: Herdr refused the prompt".to_string(),
+                },
             ),
             Err(_) => (
                 DeliveryState::Unknown,
@@ -3083,29 +3093,45 @@ impl Hub {
     }
 
     /// A working turn seen after submission is the only delivery evidence.
-    fn observe_prompt_delivery(&self, run: &Run, panes: &[Pane], _snapshot_ms: u64) {
-        if !self.wake_eligible(run) {
-            return;
+    /// Returns whether the pane was observed: a verified matching instance of
+    /// the recorded local conversation. Wake suppression (an unsettled control,
+    /// an unresolved prompt) does not stop observation.
+    fn observe_prompt_delivery(&self, run: &Run, panes: &[Pane], snapshot_ms: u64) -> bool {
+        if run.archived_ms.is_some()
+            || run.exited_ms.is_some()
+            || run.host != LOCAL_HOST
+            || run.herdr_session != self.herdr.session
+            || self.endpoint_for_run(run).is_err()
+        {
+            return false;
         }
-        let working = crate::verify::matching_instance(run, panes, &self.herdr.session)
-            .is_ok_and(|p| p.agent_status.as_deref() == Some("working"));
-        if working {
+        let Ok(pane) = crate::verify::matching_instance(run, panes, &self.herdr.session) else {
+            return false;
+        };
+        if pane.agent_status.as_deref() == Some("working") {
             if let Err(error) = self
                 .store
                 .lock()
                 .unwrap()
-                .mark_delivered(&run.id, crate::state::now_ms())
+                .mark_delivered(&run.id, snapshot_ms)
             {
                 eprintln!("could not save prompt delivery: {error:#}");
             }
         }
+        true
     }
 
     /// Saved answers wake only a verified idle instance of the recorded session.
     /// Marking before input gives at-most-once submission even after a restart.
     fn wake_eligible(&self, run: &Run) -> bool {
-        // Never type into a pane holding an owner prompt of unknown delivery.
-        !self.store.lock().unwrap().data.unresolved_prompt(&run.id)
+        // Never type into a pane holding an owner prompt of unknown delivery,
+        // or one that is being sent, awaiting its turn or still settling.
+        let prompt_blocks = {
+            let store = self.store.lock().unwrap();
+            store.data.unresolved_prompt(&run.id)
+                || store.data.prompt_in_flight(&run.id, crate::state::now_ms())
+        };
+        !prompt_blocks
             && run.archived_ms.is_none()
             && run.exited_ms.is_none()
             && !run.controls_unsettled()
@@ -14728,7 +14754,7 @@ esac
         let before = crate::state::now_ms() - 5_000;
         rig.send("req-1", "x").await.unwrap();
         let run = rig.hub.recorded_run(&rig.run).unwrap();
-        let panes: Vec<Pane> = serde_json::from_value(serde_json::json!([{"pane_id":"p0","terminal_id":"t0","agent":"claude","agent_session":"s0","agent_status":"working"}])).unwrap();
+        let panes: Vec<Pane> = serde_json::from_value(serde_json::json!([{"pane_id":"p0","terminal_id":"t0","agent":"claude","agent_session":"s0","agent_status":"working","focused":false}])).unwrap();
         rig.hub.observe_prompt_delivery(&run, &panes, before);
         assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
         rig.hub
@@ -15023,7 +15049,12 @@ esac
         assert!(events
             .iter()
             .all(|e| e.reference.as_deref() == Some("req-1")
-                && e.actor == "owner"
+                && e.actor
+                    == if e.outcome.as_deref().unwrap().starts_with("queued") {
+                        "owner"
+                    } else {
+                        "hub"
+                    }
                 && e.outcome.as_deref().unwrap().contains(&hash)));
         let detail = rig.hub.owner_prompts(&rig.run).await.unwrap();
         assert!(serde_json::to_string(&detail)
