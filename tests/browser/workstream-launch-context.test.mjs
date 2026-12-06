@@ -62,6 +62,17 @@ try {
  await page.evaluate(d=>post('/projects/p2/execution',{default_host:null,checkouts:{local:d}}),dirOwner);
  const after=(await runs()).find(r=>r.id===accepted.run.id);assert.equal(after.cwd,dirB,'historical launch value is unchanged by later project edits');
  assert.equal((await runs()).length,1,'refusals created no run');
+ // 6. Workflow defaults resolve each project's own checkout (server-side preview), identical to direct resolution.
+ for(const [project,ws,expected] of [['p1','w1',dirA],['p2','w2',dirOwner]]){
+  const id=await page.evaluate(async(project)=>{await post('/projects/'+project+'/workflows',{workflow_id:null,name:'Default flow',instructions:'Do the task',agent_kind:null,cli:'claude',model:null,host:null});await refresh(true);return D.workflows.find(f=>f.project_id===project)?.id;},project);
+  assert(id,'workflow created for '+project);
+  const preview=await page.evaluate(async(ws,id)=>{const r=await post('/workstreams/'+ws+'/preview',{workflow_id:id,agent_kind:null,prompt:'x'});return r.preview;},ws,id);
+  assert.equal(preview.cwd,expected,'workflow preview uses the owning project checkout');
+ }
+ // 7. Reload drops drafts; the blank form still resolves the same project checkout, and no global draft remains.
+ await page.reload();await page.waitForSelector('#top:not([hidden])');await open('w2');
+ assert.equal(await page.$eval(field('w2','cwd'),e=>e.value),'');assert.equal(await page.evaluate(()=>localStorage.getItem('drover.cwd')),null);
+ assert((await page.$eval(field('w2','cwd'),e=>e.placeholder)).includes(dirOwner),'reload shows the current project checkout');
  if(evidence)writeFileSync(join(evidence,'workstream-launch-context.json'),JSON.stringify({scope:'synthetic',identity,launchPosts},null,2)+'\n');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed',scope:'synthetic',identity,browser:await browser.version()}));
