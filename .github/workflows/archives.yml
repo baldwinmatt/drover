@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - tools/package-release.py
+      - rust-toolchain.toml
       - .github/workflows/archives.yml
 
 permissions:
@@ -37,7 +38,7 @@ jobs:
         run: python3 tools/package-release.py --revision HEAD --out "$RUNNER_TEMP/candidate"
       - name: Check the build label and glibc floor
         run: |
-          set -eu
+          set -euo pipefail
           dir="$RUNNER_TEMP/check"
           mkdir "$dir"
           set -- "$RUNNER_TEMP"/candidate/drover-*-"${{ matrix.target }}".tar.gz
@@ -46,7 +47,9 @@ jobs:
           "$dir/drover" --version
           "$dir/drover" --version | grep -q 'clean build'
           if [ "$RUNNER_OS" = Linux ]; then
-            max=$(objdump -T "$dir/drover" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+            symbols=$(objdump -T "$dir/drover")
+            max=$(printf '%s\n' "$symbols" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+            test -n "$max" || { echo "No GLIBC_ symbol versions found; cannot check the floor" >&2; exit 1; }
             echo "Highest glibc symbol version: $max"
             test "$(printf '%s\n2.35\n' "$max" | sort -V | tail -1)" = 2.35
           fi
