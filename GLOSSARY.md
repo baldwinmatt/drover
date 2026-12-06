@@ -73,3 +73,6 @@ An agent run seeded from an attached document, which reads it and asks the owner
 
 **Archive**  
 An explicit owner action that hides a finished or failed run from the default lists. It never exits a pane or resolves a ticket, and **Restore** reverses it.
+
+**Detach**  
+An explicit owner action that permanently stops tracking a map and keeps its source file. Runs and history that referred to the map are kept, and re-registering the same source starts clean. Unlike **Archive**, it cannot be restored.
