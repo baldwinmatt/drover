@@ -729,6 +729,7 @@ struct Hub {
     github_observations: tokio::sync::Mutex<()>,
     github_session: Arc<Mutex<crate::github::Session>>,
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
+    absences: crate::run_controls::AbsenceTracker,
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     source_observations: MapObservationLocks,
     local_map_reads: Arc<Mutex<HashSet<String>>>,
@@ -2340,7 +2341,7 @@ impl Hub {
     async fn view(&self, mut run: Run, panes: &Result<Vec<Pane>, HerdrError>) -> RunView {
         // Summary/detail/background reads reconcile the same native evidence
         // as controls; opening a control sheet is never required to see exit.
-        match self.record_run_observation(&run, panes) {
+        match self.record_view_observation(&run, panes) {
             Ok(updated) => run = updated,
             Err(error) => {
                 eprintln!(
@@ -2423,6 +2424,23 @@ impl Hub {
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
     ) -> Result<Run> {
+        self.record_observation(expected, panes, true)
+    }
+    /// Read-only views reconcile approval and attention but never record an
+    /// exit: a GET must not persist state that authorizes archive or disables controls.
+    fn record_view_observation(
+        &self,
+        expected: &Run,
+        panes: &Result<Vec<Pane>, HerdrError>,
+    ) -> Result<Run> {
+        self.record_observation(expected, panes, false)
+    }
+    fn record_observation(
+        &self,
+        expected: &Run,
+        panes: &Result<Vec<Pane>, HerdrError>,
+        may_record_exit: bool,
+    ) -> Result<Run> {
         use crate::run_controls::Identity;
         let endpoint = self.endpoint_for_run(expected).ok();
         let mut store = self.store.lock().unwrap();
@@ -2449,6 +2467,19 @@ impl Hub {
                     .map(|live| crate::continuation::observe(&current, live, &endpoint.session()))
             })
             .unwrap_or_default();
+        let mut observation = observation;
+        if observation.absent() && current.exited_ms.is_none() {
+            let confirmed = may_record_exit
+                && self
+                    .absences
+                    .observe(&current.id, true, panes.is_ok(), crate::state::now_ms());
+            if !confirmed {
+                observation.withhold_absence();
+            }
+        } else if may_record_exit {
+            self.absences
+                .observe(&current.id, false, panes.is_ok(), crate::state::now_ms());
+        }
         let active = current.completion_needs_attention()
             || !current.unacknowledged_input_ids().is_empty()
             || (current.status == RunStatus::Launching
@@ -6451,6 +6482,7 @@ pub async fn run_configured(
         github_observations: tokio::sync::Mutex::new(()),
         github_session: Default::default(),
         reconcile_retries: Default::default(),
+        absences: Default::default(),
         source_launches: Default::default(),
         source_observations: Mutex::new(HashMap::new()),
         local_map_reads: Arc::default(),
@@ -8624,6 +8656,7 @@ mod tests {
             github_observations: tokio::sync::Mutex::new(()),
             github_session: Default::default(),
             reconcile_retries: Default::default(),
+            absences: Default::default(),
             source_launches: Default::default(),
             source_observations: Mutex::new(HashMap::new()),
             local_map_reads: Arc::default(),
@@ -11624,6 +11657,63 @@ esac
         .expect("abandoned answer wait remained active");
     }
     #[tokio::test]
+    async fn a_transient_missing_snapshot_never_marks_a_live_run_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let run = {
+            let mut store = h.store.lock().unwrap();
+            let project = store.create_project("P").unwrap();
+            let workstream = store.create_workstream(&project.id, "W").unwrap();
+            let run = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.pane_id = Some("w1:p1".into());
+                    r.terminal_id = Some("original".into());
+                    r.agent_session = Some("native".into());
+                })
+                .unwrap();
+            store.data.runs[0].clone()
+        };
+        let live: Pane = serde_json::from_value(serde_json::json!({"pane_id":"w1:p1","terminal_id":"original","agent":"claude","agent_session":"native","agent_status":"working","focused":false})).unwrap();
+        let live = Ok(vec![live]);
+        let gone: Result<Vec<Pane>, HerdrError> = Ok(Vec::new());
+        let exited = |h: &Hub| h.recorded_run(&run.id).unwrap().exited_ms.is_some();
+        let before = std::fs::read(dir.path().join("state.json")).ok();
+
+        // Read-only GETs never write, however often the pane is missing.
+        for _ in 0..3 {
+            let _ = h.view(run.clone(), &gone).await;
+        }
+        assert!(!exited(&h));
+        assert_eq!(std::fs::read(dir.path().join("state.json")).ok(), before);
+
+        // A single missing snapshot is only pending. Even immediate repeats
+        // (the same snapshot shared by overlapping requests) do not confirm.
+        h.record_attention_observation(LOCAL_HOST, &gone);
+        h.record_attention_observation(LOCAL_HOST, &gone);
+        assert!(!exited(&h));
+
+        // A recovered pane clears the pending absence, so the next miss is again a first.
+        h.absences.with_gap_ms(0);
+        h.record_attention_observation(LOCAL_HOST, &live);
+        h.record_attention_observation(LOCAL_HOST, &gone);
+        assert!(!exited(&h), "recovery must clear the pending absence");
+        // An unreadable snapshot neither clears nor confirms.
+        let unavailable = Err(HerdrError {
+            kind: "unavailable".into(),
+            message: "offline".into(),
+        });
+        h.record_attention_observation(LOCAL_HOST, &unavailable);
+        assert!(!exited(&h));
+
+        // Two consecutive absences, far enough apart, still record the exit.
+        h.record_attention_observation(LOCAL_HOST, &gone);
+        assert!(exited(&h));
+    }
+    #[tokio::test]
     async fn shared_native_observation_records_natural_exit_without_controls_and_refuses_unknowns()
     {
         use crate::run_controls::{Action, Attempt, Identity, Outcome};
@@ -11708,13 +11798,18 @@ esac
                     std::fs::remove_file(dir.path().join("state.json")).unwrap();
                     std::fs::create_dir(dir.path().join("state.json")).unwrap();
                 }
+                h.absences.with_gap_ms(0);
                 if boundary == "background" {
+                    // One absent snapshot is only pending; the second confirms.
+                    h.record_attention_observation(LOCAL_HOST, &panes);
                     h.record_attention_observation(LOCAL_HOST, &panes);
                 } else {
+                    // Read-only GETs never record an exit, however often they repeat.
+                    let _ = h.view(run.clone(), &panes).await;
                     let _ = h.view(run.clone(), &panes).await;
                 }
                 let stored = h.recorded_run(&run.id).unwrap();
-                let exited = matches!(mode, "same-shell" | "gone");
+                let exited = boundary == "background" && matches!(mode, "same-shell" | "gone");
                 assert_eq!(stored.exited_ms.is_some(), exited, "{boundary}/{mode}");
                 assert_eq!(
                     stored.control_actions[0].outcome == Outcome::Confirmed,

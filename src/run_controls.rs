@@ -57,6 +57,14 @@ impl Observation {
             idle,
         }
     }
+    pub fn absent(&self) -> bool {
+        self.absent
+    }
+    /// Withhold an absence that is not yet confirmed. Everything else the
+    /// observation saw (approval, idle, verification) is unaffected.
+    pub fn withhold_absence(&mut self) {
+        self.absent = false;
+    }
     pub fn reconcile(&self, run: &mut Run) {
         run.observe_native_approval(self.approval);
         if self.absent && run.exited_ms.is_none() {
@@ -91,6 +99,59 @@ impl Observation {
     }
     pub fn native_blocked(&self) -> bool {
         self.approval == Some(true)
+    }
+}
+
+/// How long a first absent observation must stand before a second one confirms
+/// it. The monitor polls every two seconds, so consecutive polls always satisfy
+/// this, while two reads of one snapshot or of one transient gap do not.
+pub const ABSENCE_CONFIRM_MS: u64 = 1_500;
+
+/// In-memory pending absences, keyed by run. One absent snapshot is never
+/// enough to record an exit: a transient missing pane or agent would otherwise
+/// disable controls and enable the exited-shell archive proof for a live run.
+/// Pending state is deliberately not persisted; a restart starts over.
+pub struct AbsenceTracker {
+    gap_ms: std::sync::atomic::AtomicU64,
+    pending: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+impl Default for AbsenceTracker {
+    fn default() -> Self {
+        Self {
+            gap_ms: ABSENCE_CONFIRM_MS.into(),
+            pending: Default::default(),
+        }
+    }
+}
+impl AbsenceTracker {
+    #[cfg(test)]
+    pub fn with_gap_ms(&self, gap_ms: u64) {
+        self.gap_ms
+            .store(gap_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Record one snapshot-level observation; true when the absence is confirmed.
+    /// `snapshot_ok` is false when Herdr was unreadable, which neither confirms
+    /// nor clears a pending absence. A present pane clears it.
+    pub fn observe(&self, run_id: &str, absent: bool, snapshot_ok: bool, now_ms: u64) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if !absent {
+            if snapshot_ok {
+                pending.remove(run_id);
+            }
+            return false;
+        }
+        let gap = self.gap_ms.load(std::sync::atomic::Ordering::SeqCst);
+        match pending.get(run_id) {
+            Some(first) if now_ms.saturating_sub(*first) >= gap => {
+                pending.remove(run_id);
+                true
+            }
+            Some(_) => false,
+            None => {
+                pending.insert(run_id.to_string(), now_ms);
+                false
+            }
+        }
     }
 }
 
