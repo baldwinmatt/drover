@@ -11808,6 +11808,65 @@ mod owner_prompts {
         let (status, _, reply) = req(hub.port, "POST", &drop, &host, Some(&cookie), Some("{}"));
         assert_eq!(status, 200, "{reply}");
         assert_eq!(json(&reply)["owner_prompts"][0]["state"], "dropped");
+        // Edit: login required, unknown fields refused, success, and a refused state.
+        let edit_path = |id: &str| format!("{path}/{id}/edit");
+        let (_, _, _) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(r#"{"request_id":"r2","content":"before"}"#),
+        );
+        let edit = edit_path("r2");
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            &edit,
+            &host,
+            None,
+            Some(r#"{"content":"after"}"#),
+        );
+        assert_eq!(status, 401, "edit needs the owner session");
+        for extra in [
+            r#","origin":"agent""#,
+            r#","state":"delivered""#,
+            r#","request_id":"x""#,
+        ] {
+            let (status, _, _) = req(
+                hub.port,
+                "POST",
+                &edit,
+                &host,
+                Some(&cookie),
+                Some(&format!(r#"{{"content":"after"{extra}}}"#)),
+            );
+            assert!((400..500).contains(&status), "{extra}");
+        }
+        let (_, _, unchanged) = req(hub.port, "GET", path, &host, Some(&cookie), None);
+        assert_eq!(json(&unchanged)["owner_prompts"][1]["content"], "before");
+        let (status, _, reply) = req(
+            hub.port,
+            "POST",
+            &edit,
+            &host,
+            Some(&cookie),
+            Some(r#"{"content":"after"}"#),
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(json(&reply)["owner_prompts"][1]["content"], "after");
+        assert_eq!(json(&reply)["owner_prompts"][1]["revision"], 1);
+        // A dropped prompt is a refused state.
+        let (status, _, reply) = req(
+            hub.port,
+            "POST",
+            &edit_path("r1"),
+            &host,
+            Some(&cookie),
+            Some(r#"{"content":"too late"}"#),
+        );
+        assert!((400..500).contains(&status), "{reply}");
+        assert!(reply.contains("dropped"), "{reply}");
     }
 }
 

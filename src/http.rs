@@ -183,6 +183,10 @@ fn build_router(
             post(drop_owner_prompt),
         )
         .route(
+            "/runs/:id/owner-prompts/:request_id/edit",
+            post(edit_owner_prompt),
+        )
+        .route(
             "/runs/:id/uncertainty/ack",
             post(acknowledge_uncertain_input),
         )
@@ -1104,6 +1108,26 @@ async fn queue_owner_prompt(
         Request::QueueOwnerPrompt {
             run_id: id,
             request_id: b.request_id,
+            content: b.content,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditPromptBody {
+    content: String,
+}
+async fn edit_owner_prompt(
+    State(app): State<Shared>,
+    Path((id, request_id)): Path<(String, String)>,
+    Json(b): Json<EditPromptBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::EditOwnerPrompt {
+            run_id: id,
+            request_id,
             content: b.content,
         },
     )
