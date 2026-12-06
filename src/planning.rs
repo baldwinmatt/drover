@@ -3425,6 +3425,112 @@ mod tests {
             assert_eq!(released, original);
         }
     }
+    fn big_ticket(d: &Path, n: u32, status_extra: &str, size: usize) -> PathBuf {
+        let path = d.join(format!("issues/{n:02}-big.md"));
+        let head = format!("# Big {n}\n\nType: build\nStatus: open\n{status_extra}\n## Body\n");
+        let pad = size - head.len();
+        std::fs::write(&path, format!("{head}{}", "x".repeat(pad))).unwrap();
+        path
+    }
+    #[test]
+    fn reported_93399_byte_ticket_is_readable_claimable_and_independent() {
+        let d = fixture();
+        let big = big_ticket(d.path(), 6, "", 93_399);
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), 93_399);
+        let snapshot = read(d.path());
+        let by = |n| snapshot.tickets.iter().find(|t| t.number == n).unwrap();
+        assert!(by(6).dispatch_eligible());
+        assert!(by(2).dispatch_eligible());
+        let before = std::fs::read(&big).unwrap();
+        for token in ["big-claim"] {
+            execute_sync(SourceOperation::Claim {
+                checkout: d.path().to_str().unwrap().into(),
+                path: "map.md".into(),
+                ticket: 6,
+                revision: snapshot.revision.clone(),
+                token: token.into(),
+            })
+            .unwrap();
+        }
+        let claimed = std::fs::read_to_string(&big).unwrap();
+        assert!(claimed.len() > before.len() && claimed.contains("Drover claim: big-claim"));
+        execute_sync(SourceOperation::Release {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 6,
+            token: "big-claim".into(),
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&big).unwrap(), before);
+    }
+    #[test]
+    fn unsupported_ticket_is_isolated_and_never_unblocks_dependents() {
+        let d = fixture();
+        let huge = big_ticket(d.path(), 6, "", 200 * 1024);
+        std::fs::write(
+            d.path().join("issues/07-dep.md"),
+            "# Dep\n\nType: task\nStatus: open\nBlocked by: 6\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("issues/08-dep2.md"),
+            "# Dep2\n\nType: task\nStatus: open\nBlocked by: 7\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&huge).unwrap();
+        let snapshot = read(d.path());
+        let by = |n| snapshot.tickets.iter().find(|t| t.number == n).unwrap();
+        assert!(by(2).dispatch_eligible());
+        assert!(by(1).dispatch_eligible());
+        assert_eq!(by(6).status, "unreadable");
+        assert!(by(6).reason.as_deref().unwrap().contains("128 KiB"));
+        assert!(by(6).path.ends_with("06-big.md"));
+        assert!(!by(6).dispatch_eligible());
+        assert!(!by(7).dispatch_eligible());
+        assert!(!by(8).dispatch_eligible());
+        let claim = |ticket, revision: &str| {
+            execute_sync(SourceOperation::Claim {
+                checkout: d.path().to_str().unwrap().into(),
+                path: "map.md".into(),
+                ticket,
+                revision: revision.into(),
+                token: "iso".into(),
+            })
+        };
+        assert!(claim(6, &snapshot.revision).is_err());
+        assert!(claim(7, &snapshot.revision).is_err());
+        assert_eq!(std::fs::read(&huge).unwrap(), before);
+        claim(2, &snapshot.revision).unwrap();
+    }
+    #[test]
+    fn source_growing_past_the_limit_after_preview_cannot_be_claimed() {
+        let d = fixture();
+        let big = big_ticket(d.path(), 6, "", 93_399);
+        let preview = read(d.path());
+        std::fs::write(&big, "x".repeat(200 * 1024)).unwrap();
+        let before = std::fs::read(&big).unwrap();
+        assert!(execute_sync(SourceOperation::Claim {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 6,
+            revision: preview.revision,
+            token: "late".into(),
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&big).unwrap(), before);
+        assert!(read(d.path()).tickets.iter().any(|t| t.number == 2 && t.dispatch_eligible()));
+    }
+    #[test]
+    fn aggregate_source_budget_marks_later_tickets_unreadable() {
+        let d = fixture();
+        for n in 6..=40 {
+            big_ticket(d.path(), n, "", MAX_FILE as usize - 16);
+        }
+        let snapshot = read(d.path());
+        assert!(snapshot.tickets.iter().any(|t| t.status == "unreadable"
+            && t.reason.as_deref().unwrap().contains("budget")));
+        assert!(snapshot.tickets.iter().any(|t| t.number == 1 && t.dispatch_eligible()));
+    }
     #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
         let d = fixture();
