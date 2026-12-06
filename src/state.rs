@@ -876,8 +876,14 @@ impl Store {
         f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
-        crate::sync_committed_parent(&self.path);
-        Ok(())
+        // Rename has committed; a real sync failure fails this save so callers
+        // roll back memory and the owner is told durability was not confirmed.
+        crate::sync_parent(&self.path).with_context(|| {
+            format!(
+                "state {} was written but its directory sync failed; durability is not confirmed",
+                self.path.display()
+            )
+        })
     }
     fn flush_ledger(&mut self) {
         if self.data.ledger_outbox.is_empty()
@@ -3509,5 +3515,27 @@ mod slug_tests {
         assert!(s.edit_project(&p.id, "Changed", "changed").is_err());
         assert!(s.edit_workstream(&w.id, "Changed", "changed").is_err());
         assert_eq!(s.data, old);
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn a_real_directory_sync_error_fails_the_save_and_rolls_back_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        store.create_project("Before").unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            let error = store.create_project("Lost").unwrap_err();
+            assert!(format!("{error:#}").contains("durability is not confirmed"));
+        }
+        assert_eq!(store.data.projects.len(), 1, "memory must roll back");
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EINVAL);
+            store.create_project("Tolerated").unwrap();
+        }
+        assert_eq!(store.data.projects.len(), 2);
     }
 }

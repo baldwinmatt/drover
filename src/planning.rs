@@ -717,7 +717,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
 }
 fn ensure_state_directory(path: &Path) -> Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => crate::sync_parent(path)?,
+        Ok(()) => crate::sync_landed_parent(path)?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
@@ -741,7 +741,7 @@ fn ignored_state_directory(parent: &Path) -> Result<PathBuf> {
         Ok(mut file) => {
             file.write_all(b"*\n")?;
             file.sync_all()?;
-            crate::sync_parent(&ignore)?;
+            crate::sync_landed_parent(&ignore)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
             read_text(&ignore)?.lines().any(|line| line == "*"),
@@ -831,8 +831,8 @@ fn replace(path: &Path, text: &str) -> Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
-        Ok(())
+        // The rename committed: a failure here must say the new text is in place.
+        crate::sync_landed_parent(path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
@@ -1051,7 +1051,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                 Ok(mut file) => {
                     file.write_all(b"cancelled\n")?;
                     file.sync_all()?;
-                    crate::sync_parent(&cancelled)?;
+                    crate::sync_landed_parent(&cancelled)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
@@ -1177,7 +1177,7 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         .open(&cancelled)?;
                     file.write_all(b"refused before writing\n")?;
                     file.sync_all()?;
-                    crate::sync_parent(&cancelled)?;
+                    crate::sync_landed_parent(&cancelled)?;
                     return Err(DecisionRefused(e.to_string()).into());
                 }
                 Err(e) => return Err(e),
@@ -3912,5 +3912,43 @@ mod auto_close_evidence_tests {
             &text.replace("Review before close: yes", "Review before close: maybe")
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn a_failed_directory_sync_after_a_ticket_rename_says_the_change_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = dir.path().join("01-demo.md");
+        std::fs::write(&ticket, "# Demo\nStatus: open\n").unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            let error = replace(&ticket, "# Demo\nStatus: claimed\n").unwrap_err();
+            assert!(
+                error.downcast_ref::<crate::ChangeLanded>().is_some(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("landed"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&ticket).unwrap(),
+            "# Demo\nStatus: claimed\n",
+            "the new status really is on disk"
+        );
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EINVAL);
+            replace(&ticket, "# Demo\nStatus: open\n").unwrap();
+        }
+    }
+    #[test]
+    fn state_directory_creation_reports_a_landed_directory_on_real_sync_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".drover-planning");
+        let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+        let error = ensure_state_directory(&state).unwrap_err();
+        assert!(error.downcast_ref::<crate::ChangeLanded>().is_some());
+        assert!(state.is_dir());
     }
 }

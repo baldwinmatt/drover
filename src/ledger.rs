@@ -1048,8 +1048,7 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
     still_authoritative(&file, path)?;
     // Repeat this on retries too: a previous attempt may have created the
     // file and failed before its directory entry became durable.
-    crate::sync_committed_parent(path);
-    Ok(())
+    crate::sync_parent(path)
 }
 
 /// Remove all pending IDs in one replacement, preserving unparseable bytes.
@@ -1078,8 +1077,7 @@ pub(crate) fn purge(path: &Path, ids: &BTreeSet<String>) -> Result<()> {
         file.sync_all()?;
         still_authoritative(&source, path)?;
         std::fs::rename(&tmp, path)?;
-        crate::sync_committed_parent(path);
-        Ok(())
+        crate::sync_parent(path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
@@ -1347,5 +1345,23 @@ mod tests {
         drop(s);
         let s = Store::open(&path).unwrap();
         assert!(s.ledger_events().unwrap().iter().all(|e| e.id != event.id));
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn flush_and_purge_return_real_directory_sync_errors_but_tolerate_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            assert!(flush(&path, &[], &BTreeSet::new()).is_err());
+        }
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::ENOSYS);
+            flush(&path, &[], &BTreeSet::new()).unwrap();
+        }
     }
 }

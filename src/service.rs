@@ -659,9 +659,9 @@ pub async fn execute(dir: &Path, action: Action) -> Result<Status> {
             // Recheck bytes immediately before removing only our integration.
             value.validate(&dir)?;
             std::fs::remove_file(&value.unit_path)?;
-            crate::sync_parent(&value.unit_path)?;
+            crate::sync_landed_parent(&value.unit_path)?;
             std::fs::remove_file(manifest(&dir))?;
-            crate::sync_parent(&manifest(&dir))?;
+            crate::sync_landed_parent(&manifest(&dir))?;
             if value.manager == Manager::Systemd {
                 checked("/usr/bin/systemctl", &["--user", "daemon-reload"]).await?;
             }
@@ -1443,5 +1443,26 @@ mod tests {
                 PathBuf::from("/owned/install")
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn a_real_directory_sync_error_restores_the_previous_service_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.json");
+        write_private(&path, b"old").unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            assert!(write_private(&path, b"new").is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::ENOTSUP);
+            write_private(&path, b"new").unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 }

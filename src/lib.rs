@@ -75,15 +75,90 @@ pub mod doctor;
 pub mod recovery;
 pub mod run_list;
 
-/// Make a renamed or newly created directory entry durable.
+/// Errors meaning only that this filesystem or descriptor cannot fsync a
+/// directory. Anything else (EIO, ENOSPC, EDQUOT, ...) is a real failure.
+pub(crate) fn directory_sync_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [
+            libc::EINVAL,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::EBADF,
+        ]
+        .contains(&code)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SYNC_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+/// Makes this thread's directory syncs fail with `errno` until dropped.
+#[cfg(test)]
+pub(crate) struct DirectorySyncFault;
+#[cfg(test)]
+impl DirectorySyncFault {
+    pub(crate) fn inject(errno: i32) -> Self {
+        DIRECTORY_SYNC_FAULT.with(|fault| fault.set(Some(errno)));
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for DirectorySyncFault {
+    fn drop(&mut self) {
+        DIRECTORY_SYNC_FAULT.with(|fault| fault.set(None));
+    }
+}
+
+/// The one parent-directory sync used after every tmp+rename or create. It
+/// tolerates only "directory fsync unsupported" errors; a real I/O error is
+/// returned for the caller to roll back, or to report that the change landed.
 pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
-    std::fs::File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new(".")),
-    )?
-    .sync_all()?;
-    Ok(())
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let synced = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(code) = DIRECTORY_SYNC_FAULT.with(|fault| fault.get()) {
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
+        std::fs::File::open(directory)?.sync_all()
+    })();
+    match synced {
+        Err(error) if !directory_sync_unsupported(&error) => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// For changes that cannot be undone after their rename or removal: a failed
+/// directory sync must say the change landed, never that it did not happen.
+#[derive(Debug)]
+pub struct ChangeLanded {
+    pub path: std::path::PathBuf,
+    pub source: anyhow::Error,
+}
+impl std::fmt::Display for ChangeLanded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The change to {} landed, but its directory could not be synced ({:#}); it may not survive a power loss. Inspect the file before retrying; nothing was rolled back",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+impl std::error::Error for ChangeLanded {}
+/// `sync_parent` for an already committed, non-rollbackable change.
+pub(crate) fn sync_landed_parent(path: &std::path::Path) -> anyhow::Result<()> {
+    sync_parent(path).map_err(|source| {
+        ChangeLanded {
+            path: path.into(),
+            source,
+        }
+        .into()
+    })
 }
 
 /// A transient connection or descriptor shortage must not stop the Unix server.
@@ -201,30 +276,6 @@ async fn filesystem_probe_within<T: Send + 'static>(
     })?
 }
 
-/// Rename has committed: a parent-sync failure cannot roll back that file.
-/// Retry transient errors, and tolerate filesystems without directory fsync.
-pub(crate) fn sync_committed_parent(path: &std::path::Path) {
-    for attempt in 0..2 {
-        match sync_parent(path) {
-            Ok(()) => return,
-            Err(error) => {
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(|e| e.raw_os_error())
-                    .is_some_and(|code| [libc::EINVAL, libc::ENOTSUP, libc::EBADF].contains(&code))
-                {
-                    return;
-                }
-                eprintln!(
-                    "committed {} but parent directory sync failed (attempt {}): {error:#}",
-                    path.display(),
-                    attempt + 1
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod filesystem_worker_tests {
     use super::*;
@@ -321,3 +372,45 @@ pub mod startup;
 pub mod cli_auth;
 
 pub mod cli_launch;
+
+#[cfg(test)]
+mod directory_sync_tests {
+    use super::*;
+
+    #[test]
+    fn only_unsupported_directory_sync_errors_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        for errno in [
+            libc::EINVAL,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::EBADF,
+        ] {
+            let _fault = DirectorySyncFault::inject(errno);
+            sync_parent(&file).unwrap_or_else(|e| panic!("errno {errno} must be tolerated: {e}"));
+        }
+        for errno in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EACCES] {
+            let _fault = DirectorySyncFault::inject(errno);
+            let error = sync_parent(&file).expect_err("a real I/O error must propagate");
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|e| e.raw_os_error()),
+                Some(errno)
+            );
+        }
+        sync_parent(&file).unwrap();
+    }
+
+    #[test]
+    fn a_landed_change_error_says_the_change_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let _fault = DirectorySyncFault::inject(libc::EIO);
+        let error = sync_landed_parent(&dir.path().join("f")).unwrap_err();
+        assert!(error.downcast_ref::<ChangeLanded>().is_some());
+        let message = format!("{error:#}");
+        assert!(message.contains("landed") && message.contains("nothing was rolled back"));
+    }
+}

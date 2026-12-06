@@ -164,8 +164,7 @@ impl Journal {
         f.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
         drop(f);
-        crate::sync_committed_parent(&self.path);
-        Ok(())
+        crate::sync_parent(&self.path)
     }
 }
 
@@ -216,7 +215,8 @@ pub fn load_or_create_id(dir: &Path) -> Result<String> {
         .with_context(|| format!("syncing spoke identity {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)?;
     drop(file);
-    crate::sync_committed_parent(&path);
+    // The identity file exists now; a retry reuses it.
+    crate::sync_landed_parent(&path)?;
     Ok(id)
 }
 

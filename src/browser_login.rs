@@ -194,7 +194,7 @@ pub fn publish_locator(dir: &Path, socket: &Path) -> Result<()> {
         file.write_all(serde_json::to_vec(&locator)?.as_slice())?;
         file.sync_all()?;
         std::fs::rename(&temporary, crate::state::login_control_path(dir))?;
-        crate::sync_parent(&crate::state::login_control_path(dir))
+        crate::sync_landed_parent(&crate::state::login_control_path(dir))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
@@ -321,5 +321,27 @@ mod tests {
                 .count(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn a_failed_directory_sync_after_publishing_the_locator_says_it_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        std::fs::write(&socket, b"").unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            let error = publish_locator(dir.path(), &socket).unwrap_err();
+            assert!(
+                error.downcast_ref::<crate::ChangeLanded>().is_some(),
+                "{error:#}"
+            );
+        }
+        assert!(crate::state::login_control_path(dir.path()).exists());
+        let _fault = crate::DirectorySyncFault::inject(libc::EINVAL);
+        publish_locator(dir.path(), &socket).unwrap();
     }
 }

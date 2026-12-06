@@ -615,3 +615,33 @@ mod tests {
         assert_eq!(frozen.cli, "codex");
     }
 }
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn a_real_directory_sync_error_restores_the_previous_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::open(dir.path(), Default::default()).unwrap();
+        let mut config = Config::default();
+        config.restart.herdr_session = "first".into();
+        settings
+            .save(settings.document.revision, config.clone())
+            .unwrap();
+        let path = dir.path().join("config.json");
+        let previous = std::fs::read(&path).unwrap();
+        let revision = settings.document.revision;
+        config.restart.herdr_session = "second".into();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            assert!(settings.save(revision, config.clone()).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), previous, "file rolled back");
+        assert_eq!(settings.document.revision, revision, "memory rolled back");
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EBADF);
+            settings.save(revision, config).unwrap();
+        }
+        assert_ne!(std::fs::read(&path).unwrap(), previous);
+    }
+}

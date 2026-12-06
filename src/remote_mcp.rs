@@ -234,8 +234,7 @@ fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
     f.sync_all()?;
     std::fs::rename(tmp, path)?;
     drop(f);
-    crate::sync_committed_parent(path);
-    Ok(())
+    crate::sync_parent(path)
 }
 fn event(d: &mut Data, run: &str, payload: RemotePayload) {
     d.next_sequence += 1;
@@ -2628,5 +2627,21 @@ mod tests {
             .run
             .herdr_target
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    #[test]
+    fn private_json_returns_real_directory_sync_errors_and_tolerates_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.json");
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            assert!(private_json(&path, &1).is_err());
+        }
+        let _fault = crate::DirectorySyncFault::inject(libc::EOPNOTSUPP);
+        private_json(&path, &1).unwrap();
     }
 }

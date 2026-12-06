@@ -9349,7 +9349,7 @@ fn adopting_a_pane_mid_launch_is_refused() {
 }
 
 #[test]
-fn directory_sync_failure_after_rename_keeps_priority_committed() {
+fn a_real_directory_sync_failure_fails_the_priority_change_and_rolls_back_memory() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("directory-fault");
@@ -9365,10 +9365,34 @@ fn directory_sync_failure_after_rename_keeps_priority_committed() {
         ),
         ("TEST_FAIL_DIR_SYNC", armed.to_str().unwrap()),
     ];
-    let mut h = start_with(&state, "demo", &env);
+    let h = start_with(&state, "demo", &env);
     let c = login(&h);
     let w = workstream(&h, &c);
+    let before = get(&h, &c, "/api/overview")["workstreams"][0]["priority"].clone();
     std::fs::write(&armed, "fail directory syncs").unwrap();
+    let (status, reply) = post(
+        &h,
+        &c,
+        &format!("/api/workstreams/{w}/priority"),
+        r#"{"priority":"now"}"#,
+    );
+    assert_ne!(
+        status, 200,
+        "a persistent EIO must not be swallowed: {reply}"
+    );
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("durability is not confirmed"),
+        "{reply}"
+    );
+    assert_eq!(
+        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
+        before,
+        "memory rolled back"
+    );
+    std::fs::remove_file(&armed).unwrap();
     let (status, _) = post(
         &h,
         &c,
@@ -9376,15 +9400,6 @@ fn directory_sync_failure_after_rename_keeps_priority_committed() {
         r#"{"priority":"now"}"#,
     );
     assert_eq!(status, 200);
-    assert_eq!(
-        get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
-        "now"
-    );
-    std::fs::remove_file(&armed).unwrap();
-    h.child.kill().unwrap();
-    h.child.wait().unwrap();
-    h = start_with(&state, "demo", &env);
-    let c = login(&h);
     assert_eq!(
         get(&h, &c, "/api/overview")["workstreams"][0]["priority"],
         "now"
@@ -10018,7 +10033,7 @@ fn spoke_rpc(spoke: &Spoke, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
-fn spoke_directory_sync_failure_after_rename_keeps_memory_and_disk_consistent() {
+fn a_real_directory_sync_failure_refuses_the_spoke_request_and_a_retry_runs_it_once() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("armed");
@@ -10038,12 +10053,18 @@ fn spoke_directory_sync_failure_after_rename_keeps_memory_and_disk_consistent() 
     );
     std::fs::write(&armed, "fail").unwrap();
     let request = serde_json::json!({"op":"create_tab","request_id":"committed","workspace":"demo","cwd":"/tmp","label":"committed"});
-    let reply = spoke_rpc(&spoke, request.clone());
+    let refused = spoke_rpc(&spoke, request.clone());
     std::fs::remove_file(&armed).unwrap();
-    assert_eq!(
-        reply["ok"], true,
-        "rename committed but operation reported failure: {reply}"
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("so it was not run"),
+        "{refused}"
     );
+    let reply = spoke_rpc(&spoke, request.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(spoke_rpc(&spoke, request), reply);
     let disk = json(&std::fs::read_to_string(dir.path().join("spoke/journal.json")).unwrap());
     assert_eq!(disk["committed"]["reply"], reply);
