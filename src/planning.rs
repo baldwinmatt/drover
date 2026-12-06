@@ -2715,6 +2715,87 @@ mod tests {
             DecisionPhase::Committed
         );
     }
+    fn claimed_owner_ticket(d: &tempfile::TempDir, token: &str) -> (Store, MapSource) {
+        let (mut s, source, _, _) = reuse_fixture(d);
+        let path = d.path().join("issues/05-ticket.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "Status: open\n",
+                &format!("Status: claimed\nDrover claim: {token}\n"),
+            ),
+        )
+        .unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        (s, source)
+    }
+    fn resolve_five(d: &Path, answer: &str) -> Result<SourceReply> {
+        let snapshot = read(d);
+        execute_sync(SourceOperation::Resolve {
+            checkout: d.to_str().unwrap().into(),
+            path: "map.md".into(),
+            location: snapshot.location,
+            ticket: 5,
+            revision: snapshot.revision,
+            request_id: "decide-claimed".into(),
+            answer: answer.into(),
+        })
+    }
+    #[test]
+    fn an_external_or_stale_claim_is_not_a_pending_decision_and_cannot_be_resolved() {
+        for token in ["external", "stale-run-gone"] {
+            let d = fixture();
+            let (s, _) = claimed_owner_ticket(&d, token);
+            let t = s.data.planning.maps[0]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .tickets
+                .iter()
+                .find(|t| t.number == 5)
+                .unwrap()
+                .clone();
+            assert_eq!(t.reason.as_deref(), Some("claimed"), "real snapshot reason");
+            assert!(!t.decision_pending(), "{token}");
+            assert_eq!(t.decision_since_ms, None, "{token}");
+            let before = std::fs::read(d.path().join("issues/05-ticket.md")).unwrap();
+            let map_before = std::fs::read(d.path().join("map.md")).unwrap();
+            assert!(resolve_five(d.path(), "Use green").is_err(), "{token}");
+            assert_eq!(
+                std::fs::read(d.path().join("issues/05-ticket.md")).unwrap(),
+                before
+            );
+            assert_eq!(std::fs::read(d.path().join("map.md")).unwrap(), map_before);
+        }
+    }
+    #[test]
+    fn a_claim_held_by_a_run_of_this_map_stays_a_pending_decision() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        map_run(&mut s, 5, "run-token");
+        let snapshot = read(d.path());
+        execute_sync(SourceOperation::Claim {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 5,
+            revision: snapshot.revision,
+            token: "run-token".into(),
+        })
+        .unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let t = s.data.planning.maps[0]
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tickets
+            .iter()
+            .find(|t| t.number == 5)
+            .unwrap()
+            .clone();
+        assert!(t.decision_pending());
+        assert!(t.decision_since_ms.is_some());
+    }
     #[test]
     fn decision_preparation_preserves_frontier_claim_and_blocker_guards() {
         let d = fixture();
