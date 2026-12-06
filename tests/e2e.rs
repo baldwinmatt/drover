@@ -9804,6 +9804,106 @@ fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
     );
 }
 
+fn counting_github(
+    delay_ms: u64,
+    status: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let counted = counted.clone();
+            std::thread::spawn(move || {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request);
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                let _ = stream.write_all(github_response(status, "", "[]").as_bytes());
+            });
+        }
+    });
+    (base, hits)
+}
+
+fn wait_for_health(h: &Hub, cookie: &str, code: &str) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let card = get(h, cookie, "/api/artifacts")["artifact_data"]["watches"][0].clone();
+        if card["health_code"] == code {
+            return card;
+        }
+        assert!(Instant::now() < until, "health never became {code}: {card}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Synthetic proof: a slow GitHub never blocks the add reply, and the result lands later.
+#[test]
+fn adding_a_watch_never_waits_for_a_slow_github() {
+    let (base, _hits) = counting_github(2500, "404 Not Found");
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    drop(store);
+    let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
+    let cookie = login(&h);
+    let started = Instant::now();
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/projects/{}/github/watches", project.id),
+            r#"{"repository":"example/repo","owner_login":"owner","enabled":true}"#
+        )
+        .0,
+        200
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "add waited for GitHub: {:?}",
+        started.elapsed()
+    );
+    wait_for_health(&h, &cookie, "no_credential");
+}
+
+/// Synthetic proof: repeated adds are throttled per repository, and a manual refresh
+/// pressed too quickly returns the current state without another request.
+#[test]
+fn repeat_adds_and_quick_refreshes_do_not_hammer_github() {
+    let (base, hits) = counting_github(0, "200 OK");
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    drop(store);
+    let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
+    let cookie = login(&h);
+    let path = format!("/api/projects/{}/github/watches", project.id);
+    let add = r#"{"repository":"example/repo","owner_login":"owner","enabled":true}"#;
+    let remove = r#"{"repository":"example/repo","owner_login":"owner","enabled":false}"#;
+    for _ in 0..3 {
+        assert_eq!(post(&h, &cookie, &path, add).0, 200);
+        assert_eq!(post(&h, &cookie, &path, remove).0, 200);
+    }
+    assert_eq!(post(&h, &cookie, &path, add).0, 200);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "an add loop must make one request"
+    );
+    for _ in 0..4 {
+        assert_eq!(post(&h, &cookie, "/api/github/refresh", "{}").0, 200);
+    }
+    // One refresh lists pulls once; the rest return current state.
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 #[test]
 fn github_configuration_failures_are_visible_on_every_watch() {
     use std::os::unix::fs::PermissionsExt;

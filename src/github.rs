@@ -2517,6 +2517,50 @@ mod tests {
         assert!(s.data.artifact_data.attention.iter().all(|a| !a.active));
     }
 
+    #[test]
+    fn a_failing_watch_drops_its_checks_unavailable_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        s.data.artifact_data.watches[0].checks_unavailable = true;
+        let w = s.data.artifact_data.watches[0].clone();
+        s.apply_github(SyncResult {
+            watches: vec![(w.identity(), WatchCheck::failed(HealthCode::Transport))],
+            pulls: vec![],
+        })
+        .unwrap();
+        assert!(!s.data.artifact_data.watches[0].checks_unavailable);
+    }
+
+    #[tokio::test]
+    async fn answered_but_unexpected_responses_are_not_reported_as_unreachable() {
+        use axum::{http::StatusCode, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(|| async { (StatusCode::IM_A_TEAPOT, "RAW_BODY_SECRET") }),
+            )
+            .await
+            .unwrap()
+        });
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let error = github.get("example/repo", "/x").await.unwrap_err();
+        server.abort();
+        let code = classify(&error, false);
+        assert_ne!(code.as_str(), "transport");
+        assert_eq!(code.as_str(), "unexpected");
+        assert!(!code.message().contains("reach"));
+    }
+
     #[tokio::test]
     async fn moved_repositories_offer_a_new_url_hint_without_following_redirects() {
         use axum::{
