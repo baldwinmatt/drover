@@ -19,6 +19,22 @@ pub struct PlanningData {
     pub decisions: BTreeMap<String, DecisionRecord>,
     pub maps: Vec<TrackedMap>,
     pub project_workstreams: BTreeMap<String, String>,
+    /// Ticket numbers whose identity changed while claims, runs or decisions
+    /// still point at the old ticket. Keyed by map ID, then ticket number.
+    #[serde(default)]
+    pub reconciliations: BTreeMap<String, BTreeMap<u32, TicketReconciliation>>,
+}
+/// Evidence that a reused ticket number is a different ticket than the one
+/// existing work was started against. Nothing is rebound; history is kept.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketReconciliation {
+    pub old_path: String,
+    pub old_title: String,
+    pub new_path: String,
+    pub new_title: String,
+    pub since_ms: u64,
+    pub run_ids: Vec<String>,
+    pub decision_ids: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MapSource {
@@ -1591,7 +1607,11 @@ impl Store {
                 "ticket number is not retired"
             );
             map.retired_tickets.remove(&number);
-            Ok(map.clone())
+            let out = map.clone();
+            if let Some(by_number) = data.planning.reconciliations.get_mut(id) {
+                by_number.remove(&number);
+            }
+            Ok(out)
         })
     }
 
@@ -1626,18 +1646,64 @@ impl Store {
                         return Ok(m.clone());
                     }
                     m.location_binding = Some(next.location.clone());
-                    let reused: Vec<_> = next.tickets.iter().filter(|t| {
+                    let reused: Vec<&MapTicket> = next.tickets.iter().filter(|t| {
                         m.retired_numbers.contains(&t.number)
                             && m.retired_tickets.get(&t.number)
                                 != Some(&(t.path.clone(), t.title.clone()))
-                    }).map(|t| t.number.to_string()).collect();
-                    if !reused.is_empty() {
-                        m.source_problem(format!("retired ticket numbers were reused: {}", reused.join(", ")));
-                        return Ok(m.clone());
+                    }).collect();
+                    let mut kept = BTreeSet::new();
+                    for t in reused {
+                        let run_ids: Vec<String> = data
+                            .runs
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.source_preview.as_ref().map(|p| &p.source),
+                                    Some(RunSource::Map { map_id, ticket, .. })
+                                        if map_id == id && *ticket == t.number
+                                )
+                            })
+                            .map(|r| r.id.clone())
+                            .collect();
+                        let decision_ids: Vec<String> = data
+                            .planning
+                            .decisions
+                            .iter()
+                            .filter(|(_, d)| d.map_id == id && d.ticket == t.number)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        if run_ids.is_empty() && decision_ids.is_empty() {
+                            // Nothing was started against the old ticket, so the
+                            // map source simply wins.
+                            continue;
+                        }
+                        let (old_path, old_title) = m
+                            .retired_tickets
+                            .get(&t.number)
+                            .cloned()
+                            .unwrap_or_default();
+                        let by_number = data.planning.reconciliations.entry(id.to_string()).or_default();
+                        let since_ms = by_number.get(&t.number).map_or_else(now_ms, |r| r.since_ms);
+                        by_number.insert(t.number, TicketReconciliation {
+                            old_path,
+                            old_title,
+                            new_path: t.path.clone(),
+                            new_title: t.title.clone(),
+                            since_ms,
+                            run_ids,
+                            decision_ids,
+                        });
+                        kept.insert(t.number);
                     }
                     for t in &next.tickets {
+                        if kept.contains(&t.number) {
+                            continue;
+                        }
                         m.retired_numbers.remove(&t.number);
                         m.retired_tickets.remove(&t.number);
+                        if let Some(by_number) = data.planning.reconciliations.get_mut(id) {
+                            by_number.remove(&t.number);
+                        }
                     }
                     if let Some(old) = &m.snapshot {
                         for t in &old.tickets {
@@ -1813,6 +1879,10 @@ pub(crate) fn preview_settings(
                 .iter()
                 .find(|t| t.number == *ticket)
                 .context("unknown ticket")?;
+            ensure!(
+                !m.retired_numbers.contains(ticket),
+                "ticket {ticket:02} was replaced under a reused number; review the reconciliation before dispatching it"
+            );
             ensure!(
                 t.dispatch_eligible(),
                 "ticket {ticket:02} is not eligible for agent dispatch: {}",
@@ -3466,14 +3536,185 @@ mod tests {
             "# Replacement\nType: task\nStatus: open\n",
         )
         .unwrap();
-        let refused = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
-        assert!(refused.unavailable.unwrap().contains("2"));
-        assert!(s.release_retired_ticket("m", 2, 99).is_err());
-        assert!(s.data.planning.maps[0].retired_numbers.contains(&2));
-        s.release_retired_ticket("m", 2, 1).unwrap();
+        // The map source is authoritative: with nothing started against the old
+        // ticket, the replacement refreshes without any manual release.
         let accepted = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         assert_eq!(accepted.unavailable, None);
+        assert!(accepted.retired_numbers.is_empty());
         assert_eq!(accepted.snapshot.unwrap().tickets[1].title, "Replacement");
+        assert!(s.release_retired_ticket("m", 2, 1).is_err());
+    }
+
+    fn reuse_fixture(
+        d: &tempfile::TempDir,
+    ) -> (
+        Store,
+        MapSource,
+        crate::state::Project,
+        crate::state::Workstream,
+    ) {
+        let mut s = Store::open(d.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        s.configure_project(
+            &p.id,
+            Some("local".into()),
+            [("local".into(), d.path().to_str().unwrap().into())].into(),
+        )
+        .unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        s.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id.clone(),
+            source: source.clone(),
+            default_workstream_id: Some(w.id.clone()),
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+        });
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        (s, source, p, w)
+    }
+    /// Re-chart as the owner did: every ticket moves away (observed once), then
+    /// new tickets arrive under the same numbers.
+    fn rechart(d: &tempfile::TempDir, s: &mut Store, source: &MapSource) {
+        for n in 1..=5 {
+            std::fs::remove_file(d.path().join(format!("issues/{n:02}-ticket.md"))).unwrap();
+        }
+        s.observe_map("m", source, Ok(read(d.path()))).unwrap();
+        for n in 1..=5 {
+            std::fs::write(
+                d.path().join(format!("issues/{n:02}-new.md")),
+                format!("# Charted {n}\nType: task\nStatus: open\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn recharted_map_with_reused_numbers_refreshes_and_shows_the_new_frontier() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        rechart(&d, &mut s, &source);
+        let map = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(map.unavailable, None, "the map source is authoritative");
+        let snapshot = map.snapshot.unwrap();
+        assert_eq!(snapshot.tickets[0].title, "Charted 1");
+        assert_eq!(snapshot.tickets.iter().filter(|t| t.frontier()).count(), 5);
+        // Nothing was started against the old tickets, so nothing stays reserved.
+        assert!(map.retired_numbers.is_empty());
+        assert!(s.data.planning.reconciliations.is_empty());
+    }
+
+    #[test]
+    fn reused_number_with_a_run_is_reconciled_not_rebound_and_dispatch_stops_for_it_only() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        let preview = preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 2,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        let (run, _) = s.create_source_run("claim-2", &preview, "demo").unwrap();
+        rechart(&d, &mut s, &source);
+        let map = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(map.unavailable, None);
+        assert_eq!(map.snapshot.as_ref().unwrap().tickets[1].title, "Charted 2");
+        assert_eq!(map.retired_numbers.iter().copied().collect::<Vec<_>>(), [2]);
+        let r = &s.data.planning.reconciliations["m"][&2];
+        assert_eq!(r.old_title, "Ticket 2");
+        assert_eq!(r.new_title, "Charted 2");
+        assert_eq!(r.run_ids, std::slice::from_ref(&run.id));
+        // History is kept and the run still names the old ticket.
+        let kept = s.data.runs.iter().find(|r| r.id == run.id).unwrap();
+        assert!(matches!(
+            &kept.source_preview.as_ref().unwrap().source,
+            RunSource::Map { ticket_path, .. } if ticket_path.contains("02-ticket")
+        ));
+        // Only the affected ticket is blocked from dispatch.
+        let refused = super::preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 2,
+            },
+            &SourceOptions::default(),
+            "demo",
+        );
+        assert!(format!("{:#}", refused.unwrap_err()).contains("reconciliation"));
+        super::preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 1,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        // The reconciliation survives repeated refreshes, then the owner releases it.
+        let again = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert_eq!(again.retired_numbers.len(), 1);
+        s.release_retired_ticket("m", 2, 1).unwrap();
+        assert!(s.data.planning.reconciliations["m"].is_empty());
+        super::preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 2,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restored_original_ticket_clears_its_reconciliation() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        let preview = preview(
+            &s.data,
+            &SourceRequest::Map {
+                map_id: "m".into(),
+                ticket: 2,
+            },
+            &SourceOptions::default(),
+            "demo",
+        )
+        .unwrap();
+        s.create_source_run("claim-2", &preview, "demo").unwrap();
+        rechart(&d, &mut s, &source);
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(!s.data.planning.reconciliations["m"].is_empty());
+        std::fs::remove_file(d.path().join("issues/02-new.md")).unwrap();
+        std::fs::write(
+            d.path().join("issues/02-ticket.md"),
+            "# Ticket 2\n\nType: task\nStatus: open\n",
+        )
+        .unwrap();
+        let map = s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        // The restored file matches the retired identity only if it was retired
+        // with it; here it was retired as "Ticket 2", so retirement lifts.
+        assert!(map.retired_numbers.is_empty());
+        assert!(s.data.planning.reconciliations["m"].is_empty());
     }
 
     #[test]
@@ -3525,11 +3766,11 @@ mod tests {
         )
         .unwrap();
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
-        assert!(s.data.planning.maps[0]
-            .unavailable
-            .as_ref()
-            .unwrap()
-            .contains("retired"));
+        assert_eq!(s.data.planning.maps[0].unavailable, None);
+        assert_eq!(
+            s.data.planning.maps[0].snapshot.as_ref().unwrap().tickets[1].title,
+            "Replacement"
+        );
     }
     #[test]
     fn seeded_intents_are_atomic_bound_and_restart_before_start_is_definitive() {
