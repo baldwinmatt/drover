@@ -14706,24 +14706,77 @@ esac
         );
     }
 
-    #[tokio::test]
-    async fn expiry_does_not_run_while_the_pane_cannot_be_observed() {
+    /// A submitted prompt, then a run edit, then a record age.
+    async fn submitted_then(
+        edit: impl FnOnce(&mut Run),
+        age_ms: u64,
+    ) -> (PromptRig, DeliveryState) {
         let rig = PromptRig::new("idle");
         rig.send("req-1", "x").await.unwrap();
         rig.hub
             .store
             .lock()
             .unwrap()
-            .update_run(&rig.run, |r| r.terminal_id = Some("t-other".into()))
+            .update_run(&rig.run, edit)
             .unwrap();
         rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
-            crate::state::now_ms() - 61_000;
+            crate::state::now_ms() - age_ms;
         rig.hub.deliver_owner_prompts().await;
+        let state = rig.states()[0].1;
+        (rig, state)
+    }
+
+    #[tokio::test]
+    async fn expiry_does_not_run_while_the_pane_is_merely_unobservable_for_a_while() {
+        let (_rig, state) = submitted_then(|r| r.herdr_session = "other".into(), 61_000).await;
         assert_eq!(
-            rig.states()[0].1,
+            state,
             DeliveryState::Submitted,
             "the 60 s clock runs only while the pane is observed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_submitted_prompt_has_a_wall_clock_cap_without_observation() {
+        let (rig, state) = submitted_then(|r| r.herdr_session = "other".into(), 11 * 60_000).await;
+        assert_eq!(state, DeliveryState::Unknown);
+        assert_eq!(rig.sends().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reused_terminal_settles_a_submitted_prompt_as_unknown_at_once() {
+        let (_rig, state) = submitted_then(|r| r.terminal_id = Some("t-other".into()), 1_000).await;
+        assert_eq!(state, DeliveryState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_gone_terminal_settles_a_submitted_prompt_as_unknown_at_once() {
+        let (_rig, state) = submitted_then(
+            |r| {
+                r.pane_id = Some("p9".into());
+                r.terminal_id = Some("t9".into());
+            },
+            1_000,
+        )
+        .await;
+        assert_eq!(state, DeliveryState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_different_pane_id_settles_a_submitted_prompt_as_unknown_at_once() {
+        let (_rig, state) = submitted_then(|r| r.pane_id = Some("p9".into()), 1_000).await;
+        assert_eq!(state, DeliveryState::Unknown);
+    }
+
+    #[tokio::test]
+    async fn dismissing_twice_returns_the_existing_record() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Unknown;
+        let mut store = rig.hub.store.lock().unwrap();
+        let first = store.drop_delivery(&rig.run, "req-1").unwrap();
+        let again = store.drop_delivery(&rig.run, "req-1").unwrap();
+        assert_eq!(first.dismissed_ms, again.dismissed_ms);
     }
 
     #[tokio::test]
