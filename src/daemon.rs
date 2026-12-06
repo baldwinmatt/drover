@@ -1001,6 +1001,13 @@ async fn local_trust_keys(screen: &str, cwd: &str, allow: bool) -> Option<Vec<&'
     trust_keys(screen, resolved.to_str()?, allow)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PaneObservation {
+    Observed,
+    Unobserved,
+    IdentityLost,
+}
+
 /// Settles an owner prompt as unknown if its send is cancelled mid-flight.
 struct PromptDelivery<'a> {
     store: &'a Mutex<Store>,
@@ -2962,6 +2969,11 @@ impl Hub {
                 .fail_queued_deliveries(run_id, reason);
             return;
         }
+        // Whatever the pane shows, a submission is not left open indefinitely.
+        self.store
+            .lock()
+            .unwrap()
+            .cap_submitted(run_id, crate::state::now_ms());
         // Evidence is only as new as the snapshot, not the moment it is read.
         let snapshot_ms = crate::state::now_ms();
         let Ok(panes) = self.herdr.panes().await else {
@@ -2969,11 +2981,21 @@ impl Hub {
             return;
         };
         // The 60 s clock runs only on ticks that actually observed the pane.
-        if self.observe_prompt_delivery(&run, &panes, snapshot_ms) {
-            self.store
-                .lock()
-                .unwrap()
-                .expire_submitted(run_id, crate::state::now_ms());
+        // A lost identity can never be proven again, so it settles at once.
+        match self.observe_prompt_delivery(&run, &panes, snapshot_ms) {
+            PaneObservation::Observed => {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .expire_submitted(run_id, crate::state::now_ms());
+            }
+            PaneObservation::IdentityLost => {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .settle_submitted_identity_lost(run_id, crate::state::now_ms());
+            }
+            PaneObservation::Unobserved => {}
         }
         let Some(head) = self
             .store
@@ -3093,20 +3115,42 @@ impl Hub {
     }
 
     /// A working turn seen after submission is the only delivery evidence.
-    /// Returns whether the pane was observed: a verified matching instance of
-    /// the recorded local conversation. Wake suppression (an unsettled control,
-    /// an unresolved prompt) does not stop observation.
-    fn observe_prompt_delivery(&self, run: &Run, panes: &[Pane], snapshot_ms: u64) -> bool {
+    /// Observed means a verified matching instance of the recorded local
+    /// conversation. Wake suppression (an unsettled control, an unresolved
+    /// prompt) does not stop observation. `IdentityLost` means the recorded
+    /// pane is gone, reused or reported under another pane ID, so a turn can
+    /// never be proven.
+    fn observe_prompt_delivery(
+        &self,
+        run: &Run,
+        panes: &[Pane],
+        snapshot_ms: u64,
+    ) -> PaneObservation {
         if run.archived_ms.is_some()
             || run.exited_ms.is_some()
             || run.host != LOCAL_HOST
             || run.herdr_session != self.herdr.session
             || self.endpoint_for_run(run).is_err()
         {
-            return false;
+            return PaneObservation::Unobserved;
         }
-        let Ok(pane) = crate::verify::matching_instance(run, panes, &self.herdr.session) else {
-            return false;
+        let pane = match crate::verify::matching_instance(run, panes, &self.herdr.session) {
+            Ok(pane) => pane,
+            Err(v) => {
+                let pane_listed = panes
+                    .iter()
+                    .any(|p| Some(&p.pane_id) == run.pane_id.as_ref());
+                return if !pane_listed
+                    || matches!(
+                        v.state,
+                        crate::verify::VerificationState::Gone
+                            | crate::verify::VerificationState::Reused
+                    ) {
+                    PaneObservation::IdentityLost
+                } else {
+                    PaneObservation::Unobserved
+                };
+            }
         };
         if pane.agent_status.as_deref() == Some("working") {
             if let Err(error) = self
@@ -3118,7 +3162,7 @@ impl Hub {
                 eprintln!("could not save prompt delivery: {error:#}");
             }
         }
-        true
+        PaneObservation::Observed
     }
 
     /// Saved answers wake only a verified idle instance of the recorded session.

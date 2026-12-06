@@ -713,6 +713,8 @@ pub const DELIVERY_MAX_BYTES: usize = 8 * 1024;
 pub const DELIVERY_SETTLE_MS: u64 = 4_000;
 /// A submission whose turn is never observed becomes `unknown` after this long.
 pub const DELIVERY_OBSERVE_MS: u64 = 60_000;
+/// A submission never stays open longer than this, observed or not.
+pub const DELIVERY_CAP_MS: u64 = 600_000;
 
 /// Who authored a delivery. The set is closed: only `Owner` is ever created,
 /// and no owner endpoint can mint the others, which carry no owner authority.
@@ -3182,6 +3184,27 @@ impl Store {
         )
     }
 
+    /// The pane's identity changed: the turn can no longer be proven.
+    pub fn settle_submitted_identity_lost(&mut self, run_id: &str, now: u64) -> usize {
+        self.unknown_submitted(
+            run_id,
+            now,
+            0,
+            "The terminal no longer matches the run, so a turn can not be observed; delivery is unknown and the prompt will not be sent again",
+        )
+    }
+
+    /// Upper bound on a submission, counted from the wall clock whether or not
+    /// the pane could be observed.
+    pub fn cap_submitted(&mut self, run_id: &str, now: u64) -> usize {
+        self.unknown_submitted(
+            run_id,
+            now,
+            DELIVERY_CAP_MS,
+            "No turn was observed within 10 minutes of submission; delivery is unknown and the prompt will not be sent again",
+        )
+    }
+
     fn unknown_submitted(&mut self, run_id: &str, now: u64, min_age: u64, why: &str) -> usize {
         let due: Vec<String> = self
             .data
@@ -3310,7 +3333,11 @@ impl Store {
                     record.state = DeliveryState::Dropped;
                     record.detail = "Dropped by the owner; never sent".into();
                 }
-                DeliveryState::Unknown if record.dismissed_ms.is_none() => {
+                DeliveryState::Unknown if record.dismissed_ms.is_some() => {
+                    // A retry after a lost reply: nothing changes.
+                    return Ok(record.clone());
+                }
+                DeliveryState::Unknown => {
                     record.dismissed_ms = Some(now_ms());
                     record.detail = "Dismissed by the owner; delivery stays unknown".into();
                 }
