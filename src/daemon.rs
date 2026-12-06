@@ -258,6 +258,9 @@ pub enum Request {
         #[serde(default)]
         agent_kind: Option<crate::state::AgentKind>,
         workstream_id: String,
+        /// Explicit owner override; empty uses the owning project's checkout
+        /// for the selected host.
+        #[serde(default)]
         cwd: String,
         #[serde(default)]
         cli: Option<String>,
@@ -1117,6 +1120,27 @@ impl Hub {
         let store = self.store.lock().unwrap();
         store.data.ensure_active_workstream(workstream_id)?;
         let defaults = &store.data.launch_defaults;
+        let project = store
+            .data
+            .workstreams
+            .iter()
+            .find(|w| w.id == workstream_id)
+            .and_then(|w| store.data.projects.iter().find(|p| p.id == w.project_id))
+            .context("unknown project")?;
+        let host = host
+            .or(project.default_host.as_deref())
+            .unwrap_or(&defaults.host);
+        let cwd = if cwd.trim().is_empty() {
+            project
+                .checkouts
+                .get(host)
+                .map(String::as_str)
+                .with_context(|| {
+                    format!("project checkout is missing for host {host}; configure it on the project or enter a working directory")
+                })?
+        } else {
+            cwd
+        };
         let cli = cli.unwrap_or(&defaults.cli);
         crate::workflow::supported_cli(cli)?;
         let prompt = prompt.unwrap_or_default().trim().to_string();
@@ -1137,7 +1161,7 @@ impl Hub {
             workflow_id: String::new(),
             workflow_revision: 0,
             workflow_name: "Direct launch".into(),
-            host: host.unwrap_or(&defaults.host).into(),
+            host: host.into(),
             cwd: cwd.into(),
             cli: cli.into(),
             model: defaults.model_for(cli).cloned(),
@@ -5331,6 +5355,7 @@ impl Hub {
                 let cli = launch.cli.clone();
                 let host = launch.host.clone();
                 let host = host.as_str();
+                let cwd = launch.cwd.clone();
                 let agent_kind = launch.agent_kind;
                 if host != LOCAL_HOST {
                     if let Err(error) = self.preflight_remote_direct(host, &cwd).await {
@@ -8777,6 +8802,69 @@ mod tests {
             )
             .unwrap();
         (h, workstream, settings)
+    }
+    #[test]
+    fn direct_launch_resolves_the_owning_projects_checkout_for_the_selected_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hub(dir.path());
+        let (alpha, beta, bare) = {
+            let mut store = h.store.lock().unwrap();
+            let mut ids = Vec::new();
+            for (name, checkouts) in [
+                (
+                    "Alpha",
+                    vec![("local", "/alpha"), ("linux", "/remote/alpha")],
+                ),
+                ("Beta", vec![("local", "/beta"), ("linux", "/remote/beta")]),
+                ("Bare", vec![]),
+            ] {
+                let project = store.create_project(name).unwrap();
+                let map = checkouts
+                    .into_iter()
+                    .map(|(host, path)| (host.to_string(), path.to_string()))
+                    .collect();
+                let default_host = (name == "Beta").then(|| "linux".to_string());
+                store
+                    .configure_project(&project.id, default_host, map)
+                    .unwrap();
+                ids.push(store.create_workstream(&project.id, "Work").unwrap().id);
+            }
+            (ids[0].clone(), ids[1].clone(), ids[2].clone())
+        };
+        let resolve = |ws: &str, cwd: &str, host: Option<&str>| {
+            h.direct_launch(ws, cwd, Some("claude"), None, host, None)
+        };
+        let local = resolve(&alpha, "", None).unwrap();
+        assert_eq!(
+            (local.host.as_str(), local.cwd.as_str()),
+            ("local", "/alpha")
+        );
+        let remote = resolve(&alpha, "  ", Some("linux")).unwrap();
+        assert_eq!(remote.cwd, "/remote/alpha");
+        let beta_local = resolve(&beta, "", Some("local")).unwrap();
+        assert_eq!(beta_local.cwd, "/beta", "never Alpha's checkout");
+        let inherited = resolve(&beta, "", None).unwrap();
+        assert_eq!(
+            (inherited.host.as_str(), inherited.cwd.as_str()),
+            ("linux", "/remote/beta")
+        );
+        let explicit = resolve(&beta, "/owner/override", None).unwrap();
+        assert_eq!(explicit.cwd, "/owner/override");
+        for host in [None, Some("local"), Some("linux")] {
+            let error = resolve(&bare, "", host).unwrap_err().to_string();
+            assert!(
+                error.contains("project checkout is missing for host"),
+                "{error}"
+            );
+            assert!(
+                !error.contains("/alpha") && !error.contains("/beta"),
+                "{error}"
+            );
+        }
+        assert!(resolve(&alpha, "", Some("elsewhere"))
+            .unwrap_err()
+            .to_string()
+            .contains("missing for host elsewhere"));
     }
     fn direct_auth_request(workstream: &str, dir: &Path) -> Request {
         Request::LaunchRun {

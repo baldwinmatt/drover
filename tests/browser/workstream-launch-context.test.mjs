@@ -41,13 +41,13 @@ try {
  await open('w1');await setValue(page,field('w1','cwd'),dirOwner);
  await open('w2');
  assert.equal(await page.$eval(field('w2','cwd'),e=>e.value),'','another project\'s typed checkout must not appear in Beta');
- assert(await page.$eval(field('w2','cwd'),e=>e.placeholder).includes(dirB),'Beta shows its own configured local checkout');
+ assert((await page.$eval(field('w2','cwd'),e=>e.placeholder)).includes(dirB),'Beta shows its own configured local checkout');
  await open('w1');assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),dirOwner,'Alpha keeps its own explicit draft');
  // 2. Host switch scopes the draft and the displayed default.
  await setValue(page,field('w1','host'),'linux');
  assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),'','the local draft is not offered for the remote host');
- assert(await page.$eval(field('w1','cwd'),e=>e.placeholder).includes('/remote/alpha'));
- await open('w2');await setValue(page,field('w2','host'),'linux');assert(await page.$eval(field('w2','cwd'),e=>e.placeholder).includes('/remote/beta'));
+ assert((await page.$eval(field('w1','cwd'),e=>e.placeholder)).includes('/remote/alpha'));
+ await open('w2');await setValue(page,field('w2','host'),'linux');assert((await page.$eval(field('w2','cwd'),e=>e.placeholder)).includes('/remote/beta'));
  await setValue(page,field('w2','host'),'');await open('w1');await setValue(page,field('w1','host'),'local');assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),dirOwner,'returning to Local restores its explicit draft');
  await page.evaluate(()=>refresh(true));assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),dirOwner,'refresh keeps the draft');
  // 3. Beta with a blank checkout launches in Beta's checkout, not Alpha's.
