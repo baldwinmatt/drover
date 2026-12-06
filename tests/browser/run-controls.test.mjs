@@ -62,6 +62,9 @@ const click=selector=>activate(page,selector);
 try {
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(20000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();page.on('dialog',d=>d.accept());
  const controls=id=>api('/runs/'+id+'/controls');
+ // An exit needs two consecutive absent observations from the background monitor; reads never record one.
+ const exitedSummary=async id=>{let r;for(let i=0;i<150;i++){r=(await api('/runs/'+id+'/summary/v1')).run;if(r.exited_ms)break;await pause(100);}return r;};
+ const exitedControls=async id=>{let v;for(let i=0;i<150;i++){v=await controls(id);if(v.controls.exited_ms)break;await pause(100);}return v;};
  const send=(id,request_id,action,expected)=>api('/runs/'+id+'/controls',{request_id,action,expected});
  if(process.platform!=='darwin'){
   const before=(await controls('normal')).controls;assert(!before.exit.enabled);assert.match(before.exit.reason,/operating system/);
@@ -72,7 +75,7 @@ try {
  } else {
  await mcp('natural',{message:'Synthetic task completed before natural CLI exit',completed:true});
  setPane({pane_id:'w1:p5',terminal_id:'term_natural',agent_status:'unknown'});
- const natural=(await api('/runs/natural/summary/v1')).run;assert(natural.exited_ms,'ordinary summary records natural exit without opening controls');assert.equal(natural.verification.state,'gone');assert.equal(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='natural').exited_ms,natural.exited_ms);
+ const natural=await exitedSummary('natural');assert(natural.exited_ms,'ordinary summary records natural exit without opening controls');assert.equal(natural.verification.state,'gone');assert.equal(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='natural').exited_ms,natural.exited_ms);
   let view=(await controls('normal')).controls;assert(!view.exit.enabled,'tested executable on hub PATH cannot authorize an unverified running process');assert.match(view.exit.reason,/version.*verif/i);
  await mcp('normal',{message:'Version codex-cli 0.173.0'});snapshot();assert(!(await controls('normal')).controls.exit.enabled,'arbitrary tool text is not version proof');
  await startNative(['normal','adopted']);const nativePid=await startNative(['lost','delayed'],'w1:p2');await startNative(['approval'],'w1:p3');await startNative(['lost_interrupt'],'w1:p6');
@@ -90,7 +93,7 @@ try {
  const q=await rpc({op:'ask_question',run_id:'normal',text:'Owner choice remains?',choices:[]});assert(q.ok);
  writeFileSync(hold,'1');await navigate('run:normal');await page.waitForSelector('[data-control-run="normal"][data-action="exit"]:not(:disabled)');await click('[data-control-run="normal"][data-action="exit"]');
  await page.waitForFunction(()=>controlViews.get('normal')?.attempts.some(a=>a.action==='exit'&&a.outcome==='submitted'));rmSync(hold);setPane({pane_id:'w1:p1',terminal_id:'term_a',agent_status:'unknown'});await page.waitForSelector('[data-control-action="exit"][data-control-outcome="confirmed"]');for(let i=0;i<100;i++){if((await controls('normal')).controls.exited_ms)break;await pause(50);}
- assert((await controls('normal')).controls.exited_ms);assert.equal((await api('/questions')).questions.find(x=>x.id===q.question.id).status,'waiting');assert.match(await page.$eval('#detail',e=>e.innerText),/Agent exited/);
+ assert((await exitedControls('normal')).controls.exited_ms);assert.equal((await api('/questions')).questions.find(x=>x.id===q.question.id).status,'waiting');assert.match(await page.$eval('#detail',e=>e.innerText),/Agent exited/);
  await api('/questions/'+q.question.id+'/answer',{answer:'Retained while exited'});assert(!(await rpc({op:'wait_answer',run_id:'normal',question_id:q.question.id,wait_ms:0})).ok);assert(!(await rpc({op:'ack_delivery',run_id:'normal',question_id:q.question.id})).ok);assert.equal((await api('/questions')).questions.find(x=>x.id===q.question.id).status,'answer_saved');
  const data=JSON.parse(readFileSync(join(state,'state.json'),'utf8'));assert.equal(data.runs.find(r=>r.id==='normal').source_request_id,'preserved-claim-normal');
  // Lost interrupt receipt + restart + verified absence must release cleanup
@@ -99,7 +102,7 @@ try {
  result=await send('lost_interrupt','interrupt-lost-ack','interrupt',interrupted.identity);assert(result.ok,JSON.stringify(result));assert.equal(result.controls.attempts[0].outcome,'uncertain');const interruptCalls=calls().length;
  rmSync(lost);rmSync(outage);await stop();await start();await login();
  snapshot('idle','replacement');let interruptSummary=(await api('/runs/lost_interrupt/summary/v1')).run;assert(interruptSummary.control_unsettled,'reused terminal cannot reconcile lost interrupt');assert(!interruptSummary.exited_ms);assert(!(await api('/runs/lost_interrupt/archive',{anyway:true})).ok);
- setPane({pane_id:'w1:p6',terminal_id:'term_interrupt',agent_status:'unknown'});interruptSummary=(await api('/runs/lost_interrupt/summary/v1')).run;assert(interruptSummary.exited_ms);assert(!interruptSummary.control_unsettled);assert.equal(interruptSummary.last_control.outcome,'uncertain');assert(interruptSummary.last_control.observed_absent_ms);assert.match(interruptSummary.last_control.detail,/delivery remains unconfirmed/);assert.equal(calls().length,interruptCalls);
+ setPane({pane_id:'w1:p6',terminal_id:'term_interrupt',agent_status:'unknown'});interruptSummary=await exitedSummary('lost_interrupt');assert(interruptSummary.exited_ms);assert(!interruptSummary.control_unsettled);assert.equal(interruptSummary.last_control.outcome,'uncertain');assert(interruptSummary.last_control.observed_absent_ms);assert.match(interruptSummary.last_control.detail,/delivery remains unconfirmed/);assert.equal(calls().length,interruptCalls);
  assert((await send('lost_interrupt','interrupt-lost-ack','interrupt',interrupted.identity)).ok,'duplicate retrieves absent observation without resending');assert.equal(calls().length,interruptCalls);
  await navigate('run:lost_interrupt');await page.waitForSelector('[data-control-action="interrupt"][data-control-outcome="uncertain"]');assert.equal(await page.$('[data-control-still-running="lost_interrupt"]'),null,'exited observation offers no impossible still-running confirmation');await page.waitForSelector('[data-archive-run="lost_interrupt"]');await clickStable(page,'[data-archive-run="lost_interrupt"]');await page.waitForFunction(()=>D.runs.find(r=>r.id==='lost_interrupt')?.archived_ms);
  const interruptDelete=await api('/deletions/preview',{target:{kind:'run',id:'lost_interrupt'}});assert(interruptDelete.ok,JSON.stringify(interruptDelete));assert((await api('/deletions',{expected:interruptDelete.deletion_preview,confirmation:interruptDelete.deletion_preview.confirmation})).ok,'absence-reconciled uncertain interrupt no longer permanently blocks deletion');assert.equal(calls().length,interruptCalls);
@@ -115,7 +118,7 @@ try {
  snapshot('blocked');await api('/runs/approval/summary/v1');assert(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending);
  snapshot('idle');await api('/runs/approval/summary/v1');assert(!JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'verified continuing idle clears resolved approval');
  snapshot('blocked');await controls('approval');snapshot('idle','term_replaced');view=(await controls('approval')).controls;assert(!view.exited_ms);assert(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'unknown identity cannot clear marker');
- setPane({pane_id:'w1:p3',terminal_id:'term_approval',agent_status:'unknown'});view=(await controls('approval')).controls;assert(view.exited_ms);assert(view.exited_approval_pending);assert(!(await api('/runs/approval/archive',{anyway:true})).ok);
+ setPane({pane_id:'w1:p3',terminal_id:'term_approval',agent_status:'unknown'});view=(await exitedControls('approval')).controls;assert(view.exited_ms);assert(view.exited_approval_pending);assert(!(await api('/runs/approval/archive',{anyway:true})).ok);
  assert(!(await api('/runs/approval/exited-approval/dismiss',{expected_exited_ms:view.exited_ms+1})).ok,'dismissal bound to exited observation');
  const beforeDismiss=calls().length;await navigate('run:approval');await page.waitForSelector('[data-dismiss-exited-approval="approval"]');await click('[data-dismiss-exited-approval="approval"]');await page.waitForFunction(()=>!controlViews.get('approval')?.exited_approval_pending);assert.equal(calls().length,beforeDismiss,'record dismissal sends no native input');setPane({pane_id:'w1:p3',terminal_id:'term_reused',agent_status:'unknown'});await navigate('run:approval');assert.equal(await page.$('[data-archive-run="approval"]'),null,'reused shell cannot enable archive');assert(!(await api('/runs/approval/archive',{anyway:true})).ok);
  setPane({pane_id:'w1:p3',terminal_id:'term_approval',agent_status:'unknown'});await navigate('run:approval');await page.waitForSelector('[data-archive-run="approval"]');await clickStable(page,'[data-archive-run="approval"]');await page.waitForFunction(()=>D.runs.find(r=>r.id==='approval')?.archived_ms);assert.equal(calls().length,beforeDismiss,'UI archive leaves native shell untouched');
@@ -135,7 +138,7 @@ try {
  const claim=readFileSync(ticketPath,'utf8');assert.match(claim,/Status: claimed/);
  await mcp(dispatched,{message:'Synthetic dispatched task reports done; source claim remains owned',completed:true});
  setPane({pane_id:'w1:p9',terminal_id:'term_new',agent_status:'unknown'});
- const naturallyExited=(await api('/runs/'+dispatched+'/summary/v1')).run;assert(naturallyExited.exited_ms,'ordinary summary observes dispatched natural exit');assert(naturallyExited.exit_claim_attention,'claimed source immediately needs attention');assert.equal(naturallyExited.control_unsettled,false);assert.equal(naturallyExited.last_control,null);
+ const naturallyExited=await exitedSummary(dispatched);assert(naturallyExited.exited_ms,'ordinary summary observes dispatched natural exit');assert(naturallyExited.exit_claim_attention,'claimed source immediately needs attention');assert.equal(naturallyExited.control_unsettled,false);assert.equal(naturallyExited.last_control,null);
  await navigate('ws:w');await page.waitForSelector('#detail [data-run="'+dispatched+'"]');assert(await page.evaluate(id=>allNeeds().some(n=>n.id==='control:'+id),dispatched),'natural exited claim is active/attention before any control sheet is opened');
 
  assert((await controls(dispatched)).controls.claimed_work);await navigate('run:'+dispatched);await page.waitForFunction(id=>allNeeds().some(n=>n.id==='control:'+id),{},dispatched);assert.equal(readFileSync(ticketPath,'utf8'),claim);
