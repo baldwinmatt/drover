@@ -343,6 +343,16 @@ impl MapTicket {
             && (self.reason.is_none() || self.reason.as_deref() == Some("needs owner decision"))
     }
 
+    /// True while the owner's answer to this ticket is still owed: an unclaimed
+    /// frontier row, or one a Drover run holds. Only a recorded decision ends it.
+    pub fn decision_pending(&self) -> bool {
+        self.owner_decision
+            && (self.frontier()
+                || (self.status == "claimed"
+                    && self.claim.is_some()
+                    && self.reason.as_deref() == Some("claimed")))
+    }
+
     pub fn dispatch_eligible(&self) -> bool {
         self.frontier() && !self.owner_decision
     }
@@ -2320,6 +2330,14 @@ pub fn preview(
     }
     Ok(preview)
 }
+fn map_dispatch_prompt(
+    path: &str,
+    ticket: u32,
+    ticket_path: &str,
+    _owner_decision: bool,
+) -> String {
+    format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it. Do not resolve the ticket until its requested result is achieved.", ticket_path)
+}
 pub(crate) fn preview_settings(
     data: &StateData,
     request: &SourceRequest,
@@ -2372,7 +2390,7 @@ pub(crate) fn preview_settings(
                 .strip_prefix(&snapshot.checkout)?
                 .to_string_lossy()
                 .into_owned();
-            let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill through the run-scoped MCP tools: report progress with drover_report_status, report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it. Do not resolve the ticket until its requested result is achieved.", t.path);
+            let prompt = map_dispatch_prompt(&path, *ticket, &t.path, t.owner_decision);
             (
                 m.project_id.clone(),
                 ws,
@@ -3404,7 +3422,7 @@ mod tests {
             .unwrap();
         assert!(owner.attention_since_ms.unwrap() > 41);
         assert!(owner.snapshot.as_ref().unwrap().tickets[0].frontier());
-        assert!(!owner.snapshot.as_ref().unwrap().tickets[0].dispatch_eligible());
+        assert!(owner.snapshot.as_ref().unwrap().tickets[0].dispatch_eligible());
         let age = owner.attention_since_ms;
         drop(store);
         assert_eq!(
@@ -4234,13 +4252,96 @@ mod tests {
         assert!(snapshot_at(d.path().to_str().unwrap(), "map.md").is_err());
     }
     #[test]
+    fn owner_decision_ticket_prompt_names_the_decision_and_forbids_answering() {
+        let plain = map_dispatch_prompt("/m/map.md", 5, "issues/05-t.md", false);
+        assert!(!plain.contains("owner decision"));
+        let owner = map_dispatch_prompt("/m/map.md", 5, "issues/05-t.md", true);
+        assert!(owner.contains("This ticket is an owner decision"));
+        assert!(owner.contains("must not edit the ticket's status or record its answer"));
+        assert!(owner.contains("Record decision"));
+        assert!(owner.contains("drover_ask_question"));
+    }
+    #[test]
+    fn owner_decision_ticket_dispatches_and_keeps_one_decision_item_until_recorded() {
+        let d = fixture();
+        let mut store = Store::open(d.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let source = MapSource {
+            host: "local".into(),
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            spoke_id: None,
+            herdr_session: "demo".into(),
+        };
+        store.data.planning.maps.push(TrackedMap {
+            id: "m".into(),
+            project_id: p.id.clone(),
+            source: source.clone(),
+            default_workstream_id: None,
+            snapshot: None,
+            unavailable: None,
+            last_checked_ms: 0,
+            attention_since_ms: None,
+            source_problem_since_ms: None,
+            retired_numbers: Default::default(),
+            retired_tickets: Default::default(),
+            location_binding: None,
+            registration_revision: 1,
+            archive: None,
+        });
+        let first = store.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let before = first.snapshot.unwrap();
+        let owner = before.tickets.iter().find(|t| t.number == 5).unwrap();
+        assert!(owner.dispatch_eligible());
+        let since = owner.decision_since_ms.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let claim = execute_sync(SourceOperation::Claim {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            ticket: 5,
+            revision: before.revision.clone(),
+            token: "run-1".into(),
+        })
+        .unwrap();
+        let claimed = claim.snapshot.unwrap();
+        assert_eq!(claimed.tickets[4].status, "claimed");
+        let after = store
+            .observe_map("m", &source, Ok(read(d.path())))
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let t = after.tickets.iter().find(|t| t.number == 5).unwrap();
+        assert!(t.decision_pending());
+        assert_eq!(t.decision_since_ms, Some(since));
+        assert!(store.data.planning.maps[0].attention_since_ms.is_some());
+        // The owner still records the decision on the claimed ticket.
+        execute_sync(SourceOperation::Resolve {
+            checkout: d.path().to_str().unwrap().into(),
+            path: "map.md".into(),
+            location: after.location.clone(),
+            ticket: 5,
+            revision: after.revision.clone(),
+            request_id: "decide-5".into(),
+            answer: "Use green".into(),
+        })
+        .unwrap();
+        let done = store
+            .observe_map("m", &source, Ok(read(d.path())))
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let t = done.tickets.iter().find(|t| t.number == 5).unwrap();
+        assert!(!t.decision_pending());
+        assert_eq!(t.decision_since_ms, None);
+    }
+    #[test]
     fn every_agent_work_type_can_dispatch_but_only_frontier_can_record_decisions() {
         for kind in ["build", "task", "research", "prototype", "grilling"] {
             let dir = fixture();
             let path = dir.path().join("issues/01-ticket.md");
             for (extra, frontier, dispatch) in [
                 ("", true, true),
-                ("Owner decision: yes\n", true, false),
+                ("Owner decision: yes\n", true, true),
                 ("Drover claim: external\n", false, false),
                 ("Blocked by: 4\n", false, false),
             ] {
