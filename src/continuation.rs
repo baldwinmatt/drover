@@ -105,7 +105,9 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
         "Reconcile the launch outcome before continuing"
     );
     ensure!(
-        !run.controls_unsettled() && run.unacknowledged_input_ids().is_empty(),
+        !run.controls_unsettled()
+            && run.unacknowledged_input_ids().is_empty()
+            && !data.unresolved_prompt(&run.id),
         "Reconcile uncertain input before continuing"
     );
     ensure!(

@@ -94,6 +94,7 @@ impl StateData {
                     || r.awaiting_owner.is_some()
                     || r.controls_unsettled()
                     || !r.unacknowledged_input_ids().is_empty()
+                    || self.unresolved_prompt(&r.id)
                 {
                     Some("Resolve pending approval or uncertain input")
                 } else if self
