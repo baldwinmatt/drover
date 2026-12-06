@@ -21,7 +21,7 @@ const targets={off:['w1:p1','term_off'],keep:['w1:p2','term_keep'],close_now:['w
 const snapshot=(status='idle',terminal)=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>({pane_id,terminal_id:terminal??recorded,agent:'codex',agent_session:'sess-1',agent_status:status}))}));snapshot();
 const setPane=pane=>{const live=JSON.parse(readFileSync(panes,'utf8'));live.panes=live.panes.filter(p=>p.pane_id!==pane.pane_id);live.panes.push(pane);writeFileSync(panes,JSON.stringify(live));};
 const runs=Object.keys(targets).map((id,i)=>({id,workstream_id:id==='off'?'w_poff':id==='disabled_override'?'w_off':'w',cli:'codex',cwd:dir,status:'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:targets[id][0],terminal_id:targets[id][1],agent_session:'sess-1',created_ms:i+1,adopted:id==='adopted'}));
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Auto-close'},{id:'p_off',name:'Default off'}],workstreams:[{id:'w',project_id:'p',name:'Auto-close demo'},{id:'w_off',project_id:'p',name:'Explicit override off'},{id:'w_poff',project_id:'p_off',name:'Default project off'}],runs}));
+writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Auto-close'},{id:'p_off',name:'Default off'},{id:'p_arch',name:'Archived project'}],workstreams:[{id:'w_arch',project_id:'p_arch',name:'Archived project stream'},{id:'w_arch2',project_id:'p',name:'Archived stream'},{id:'w',project_id:'p',name:'Auto-close demo'},{id:'w_off',project_id:'p',name:'Explicit override off'},{id:'w_poff',project_id:'p_off',name:'Default project off'}],runs}));
 const raceEnable=join(dir,'race-enable'),raceEntered=join(dir,'race-entered'),raceRelease=join(dir,'race-release');
 const bin=join(dir,'bin'),lost=join(dir,'lost'),hold=join(dir,'hold'),wrapper=join(dir,'herdr.py');mkdirSync(bin);
 writeFileSync(join(bin,'codex'),'#!/bin/sh\necho "codex-cli 0.173.0"\n');chmodSync(join(bin,'codex'),0o755);
@@ -73,6 +73,23 @@ try {
  const phase=async(id,wanted)=>{for(let i=0;i<200;i++){const run=await detail(id);if(run.auto_close?.phase===wanted)return run;assert(i<199,JSON.stringify({id,wanted,state:run.auto_close}));await pause(100);}};
  const complete=id=>mcp(id,{message:'Completed synthetic auto-close fixture',completed:true,completion_outcome:'succeeded'});
  const settings=(await api('/settings')).settings,config=structuredClone(settings.stored);config.project_auto_close??={};config.project_auto_close.p=true;config.workstream_auto_close??={};config.workstream_auto_close.w_off=false;assert((await api('/settings',{revision:settings.revision,config})).ok);
+ {
+  // R11 (synthetic fixture, real hub and Chrome): archived scopes are hidden from auto-close settings and keep their preference.
+  const current=(await api('/settings')).settings,seeded=structuredClone(current.stored);seeded.project_auto_close.p_arch=true;seeded.workstream_auto_close.w_arch=false;seeded.workstream_auto_close.w_arch2=true;assert((await api('/settings',{revision:current.revision,config:seeded})).ok);
+  assert((await api('/scopes/lifecycle',{scope:{kind:'project',id:'p_arch'},archived:true,anyway:true})).ok);assert((await api('/scopes/lifecycle',{scope:{kind:'workstream',id:'w_arch2'},archived:true,anyway:true})).ok);
+  const openSettings=async()=>{await page.evaluate(async()=>{await refresh(true);go('settings:hub');});await page.waitForSelector('[data-settings-form]');};
+  const listed=()=>page.$$eval('[data-key^="settings:auto-"]',e=>e.map(x=>x.dataset.key.slice(9)));
+  await openSettings();let keys=await listed();
+  assert(keys.includes('auto-project:p')&&keys.includes('auto-workstream:w'),'Active scopes stay configurable');
+  assert(!keys.some(k=>/p_arch|w_arch/.test(k)),'Archived projects and workstreams are hidden: '+keys);
+  assert(!(await page.$eval('[data-settings-form]',e=>/Archived project|Archived stream/.test(e.innerText))),'No archived scope names');
+  await click('[data-settings-form] > button');await page.waitForFunction(r=>D.settings.revision>r,{},current.revision+1);
+  let saved=(await api('/settings')).settings.stored;assert.equal(saved.project_auto_close.p_arch,true,'Hidden project preference preserved');assert.equal(saved.workstream_auto_close.w_arch,false);assert.equal(saved.workstream_auto_close.w_arch2,true,'Hidden workstream preference preserved');assert.equal(saved.project_auto_close.p,true);
+  assert((await api('/scopes/lifecycle',{scope:{kind:'project',id:'p_arch'},archived:false,anyway:true})).ok);assert((await api('/scopes/lifecycle',{scope:{kind:'workstream',id:'w_arch2'},archived:false,anyway:true})).ok);
+  await openSettings();keys=await listed();assert(keys.includes('auto-project:p_arch')&&keys.includes('auto-workstream:w_arch')&&keys.includes('auto-workstream:w_arch2'),'Restored scopes configurable again');
+  const value=key=>page.$eval(`[data-key="settings:${key}"]`,e=>e.value);
+  assert.equal(await value('auto-project:p_arch'),'true');assert.equal(await value('auto-workstream:w_arch'),'false');assert.equal(await value('auto-workstream:w_arch2'),'true','Restored scopes show prior preference');
+ }
  const exitCalls=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(line=>line.includes('agent prompt')&&line.includes('/exit')):[];
  for(const [id,[pane]] of Object.entries(targets))await startNative([id],pane);
  await complete('off');await complete('disabled_override');await pause(2500);assert.match((await detail('off')).auto_close.reason,/off/);assert.match((await detail('disabled_override')).auto_close.reason,/off/);assert.equal(exitCalls().length,0);
