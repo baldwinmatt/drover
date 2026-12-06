@@ -3679,9 +3679,10 @@ impl Hub {
                 .iter()
                 .any(|id| store.question(id).is_some_and(|q| q.status.is_open()));
             if !open {
-                // Already closed: report the recorded state (or refuse a batch
-                // with nothing to dismiss) without any proof.
-                return store.question_batch(&batch.run_id, batch_id);
+                // Already closed: the store reports a batch closed by dismissal
+                // and refuses one with nothing to dismiss, without any proof.
+                drop(store);
+                return self.store.lock().unwrap().dismiss_question_batch(batch_id);
             }
             batch.run_id.clone()
         };
@@ -10878,6 +10879,78 @@ for line in sys.stdin:
             .collect();
         assert_eq!(matching.len(), 2);
         assert!(matching.iter().all(|e| e.actor == "owner" && e.at_ms > 0));
+    }
+
+    #[tokio::test]
+    async fn batch_dismissal_refuses_a_batch_with_nothing_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (batch, question_ids) = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("Dismiss").unwrap();
+            let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+            let run = store
+                .create_run(&workstream.id, "claude", "/tmp", "none")
+                .unwrap();
+            let view = store
+                .ask_question_batch(
+                    &run.id,
+                    "batch-request",
+                    vec![crate::state::BatchQuestionInput {
+                        text: "One?".into(),
+                        choices: vec![],
+                        recommendation: None,
+                    }],
+                )
+                .unwrap();
+            let ids: Vec<String> = view.questions.iter().map(|q| q.id.clone()).collect();
+            let view = store
+                .answer_question_batch(
+                    &view.batch.id,
+                    crate::state::BatchSubmission {
+                        request_id: "answer-one".into(),
+                        version: view.batch.version,
+                        answers: vec![crate::state::BatchAnswer {
+                            question_id: ids[0].clone(),
+                            answer: "Yes".into(),
+                            note: None,
+                        }],
+                        shared_note: None,
+                    },
+                )
+                .unwrap();
+            for id in &ids {
+                store.confirm_delivery(id).unwrap();
+            }
+            (view.batch.id, ids)
+        };
+        let events = |hub: &Hub| {
+            hub.store
+                .lock()
+                .unwrap()
+                .ledger_events()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "question_dismissed")
+                .count()
+        };
+        assert!(hub.store.lock().unwrap().question(&question_ids[0]).is_some_and(|q| {
+            q.status == crate::state::QuestionStatus::Delivered
+        }));
+        assert!(matches!(
+            hub.handle(Request::DismissQuestionBatch {
+                batch_id: batch.clone()
+            })
+            .await,
+            Response::Err { .. }
+        ));
+        assert!(hub
+            .store
+            .lock()
+            .unwrap()
+            .dismiss_question_batch(&batch)
+            .is_err());
+        assert_eq!(events(&hub), 0);
     }
 
     #[tokio::test]
