@@ -1957,7 +1957,7 @@ mod tests {
         mcp.sync(&[], &[answer("SECRET-A")], 0).unwrap();
         assert!(!path.exists(), "identical replay wrote a conflict record");
         let result = mcp.sync(&[], &[answer("SECRET-B")], 0).unwrap();
-        assert_eq!(result.answer_receipts, [id.clone()]);
+        assert_eq!(result.answer_receipts, std::slice::from_ref(&id));
         mcp.sync(&[], &[answer("SECRET-C")], 0).unwrap();
         let raw = std::fs::read_to_string(&path).expect("no conflict record written");
         assert!(!raw.contains("SECRET"), "record holds answer text");
