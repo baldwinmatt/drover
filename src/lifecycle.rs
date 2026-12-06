@@ -286,6 +286,7 @@ mod tests {
             state: crate::state::DeliveryState::Unknown,
             content: "body".into(),
             content_hash: "h".into(),
+            salt: String::new(),
             created_ms: now,
             updated_ms: now,
             detail: String::new(),

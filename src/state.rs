@@ -711,6 +711,8 @@ pub const DELIVERY_MAX_BYTES: usize = 8 * 1024;
 /// A prompt already submitted keeps the next one back this long, so a pane that
 /// has not yet shown its new turn is never mistaken for an idle one.
 pub const DELIVERY_SETTLE_MS: u64 = 4_000;
+/// A submission whose turn is never observed becomes `unknown` after this long.
+pub const DELIVERY_OBSERVE_MS: u64 = 60_000;
 
 /// Who authored a delivery. The set is closed: only `Owner` is ever created,
 /// and no owner endpoint can mint the others, which carry no owner authority.
@@ -748,7 +750,11 @@ pub struct Delivery {
     pub origin: DeliveryOrigin,
     pub state: DeliveryState,
     pub content: String,
+    /// SHA-256 of `salt` and the content. The salt stays in state, so a short
+    /// prompt cannot be confirmed by hashing guesses against the ledger.
     pub content_hash: String,
+    #[serde(default)]
+    pub salt: String,
     pub created_ms: u64,
     pub updated_ms: u64,
     /// Why the record is in this state, or why it waits.
@@ -768,7 +774,7 @@ impl Delivery {
     fn holds_queue(&self) -> bool {
         matches!(
             self.state,
-            DeliveryState::Queued | DeliveryState::Submitting
+            DeliveryState::Queued | DeliveryState::Submitting | DeliveryState::Submitted
         ) || self.unresolved_unknown()
     }
 }
@@ -781,6 +787,35 @@ impl StateData {
             .iter()
             .any(|d| d.run_id == run_id && d.unresolved_unknown())
     }
+}
+
+/// Drop records of deleted runs, then keep only the newest
+/// `DELIVERY_TERMINAL_CAP` terminal records per run (by arrival). Live records
+/// are never pruned.
+fn prune_deliveries(data: &mut StateData) {
+    if data.deliveries.is_empty() {
+        return;
+    }
+    let runs: std::collections::HashSet<&str> = data.runs.iter().map(|r| r.id.as_str()).collect();
+    let mut kept: std::collections::HashMap<String, usize> = Default::default();
+    let mut keep = vec![true; data.deliveries.len()];
+    for (i, d) in data.deliveries.iter().enumerate().rev() {
+        if !runs.contains(d.run_id.as_str()) {
+            keep[i] = false;
+            continue;
+        }
+        let live = matches!(
+            d.state,
+            DeliveryState::Queued | DeliveryState::Submitting | DeliveryState::Submitted
+        ) || d.unresolved_unknown();
+        if !live {
+            let n = kept.entry(d.run_id.clone()).or_default();
+            *n += 1;
+            keep[i] = *n <= DELIVERY_TERMINAL_CAP;
+        }
+    }
+    let mut it = keep.into_iter();
+    data.deliveries.retain(|_| it.next().unwrap_or(true));
 }
 
 pub struct Store {
@@ -989,11 +1024,7 @@ impl Store {
 
     /// State and its event outbox commit atomically. Ledger failure never loses an outcome.
     pub(crate) fn save(&mut self) -> Result<()> {
-        // Terminal records follow the run they were sent to.
-        let runs = &self.data.runs;
-        self.data
-            .deliveries
-            .retain(|d| runs.iter().any(|r| r.id == d.run_id));
+        prune_deliveries(&mut self.data);
         let old_pending = self.data.ledger_outbox.clone();
         self.data
             .ledger_outbox
@@ -2962,7 +2993,20 @@ impl Store {
             "The prompt is {} bytes; the limit is {DELIVERY_MAX_BYTES}",
             content.len()
         );
-        anyhow::ensure!(!content.contains('\0'), "The prompt contains a NUL byte");
+        anyhow::ensure!(
+            content
+                .chars()
+                .all(|c| !c.is_control() || c == '\n' || c == '\t'),
+            "The prompt contains a control character; only newline and tab are allowed"
+        );
+        anyhow::ensure!(
+            run.exited_ms.is_none(),
+            "The agent exited; resume it explicitly before sending a prompt"
+        );
+        anyhow::ensure!(
+            !self.data.unresolved_prompt(run_id),
+            "An earlier prompt has unknown delivery; inspect the pane and dismiss it first"
+        );
         let queued = self
             .data
             .deliveries
@@ -2974,13 +3018,15 @@ impl Store {
             "Queue full: {DELIVERY_QUEUE_CAP} prompts already wait for this run. Drop one or wait for them to send"
         );
         let now = now_ms();
+        let salt = crate::random_hex(16);
         let record = Delivery {
             request_id: request_id.into(),
             run_id: run_id.into(),
             origin: DeliveryOrigin::Owner,
             state: DeliveryState::Queued,
             content: content.into(),
-            content_hash: crate::sha256_hex(content.as_bytes()),
+            content_hash: crate::sha256_hex(format!("{salt}\0{content}").as_bytes()),
+            salt,
             created_ms: now,
             updated_ms: now,
             detail: "Queued until the run is verified idle".into(),
@@ -3007,7 +3053,7 @@ impl Store {
         }
         let settling = self.data.deliveries.iter().any(|d| {
             d.run_id == run_id
-                && d.state == DeliveryState::Submitted
+                && matches!(d.state, DeliveryState::Submitted | DeliveryState::Delivered)
                 && now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
         });
         (!settling).then(|| head.clone())
@@ -3065,6 +3111,78 @@ impl Store {
             record.detail = detail.into();
             Ok(record.clone())
         })
+    }
+
+    /// Record an outcome that is already known, even if it cannot be saved yet:
+    /// the input was sent, so memory must not keep saying `submitting`. The next
+    /// successful save persists it.
+    pub fn settle_delivery_forced(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+        to: DeliveryState,
+        detail: &str,
+    ) -> Option<Delivery> {
+        match self.settle_delivery(run_id, request_id, to, detail) {
+            Ok(record) => Some(record),
+            Err(error) => {
+                eprintln!("could not save prompt outcome; keeping it in memory: {error:#}");
+                let record = self
+                    .data
+                    .deliveries
+                    .iter_mut()
+                    .find(|d| d.run_id == run_id && d.request_id == request_id)?;
+                if record.state == DeliveryState::Submitting {
+                    record.state = to;
+                    record.updated_ms = now_ms();
+                    record.detail = detail.into();
+                }
+                let record = record.clone();
+                let _ = self.save();
+                Some(record)
+            }
+        }
+    }
+
+    /// A submission whose turn was never observed is uncertain: it blocks the
+    /// queue until the owner dismisses it and is never sent again.
+    pub fn expire_submitted(&mut self, run_id: &str, now: u64) -> usize {
+        let due: Vec<String> = self
+            .data
+            .deliveries
+            .iter()
+            .filter(|d| {
+                d.run_id == run_id
+                    && d.state == DeliveryState::Submitted
+                    && now.saturating_sub(d.updated_ms) >= DELIVERY_OBSERVE_MS
+            })
+            .map(|d| d.request_id.clone())
+            .collect();
+        if due.is_empty() {
+            return 0;
+        }
+        const WHY: &str = "No turn was observed within 60 seconds of submission; delivery is unknown and the prompt will not be sent again";
+        let saved = self.with_deliveries(|all| {
+            for d in all.iter_mut().filter(|d| due.contains(&d.request_id)) {
+                d.state = DeliveryState::Unknown;
+                d.updated_ms = now_ms();
+                d.detail = WHY.into();
+            }
+            Ok(())
+        });
+        if saved.is_err() {
+            // Keep the uncertainty in memory; the next save persists it.
+            for d in self
+                .data
+                .deliveries
+                .iter_mut()
+                .filter(|d| due.contains(&d.request_id))
+            {
+                d.state = DeliveryState::Unknown;
+                d.detail = WHY.into();
+            }
+        }
+        due.len()
     }
 
     /// Say why the head waits. Saved only when the reason changed.

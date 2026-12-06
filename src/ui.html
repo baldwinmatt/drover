@@ -926,7 +926,7 @@ function promptRow(id,p) {
  return `<div class="card" data-owner-prompt="${esc(p.request_id)}" data-owner-prompt-state="${esc(p.state)}"><span class="chip ${tone}">${esc(label)}${p.state==='unknown'&&p.dismissed_ms?' · dismissed':''}</span> <span class="muted">${esc(p.origin)} · ${ago(p.updated_ms)} ago</span><pre style="white-space:pre-wrap">${esc(p.content)}</pre><p class="muted">${esc(p.detail)}</p>${p.state==='queued'?`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Drop</button>`:''}${p.state==='unknown'?`${unresolved?`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}" data-dismiss="true">Dismiss</button> `:''}<button class="b" data-copy-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Copy to draft</button>`:''}</div>`;
 }
 function promptSend(id,view) {
- const send=view?.send,pending=localStorage.getItem(promptRequestStore(id));
+ const send=view?.send,pending=(()=>{try{return localStorage.getItem(promptRequestStore(id));}catch{return null;}})();
  if(!view)return '<p class="muted">Checking whether a prompt can be sent…</p>';
  if(view.error)return `<p class="muted">Prompts unavailable: ${esc(view.error)}</p>`;
  return `<button class="b primary" data-send-prompt="${esc(id)}" ${send.enabled?'':'disabled'}>Send prompt</button><p class="muted" data-send-reason>${esc(send.enabled?send.method??'':send.reason)}</p>${pending&&send.enabled?'<p class="muted">An earlier send is unconfirmed. Sending the same text again reuses its request, so it is queued at most once.</p>':''}`;
@@ -957,7 +957,10 @@ async function sendOwnerPrompt(id,text) {
   try{value=await post('/runs/'+encodeURIComponent(id)+'/owner-prompts',{request_id:pending.request_id,content:text});}
   catch(error){if(error.definitive)localStorage.removeItem(key);throw error;}
   // The draft is cleared only once the hub has accepted the prompt.
-  localStorage.removeItem(key);localStorage.removeItem(promptDraftStore(id));delete drafts[promptDraftKey(id)];
+  // Text typed while the send was in flight is a new draft and is kept.
+  localStorage.removeItem(key);
+  const current=Object.hasOwn(drafts,promptDraftKey(id))?drafts[promptDraftKey(id)]:promptDraft(id);
+  if(current===text){localStorage.removeItem(promptDraftStore(id));delete drafts[promptDraftKey(id)];}
   promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});
  },'Prompt refused; your draft is kept','prompt:'+id);
 }

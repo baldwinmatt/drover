@@ -1001,6 +1001,28 @@ async fn local_trust_keys(screen: &str, cwd: &str, allow: bool) -> Option<Vec<&'
     trust_keys(screen, resolved.to_str()?, allow)
 }
 
+/// Settles an owner prompt as unknown if its send is cancelled mid-flight.
+struct PromptDelivery<'a> {
+    store: &'a Mutex<Store>,
+    run_id: &'a str,
+    request_id: &'a str,
+    armed: bool,
+}
+impl Drop for PromptDelivery<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut store) = self.store.lock() {
+                store.settle_delivery_forced(
+                    self.run_id,
+                    self.request_id,
+                    DeliveryState::Unknown,
+                    "The request was interrupted while sending; the prompt may have reached the pane and will not be sent again",
+                );
+            }
+        }
+    }
+}
+
 struct ControlDelivery<'a> {
     store: &'a Mutex<Store>,
     run_id: &'a str,
@@ -2923,6 +2945,10 @@ impl Hub {
             return;
         };
         if run.archived_ms.is_some() || run.exited_ms.is_some() {
+            self.store
+                .lock()
+                .unwrap()
+                .expire_submitted(run_id, crate::state::now_ms());
             let reason = if run.archived_ms.is_some() {
                 "The run was archived; nothing was sent"
             } else {
@@ -2940,6 +2966,10 @@ impl Hub {
             return;
         };
         self.observe_prompt_delivery(&run, &panes);
+        self.store
+            .lock()
+            .unwrap()
+            .expire_submitted(run_id, crate::state::now_ms());
         let Some(head) = self
             .store
             .lock()
@@ -2983,6 +3013,14 @@ impl Hub {
         let Ok(claimed) = claimed else {
             return;
         };
+        // A dropped request must not leave `submitting` behind: the text may
+        // already be in the pane.
+        let mut guard = PromptDelivery {
+            store: &self.store,
+            run_id,
+            request_id: &claimed.request_id,
+            armed: true,
+        };
         let (state, detail) = match self.herdr.prompt(&pane.pane_id, &claimed.content).await {
             Ok(()) => (
                 DeliveryState::Submitted,
@@ -2998,14 +3036,13 @@ impl Hub {
                     .to_string(),
             ),
         };
-        if let Err(error) =
-            self.store
-                .lock()
-                .unwrap()
-                .settle_delivery(run_id, &claimed.request_id, state, &detail)
-        {
-            eprintln!("could not save prompt outcome: {error:#}");
-        }
+        guard.armed = false;
+        self.store.lock().unwrap().settle_delivery_forced(
+            run_id,
+            &claimed.request_id,
+            state,
+            &detail,
+        );
     }
 
     /// Why the head cannot be sent right now; `None` when the run is verified idle.
@@ -3067,7 +3104,9 @@ impl Hub {
     /// Saved answers wake only a verified idle instance of the recorded session.
     /// Marking before input gives at-most-once submission even after a restart.
     fn wake_eligible(&self, run: &Run) -> bool {
-        run.archived_ms.is_none()
+        // Never type into a pane holding an owner prompt of unknown delivery.
+        !self.store.lock().unwrap().data.unresolved_prompt(&run.id)
+            && run.archived_ms.is_none()
             && run.exited_ms.is_none()
             && !run.controls_unsettled()
             && run.host == LOCAL_HOST
@@ -14362,7 +14401,7 @@ esac
         /// Let the settle window after a submission pass without sleeping.
         fn settle(&self) {
             for d in &mut self.hub.store.lock().unwrap().data.deliveries {
-                d.updated_ms = 0;
+                d.updated_ms = crate::state::now_ms() - 10_000;
             }
         }
     }

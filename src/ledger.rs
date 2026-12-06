@@ -716,11 +716,18 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
     }
     // Delivery history records identity, origin, transitions and a content
     // hash. The prompt body never leaves state.
+    let previous_deliveries: std::collections::HashMap<&str, &crate::state::Delivery> = old
+        .deliveries
+        .iter()
+        .map(|d| (d.request_id.as_str(), d))
+        .collect();
+    let runs_by_id: std::collections::HashMap<&str, &crate::state::Run> =
+        new.runs.iter().map(|r| (r.id.as_str(), r)).collect();
     for d in &new.deliveries {
-        let Some(r) = new.runs.iter().find(|r| r.id == d.run_id) else {
+        let Some(r) = runs_by_id.get(d.run_id.as_str()).copied() else {
             continue;
         };
-        let previous = old.deliveries.iter().find(|o| o.request_id == d.request_id);
+        let previous = previous_deliveries.get(d.request_id.as_str());
         if previous.is_some_and(|o| o.state == d.state && o.dismissed_ms == d.dismissed_ms) {
             continue;
         }

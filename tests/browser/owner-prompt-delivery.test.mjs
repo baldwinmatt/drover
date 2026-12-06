@@ -82,6 +82,15 @@ try {
  await page.waitForFunction(()=>!document.querySelector('[data-owner-prompt][data-owner-prompt-state="queued"]')&&document.querySelector('[data-owner-prompt][data-owner-prompt-state="dropped"]'));
  await type('');
 
+ // Text typed while a send is in flight is a new draft and survives the send.
+ await readyToSend();
+ const typedDuring=await page.evaluate(async()=>{const box=()=>document.querySelector('[data-owner-prompts] textarea');box().value='sent text';box().dispatchEvent(new Event('input',{bubbles:true}));const pending=sendOwnerPrompt('run-a','sent text');box().value='typed meanwhile';box().dispatchEvent(new Event('input',{bubbles:true}));await pending;await new Promise(r=>setTimeout(r,300));return {box:box().value,stored:localStorage.getItem('drover.draft:run-a')};});
+ assert.deepEqual(typedDuring,{box:'typed meanwhile',stored:'typed meanwhile'});
+ await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="queued"]');
+ await activate(page,'[data-drop-prompt]');
+ await page.waitForFunction(()=>!document.querySelector('[data-owner-prompt][data-owner-prompt-state="queued"]'));
+ await type('');
+
  // A lost acknowledgment leaves an unknown prompt that is never retried and blocks later sends.
  writeFileSync(fail,'');
  await type('risky instruction');
