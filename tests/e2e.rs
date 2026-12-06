@@ -11831,6 +11831,41 @@ impl MarkviewFixture {
     }
 }
 
+fn markview_pid(state_dir: &std::path::Path, id: &serde_json::Value) -> u64 {
+    let state = json(&std::fs::read_to_string(state_dir.join("state.json")).unwrap());
+    state["artifact_data"]["markview"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == *id)
+        .unwrap_or_else(|| panic!("no recorded session {id}"))["pid"]
+        .as_u64()
+        .unwrap()
+}
+/// Stops every Markview this test started, verifying PID start time and argv first, even
+/// when an assertion failed. It never signals a process it cannot verify as its own.
+struct SessionReaper(std::path::PathBuf);
+impl Drop for SessionReaper {
+    fn drop(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.0.join("state.json")) else {
+            return;
+        };
+        let state = json(&text);
+        for session in state["artifact_data"]["markview"]["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(session) =
+                serde_json::from_value::<drover::artifacts::MarkviewSession>(session.clone())
+            {
+                if session.running() {
+                    let _ = drover::artifacts::stop_markview_process(&session);
+                }
+            }
+        }
+    }
+}
 fn markview_port_open(port: u64) -> bool {
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port as u16)),
@@ -11884,7 +11919,9 @@ fn stop_markview(h: &Hub, cookie: &str, session: &str) -> (u16, serde_json::Valu
 fn synthetic_markview_sessions_open_reuse_record_comments_and_stop_verified() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("design.md"), "# Design\n").unwrap();
     let h = start_with(dir.path(), "demo", &[("DROVER_MARKVIEW_BIN", &tools.bin())]);
@@ -11895,7 +11932,7 @@ fn synthetic_markview_sessions_open_reuse_record_comments_and_stop_verified() {
     let session = &opened["session"];
     let (port, pid) = (
         session["port"].as_u64().unwrap(),
-        session["pid"].as_u64().unwrap(),
+        markview_pid(dir.path(), &session["id"]),
     );
     assert_eq!(opened["reused"], false);
     assert_eq!(opened["url"], format!("http://127.0.0.1:{port}/"));
@@ -11923,7 +11960,10 @@ fn synthetic_markview_sessions_open_reuse_record_comments_and_stop_verified() {
     // Reopen reuses the verified session.
     let (_, again) = open_markview(&h, &cookie, &artifact, false);
     assert_eq!(
-        (again["reused"].clone(), again["session"]["pid"].clone()),
+        (
+            again["reused"].clone(),
+            serde_json::Value::from(markview_pid(dir.path(), &again["session"]["id"]))
+        ),
         (true.into(), pid.into())
     );
     assert_eq!(
@@ -11967,7 +12007,9 @@ fn synthetic_markview_sessions_open_reuse_record_comments_and_stop_verified() {
 fn synthetic_markview_reports_actionable_source_dependency_and_boundary_failures() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let base = std::fs::canonicalize(work.path()).unwrap();
     let docs = base.join("docs");
     std::fs::create_dir_all(docs.join("sub")).unwrap();
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
@@ -11980,7 +12022,9 @@ fn synthetic_markview_reports_actionable_source_dependency_and_boundary_failures
     let (project, collection) = attach_local(&h, &cookie, &docs);
     let (status, opened) = open_markview(&h, &cookie, &collection, false);
     assert_eq!(status, 200, "{opened}");
-    assert!(markview_args(opened["session"]["pid"].as_u64().unwrap()).contains("--recurse"));
+    assert!(
+        markview_args(markview_pid(dir.path(), &opened["session"]["id"])).contains("--recurse")
+    );
     assert_eq!(opened["session"]["collection"], true);
     stop_markview(&h, &cookie, opened["session"]["id"].as_str().unwrap());
     // Markview's own refusal to follow a link out of the root is reported, not hidden.
@@ -12069,7 +12113,9 @@ fn synthetic_markview_reports_actionable_source_dependency_and_boundary_failures
 fn synthetic_markview_falls_back_to_a_read_only_session_and_says_so() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     let h = start_with(dir.path(), "demo", &[("DROVER_MARKVIEW_BIN", &tools.bin())]);
@@ -12090,7 +12136,7 @@ fn synthetic_markview_falls_back_to_a_read_only_session_and_says_so() {
             .contains("Read-only session"),
         "{opened}"
     );
-    let args = markview_args(session["pid"].as_u64().unwrap());
+    let args = markview_args(markview_pid(dir.path(), &session["id"]));
     assert!(
         args.contains("--serve") && !args.contains("--annotate"),
         "{args}"
@@ -12120,7 +12166,9 @@ fn synthetic_markview_falls_back_to_a_read_only_session_and_says_so() {
 fn synthetic_markview_idle_sessions_stop_and_reopen() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     // The 30-minute default is overridden only so the sweep can be observed.
@@ -12137,7 +12185,7 @@ fn synthetic_markview_idle_sessions_stop_and_reopen() {
     let (_, opened) = open_markview(&h, &cookie, &artifact, false);
     let (port, pid) = (
         opened["session"]["port"].as_u64().unwrap(),
-        opened["session"]["pid"].as_u64().unwrap(),
+        markview_pid(dir.path(), &opened["session"]["id"]),
     );
     wait_for_state(
         "the idle sweep to stop the session",
@@ -12162,7 +12210,9 @@ const MARKVIEW_IDLE_DEFAULT_MINUTES: u64 = drover::artifacts::MARKVIEW_IDLE_MS /
 fn synthetic_markview_review_verdicts_use_stdout_then_exit_code_then_annotations() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     let h = start_with(dir.path(), "demo", &[("DROVER_MARKVIEW_BIN", &tools.bin())]);
@@ -12180,7 +12230,7 @@ fn synthetic_markview_review_verdicts_use_stdout_then_exit_code_then_annotations
         assert_eq!(status, 200, "{opened}");
         let session = &opened["session"];
         assert_eq!(session["kind"], "review");
-        let args = markview_args(session["pid"].as_u64().unwrap());
+        let args = markview_args(markview_pid(dir.path(), &session["id"]));
         assert!(
             args.contains("--review") && args.contains("--gate") && args.contains("--no-open"),
             "{args}"
@@ -12232,14 +12282,22 @@ fn real_markview_serves_a_collection_with_a_drover_owned_comment_store_and_stops
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(docs.join("sub")).unwrap();
     std::fs::write(docs.join("a.md"), "# Real A\n").unwrap();
     std::fs::write(docs.join("sub/b.md"), "# Real B\n").unwrap();
+    // Real Markview gets a throwaway HOME so it can never touch the owner's state.
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let h = start_with(
         dir.path(),
         "demo",
-        &[("DROVER_MARKVIEW_BIN", bin.to_str().unwrap())],
+        &[
+            ("DROVER_MARKVIEW_BIN", bin.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+        ],
     );
     let cookie = login(&h);
     let (_, artifact) = attach_local(&h, &cookie, &docs);
@@ -12247,8 +12305,23 @@ fn real_markview_serves_a_collection_with_a_drover_owned_comment_store_and_stops
     assert_eq!(status, 200, "{opened}");
     let (port, pid) = (
         opened["session"]["port"].as_u64().unwrap(),
-        opened["session"]["pid"].as_u64().unwrap(),
+        markview_pid(dir.path(), &opened["session"]["id"]),
     );
+    // Markview has no bind flag; verify what it actually listens on (lsof when present).
+    if let Ok(out) = Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .output()
+    {
+        let listing = String::from_utf8_lossy(&out.stdout).to_string();
+        if !listing.is_empty() {
+            assert!(
+                listing.contains(&format!("127.0.0.1:{port}"))
+                    && !listing.contains(&format!("*:{port}")),
+                "real Markview must listen on loopback only: {listing}"
+            );
+        }
+    }
+    assert!(drover::artifacts::listener_is_loopback_only(port as u16));
     let (code, _, page) = req(
         port as u16,
         "GET",
@@ -12335,7 +12408,9 @@ fn real_markview_serves_a_collection_with_a_drover_owned_comment_store_and_stops
 fn synthetic_markview_never_idle_stops_a_review_that_is_still_waiting() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     let h = start_with(
@@ -12373,7 +12448,9 @@ fn synthetic_markview_never_idle_stops_a_review_that_is_still_waiting() {
 fn synthetic_markview_concurrent_opens_share_one_session() {
     let tools = MarkviewFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let docs = std::fs::canonicalize(dir.path()).unwrap().join("docs");
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let docs = std::fs::canonicalize(work.path()).unwrap().join("docs");
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     let h = start_with(dir.path(), "demo", &[("DROVER_MARKVIEW_BIN", &tools.bin())]);
@@ -12408,4 +12485,63 @@ fn synthetic_markview_concurrent_opens_share_one_session() {
         .clone();
     assert_eq!(sessions.len(), 1);
     stop_markview(&h, &cookie, sessions[0]["id"].as_str().unwrap());
+}
+
+#[test]
+fn synthetic_markview_refuses_broad_roots_bad_bodies_and_hides_internals() {
+    let tools = MarkviewFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _reaper = SessionReaper(dir.path().to_path_buf());
+    let base = std::fs::canonicalize(work.path()).unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    std::fs::write(home.join("README.md"), "# home\n").unwrap();
+    std::fs::write(home.join("notes/a.md"), "# a\n").unwrap();
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("DROVER_MARKVIEW_BIN", &tools.bin()),
+            ("HOME", home.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (_, readme) = attach_local(&h, &cookie, &home.join("README.md"));
+    let (status, refused) = open_markview(&h, &cookie, &readme, false);
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("Choose a narrower folder"),
+        "{refused}"
+    );
+    let (_, notes) = attach_local(&h, &cookie, &home.join("notes/a.md"));
+    for body in ["{", r#"{"review":true,"extra":1}"#, r#"{"review":"yes"}"#] {
+        let (status, _, reply) = req(
+            h.port,
+            "POST",
+            &format!("/api/artifacts/{notes}/markview"),
+            &format!("127.0.0.1:{}", h.port),
+            Some(&cookie),
+            Some(body),
+        );
+        assert_eq!(status, 400, "{body}: {reply}");
+    }
+    assert_eq!(
+        markview_data(&h, &cookie)["sessions"]
+            .as_array()
+            .map_or(0, Vec::len),
+        0
+    );
+    let (status, opened) = open_markview(&h, &cookie, &notes, false);
+    assert_eq!(status, 200, "{opened}");
+    let shown = serde_json::to_string(&markview_data(&h, &cookie)).unwrap() + &opened.to_string();
+    assert!(
+        !shown.contains(dir.path().to_str().unwrap()),
+        "no state-directory path: {shown}"
+    );
+    assert_eq!(opened["session"]["pid"], 0, "the PID stays server-side");
+    stop_markview(&h, &cookie, opened["session"]["id"].as_str().unwrap());
 }

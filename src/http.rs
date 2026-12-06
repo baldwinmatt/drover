@@ -1331,6 +1331,7 @@ async fn register_artifact_map(
     .await
 }
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct OpenMarkviewBody {
     #[serde(default)]
     review: bool,
@@ -1338,13 +1339,27 @@ struct OpenMarkviewBody {
 async fn open_markview(
     State(app): State<Shared>,
     Path(artifact_id): Path<String>,
-    body: Option<Json<OpenMarkviewBody>>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let review = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<OpenMarkviewBody>(&body) {
+            Ok(b) => b.review,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": format!("invalid request body: {e}")})),
+                )
+                    .into_response()
+            }
+        }
+    };
     forward(
         &app,
         Request::OpenMarkview {
             artifact_id,
-            review: body.map(|Json(b)| b.review).unwrap_or_default(),
+            review,
         },
     )
     .await

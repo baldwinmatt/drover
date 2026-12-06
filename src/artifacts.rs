@@ -1358,6 +1358,7 @@ impl Store {
 /// Sessions stop after this long without an open, reuse or review action.
 pub const MARKVIEW_IDLE_MS: u64 = 30 * 60 * 1000;
 const MARKVIEW_MAX_SESSIONS: usize = 24;
+const MARKVIEW_MAX_CREATED: usize = 256;
 const MARKVIEW_DETAIL_BYTES: usize = 2000;
 /// The flags a usable Markview must advertise; there is no pinned version.
 const MARKVIEW_FLAGS: [&str; 8] = [
@@ -1418,6 +1419,15 @@ pub struct MarkviewSession {
     pub output: Option<String>,
 }
 impl MarkviewSession {
+    /// The owner-facing view: no PID, process identity or state-directory path.
+    pub fn public(&self) -> Self {
+        Self {
+            pid: 0,
+            process: None,
+            output: None,
+            ..self.clone()
+        }
+    }
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.port)
     }
@@ -1466,7 +1476,11 @@ pub struct MarkviewTarget {
 /// again here, so a symlink swapped in after attachment, or a `..` through a
 /// link, can only select the exact object the attachment now resolves to; the
 /// root is never an ancestor of that object's directory.
-pub fn markview_target(host: &str, identity_path: &str) -> Result<MarkviewTarget> {
+pub fn markview_target(
+    host: &str,
+    identity_path: &str,
+    guard: &RootGuard,
+) -> Result<MarkviewTarget> {
     anyhow::ensure!(
         host == "local",
         "Markview opens only artifacts on the hub host; this artifact is on host {host}. Open it on its own host."
@@ -1531,11 +1545,70 @@ pub fn markview_target(host: &str, identity_path: &str) -> Result<MarkviewTarget
         "Source changed: the Markview root now resolves to {}. Reattach the artifact.",
         canonical.display()
     );
+    guard.check(&root)?;
     Ok(MarkviewTarget {
         root,
         target: resolved,
         collection,
     })
+}
+/// Directories that must never become a Markview root.
+#[derive(Debug, Clone, Default)]
+pub struct RootGuard {
+    pub home: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    /// Credential files the hub reads, such as the GitHub token file.
+    pub credentials: Vec<PathBuf>,
+}
+impl RootGuard {
+    pub fn from_environment(state_dir: &Path) -> Self {
+        let canonical = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+        Self {
+            home: std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| canonical(PathBuf::from(h))),
+            state_dir: Some(canonical(state_dir.to_path_buf())),
+            credentials: std::env::var_os("DROVER_GITHUB_TOKENS_FILE")
+                .map(|f| vec![PathBuf::from(f)])
+                .unwrap_or_default(),
+        }
+    }
+    pub fn check(&self, root: &Path) -> Result<()> {
+        let refuse = |why: &str| {
+            bail!(
+                "Refusing to serve {}: {why}. Choose a narrower folder.",
+                root.display()
+            )
+        };
+        if root == Path::new("/") {
+            return refuse("it is the filesystem root");
+        }
+        if root
+            .components()
+            .any(|c| c.as_os_str() == ".ssh" || c.as_os_str() == ".gnupg")
+        {
+            return refuse("it is inside a credentials directory");
+        }
+        if let Some(home) = &self.home {
+            if home.starts_with(root) {
+                return refuse("it is your home directory or contains it");
+            }
+            if root.starts_with(home)
+                && (home.join(".ssh").starts_with(root) || home.join(".gnupg").starts_with(root))
+            {
+                return refuse("it contains your credentials");
+            }
+        }
+        if let Some(state) = &self.state_dir {
+            if state.starts_with(root) || root.starts_with(state) {
+                return refuse("it contains or is inside Drover's own state directory");
+            }
+        }
+        if self.credentials.iter().any(|c| c.starts_with(root)) {
+            return refuse("it contains a credentials file Drover reads");
+        }
+        Ok(())
+    }
 }
 
 /// The Markview executable: `DROVER_MARKVIEW_BIN` (for isolated fixtures) or `markview` on PATH.
@@ -1546,7 +1619,7 @@ pub fn markview_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("markview"))
 }
 /// Probe behavior, not a version: the help text must offer every flag Drover uses.
-pub fn markview_probe(bin: &Path) -> Result<()> {
+pub fn markview_probe(bin: &Path, review: bool) -> Result<()> {
     let output = match run_bounded(bin, &["--help"], None, std::time::Duration::from_secs(5)) {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
@@ -1558,6 +1631,7 @@ pub fn markview_probe(bin: &Path) -> Result<()> {
     let help = format!("{}{}", output.stdout, output.stderr);
     let absent: Vec<_> = MARKVIEW_FLAGS
         .iter()
+        .chain(review.then_some(&"--gate"))
         .filter(|f| {
             !help
                 .split_whitespace()
@@ -1800,55 +1874,125 @@ pub fn markview_log_path(log_dir: &Path, port: u16) -> PathBuf {
 /// What the recorded PID is now.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProcessCheck {
+    /// Positively no such process.
     Gone,
     Match,
     /// Alive, but not the recorded session. Never signaled.
     Mismatch(String),
+    /// The probe itself failed or timed out. The record is kept and nothing is signaled.
+    Unknown(String),
 }
-fn process_args(pid: u32) -> Option<String> {
-    let output = run_bounded(
-        Path::new("ps"),
-        &["-o", "args=", "-p", &pid.to_string()],
+enum Args {
+    Found(String),
+    NoProcess,
+    Failed(String),
+}
+fn process_args(ps: &Path, pid: u32) -> Args {
+    match run_bounded(
+        ps,
+        &["-ww", "-o", "args=", "-p", &pid.to_string()],
         None,
         std::time::Duration::from_secs(3),
-    )
-    .ok()?;
-    let text = output.stdout.trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-/// Verify a PID's start identity and argv against the recorded root, port and
-/// flags before anyone signals it. A reused PID or edited argv never matches.
-pub fn check_markview_process(session: &MarkviewSession) -> ProcessCheck {
-    let Some(args) = process_args(session.pid) else {
-        return ProcessCheck::Gone;
-    };
-    if let Some(recorded) = &session.process {
-        match crate::process_identity::ProcessIdentity::read(session.pid) {
-            Ok(now) if now.started == recorded.started && now.uid == recorded.uid => {}
-            Ok(_) => {
-                return ProcessCheck::Mismatch(format!(
-                    "process {} started at a different time than the recorded session",
-                    session.pid
-                ))
+    ) {
+        Err(e) => Args::Failed(format!("process listing failed: {e}")),
+        Ok(o) => {
+            let text = o.stdout.trim().to_string();
+            if !text.is_empty() {
+                Args::Found(text)
+            } else if o.code == Some(1) && o.stderr.trim().is_empty() {
+                Args::NoProcess
+            } else {
+                Args::Failed(format!("process listing returned {:?}", o.code))
             }
-            Err(_) => return ProcessCheck::Gone,
         }
     }
-    let tokens: Vec<&str> = args.split_whitespace().collect();
-    let port = session.port.to_string();
-    let port_ok = tokens.windows(2).any(|w| w[0] == "--port" && w[1] == port);
-    let flags_ok = session.expected_flags().iter().all(|f| tokens.contains(f));
-    // A session without --annotate must not carry it, so read-only stays read-only.
-    let annotate_ok =
-        session.kind == MarkviewKind::Review || session.annotate == tokens.contains(&"--annotate");
-    // The executable, or its script when an interpreter runs it.
-    let name_ok = tokens.iter().take(2).any(|t| {
-        Path::new(t)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains("markview"))
-    });
-    if name_ok && port_ok && flags_ok && annotate_ok && args.contains(&session.target) {
+}
+impl MarkviewSession {
+    /// Every argument after the program, in any order, with the target as `\0`.
+    fn expected_arguments(&self) -> Vec<String> {
+        let mut args: Vec<String> = self
+            .expected_flags()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if self.kind == MarkviewKind::Review {
+            args.extend(["--gate".into(), "--no-open".into()]);
+        }
+        args.extend(["--port".into(), self.port.to_string(), "\0".into()]);
+        args.sort();
+        args
+    }
+}
+/// Compare a process listing with the recorded session exactly: program, the
+/// precise flag set, port and target. Extra or missing arguments never match.
+fn argv_matches(session: &MarkviewSession, args: &str) -> bool {
+    let marked = {
+        // The target may contain spaces; replace it as one whole argument.
+        let mut found = None;
+        let mut from = 0;
+        while let Some(i) = args[from..].find(&session.target) {
+            let at = from + i;
+            let end = at + session.target.len();
+            let before = at == 0 || args.as_bytes()[at - 1] == b' ';
+            let after = end == args.len() || args.as_bytes()[end] == b' ';
+            if before && after {
+                found = Some((at, end));
+                break;
+            }
+            from = at + 1;
+        }
+        let Some((at, end)) = found else {
+            return false;
+        };
+        format!("{}\0{}", &args[..at], &args[end..])
+    };
+    let tokens: Vec<&str> = marked.split_whitespace().collect();
+    let first_flag = tokens
+        .iter()
+        .position(|t| t.starts_with("--") || *t == "\0");
+    let Some(split) = first_flag else {
+        return false;
+    };
+    let (program, rest) = tokens.split_at(split);
+    let program_ok = (1..=2).contains(&program.len())
+        && program.iter().any(|t| {
+            Path::new(t)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("markview"))
+        });
+    let mut rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+    rest.sort();
+    program_ok && rest == session.expected_arguments()
+}
+pub fn check_markview_process(session: &MarkviewSession) -> ProcessCheck {
+    check_markview_process_with(session, Path::new("ps"))
+}
+/// Verify a PID's recorded start identity and full argv before anyone signals
+/// it. A reused PID or a look-alike argv never matches; a failed probe is `Unknown`.
+pub fn check_markview_process_with(session: &MarkviewSession, ps: &Path) -> ProcessCheck {
+    let args = match process_args(ps, session.pid) {
+        Args::Found(args) => args,
+        Args::NoProcess => return ProcessCheck::Gone,
+        Args::Failed(why) => return ProcessCheck::Unknown(why),
+    };
+    let Some(recorded) = &session.process else {
+        return ProcessCheck::Mismatch(format!(
+            "process {} has no recorded start identity",
+            session.pid
+        ));
+    };
+    match crate::process_identity::ProcessIdentity::read(session.pid) {
+        Ok(now) if now.started == recorded.started && now.uid == recorded.uid => {}
+        Ok(_) => {
+            return ProcessCheck::Mismatch(format!(
+                "process {} started at a different time than the recorded session",
+                session.pid
+            ))
+        }
+        Err(e) => return ProcessCheck::Unknown(format!("process identity unreadable: {e:#}")),
+    }
+    if argv_matches(session, &args) {
         ProcessCheck::Match
     } else {
         ProcessCheck::Mismatch(format!(
@@ -1857,32 +2001,68 @@ pub fn check_markview_process(session: &MarkviewSession) -> ProcessCheck {
         ))
     }
 }
-/// Stop a recorded session only if its PID still verifies. Returns false when it was already gone.
+/// Stop a recorded session only if its PID still verifies. Returns false when it was
+/// already gone, and an error if it verified but did not exit.
 pub fn stop_markview_process(session: &MarkviewSession) -> Result<bool> {
     match check_markview_process(session) {
         ProcessCheck::Gone => Ok(false),
         ProcessCheck::Mismatch(why) => bail!("{why}; Drover did not signal it"),
+        ProcessCheck::Unknown(why) => {
+            bail!(
+                "could not verify process {}: {why}; Drover did not signal it. Try again.",
+                session.pid
+            )
+        }
         ProcessCheck::Match => {
             let pid = session.pid as libc::pid_t;
             // SAFETY: the PID was just verified against the recorded identity.
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            for _ in 0..50 {
+            for round in 0..75 {
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 if check_markview_process(session) == ProcessCheck::Gone {
                     return Ok(true);
                 }
+                if round == 49 && check_markview_process(session) == ProcessCheck::Match {
+                    // SAFETY: re-verified immediately above.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
             }
-            if check_markview_process(session) == ProcessCheck::Match {
-                // SAFETY: re-verified immediately above.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
-            Ok(true)
+            bail!("process {} did not exit after SIGKILL", session.pid)
         }
     }
 }
+/// Terminate a process Drover itself just spawned and could not finish starting.
+pub fn kill_unfinished_start(pid: u32) {
+    // SAFETY: the caller spawned this PID moments ago and still holds its handle or launcher output.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+}
+/// After the listener answers, confirm it is not reachable beyond loopback.
+/// Markview documents that it binds 127.0.0.1 and has no bind flag to pass.
+pub fn listener_is_loopback_only(port: u16) -> bool {
+    // The address this host would use to reach the wider network, if any.
+    let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return true;
+    };
+    if probe.connect("192.0.2.1:9").is_err() {
+        return true;
+    }
+    match probe.local_addr() {
+        Ok(addr) if !addr.ip().is_loopback() && !addr.ip().is_unspecified() => {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::new(addr.ip(), port),
+                std::time::Duration::from_millis(500),
+            )
+            .is_err()
+        }
+        _ => true,
+    }
+}
 
-/// Read a review's outcome: stdout first, then the gated exit code, and only
-/// then the stored annotations. `annotations` is read lazily.
+/// Read a review's outcome. Approval needs exit code 0 AND an approving final
+/// `Review:` line. Any other exit (1, a signal as a negative code, unknown after a
+/// hub restart) never approves; changes requested is honored from either source.
+/// With the code unknown, `--annotations` may confirm an approving line. Anything
+/// else is reported as an unknown verdict.
 pub fn review_verdict(
     stdout: &str,
     exit: Option<i32>,
@@ -1890,49 +2070,57 @@ pub fn review_verdict(
 ) -> MarkviewVerdict {
     let now = now_ms();
     let lowered = stdout.to_ascii_lowercase();
-    let from_stdout = lowered.lines().find_map(|line| {
-        let line = line.trim().strip_prefix("review:")?.trim();
-        if line.starts_with("approved") {
-            Some("approved")
-        } else if line.starts_with("changes requested") {
-            Some("changes_requested")
-        } else {
-            None
-        }
-    });
-    let from_exit = match exit {
-        Some(0) => Some("approved"),
-        Some(2) => Some("changes_requested"),
-        _ => None,
-    };
+    let line = lowered
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().strip_prefix("review:")?.trim();
+            if line.starts_with("approved") {
+                Some("approved")
+            } else if line.starts_with("changes requested") {
+                Some("changes_requested")
+            } else {
+                None
+            }
+        })
+        .next_back();
     let detail = bounded_text(stdout.trim());
-    match (from_stdout, from_exit) {
-        (Some(a), Some(b)) if a != b => MarkviewVerdict {
-            outcome: "changes_requested".into(),
-            source: "review_stdout".into(),
-            detail: format!(
-                "Output and exit code disagree; treating as changes requested. {detail}"
-            ),
-            decided_ms: now,
-        },
-        (Some(outcome), _) => MarkviewVerdict {
-            outcome: outcome.into(),
-            source: "review_stdout".into(),
-            detail,
-            decided_ms: now,
-        },
-        (None, Some(outcome)) => MarkviewVerdict {
-            outcome: outcome.into(),
-            source: "exit_code".into(),
-            detail,
-            decided_ms: now,
-        },
-        (None, None) => MarkviewVerdict {
-            outcome: "no_verdict".into(),
-            source: "annotations".into(),
-            detail: bounded_text(annotations().trim()),
-            decided_ms: now,
-        },
+    let verdict = |outcome: &str, source: &str, detail: String| MarkviewVerdict {
+        outcome: outcome.into(),
+        source: source.into(),
+        detail,
+        decided_ms: now,
+    };
+    match (line, exit) {
+        (Some("changes_requested"), _) => verdict("changes_requested", "review_stdout", detail),
+        (Some(_), Some(2)) => verdict(
+            "changes_requested",
+            "exit_code",
+            format!("Output and exit code disagree; treating as changes requested. {detail}"),
+        ),
+        (None, Some(2)) => verdict("changes_requested", "exit_code", detail),
+        (Some("approved"), Some(0)) => verdict("approved", "review_stdout", detail),
+        (Some("approved"), None) => {
+            let notes = annotations();
+            if notes.contains("No open annotations") {
+                verdict("approved", "annotations", bounded_text(notes.trim()))
+            } else {
+                verdict(
+                    "no_verdict",
+                    "annotations",
+                    format!("Verdict unknown. {}", bounded_text(notes.trim())),
+                )
+            }
+        }
+        (Some(_), Some(code)) => verdict(
+            "no_verdict",
+            "exit_code",
+            format!("Verdict unknown: Markview ended with code {code}, so its output is not trusted. {detail}"),
+        ),
+        _ => verdict(
+            "no_verdict",
+            "annotations",
+            format!("Verdict unknown. {}", bounded_text(annotations().trim())),
+        ),
     }
 }
 /// `--annotations` for a root or document: the fallback evidence for a review.
@@ -1989,6 +2177,12 @@ impl Store {
             let data = &mut s.data.artifact_data.markview;
             if created_dir {
                 data.created_dirs.insert(session.root.clone());
+                while data.created_dirs.len() > MARKVIEW_MAX_CREATED {
+                    let first = data.created_dirs.iter().next().cloned();
+                    if let Some(first) = first {
+                        data.created_dirs.remove(&first);
+                    }
+                }
             }
             data.sessions.push(session);
             // Keep every running session; drop the oldest ended ones past the cap.
@@ -1997,6 +2191,20 @@ impl Store {
                     break;
                 };
                 data.sessions.remove(i);
+            }
+            Ok(())
+        })
+    }
+    /// Record that Drover created `.markview/` at a root, even if the start then fails.
+    pub fn markview_note_created(&mut self, root: &str) -> Result<()> {
+        self.artifact_transaction(|s| {
+            let dirs = &mut s.data.artifact_data.markview.created_dirs;
+            dirs.insert(root.to_string());
+            while dirs.len() > MARKVIEW_MAX_CREATED {
+                let first = dirs.iter().next().cloned();
+                if let Some(first) = first {
+                    dirs.remove(&first);
+                }
             }
             Ok(())
         })
@@ -2048,6 +2256,9 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn target(host: &str, path: &str) -> Result<MarkviewTarget> {
+        markview_target(host, path, &RootGuard::default())
+    }
     #[test]
     fn github_pull_new_urls_are_links_at_any_depth() {
         for url in [
@@ -2842,40 +3053,39 @@ mod tests {
         std::fs::write(base.join("docs/note.txt"), "x").unwrap();
         std::fs::write(base.join("elsewhere/secret.md"), "# s").unwrap();
         std::os::unix::fs::symlink(base.join("elsewhere"), base.join("docs/link")).unwrap();
-        let file = markview_target("local", base.join("docs/a.md").to_str().unwrap()).unwrap();
+        let file = target("local", base.join("docs/a.md").to_str().unwrap()).unwrap();
         assert_eq!(file.root, base.join("docs"));
         assert!(!file.collection);
-        let collection = markview_target("local", base.join("docs").to_str().unwrap()).unwrap();
+        let collection = target("local", base.join("docs").to_str().unwrap()).unwrap();
         assert_eq!(
             (collection.root.clone(), collection.collection),
             (base.join("docs"), true)
         );
         // Traversal through a symlink resolves to the file's real directory, which becomes
         // its own root; nothing above it is ever the root.
-        let through = markview_target(
+        let through = target(
             "local",
             &format!("{}/docs/link/../elsewhere/secret.md", base.display()),
         );
         let message = format!("{:#}", through.unwrap_err());
         assert!(message.contains("Source changed"), "{message}");
-        let direct =
-            markview_target("local", base.join("elsewhere/secret.md").to_str().unwrap()).unwrap();
+        let direct = target("local", base.join("elsewhere/secret.md").to_str().unwrap()).unwrap();
         assert_eq!(direct.root, base.join("elsewhere"));
         // A symlink attached as itself no longer matches its resolved identity.
-        let linked = markview_target("local", base.join("docs/link").to_str().unwrap());
+        let linked = target("local", base.join("docs/link").to_str().unwrap());
         assert!(format!("{:#}", linked.unwrap_err()).contains("Source changed"));
-        assert!(markview_target("local", "/").is_err());
-        let text = markview_target("local", base.join("docs/note.txt").to_str().unwrap());
+        assert!(target("local", "/").is_err());
+        let text = target("local", base.join("docs/note.txt").to_str().unwrap());
         assert!(format!("{:#}", text.unwrap_err()).contains("Only Markdown"));
-        let missing = markview_target("local", base.join("docs/gone.md").to_str().unwrap());
+        let missing = target("local", base.join("docs/gone.md").to_str().unwrap());
         assert!(format!("{:#}", missing.unwrap_err()).contains("Source missing"));
-        let remote = markview_target("devbox", "/x/a.md");
+        let remote = target("devbox", "/x/a.md");
         assert!(format!("{:#}", remote.unwrap_err()).contains("only artifacts on the hub host"));
         // The attachment is swapped for a symlink after attaching.
         std::fs::remove_file(base.join("docs/a.md")).unwrap();
         std::os::unix::fs::symlink(base.join("elsewhere/secret.md"), base.join("docs/a.md"))
             .unwrap();
-        let swapped = markview_target("local", base.join("docs/a.md").to_str().unwrap());
+        let swapped = target("local", base.join("docs/a.md").to_str().unwrap());
         assert!(format!("{:#}", swapped.unwrap_err()).contains("Source changed"));
     }
     #[test]
@@ -2918,11 +3128,8 @@ mod tests {
             (v.outcome.as_str(), v.source.as_str()),
             ("changes_requested", "exit_code")
         );
-        let v = review_verdict("", Some(0), never);
-        assert_eq!(
-            (v.outcome.as_str(), v.source.as_str()),
-            ("approved", "exit_code")
-        );
+        let v = review_verdict("", Some(0), || "none".into());
+        assert_eq!(v.outcome, "no_verdict", "exit 0 alone is not an approval");
         let v = review_verdict("Review: approved", Some(2), never);
         assert_eq!(
             v.outcome, "changes_requested",
@@ -2930,15 +3137,24 @@ mod tests {
         );
         let v = review_verdict("garbage", None, || "1 open comment".into());
         assert_eq!(
-            (v.outcome.as_str(), v.source.as_str(), v.detail.as_str()),
-            ("no_verdict", "annotations", "1 open comment")
+            (v.outcome.as_str(), v.source.as_str()),
+            ("no_verdict", "annotations")
+        );
+        assert!(v.detail.contains("Verdict unknown") && v.detail.contains("1 open comment"));
+        // After a hub restart the code is unknown: annotations may confirm an approving line.
+        let v = review_verdict("Review: approved", None, || {
+            "No open annotations in the reviewed collection.".into()
+        });
+        assert_eq!(
+            (v.outcome.as_str(), v.source.as_str()),
+            ("approved", "annotations")
         );
     }
     #[test]
     fn markview_probe_reports_a_missing_or_too_old_binary_without_a_version() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let missing = markview_probe(&dir.path().join("markview"))
+        let missing = markview_probe(&dir.path().join("markview"), false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -2948,7 +3164,7 @@ mod tests {
         let old = dir.path().join("old");
         std::fs::write(&old, "#!/bin/sh\necho 'Usage: markview --serve --port'\n").unwrap();
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let message = markview_probe(&old).unwrap_err().to_string();
+        let message = markview_probe(&old, false).unwrap_err().to_string();
         assert!(
             message.contains(MARKVIEW_MISSING) && message.contains("--daemon"),
             "{message}"
@@ -2960,7 +3176,12 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
-        markview_probe(&new).unwrap();
+        markview_probe(&new, false).unwrap();
+        let gate = markview_probe(&new, true).unwrap_err().to_string();
+        assert!(
+            gate.contains(MARKVIEW_MISSING) && gate.contains("--gate"),
+            "{gate}"
+        );
     }
     #[test]
     fn a_stop_never_signals_a_process_that_is_not_the_recorded_session() {
@@ -3026,5 +3247,160 @@ mod tests {
             unknown,
         );
         assert_eq!(v.outcome, "approved");
+    }
+
+    fn session_for(pid: u32, port: u16, target: &str) -> MarkviewSession {
+        MarkviewSession {
+            id: "mv_t".into(),
+            artifact_id: "a".into(),
+            kind: MarkviewKind::Serve,
+            root: "/tmp".into(),
+            target: target.into(),
+            collection: false,
+            annotate: true,
+            read_only: false,
+            notice: None,
+            port,
+            pid,
+            process: crate::process_identity::ProcessIdentity::read(pid).ok(),
+            started_ms: 0,
+            last_used_ms: 0,
+            ended_ms: None,
+            ended_reason: None,
+            verdict: None,
+            output: None,
+        }
+    }
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[test]
+    fn a_failed_or_hung_process_listing_is_unknown_never_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_for(std::process::id(), 45001, "/tmp/a.md");
+        let broken = script(dir.path(), "ps", "echo boom >&2; exit 3");
+        assert!(matches!(
+            check_markview_process_with(&session, &broken),
+            ProcessCheck::Unknown(_)
+        ));
+        let missing = dir.path().join("no-such-ps");
+        assert!(matches!(
+            check_markview_process_with(&session, &missing),
+            ProcessCheck::Unknown(_)
+        ));
+        let hung = script(dir.path(), "slow", "sleep 20");
+        assert!(matches!(
+            check_markview_process_with(&session, &hung),
+            ProcessCheck::Unknown(_)
+        ));
+        let none = script(dir.path(), "none", "exit 1");
+        assert_eq!(
+            check_markview_process_with(&session, &none),
+            ProcessCheck::Gone
+        );
+    }
+    #[test]
+    fn argv_must_match_exactly_and_start_identity_is_required() {
+        let mut session = session_for(1, 45002, "/srv/my docs/a.md");
+        let exact =
+            "/usr/bin/python3 /x/markview --serve --annotate --port 45002 /srv/my docs/a.md";
+        assert!(argv_matches(&session, exact));
+        assert!(argv_matches(
+            &session,
+            "/x/markview /srv/my docs/a.md --port 45002 --annotate --serve"
+        ));
+        for lookalike in [
+            "/x/markview --serve --annotate --port 45002 --host 0.0.0.0 /srv/my docs/a.md",
+            "/x/markview --serve --port 45002 /srv/my docs/a.md",
+            "/x/markview --serve --annotate --port 45003 /srv/my docs/a.md",
+            "/x/markview --serve --annotate --port 45002 /srv/my docs/a.md.bak",
+            "/x/other --serve --annotate --port 45002 /srv/my docs/a.md",
+            "/x/markview --serve --annotate --port 45002 /srv/my",
+            "/x/markview --serve --annotate --recurse --port 45002 /srv/my docs/a.md",
+        ] {
+            assert!(!argv_matches(&session, lookalike), "{lookalike}");
+        }
+        session.process = None;
+        session.pid = std::process::id();
+        assert!(
+            matches!(check_markview_process(&session), ProcessCheck::Mismatch(m) if m.contains("no recorded start identity"))
+        );
+    }
+    #[test]
+    fn a_reused_pid_with_a_different_start_time_never_matches() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut session = session_for(child.id(), 45003, "/tmp/a.md");
+        session.process.as_mut().unwrap().started[0] += 7;
+        assert!(
+            matches!(check_markview_process(&session), ProcessCheck::Mismatch(m) if m.contains("different time"))
+        );
+        assert!(stop_markview_process(&session).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    #[test]
+    fn roots_that_expose_the_home_state_or_credentials_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real(&dir);
+        let home = base.join("home");
+        let state = base.join("state");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join("notes")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(home.join("README.md"), "#").unwrap();
+        std::fs::write(home.join("notes/a.md"), "#").unwrap();
+        std::fs::write(home.join(".ssh/x.md"), "#").unwrap();
+        std::fs::write(state.join("n.md"), "#").unwrap();
+        std::fs::write(base.join("tokens.json"), "{}").unwrap();
+        std::fs::write(base.join("loose.md"), "#").unwrap();
+        let guard = RootGuard {
+            home: Some(home.clone()),
+            state_dir: Some(state.clone()),
+            credentials: vec![base.join("tokens.json")],
+        };
+        let open = |p: PathBuf| markview_target("local", p.to_str().unwrap(), &guard);
+        for refused in [
+            home.join("README.md"),
+            home.clone(),
+            base.clone(),
+            base.join("loose.md"),
+            home.join(".ssh/x.md"),
+            state.join("n.md"),
+            state.clone(),
+        ] {
+            let message = format!("{:#}", open(refused.clone()).unwrap_err());
+            assert!(
+                message.contains("Choose a narrower folder"),
+                "{}: {message}",
+                refused.display()
+            );
+        }
+        assert!(open(home.join("notes")).is_ok());
+        assert!(open(home.join("notes/a.md")).is_ok());
+    }
+    #[test]
+    fn a_wildcard_listener_is_not_loopback_only() {
+        let wide = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = wide.local_addr().unwrap().port();
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(listener_is_loopback_only(
+            local.local_addr().unwrap().port()
+        ));
+        // Only meaningful when the host has a non-loopback address.
+        let has_lan = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.connect("192.0.2.1:9").map(|_| s))
+            .and_then(|s| s.local_addr())
+            .is_ok_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified());
+        if has_lan {
+            assert!(!listener_is_loopback_only(port));
+        }
     }
 }

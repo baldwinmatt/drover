@@ -45,11 +45,11 @@ while time.time() < stop:
 `;
 const tools=join(dir,'tools');mkdirSync(tools);
 let markview=process.env.DROVER_MARKVIEW_BIN;
-if(real){markview=execFileSync('sh',['-c','command -v markview']).toString().trim();}
+if(real){try{markview=execFileSync('sh',['-c','command -v markview']).toString().trim();}catch{console.log('SKIPPED real Markview browser proof: markview is not on PATH');rmSync(dir,{recursive:true,force:true});process.exit(0);}}
 else{markview=join(tools,'markview');writeFileSync(markview,FAKE);chmodSync(markview,0o755);}
-const docs=join(dir,'docs');mkdirSync(join(docs,'sub'),{recursive:true});writeFileSync(join(docs,'design.md'),'# Design\n');writeFileSync(join(docs,'sub','more.md'),'# More\n');
+const work=mkdtempSync(join(realpathSync(tmpdir()),'d23-mvw-'));const home=join(work,'home');mkdirSync(home);const docs=join(work,'docs');mkdirSync(join(docs,'sub'),{recursive:true});writeFileSync(join(docs,'design.md'),'# Design\n');writeFileSync(join(docs,'sub','more.md'),'# More\n');
 const port=await freePort();let hub,browser;const opened=[];
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,DROVER_MARKVIEW_BIN:markview}});for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)return;}catch{}assert(hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}throw Error('hub did not start');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,HOME:home,DROVER_MARKVIEW_BIN:markview}});for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)return;}catch{}assert(hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}throw Error('hub did not start');};
 const stopHub=async()=>{if(hub?.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}};
 let session;
 try{
@@ -96,7 +96,8 @@ try{
  console.log(`markview sessions browser test passed (${real?'REAL markview binary':'SYNTHETIC markview stand-in'}): title link, new tab, reuse, collection, stop session, missing-source banner`);
 }finally{
  await browser?.close();await stopHub();
- // Sessions outlive the hub by design; stop any this test left.
- try{const data=JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).artifact_data?.markview?.sessions??[];for(const s of data)try{process.kill(s.pid,'SIGTERM');}catch{}}catch{}
- rmSync(dir,{recursive:true,force:true});
+ // Sessions outlive the hub by design; stop only ones this run started, and only after
+ // their command line proves it is our Markview on the recorded port and target.
+ try{const data=JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).artifact_data?.markview?.sessions??[];for(const s of data){try{const args=execFileSync('ps',['-ww','-o','args=','-p',String(s.pid)]).toString();if(args.includes(markview)&&args.includes(`--port ${s.port}`)&&args.includes(docs))process.kill(s.pid,'SIGTERM');}catch{}}}catch{}
+ rmSync(dir,{recursive:true,force:true});rmSync(work,{recursive:true,force:true});
 }
