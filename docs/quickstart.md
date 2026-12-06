@@ -38,6 +38,8 @@ Doctor checks stdio catalog and hub-socket prerequisites independently. With --r
 
 ## macOS hub and Linux execution host
 
+Setup, upgrade, diagnostics and defaults for managed hosts live in [managed hosts](spoke.md); the steps below are the short path.
+
 On Linux, install the same tested Drover source, Herdr and Claude Code, sign in locally, and install the Claude Herdr integration. Configure normal noninteractive SSH with host-key verification; keep account credentials on Linux.
 
 ```sh

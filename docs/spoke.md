@@ -1,8 +1,56 @@
 # Managed execution hosts
 
-Install Drover, Herdr and Claude Code on the remote host. Start the host's normal Herdr instance and run `drover spoke`; neither command needs a named-session override. For an isolated demo or an existing named session, use `herdr --session <name> server` and `drover spoke --herdr-session <name>` instead. An unavailable named override never falls back to the normal instance. The spoke stores its identity, operation journal and private MCP state in `~/.drover/spoke` unless `--state-dir` is supplied. Use a private state directory for each spoke. The state directory and the socket's directory must be on a filesystem that supports `flock` and hard links to sockets (local disks do; NFSv3 without a lock manager and some FUSE mounts do not). On such a mount the spoke refuses to start with an error naming the requirement; use a local `--state-dir` and, for the hub, a matching `--spoke-socket`.
+This page is the one place for setting up, upgrading and diagnosing a managed execution host (a host running a Drover spoke), with every default named. The sections after [Diagnostics](#diagnostics) describe behavior and contracts.
 
-Configure noninteractive SSH, then start the hub with `--host linux=user@linux-box`. The hub runs `ssh <target> drover relay`; `--remote-drover` selects the remote executable and `--spoke-socket` its socket. SSH host-key checking remains enabled through the owner's SSH configuration. The protocol version (currently 5) and persistent spoke ID are checked before control; a hub and spoke on different versions are refused at the handshake with a message naming both versions, and the older side must be upgraded. Protocol 5 added the Herdr target to the spoke's Hello. Protocol 5 also includes the `Authentication`, `Diagnostics` and `RetireAgents` requests and the `SourceOperation::InspectDecision` source request (sent when the hub inspects a recorded decision's original source). The `ReadMap` reply also carries the ticket fields `has_answer`, `review_before_close` and `content_hash`, and the reply's `decision` markers. There is no separate version for any of these, so every protocol 5 spoke in this release handles them. A run also retains its original Herdr session and spoke ID. Rebinding a logical host never grants an older run control of a replacement spoke.
+## Defaults
+
+| Setting | Default | Override |
+| --- | --- | --- |
+| Spoke state directory (spoke ID, operation journal, outbox, private MCP state, `answer-conflicts.jsonl`) | `$HOME/.drover/spoke` on the execution host | `drover spoke --state-dir` |
+| Spoke socket | `<spoke state dir>/spoke.sock` | `drover spoke --socket`; hub `--spoke-socket` and `drover relay --socket` must match |
+| Herdr instance on the execution host | the host's normal instance (the spoke passes session `default`) | `drover spoke --herdr-session <name>` (a named session never falls back to the normal one) |
+| Herdr executable (spoke) | `herdr` | `drover spoke --herdr-bin` |
+| SSH executable (hub) | `ssh` | hub `--ssh-bin` |
+| Remote Drover executable (hub) | `drover` on the remote `PATH` | hub `--remote-drover` |
+| SSH options the hub adds | `BatchMode=yes`, `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`; the rest comes from your SSH config | your `~/.ssh/config` |
+| Hub state directory | `./drover-data` | `--state-dir` |
+| Hub web UI | `127.0.0.1:7878`, loopback only | `--listen` |
+| Cargo version | `0.1.0`; builds are told apart by the build label | none |
+
+Use a private state directory for each spoke. The state directory and the socket's directory must be on a filesystem that supports `flock` and hard links to sockets; local disks do, while NFSv3 without a lock manager and some FUSE mounts do not. On such a mount the spoke refuses to start with an error naming the requirement; use a local `--state-dir` and, for the hub, a matching `--spoke-socket`.
+
+## Set up a host
+
+1. On the execution host, install Drover (build it from the same source as the hub; see [quickstart](quickstart.md)), Herdr and Claude Code. Sign in to Claude Code there; account credentials stay on that host.
+2. Install the Herdr integration on the host: `herdr integration install claude`, then start the host's normal Herdr instance with `herdr`.
+3. In another terminal on the host, check it with `drover doctor --cli claude --checkout /absolute/checkout`, then run `drover spoke` (add `--state-dir` or `--herdr-session <name>` only to override a default above). For an isolated demo use `herdr --session <name> server` and `drover spoke --herdr-session <name>`.
+4. On the hub machine, configure noninteractive SSH with host-key verification (the host key must already be in `known_hosts`), then check the route with `drover doctor --cli claude --host user@linux-box` and start the hub with `--host linux=user@linux-box`. The hub runs `ssh <target> drover relay`. Add `--remote-drover` or `--spoke-socket` only if the remote binary or socket is not at its default.
+5. The hub pins the first spoke ID it sees. A different spoke ID is refused until you press **Trust the new spoke** or **Rebind** after verifying the replacement.
+
+## Upgrade a host
+
+Installs are owner-run. The hub never pushes binaries, installs software or restarts spokes; it only reports the spoke's build label and any version skew. To upgrade:
+
+1. Build the new Drover from the same source as the hub and copy it to the execution host yourself (for example with `scp`), replacing the `drover` on the remote `PATH` or at the `--remote-drover` path.
+2. Restart the spoke on that host: stop the running `drover spoke` and start it again with the same options. The spoke ID and journal live in the state directory and survive a restart. The hub reconnects and replays pending reports and answers.
+3. Run `drover doctor --cli claude --host user@linux-box` from the hub machine and confirm the spoke's build label matches the hub's `drover --version`.
+
+Upgrade the hub and every spoke together. The handshake compares only the protocol number (currently 5), so an older spoke on the same protocol that lacks a newer operation is not caught at connect time. The hub reports `spoke_unsupported` when it sends such an operation (see below).
+
+## Diagnostics
+
+- `drover --version` shows the build label: Cargo version, short git hash and a clean or dirty marker. `drover doctor` and the version-skew error show it too.
+- `drover doctor --cli claude --host user@linux-box [--spoke-socket PATH] [--remote-drover PATH]` checks SSH and the spoke protocol without saving a binding. The hub's **Settings, Diagnostics** page runs the same checks for a configured host; see [host diagnostics](diagnostics.md).
+- `spoke_unsupported` means the spoke answered `bad_request` (unknown variant) to an operation it cannot deserialize. The error names the operation, the spoke's build label and its capabilities; upgrade Drover on the spoke host as above.
+- A protocol mismatch is refused at the handshake with a message naming both versions; upgrade the older side.
+- `<state dir>/answer-conflicts.jsonl` on the spoke records answers that differed from the one already saved (details below). The hub shows nothing for it; read it over SSH.
+- A host outage keeps last-known state and disables host-dependent controls. A launch whose reply was lost stays **Unknown**; inspect the pane before acting.
+
+Proof labels: unit and browser tests use **synthetic** fixtures. The one **real** acceptance recorded for this area is the macOS hub with a native ARM64 Linux container over generated-key SSH (details at the end of this page). Doc claims about defaults are checked against the source, not run on a live host.
+
+## Behavior and contracts
+
+The hub runs `ssh <target> drover relay`. SSH host-key checking remains enabled through the owner's SSH configuration. The protocol version (currently 5) and persistent spoke ID are checked before control; a hub and spoke on different versions are refused at the handshake with a message naming both versions, and the older side must be upgraded. Protocol 5 added the Herdr target to the spoke's Hello. Protocol 5 also includes the `Authentication`, `Diagnostics` and `RetireAgents` requests and the `SourceOperation::InspectDecision` source request (sent when the hub inspects a recorded decision's original source). The `ReadMap` reply also carries the ticket fields `has_answer`, `review_before_close` and `content_hash`, and the reply's `decision` markers. There is no separate version for any of these, so every protocol 5 spoke in this release handles them. A run also retains its original Herdr session and spoke ID. Rebinding a logical host never grants an older run control of a replacement spoke.
 
 Hello also carries two additive fields, `build` (the build label: Cargo version, short git hash and a clean or dirty marker, shown by `drover --version`, `drover doctor` and the version-skew error) and `capabilities` (a list of feature names). Both are optional and ignored by peers that do not know them, so they do not change PROTOCOL: a hub treats a spoke without `build` as an unknown build, and an older hub reads the same Hello fields it always did.
 
