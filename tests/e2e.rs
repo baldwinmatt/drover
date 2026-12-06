@@ -11028,10 +11028,40 @@ fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
         .to_string(),
     )
     .unwrap();
-    let h = start(dir.path(), "demo");
+    // The recorded session answers like a stopped Herdr server; others use the fixture.
+    let stub = dir.path().join("herdr-stub");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = drover-demo ]; then echo '{{\"error\":{{\"code\":\"server_not_running\",\"message\":\"no herdr server is running\"}}}}' >&2; exit 1; fi\nexec '{FAKE_HERDR}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let h = start_bin(dir.path(), "demo", stub.to_str().unwrap(), &[]);
     let cookie = login(&h);
     let (status, body) = post(&h, &cookie, "/api/runs/stale/archive", r#"{"anyway":true}"#);
     assert_ne!(status, 200, "plain archive refuses: {body}");
+    let (status, body) = post(
+        &h,
+        &cookie,
+        "/api/runs/stale/archive",
+        r#"{"unverified_ack":true}"#,
+    );
+    assert_eq!(
+        status, 400,
+        "the acknowledgement does not silently drop anyway: {body}"
+    );
+    let (status, body) = post(
+        &h,
+        &cookie,
+        "/api/scopes/lifecycle",
+        r#"{"scope":{"kind":"workstream","id":"w"},"archived":false,"unverified_ack":true}"#,
+    );
+    assert_eq!(status, 400, "{body}");
     let (status, body) = post(
         &h,
         &cookie,

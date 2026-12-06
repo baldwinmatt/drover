@@ -333,6 +333,9 @@ pub enum Request {
     /// The scope form of [`Request::ArchiveRunUnverified`].
     ArchiveScopeUnverified {
         scope: crate::lifecycle::Scope,
+        /// The owner's separate Archive anyway for the scope's other runs.
+        #[serde(default)]
+        anyway: bool,
     },
     RestoreRun {
         run_id: String,
@@ -3690,17 +3693,22 @@ impl Hub {
                 .is_some_and(|e| e.kind == crate::herdr::SERVER_NOT_RUNNING)
                 .then_some(StaleKind::SessionUnreachable);
         }
+        // Only a spoke that is gone or rebound, or a connected spoke now on another
+        // target, makes a remote run unverifiable. A momentary disconnect, or a
+        // connected spoke reporting no target, proves nothing.
         let link = self.remotes.lock().unwrap().get(&run.host).cloned();
-        match link {
-            Some(link)
-                if link.is_connected()
-                    && run.spoke_id.is_some()
-                    && run.spoke_id == link.pinned() =>
-            {
-                (link.status().herdr_target.as_ref() != Some(recorded))
-                    .then_some(StaleKind::TargetChanged)
-            }
-            _ => Some(StaleKind::SpokeUnreachable),
+        let Some(link) = link else {
+            return Some(StaleKind::SpokeUnreachable);
+        };
+        if run.spoke_id.is_none() || run.spoke_id != link.pinned() {
+            return Some(StaleKind::SpokeUnreachable);
+        }
+        if !link.is_connected() {
+            return None;
+        }
+        match link.status().herdr_target {
+            Some(current) if current != *recorded => Some(StaleKind::TargetChanged),
+            _ => None,
         }
     }
 
@@ -3772,6 +3780,12 @@ impl Hub {
             })
         };
         let Some(kind) = self.stale_kind(run, &panes) else {
+            if let (LOCAL_HOST, Err(e)) = (run.host.as_str(), &panes) {
+                anyhow::bail!(
+                    "the current Herdr state is unknown ({}); retry when it answers",
+                    e.message
+                );
+            }
             return Ok(None);
         };
         let recorded = run
@@ -3803,7 +3817,10 @@ impl Hub {
                     Err(e) if e.kind == crate::herdr::SERVER_NOT_RUNNING => {
                         "recorded session not running".into()
                     }
-                    Err(e) => format!("not checked: the recorded session could not be read ({})", e.kind),
+                    Err(e) => anyhow::bail!(
+                        "the recorded session '{recorded}' could not be read ({}), so Drover cannot tell whether its pane is gone; retry when it answers",
+                        e.kind
+                    ),
                 }
             }
         };
@@ -3984,6 +4001,7 @@ impl Hub {
             run.status == RunStatus::Running || run.start_refused_before_input,
             "Archive refused: run state is unknown or not reconciled"
         );
+        let _guard = self.interactions.lock().await;
         let evidence = self
             .stale_evidence(&run)
             .await
@@ -3991,7 +4009,6 @@ impl Hub {
             .context(
                 "Archive refused: this run can be verified; use Archive instead of Archive unverified",
             )?;
-        let _guard = self.interactions.lock().await;
         let mut store = self.store.lock().unwrap();
         Self::recheck_run_identity(&store, &run)?;
         store.set_run_archived_unverified(id, true, true, Some(evidence))
@@ -4172,7 +4189,6 @@ impl Hub {
         anyway: bool,
         acknowledged: bool,
     ) -> Result<Vec<crate::lifecycle::ArchiveBlocker>> {
-        let anyway = anyway || (acknowledged && archived);
         let _guard = self.interactions.lock().await;
         let runs = {
             let mut store = self.store.lock().unwrap();
@@ -4217,11 +4233,11 @@ impl Hub {
             // The absence check already named any run it refused; the endpoint
             // check would only repeat that reason for the same run.
             let refused: HashSet<String> = blockers.iter().map(|b| b.run_id.clone()).collect();
-            blockers.extend(
-                store
-                    .data
-                    .archive_pending_blockers(&store.data.scope_runs(scope)?, anyway),
-            );
+            blockers.extend(store.data.archive_pending_blockers_with(
+                &store.data.scope_runs(scope)?,
+                anyway,
+                &unverified,
+            ));
             for run in runs
                 .iter()
                 .filter(|r| !unverified.contains_key(&r.id) && !refused.contains(&r.id))
@@ -5970,8 +5986,11 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
-            Request::ArchiveScopeUnverified { scope } => {
-                match self.set_scope_archived_with(&scope, true, true, true).await {
+            Request::ArchiveScopeUnverified { scope, anyway } => {
+                match self
+                    .set_scope_archived_with(&scope, true, anyway, true)
+                    .await
+                {
                     Ok(blockers) => Response::ScopeLifecycle {
                         ok: blockers.is_empty(),
                         error: (!blockers.is_empty()).then(|| {
@@ -13547,7 +13566,7 @@ esac
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("can be verified"), "{error}");
+        assert!(error.contains("state is unknown"), "{error}");
         assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
     }
 
@@ -13870,5 +13889,55 @@ esac
         let archived = hub.archive_run_unverified(&run).await.unwrap();
         assert!(archived.archived_ms.is_some());
         assert!(calls(&log).is_empty(), "no remote or local call");
+    }
+
+    #[tokio::test]
+    async fn routes_that_could_reach_a_stale_run_never_address_the_replacement_session_pane() {
+        // The replacement session `default` shows a pane with the stale run's IDs.
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, log) = stale_hub(dir.path(), "default", "down", "live");
+        let (_, run) = stale_run(&hub, "drover-demo");
+        let question = hub
+            .store
+            .lock()
+            .unwrap()
+            .ask_question(&run, "open?", &[])
+            .unwrap()
+            .id;
+        assert!(hub.focus(&run).await.is_err());
+        assert!(hub.archive_run(&run, true).await.is_err());
+        assert!(hub.dismiss_question(&question).await.is_err());
+        let controls = hub.run_controls(&run).await;
+        assert!(controls.map_or(true, |c| !c.exit.enabled && !c.interrupt.enabled));
+        assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+        // Nothing but read-only snapshots ran: no agent, pane, tab or workspace call.
+        assert_only_snapshots(&log);
+        assert!(
+            !calls(&log).iter().any(|c| c.contains("drover-demo")),
+            "the recorded session is only read when the owner archives unverified"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unverified_archived_scope_needs_its_own_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+        let (project, run) = stale_run(&hub, "drover-demo");
+        let scope = crate::lifecycle::Scope::Project(project.clone());
+        assert!(hub
+            .set_scope_archived_with(&scope, true, true, true)
+            .await
+            .unwrap()
+            .is_empty());
+        let preview = hub
+            .preview_deletion(&crate::deletion::Target::Project(project))
+            .await
+            .unwrap();
+        assert!(hub.delete_records(&preview, "wrong").await.is_err());
+        assert!(hub.recorded_run(&run).is_ok(), "nothing was deleted");
+        hub.delete_records(&preview, &preview.confirmation)
+            .await
+            .unwrap();
+        assert!(hub.recorded_run(&run).is_err());
     }
 }

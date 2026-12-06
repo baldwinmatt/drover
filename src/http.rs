@@ -781,8 +781,22 @@ struct ScopeLifecycleBody {
     unverified_ack: bool,
 }
 async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycleBody>) -> Response {
-    if b.unverified_ack && b.archived {
-        return forward(&app, Request::ArchiveScopeUnverified { scope: b.scope }).await;
+    if b.unverified_ack {
+        if !b.archived {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": "unverified_ack applies only when archiving"})),
+            )
+                .into_response();
+        }
+        return forward(
+            &app,
+            Request::ArchiveScopeUnverified {
+                scope: b.scope,
+                anyway: b.anyway,
+            },
+        )
+        .await;
     }
     forward(
         &app,
@@ -808,6 +822,14 @@ async fn archive_run(
     Json(b): Json<ArchiveBody>,
 ) -> Response {
     if b.unverified_ack {
+        // The run is unfinished, so the owner sends Archive anyway with the acknowledgement.
+        if !b.anyway {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": "unverified_ack needs anyway: the run is unfinished"})),
+            )
+                .into_response();
+        }
         return forward(&app, Request::ArchiveRunUnverified { run_id: id }).await;
     }
     forward(

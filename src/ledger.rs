@@ -375,6 +375,7 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
     }
+    let old_data = old;
     for r in &new.runs {
         let old = old.runs.iter().find(|o| o.id == r.id);
         let old_decisions = old.map(|r| r.auto_close.decisions.len()).unwrap_or(0);
@@ -504,12 +505,26 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                     artifact: None,
                 },
                 // Session names and the probe result only; never pane contents or prompts.
-                unverified.map(|u| {
-                    format!(
-                        "{}; recorded session {}; current target {}; probe: {}",
-                        u.kind, u.recorded_session, u.current_target, u.probe
-                    )
-                }),
+                {
+                    let detail = |u: &crate::state::UnverifiedArchive| {
+                        format!(
+                            "{}; recorded session {}; current target {}; probe: {}",
+                            u.kind, u.recorded_session, u.current_target, u.probe
+                        )
+                    };
+                    match (r.archived_ms, new.unverified_archives.get(&r.id)) {
+                        (Some(_), Some(u)) => Some(detail(u)),
+                        // Restore keeps the mark: the process may still be running.
+                        (None, Some(u)) => Some(format!("still unverified; {}", detail(u))),
+                        // A verified archive clears an earlier mark.
+                        (Some(_), None) => {
+                            old_data.unverified_archives.contains_key(&r.id).then(|| {
+                                "verified archive; the unverified mark is cleared".to_string()
+                            })
+                        }
+                        (None, None) => None,
+                    }
+                },
             ));
         }
         if old.is_some_and(|o| o.status != r.status) {

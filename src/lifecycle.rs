@@ -75,8 +75,21 @@ impl StateData {
             .collect())
     }
     pub fn archive_pending_blockers(&self, runs: &[Run], anyway: bool) -> Vec<ArchiveBlocker> {
+        self.archive_pending_blockers_with(runs, anyway, &Default::default())
+    }
+
+    /// `unverified` names runs the owner acknowledged as unverifiable: only
+    /// they skip the "Gone is not finished" guard. Questions, approvals and
+    /// uncertain input still block them, and every other run keeps `anyway`.
+    pub fn archive_pending_blockers_with(
+        &self,
+        runs: &[Run],
+        anyway: bool,
+        unverified: &std::collections::BTreeMap<String, crate::state::UnverifiedArchive>,
+    ) -> Vec<ArchiveBlocker> {
         runs.iter()
             .filter_map(|r| {
+                let anyway = anyway || unverified.contains_key(&r.id);
                 let reason = if r.pending_native_approval()
                     || r.awaiting_owner.is_some()
                     || r.controls_unsettled()
@@ -166,7 +179,9 @@ impl Store {
                 runs == checked_runs,
                 "Descendants changed during archive verification; refresh and reconcile first"
             );
-            let blockers = self.data.archive_pending_blockers(&runs, anyway);
+            let blockers = self
+                .data
+                .archive_pending_blockers_with(&runs, anyway, unverified);
             ensure!(
                 blockers.is_empty(),
                 "Archive blocked: {}",
