@@ -3960,6 +3960,63 @@ mod tests {
             .all(|t| t.number > 5 || t.reason.as_deref().is_none_or(|r| !r.contains("budget"))));
     }
     #[test]
+    fn a_ticket_replaced_after_going_unreadable_is_reconciled_not_rebound() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        run_on(&mut s, 2);
+        let file = d.path().join("issues/02-ticket.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{original}{}", "x".repeat(200 * 1024))).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        std::fs::write(&file, "# A different ticket\nType: task\nStatus: open\n").unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let r = &s.data.planning.reconciliations["m"][&2];
+        assert_eq!(r.old_title, "Ticket 2");
+        assert_eq!(r.new_title, "A different ticket");
+    }
+    #[test]
+    fn a_grown_claimed_ticket_keeps_its_claim_visible_for_the_attention_reminder() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        run_on(&mut s, 1);
+        s.data.runs[0].exited_ms = Some(now_ms());
+        let token = "claim-1";
+        execute_sync(claim_op(d.path(), 1, read(d.path()).revision, token)).unwrap();
+        let file = d.path().join("issues/01-ticket.md");
+        let mut grown = std::fs::read_to_string(&file).unwrap();
+        grown.push_str(&"x".repeat(200 * 1024));
+        std::fs::write(&file, grown).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let row = &s.data.planning.maps[0].snapshot.as_ref().unwrap().tickets[0];
+        assert_eq!(row.claim.as_deref(), Some(token));
+        assert!(!row.dispatch_eligible());
+        assert!(row.reason.as_deref().unwrap().contains("unreadable"));
+        assert!(crate::run_controls::claim_needs_attention(
+            &s.data,
+            &s.data.runs[0]
+        ));
+        // Releasing it still works and the reminder can then clear.
+        execute_sync(release_op(d.path(), 1, token)).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(!crate::run_controls::claim_needs_attention(
+            &s.data,
+            &s.data.runs[0]
+        ));
+    }
+    #[test]
+    fn release_on_an_unreadable_ticket_that_never_held_the_claim_succeeds_plainly() {
+        let d = fixture();
+        big_ticket(d.path(), 6, "", 2 * 1024 * 1024);
+        let before = std::fs::read(d.path().join("issues/06-big.md")).unwrap();
+        execute_sync(release_op(d.path(), 6, "never")).unwrap();
+        assert_eq!(
+            std::fs::read(d.path().join("issues/06-big.md")).unwrap(),
+            before
+        );
+    }
+    #[test]
     fn source_writes_preserve_modes_and_reject_both_final_size_overflows() {
         let d = fixture();
         let ticket = d.path().join("issues/05-ticket.md");
