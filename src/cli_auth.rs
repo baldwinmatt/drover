@@ -26,6 +26,8 @@ pub struct Selection {
 }
 /// The most bytes of `Observation::context` the hub accepts from a spoke.
 pub const MAX_CONTEXT_BYTES: usize = 1200;
+/// The most bytes of `Observation::reason` the hub accepts from a spoke.
+pub const MAX_REASON_BYTES: usize = 1200;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -356,6 +358,7 @@ fn bounded_context(prefix: &str, cwd: &str, suffix: &str) -> String {
     if prefix.len() + cwd.len() + suffix.len() <= MAX_CONTEXT_BYTES {
         return format!("{prefix}{cwd}{suffix}");
     }
+    debug_assert!(prefix.len() + suffix.len() + MARK.len() <= MAX_CONTEXT_BYTES);
     let mut keep = MAX_CONTEXT_BYTES.saturating_sub(prefix.len() + suffix.len() + MARK.len());
     while !cwd.is_char_boundary(keep) {
         keep -= 1;
