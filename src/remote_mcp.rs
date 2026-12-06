@@ -2,7 +2,7 @@
 //! retains reports and questions until the hub acknowledges their stable IDs.
 use crate::daemon::Request;
 use crate::herdr::{HerdrClient, HerdrError};
-use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus};
+use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus, MAX_TEXT};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -506,7 +506,7 @@ impl RemoteMcp {
                     continue;
                 }
                 let answer_row = answer;
-                let Ok(answer) = text(&answer_row.answer, 4000) else {
+                let Ok(answer) = text(&answer_row.answer, MAX_TEXT) else {
                     eprintln!("invalid answer text for {}; receipting rejected answer", q.id);
                     continue;
                 };
@@ -515,7 +515,7 @@ impl RemoteMcp {
                     continue;
                 }
                 if [&answer_row.note, &answer_row.shared_note].into_iter()
-                    .flatten().any(|note| text(note, 4000).is_err()) {
+                    .flatten().any(|note| text(note, MAX_TEXT).is_err()) {
                     eprintln!("invalid answer note for {}; receipting rejected answer", q.id);
                     continue;
                 }
@@ -702,7 +702,7 @@ impl RemoteMcp {
                 ..
             } => {
                 self.capture(&run_id).await;
-                let message = text(&message, 4000)?;
+                let message = text(&message, MAX_TEXT)?;
                 self.store.lock().unwrap().edit(|d| {
                     event(
                         d,
@@ -2401,6 +2401,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["question"]["answer"], "next answer");
+    }
+
+    #[tokio::test]
+    async fn remote_validators_accept_exactly_the_shared_text_limit() {
+        let at = "a".repeat(MAX_TEXT);
+        let over = "a".repeat(MAX_TEXT + 1);
+        assert_eq!(text(&at, MAX_TEXT).unwrap(), at);
+        assert!(text(&over, MAX_TEXT).is_err());
+        assert!(text("  \n", MAX_TEXT).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = runs(dir.path());
+        let mcp = RemoteMcp::open(
+            dir.path(),
+            &dir.path().join("spoke.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        let status = |message: &str| Request::ReportStatus {
+            completion_outcome: None,
+            completed: false,
+            run_id: run.id.clone(),
+            message: message.into(),
+        };
+        mcp.agent(&token, status(&at)).await.unwrap();
+        assert!(mcp.agent(&token, status(&over)).await.is_err());
+        assert_eq!(mcp.store.lock().unwrap().data.outbox.len(), 1);
+
+        let mut ids = vec![];
+        for n in 0..6 {
+            let asked = mcp
+                .agent(
+                    &token,
+                    Request::AskQuestion {
+                        run_id: run.id.clone(),
+                        text: format!("question {n}"),
+                        choices: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            ids.push(asked["question"]["id"].as_str().unwrap().to_string());
+        }
+        let answer =
+            |id: &str, answer: &str, note: Option<&str>, shared: Option<&str>| RemoteAnswer {
+                batch_id: None,
+                note: note.map(Into::into),
+                shared_note: shared.map(Into::into),
+                run_id: run.id.clone(),
+                question_id: id.into(),
+                answer: answer.into(),
+            };
+        let rows = [
+            answer(&ids[0], &at, None, None),
+            answer(&ids[1], &over, None, None),
+            answer(&ids[2], "ok", Some(&at), Some(&at)),
+            answer(&ids[3], "ok", Some(&over), None),
+            answer(&ids[4], "ok", None, Some(&over)),
+            answer(&ids[5], "ok", Some("ok"), None),
+        ];
+        let receipt = mcp.sync(&[], &rows, 0).unwrap();
+        assert_eq!(receipt.answer_receipts.len(), 6, "rejections are receipted");
+        let saved = |id: &str| {
+            mcp.store
+                .lock()
+                .unwrap()
+                .data
+                .questions
+                .iter()
+                .find(|q| q.id == id)
+                .unwrap()
+                .answer
+                .clone()
+        };
+        assert_eq!(saved(&ids[0]), Some(at.clone()));
+        assert_eq!(saved(&ids[1]), None);
+        assert_eq!(saved(&ids[2]).as_deref(), Some("ok"));
+        assert_eq!(saved(&ids[3]), None);
+        assert_eq!(saved(&ids[4]), None);
+        assert_eq!(saved(&ids[5]).as_deref(), Some("ok"));
     }
 
     #[tokio::test]
