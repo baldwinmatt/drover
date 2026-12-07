@@ -2429,6 +2429,12 @@ pub struct RemoteCheck {
 /// A failure kind the hub understands, with the message to show.
 pub type SpokeFailure = (&'static str, String);
 
+/// The file Markview's review output goes to: private, emptied, and made
+/// private even when an earlier file of that name was wider.
+fn open_review_output(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::durable::private_create(path, true)
+}
+
 fn session_id_ok(id: &str) -> bool {
     id.strip_prefix("mv_")
         .is_some_and(|h| (1..=32).contains(&h.len()) && h.chars().all(|c| c.is_ascii_hexdigit()))
@@ -2570,7 +2576,7 @@ pub fn spoke_open_markview(
     session.pid = match kind {
         MarkviewKind::Serve => start_serve(&bin, &log_dir, &args).map_err(fail)?,
         MarkviewKind::Review => {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            use std::os::unix::fs::DirBuilderExt;
             use std::os::unix::process::CommandExt;
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -2582,12 +2588,7 @@ pub fn spoke_open_markview(
                     ))
                 })?;
             let (output, code) = review_paths(state_dir, id);
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&output)
+            let file = open_review_output(&output)
                 .map_err(|e| fail(anyhow::anyhow!("cannot create review output: {e}")))?;
             let mut child = std::process::Command::new(&bin)
                 .args(&args)
@@ -4326,5 +4327,22 @@ mod tests {
             listeners_with(Path::new("/nonexistent/lsof"), port),
             Listeners::Unknown
         );
+    }
+
+    #[test]
+    fn review_output_is_private_and_an_existing_wider_file_is_tightened_and_emptied() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = dir.path().join("fresh.out");
+        open_review_output(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        let old = dir.path().join("old.out");
+        std::fs::write(&old, "stale verdict").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_review_output(&old).unwrap().write_all(b"new").unwrap();
+        assert_eq!(mode(&old), 0o600);
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
     }
 }

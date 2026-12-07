@@ -33,6 +33,28 @@ pub(crate) enum LockFailure {
     Lock(std::io::Error),
 }
 
+#[cfg(test)]
+thread_local! {
+    static FLOCK_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+/// Makes this thread's `lock_file` calls fail at `flock` with `errno` until
+/// dropped, as a filesystem without flock support does.
+#[cfg(test)]
+pub(crate) struct FlockFault;
+#[cfg(test)]
+impl FlockFault {
+    pub(crate) fn inject(errno: i32) -> Self {
+        FLOCK_FAULT.with(|fault| fault.set(Some(errno)));
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for FlockFault {
+    fn drop(&mut self) {
+        FLOCK_FAULT.with(|fault| fault.set(None));
+    }
+}
+
 /// Open (creating, mode 0600, never following a final link) and exclusively
 /// `flock` a lock file without blocking. `Ok(None)` means another holder has it.
 pub(crate) fn lock_file(path: &Path) -> std::result::Result<Option<File>, LockFailure> {
@@ -45,11 +67,20 @@ pub(crate) fn lock_file(path: &Path) -> std::result::Result<Option<File>, LockFa
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(LockFailure::Open)?;
-    // SAFETY: flock operates on the descriptor held by `file`.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
-    }
-    let error = std::io::Error::last_os_error();
+    #[cfg(test)]
+    let injected = FLOCK_FAULT.with(|fault| fault.get());
+    #[cfg(not(test))]
+    let injected: Option<i32> = None;
+    let error = match injected {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        // SAFETY: flock operates on the descriptor held by `file`.
+        None => {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Some(file));
+            }
+            std::io::Error::last_os_error()
+        }
+    };
     if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
         Ok(None)
     } else {
@@ -184,5 +215,36 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("b.lock"))
             .unwrap();
         assert!(try_lock(dir.path(), "b.lock").is_err());
+    }
+
+    #[test]
+    fn try_lock_creates_the_lock_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let _held = try_lock(dir.path(), "a.lock").unwrap().unwrap();
+        let mode = std::fs::metadata(dir.path().join("a.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn a_flock_failure_other_than_contention_is_an_error_not_a_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _fault = FlockFault::inject(libc::EWOULDBLOCK);
+            assert!(try_lock(dir.path(), "a.lock").unwrap().is_none());
+        }
+        let _fault = FlockFault::inject(libc::ENOLCK);
+        let error = try_lock(dir.path(), "a.lock").unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ENOLCK),
+            "{error:#}"
+        );
     }
 }

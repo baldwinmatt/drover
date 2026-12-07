@@ -314,6 +314,8 @@ fn record_answer_conflict(dir: &Path, record: AnswerConflict) {
                 .truncate(true)
                 .mode(0o600)
                 .open(&tmp)?;
+            // mode() applies on creation only; tighten a leftover temp file.
+            f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
             std::fs::rename(tmp, &path)?;
@@ -3384,11 +3386,7 @@ mod durability_tests {
     }
 
     #[test]
-    fn a_leftover_temp_file_keeps_its_mode_in_the_answer_conflict_rewrite() {
-        // Pinned surprising behavior, a KNOWN GAP: unlike private_json and the
-        // append branch, which tighten to 0o600, this rewrite does not tighten
-        // a leftover temp file, so a 0o644 temp stays 0o644. A later fix should
-        // flip this assertion to 0o600 on purpose.
+    fn a_leftover_wide_temp_file_is_made_private_in_the_answer_conflict_rewrite() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = full_conflict_file(dir.path());
@@ -3396,8 +3394,10 @@ mod durability_tests {
         std::fs::write(&tmp, "old").unwrap();
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
         record_answer_conflict(dir.path(), conflict("newest"));
+        // The temp was renamed over the file, so the file carries its mode.
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644, "{mode:o}");
+        assert_eq!(mode, 0o600, "{mode:o}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("newest"));
     }
 
     #[test]
@@ -3411,5 +3411,27 @@ mod durability_tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{mode:o}");
         assert!(std::fs::read_to_string(&path).unwrap().contains("first"));
+    }
+
+    struct Unserializable;
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot serialize"))
+        }
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_serialized_fails_before_any_temp_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        let error = private_replace(&path, &Unserializable).err().unwrap();
+        assert!(format!("{error:#}").contains("cannot serialize"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["state.json"], "no temp file was created or left");
     }
 }

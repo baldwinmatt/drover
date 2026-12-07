@@ -14917,6 +14917,20 @@ echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
     }
 
     #[test]
+    fn a_state_directory_without_flock_support_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let _fault = crate::startup::FlockFault::inject(libc::ENOLCK);
+        let error = lock_state_directory(dir.path(), "test.lock", "hub daemon").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("the state directory needs a filesystem with flock support"),
+            "{message}"
+        );
+        assert!(message.starts_with("locking hub daemon state directory "));
+        assert!(message.contains("--spoke-socket"), "{message}");
+    }
+
+    #[test]
     fn writable_state_directory_error_explains_how_to_upgrade() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
