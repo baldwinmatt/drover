@@ -1282,7 +1282,7 @@ function batchTitle(map,n) {return map.snapshot?.tickets.find(t=>t.number===n)?.
 // Every row ends in exactly one of seven states. The stored state keeps its finer internal name; batchEnd names what the owner sees.
 const batchEndStates={'started':'started','already started':'already started','claim refused':'claim refused','changed since preview':'changed since preview','not started':'not started','not eligible':'not started','failed':'failed before launch','launch failed':'started','unknown outcome':'outcome unknown'};
 const batchEnd=r=>batchEndStates[r.state]??r.state;
-// These match the hub's own wording for a failed Source launch (src/daemon.rs, launch_source and fail_before_source_launch, ~9930-9970).
+// These match the hub's own wording for a failed Source launch (src/daemon.rs: launch_source, fail_before_source_launch, recover_unstarted_sources).
 // The suite reads a real refused claim from a running hub and checks claimRefused against it, so a rewording there fails the test here.
 const batchHubWording={claimRefused:/^Ticket claim refused/,claimUnknown:/^Ticket claim outcome unknown/,beforeHerdr:/^(Ticket claimed; no Herdr launch attempted|No Herdr attempt; nothing started|Source launch stopped before the Herdr attempt)/};
 function batchRunState(run) {
@@ -1290,8 +1290,11 @@ function batchRunState(run) {
  if(run.status==='failed') {
   if(batchHubWording.claimRefused.test(d))return ['claim refused',d];
   if(batchHubWording.claimUnknown.test(d))return ['unknown outcome',d];
-  // A failed run the hub accepted keeps its run record. Only one whose claim was released or that never reached Herdr is a failure before launch.
-  return run.source_stage==='released'||batchHubWording.beforeHerdr.test(d)?['failed',d]:['launch failed','The run was accepted and then failed: '+d];
+  // A failed run the hub accepted keeps its run record. The hub releases the claim of ANY failed map run, so a released stage proves nothing.
+  // Only the run's own proof that no Herdr attempt reached the agent (as Run::proven_never_started), or the hub's pre-Herdr wording, makes it a failure before launch.
+  // Anything unproven is shown as started and then failed, which is truthful because a run record exists.
+  const never=run.no_herdr_launch_attempt===true||run.start_refused_before_input===true||['preparing','claimed'].includes(run.source_stage)||batchHubWording.beforeHerdr.test(d);
+  return never?['failed',d]:['launch failed','The run was accepted and then failed: '+d];
  }
  if(run.status==='unknown')return ['unknown outcome',d||'The launch outcome is unknown'];
  return ['started',''];
