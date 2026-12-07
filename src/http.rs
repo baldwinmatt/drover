@@ -1779,6 +1779,45 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    /// The number that follows `before` in `text`, up to the first non-digit.
+    fn number_after(text: &str, before: &str) -> usize {
+        let start = text
+            .find(before)
+            .unwrap_or_else(|| panic!("missing `{before}`"))
+            + before.len();
+        let digits: String = text[start..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("no number after `{before}`"))
+    }
+
+    /// ui.html and the owner docs hard-code limits the hub enforces; they must move together.
+    #[test]
+    fn ui_and_docs_state_the_queue_and_batch_limits_the_hub_enforces() {
+        assert!(
+            INDEX.contains(&format!(
+                ".length}} of {} waiting)</h4>",
+                crate::state::DELIVERY_QUEUE_CAP
+            )),
+            "ui.html \"of N waiting\" vs DELIVERY_QUEUE_CAP"
+        );
+        assert_eq!(
+            number_after(INDEX, "const dispatchBatchMax="),
+            crate::planning::MAX_BATCH_ROWS,
+            "ui.html dispatchBatchMax vs MAX_BATCH_ROWS"
+        );
+        assert!(
+            include_str!("../docs/run-controls.md").contains(&format!(
+                "At most {} prompts may be `queued` for a run",
+                crate::state::DELIVERY_QUEUE_CAP
+            )),
+            "docs/run-controls.md queue limit vs DELIVERY_QUEUE_CAP"
+        );
+    }
+
     #[tokio::test]
     async fn a_strict_body_refusal_is_a_400_with_the_error_text() {
         #[derive(Debug, Deserialize)]
