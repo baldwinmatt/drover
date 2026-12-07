@@ -478,6 +478,15 @@ async fn session(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
     Json(json!({"authenticated": is_authed(&app, &headers)}))
 }
 
+/// A 400 with the standard `{"ok": false, "error": ...}` body.
+fn bad_request(error: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"ok": false, "error": error.to_string()})),
+    )
+        .into_response()
+}
+
 /// Forward to the daemon; map transport failure to 502 and daemon-reported
 /// errors to 400.
 async fn forward(app: &App, req: Request) -> Response {
@@ -799,11 +808,7 @@ struct ScopeLifecycleBody {
 async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycleBody>) -> Response {
     if b.unverified_ack {
         if !b.archived {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": "unverified_ack applies only when archiving"})),
-            )
-                .into_response();
+            return bad_request("unverified_ack applies only when archiving");
         }
         return forward(
             &app,
@@ -840,11 +845,7 @@ async fn archive_run(
     if b.unverified_ack {
         // The run is unfinished, so the owner sends Archive anyway with the acknowledgement.
         if !b.anyway {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": "unverified_ack needs anyway: the run is unfinished"})),
-            )
-                .into_response();
+            return bad_request("unverified_ack needs anyway: the run is unfinished");
         }
         return forward(&app, Request::ArchiveRunUnverified { run_id: id }).await;
     }
@@ -1372,13 +1373,7 @@ async fn open_markview(
     } else {
         match serde_json::from_slice::<OpenMarkviewBody>(&body) {
             Ok(b) => b.review,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"ok": false, "error": format!("invalid request body: {e}")})),
-                )
-                    .into_response()
-            }
+            Err(e) => return bad_request(format!("invalid request body: {e}")),
         }
     };
     forward(
@@ -1661,13 +1656,7 @@ struct SourceBatchBody {
 /// Batch bodies refuse unknown fields with a 400 naming the field, so a per-ticket
 /// override Drover does not support is never silently ignored.
 fn strict_body<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, Response> {
-    serde_json::from_value(body).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": e.to_string()})),
-        )
-            .into_response()
-    })
+    serde_json::from_value(body).map_err(bad_request)
 }
 async fn preview_source_batch(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
     let b: SourceBatchBody = match strict_body(body) {
@@ -1805,5 +1794,15 @@ mod tests {
             body,
             r#"{"error":"unknown field `extra`, expected `name`","ok":false}"#
         );
+    }
+
+    #[tokio::test]
+    async fn bad_request_is_a_400_with_the_error_text_for_text_and_displayed_errors() {
+        let (status, body) = refusal(bad_request("needs \"anyway\"")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, r#"{"error":"needs \"anyway\"","ok":false}"#);
+        let (status, body) = refusal(bad_request(format!("invalid request body: {}", 7))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, r#"{"error":"invalid request body: 7","ok":false}"#);
     }
 }
