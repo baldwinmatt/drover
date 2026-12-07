@@ -3421,6 +3421,10 @@ impl Store {
             .find(|d| d.run_id == run_id && d.request_id == request_id)
             .context("unknown prompt")?
             .clone();
+        anyhow::ensure!(
+            current.origin == DeliveryOrigin::Owner,
+            "Only owner prompts can be edited here"
+        );
         match current.state {
             DeliveryState::Queued => {}
             DeliveryState::Submitting => {
@@ -3498,6 +3502,10 @@ impl Store {
                 .iter_mut()
                 .find(|d| d.run_id == run_id && d.request_id == request_id)
                 .context("unknown prompt")?;
+            anyhow::ensure!(
+                record.origin == DeliveryOrigin::Owner,
+                "Only owner prompts can be dropped here"
+            );
             match record.state {
                 DeliveryState::Queued => {
                     record.state = DeliveryState::Dropped;

@@ -15254,6 +15254,48 @@ esac
     }
 
     #[tokio::test]
+    async fn the_owner_endpoint_never_edits_or_drops_another_origins_record() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        let mut store = rig.hub.store.lock().unwrap();
+        for origin in [
+            crate::state::DeliveryOrigin::Agent,
+            crate::state::DeliveryOrigin::Event,
+            crate::state::DeliveryOrigin::Handoff,
+        ] {
+            store.data.deliveries[0].origin = origin;
+            assert!(store.edit_delivery(&rig.run, "req-1", "y").is_err());
+            assert!(store.drop_delivery(&rig.run, "req-1").is_err());
+            assert_eq!(store.data.deliveries[0].content, "x");
+            assert_eq!(store.data.deliveries[0].state, DeliveryState::Queued);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_rolls_back_an_edit_text_revision_and_hold() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "x").await.unwrap();
+        let jam = rig.dir.path().join("state.json.tmp");
+        std::fs::create_dir(&jam).unwrap();
+        let mut store = rig.hub.store.lock().unwrap();
+        assert!(store.edit_delivery(&rig.run, "req-1", "y").is_err());
+        assert_eq!(store.data.deliveries[0].content, "x");
+        assert!(
+            store.data.delivery_edits.is_empty(),
+            "no revision or hold is left"
+        );
+        assert_eq!(store.deliveries_for(&rig.run)[0].revision, 0);
+        std::fs::remove_dir(&jam).unwrap();
+        assert_eq!(
+            store
+                .edit_delivery(&rig.run, "req-1", "y")
+                .unwrap()
+                .revision,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn a_body_starting_with_a_dash_is_one_exact_argument_and_control_characters_are_refused()
     {
         let rig = PromptRig::new("working");
