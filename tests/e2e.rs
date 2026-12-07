@@ -13183,3 +13183,151 @@ mod remote_owner_prompts {
         }
     }
 }
+
+#[test]
+fn batch_preview_returns_single_ticket_rows_claims_nothing_and_rederives_each_row() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "original");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let batch = |tickets: serde_json::Value, options: serde_json::Value| {
+        post(
+            &h,
+            &c,
+            "/api/source-launches/batch-preview",
+            &serde_json::json!({"map_id":map,"tickets":tickets,"options":options}).to_string(),
+        )
+    };
+    // Unsorted input comes back ascending; ineligible rows show their reason.
+    let (status, v) = batch(
+        serde_json::json!([{"ticket":2,"prompt":"Two only"},{"ticket":4},{"ticket":1},{"ticket":3}]),
+        serde_json::json!({}),
+    );
+    assert_eq!(status, 200, "{v}");
+    let rows = v["batch_preview"]["rows"].as_array().unwrap();
+    let numbers: Vec<_> = rows.iter().map(|r| r["ticket"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [1, 2, 3, 4]);
+    assert_eq!(rows[0]["preview"]["request"]["ticket"], 1);
+    assert!(rows[0]["preview"]["options"]["prompt"].is_null());
+    assert_eq!(rows[1]["preview"]["options"]["prompt"], "Two only");
+    assert!(rows[2]["preview"].is_null());
+    assert!(rows[2]["error"].as_str().unwrap().contains("not eligible"));
+    assert!(rows[3]["error"].as_str().unwrap().contains("not eligible"));
+    assert!(rows[0]["ticket_digest"].as_str().unwrap().len() > 4);
+    assert!(v["batch_preview"]["hosts"]["local"]["live"].is_number());
+    // The row is an ordinary single-ticket preview.
+    let mut single = map_preview(&h, &c, &map, 1);
+    single["source"]["revision"] = rows[0]["preview"]["source"]["revision"].clone();
+    assert_eq!(single, rows[0]["preview"]);
+    // Previewing claims nothing.
+    assert!(
+        std::fs::read_to_string(root.path().join("issues/01-ticket.md"))
+            .unwrap()
+            .contains("Status: open")
+    );
+    assert_eq!(
+        get(&h, &c, "/api/run-summaries/v1")["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    // Bounds: empty, nine rows, duplicates and no select-all.
+    for bad in [
+        serde_json::json!([]),
+        serde_json::json!((1..=9)
+            .map(|n| serde_json::json!({"ticket":n}))
+            .collect::<Vec<_>>()),
+        serde_json::json!([{"ticket":1},{"ticket":1}]),
+    ] {
+        let (status, v) = batch(bad, serde_json::json!({}));
+        assert_eq!(status, 400, "{v}");
+    }
+    // A sibling changing (a claim does the same) moves the whole-map revision, so
+    // row 2's preview is stale to a plain launch but still its own row.
+    let row2 = rows[1]["preview"].clone();
+    let digest2 = rows[1]["ticket_digest"].clone();
+    let ticket1 = root.path().join("issues/01-ticket.md");
+    let text = std::fs::read_to_string(&ticket1).unwrap();
+    std::fs::write(&ticket1, format!("{text}\nA sibling edit.\n")).unwrap();
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches",
+        &serde_json::json!({"request_id":"batch-x-02","expected":row2}).to_string(),
+    );
+    assert_eq!(status, 400, "a stale whole-map revision cannot launch: {v}");
+
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/batch-row",
+        &serde_json::json!({"expected":row2,"ticket_digest":digest2}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    let fresh = v["source_preview"].clone();
+    assert_ne!(fresh["source"]["revision"], row2["source"]["revision"]);
+    assert_eq!(fresh["options"]["prompt"], "Two only");
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches",
+        &serde_json::json!({"request_id":"batch-x-02","expected":fresh}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+    // A changed ticket, changed settings or taken claim is "changed since preview".
+    let (_, v) = batch(serde_json::json!([{"ticket":5}]), serde_json::json!({}));
+    let row5 = v["batch_preview"]["rows"][0].clone();
+    assert!(row5["preview"].is_object(), "{v}");
+    let mut changed = row5["preview"].clone();
+    changed["options"]["prompt"] = "tampered".into();
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/batch-row",
+        &serde_json::json!({"expected":changed,"ticket_digest":row5["ticket_digest"]}).to_string(),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since preview"),
+        "{v}"
+    );
+    let ticket5 = root.path().join("issues/05-ticket.md");
+    let text = std::fs::read_to_string(&ticket5).unwrap();
+    std::fs::write(&ticket5, format!("{text}\nAn owner edit.\n")).unwrap();
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/batch-row",
+        &serde_json::json!({"expected":row5["preview"],"ticket_digest":row5["ticket_digest"]})
+            .to_string(),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since preview"),
+        "{v}"
+    );
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/batch-row",
+        &serde_json::json!({"expected":rows[0]["preview"],"ticket_digest":rows[0]["ticket_digest"]}).to_string(),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since preview"),
+        "{v}"
+    );
+}

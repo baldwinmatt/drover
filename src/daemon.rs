@@ -125,6 +125,15 @@ pub enum Request {
         request: crate::planning::SourceRequest,
         options: crate::planning::SourceOptions,
     },
+    PreviewSourceBatch {
+        map_id: String,
+        tickets: Vec<crate::planning::BatchTicket>,
+        options: crate::planning::SourceOptions,
+    },
+    RederiveBatchRow {
+        expected: Box<crate::planning::SourcePreview>,
+        ticket_digest: String,
+    },
     LaunchSource {
         request_id: String,
         expected: Box<crate::planning::SourcePreview>,
@@ -650,6 +659,10 @@ pub enum Response {
     SourcePreview {
         ok: bool,
         source_preview: crate::planning::SourcePreview,
+    },
+    SourceBatchPreview {
+        ok: bool,
+        batch_preview: crate::planning::BatchPreview,
     },
     PushReport {
         ok: bool,
@@ -5918,6 +5931,27 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::PreviewSourceBatch {
+                map_id,
+                tickets,
+                options,
+            } => match self.source_batch_preview(&map_id, tickets, options).await {
+                Ok(batch_preview) => Response::SourceBatchPreview {
+                    ok: true,
+                    batch_preview,
+                },
+                Err(e) => err(e),
+            },
+            Request::RederiveBatchRow {
+                expected,
+                ticket_digest,
+            } => match self.rederive_batch_row(&expected, &ticket_digest).await {
+                Ok(source_preview) => Response::SourcePreview {
+                    ok: true,
+                    source_preview,
+                },
+                Err(e) => err(e),
+            },
             Request::LaunchSource {
                 request_id,
                 expected,
@@ -9644,6 +9678,82 @@ impl Hub {
             .map_err(|e| anyhow::anyhow!(e.message))?;
         }
         Ok(preview)
+    }
+    /// One ordinary single-ticket preview per row; nothing is claimed. A row that
+    /// cannot be dispatched carries its reason instead of failing the batch.
+    async fn source_batch_preview(
+        &self,
+        map_id: &str,
+        tickets: Vec<crate::planning::BatchTicket>,
+        options: crate::planning::SourceOptions,
+    ) -> Result<crate::planning::BatchPreview> {
+        let tickets = crate::planning::normalize_batch(tickets)?;
+        self.refresh_map(map_id).await?;
+        let mut rows = Vec::new();
+        for t in tickets {
+            let request = crate::planning::SourceRequest::Map {
+                map_id: map_id.into(),
+                ticket: t.ticket,
+            };
+            let row_options = crate::planning::SourceOptions {
+                prompt: t.prompt.clone(),
+                ..options.clone()
+            };
+            let derived = async {
+                let preview = crate::planning::preview_settings(
+                    &self.store.lock().unwrap().data,
+                    &request,
+                    &row_options,
+                    &self.herdr.session,
+                )?;
+                self.verify_workflow_host(&preview.settings).await?;
+                let digest =
+                    crate::planning::ticket_digest(&self.store.lock().unwrap().data, &request)?;
+                Ok::<_, anyhow::Error>((preview, digest))
+            }
+            .await;
+            rows.push(match derived {
+                Ok((preview, digest)) => crate::planning::BatchRow {
+                    ticket: t.ticket,
+                    preview: Some(preview),
+                    ticket_digest: Some(digest),
+                    error: None,
+                },
+                Err(e) => crate::planning::BatchRow {
+                    ticket: t.ticket,
+                    preview: None,
+                    ticket_digest: None,
+                    error: Some(format!("{e:#}")),
+                },
+            });
+        }
+        let mut hosts = crate::planning::host_loads(&self.store.lock().unwrap().data);
+        for row in &rows {
+            if let Some(p) = &row.preview {
+                hosts.entry(p.settings.host.clone()).or_default();
+            }
+        }
+        Ok(crate::planning::BatchPreview { rows, hosts })
+    }
+    /// Re-derives one row just before it launches. Only its own ticket digest,
+    /// eligibility and effective settings must match; sibling changes are tolerated.
+    async fn rederive_batch_row(
+        &self,
+        expected: &crate::planning::SourcePreview,
+        ticket_digest: &str,
+    ) -> Result<crate::planning::SourcePreview> {
+        let changed = |why: String| anyhow::anyhow!("changed since preview: {why}");
+        let fresh = self
+            .source_preview(&expected.request, &expected.options)
+            .await
+            .map_err(|e| changed(format!("{e:#}")))?;
+        let digest =
+            crate::planning::ticket_digest(&self.store.lock().unwrap().data, &expected.request)?;
+        anyhow::ensure!(
+            digest == ticket_digest && crate::planning::same_row(expected, &fresh),
+            "changed since preview: the ticket or its launch settings changed"
+        );
+        Ok(fresh)
     }
     fn source_launch_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.source_launches

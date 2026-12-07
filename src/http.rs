@@ -110,6 +110,8 @@ fn build_router(
             get(map_decision_status),
         )
         .route("/source-launches/preview", post(preview_source))
+        .route("/source-launches/batch-preview", post(preview_source_batch))
+        .route("/source-launches/batch-row", post(rederive_batch_row))
         .route("/source-launches", post(launch_source))
         .route("/source-launches/:id", get(source_launch_status))
         .route("/artifacts", get(artifacts))
@@ -1644,6 +1646,42 @@ async fn preview_source(State(app): State<Shared>, Json(b): Json<SourcePreviewBo
         Request::PreviewSource {
             request: b.request,
             options: b.options,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct SourceBatchBody {
+    map_id: String,
+    tickets: Vec<crate::planning::BatchTicket>,
+    #[serde(default)]
+    options: crate::planning::SourceOptions,
+}
+async fn preview_source_batch(
+    State(app): State<Shared>,
+    Json(b): Json<SourceBatchBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::PreviewSourceBatch {
+            map_id: b.map_id,
+            tickets: b.tickets,
+            options: b.options,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct BatchRowBody {
+    expected: crate::planning::SourcePreview,
+    ticket_digest: String,
+}
+async fn rederive_batch_row(State(app): State<Shared>, Json(b): Json<BatchRowBody>) -> Response {
+    forward(
+        &app,
+        Request::RederiveBatchRow {
+            expected: Box::new(b.expected),
+            ticket_digest: b.ticket_digest,
         },
     )
     .await

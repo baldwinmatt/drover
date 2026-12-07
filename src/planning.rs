@@ -383,6 +383,103 @@ pub struct SourceOptions {
     #[serde(default)]
     pub prompt: Option<String>,
 }
+/// Rows per batch confirmation. A fixed constant, not a setting.
+pub const MAX_BATCH_ROWS: usize = 8;
+/// One requested batch row: a ticket and an optional prompt appended to the
+/// generated task. No per-ticket CLI, model or workstream override exists.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchTicket {
+    pub ticket: u32,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+/// One row of a batch preview: an ordinary single-ticket preview, or the reason
+/// that ticket cannot be dispatched. It claims nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchRow {
+    pub ticket: u32,
+    pub preview: Option<SourcePreview>,
+    /// The ticket's own content digest when the row was previewed.
+    pub ticket_digest: Option<String>,
+    pub error: Option<String>,
+}
+/// Live runs on a host. Information only: there is no live-run ceiling, and a run
+/// waiting on the owner is shown but not counted as live.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostLoad {
+    pub live: u32,
+    pub waiting: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchPreview {
+    pub rows: Vec<BatchRow>,
+    pub hosts: std::collections::BTreeMap<String, HostLoad>,
+}
+/// Validates and orders a batch: 1..=MAX_BATCH_ROWS distinct tickets, ascending.
+pub fn normalize_batch(mut tickets: Vec<BatchTicket>) -> Result<Vec<BatchTicket>> {
+    ensure!(!tickets.is_empty(), "select at least one ticket");
+    ensure!(
+        tickets.len() <= MAX_BATCH_ROWS,
+        "a batch holds at most {MAX_BATCH_ROWS} tickets"
+    );
+    tickets.sort_by_key(|t| t.ticket);
+    ensure!(
+        tickets.windows(2).all(|w| w[0].ticket != w[1].ticket),
+        "each ticket may appear once in a batch"
+    );
+    Ok(tickets)
+}
+/// Live-run counts per host for the batch preview.
+pub fn host_loads(data: &StateData) -> std::collections::BTreeMap<String, HostLoad> {
+    let mut loads: std::collections::BTreeMap<String, HostLoad> = Default::default();
+    for run in data.runs.iter().filter(|r| {
+        matches!(
+            r.status,
+            crate::state::RunStatus::Launching | crate::state::RunStatus::Running
+        )
+    }) {
+        let load = loads.entry(run.host.clone()).or_default();
+        if run.awaiting_owner.is_some() {
+            load.waiting += 1;
+        } else {
+            load.live += 1;
+        }
+    }
+    loads
+}
+/// The previewed ticket's own content digest.
+pub fn ticket_digest(data: &StateData, request: &SourceRequest) -> Result<String> {
+    let SourceRequest::Map { map_id, ticket } = request else {
+        bail!("batch rows are map tickets");
+    };
+    let map = data
+        .planning
+        .maps
+        .iter()
+        .find(|m| &m.id == map_id)
+        .context("unknown map")?;
+    Ok(map
+        .snapshot
+        .as_ref()
+        .context("map source has not been read")?
+        .tickets
+        .iter()
+        .find(|t| t.number == *ticket)
+        .context("unknown ticket")?
+        .content_hash
+        .clone())
+}
+/// A row still matches when everything but the whole-map revision is unchanged.
+/// Claiming a sibling changes that revision, so each row re-derives its own.
+pub fn same_row(expected: &SourcePreview, fresh: &SourcePreview) -> bool {
+    let mut expected = expected.clone();
+    if let (RunSource::Map { revision, .. }, RunSource::Map { revision: now, .. }) =
+        (&mut expected.source, &fresh.source)
+    {
+        *revision = now.clone();
+    }
+    expected == *fresh
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunSource {
@@ -2634,6 +2731,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_is_bounded_ascending_and_distinct() {
+        let t = |n| BatchTicket {
+            ticket: n,
+            prompt: None,
+        };
+        let sorted = normalize_batch(vec![t(3), t(1), t(2)]).unwrap();
+        assert_eq!(
+            sorted.iter().map(|t| t.ticket).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(normalize_batch(vec![]).is_err());
+        assert!(normalize_batch(vec![t(1), t(1)]).is_err());
+        assert!(normalize_batch((1..=8).map(t).collect()).is_ok());
+        assert!(normalize_batch((1..=9).map(t).collect()).is_err());
+    }
     fn fixture() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("issues")).unwrap();
