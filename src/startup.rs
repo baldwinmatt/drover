@@ -27,7 +27,15 @@ pub fn directory(dir: &Path) -> Result<PathBuf> {
     );
     Ok(std::fs::canonicalize(dir)?)
 }
-fn try_lock(dir: &Path, name: &str) -> Result<Option<File>> {
+/// Which step of taking an exclusive lock file failed.
+pub(crate) enum LockFailure {
+    Open(std::io::Error),
+    Lock(std::io::Error),
+}
+
+/// Open (creating, mode 0600, never following a final link) and exclusively
+/// `flock` a lock file without blocking. `Ok(None)` means another holder has it.
+pub(crate) fn lock_file(path: &Path) -> std::result::Result<Option<File>, LockFailure> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -35,16 +43,23 @@ fn try_lock(dir: &Path, name: &str) -> Result<Option<File>> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join(name))?;
+        .open(path)
+        .map_err(LockFailure::Open)?;
     // SAFETY: flock operates on the descriptor held by `file`.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(Some(file));
     }
     let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::WouldBlock {
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
         Ok(None)
     } else {
-        Err(error.into())
+        Err(LockFailure::Lock(error))
+    }
+}
+fn try_lock(dir: &Path, name: &str) -> Result<Option<File>> {
+    match lock_file(&dir.join(name)) {
+        Ok(lock) => Ok(lock),
+        Err(LockFailure::Open(error) | LockFailure::Lock(error)) => Err(error.into()),
     }
 }
 pub fn lock_hub(dir: &Path) -> Result<File> {
@@ -153,4 +168,21 @@ pub fn browser(url: &str) -> Result<()> {
         bail!("browser launcher exited with {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_lock_is_exclusive_and_refuses_a_planted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = try_lock(dir.path(), "a.lock").unwrap().unwrap();
+        assert!(try_lock(dir.path(), "a.lock").unwrap().is_none());
+        drop(first);
+        assert!(try_lock(dir.path(), "a.lock").unwrap().is_some());
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("b.lock"))
+            .unwrap();
+        assert!(try_lock(dir.path(), "b.lock").is_err());
+    }
 }

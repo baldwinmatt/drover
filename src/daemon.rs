@@ -8195,8 +8195,7 @@ fn markview_waiters() -> &'static Mutex<HashSet<String>> {
 
 /// Prepare and lock a daemon state directory for its full lifetime.
 pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -8215,29 +8214,18 @@ pub fn lock_state_directory(dir: &Path, name: &str, role: &str) -> Result<std::f
         metadata.uid()
     );
     let path = dir.join(name);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("opening {role} state lock {}", path.display()))?;
-    // SAFETY: the descriptor remains owned by the returned file.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            anyhow::bail!("a {role} is already using {}", dir.display());
-        }
-        return Err(error).with_context(|| {
+    match crate::startup::lock_file(&path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => anyhow::bail!("a {role} is already using {}", dir.display()),
+        Err(crate::startup::LockFailure::Open(error)) => Err(error)
+            .with_context(|| format!("opening {role} state lock {}", path.display())),
+        Err(crate::startup::LockFailure::Lock(error)) => Err(error).with_context(|| {
             format!(
                 "locking {role} state directory {}: the state directory needs a filesystem with flock support (NFSv3 without a lock manager and some FUSE mounts lack it); use a local --state-dir (for a spoke, also pass --spoke-socket to the hub)",
                 dir.display()
             )
-        });
+        }),
     }
-    Ok(file)
 }
 
 /// Leases written by earlier builds were `dev:ino:sec:nsec`; keep recognising
@@ -8276,36 +8264,28 @@ pub fn bind_spoke(socket: &Path) -> Result<BoundSocket> {
 
 fn bind_role(socket: &Path, role: &str) -> Result<BoundSocket> {
     use std::io::{Read, Seek, Write};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
 
     let socket = canonical_socket_path(socket)?;
     let mut name = std::ffi::OsString::from(".drover-");
     name.push(socket.file_name().context("socket path needs a filename")?);
     name.push(".lock");
     let lease_path = socket.with_file_name(name);
-    let mut lease = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lease_path)
-        .with_context(|| format!("opening socket lock {}", lease_path.display()))?;
-    // SAFETY: the lease descriptor stays owned by the bound listener.
-    if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            anyhow::bail!("a {role} is already listening on {}", socket.display());
+    let mut lease = match crate::startup::lock_file(&lease_path) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => anyhow::bail!("a {role} is already listening on {}", socket.display()),
+        Err(crate::startup::LockFailure::Open(error)) => {
+            return Err(error)
+                .with_context(|| format!("opening socket lock {}", lease_path.display()))
         }
-        return Err(error).with_context(|| {
-            format!(
-                "locking socket {}: the socket directory needs a filesystem with flock support; use a local --state-dir or --socket (for a spoke, also pass --spoke-socket to the hub)",
-                socket.display()
-            )
-        });
-    }
+        Err(crate::startup::LockFailure::Lock(error)) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "locking socket {}: the socket directory needs a filesystem with flock support; use a local --state-dir or --socket (for a spoke, also pass --spoke-socket to the hub)",
+                    socket.display()
+                )
+            })
+        }
+    };
     let mut previous = String::new();
     let _ = (&mut lease).take(256).read_to_string(&mut previous);
     let previous = lease_identity(&previous);
@@ -10872,6 +10852,51 @@ fn release_error_is_permanent(error: &HerdrError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn state_and_socket_locks_keep_their_own_failure_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let held = super::lock_state_directory(&state, "hub.lock", "hub daemon").unwrap();
+        let again = super::lock_state_directory(&state, "hub.lock", "hub daemon").unwrap_err();
+        assert_eq!(
+            again.to_string(),
+            format!("a hub daemon is already using {}", state.display())
+        );
+        drop(held);
+        super::lock_state_directory(&state, "hub.lock", "hub daemon").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), state.join("planted.lock"))
+            .unwrap();
+        let planted =
+            super::lock_state_directory(&state, "planted.lock", "hub daemon").unwrap_err();
+        assert!(
+            planted
+                .to_string()
+                .starts_with("opening hub daemon state lock "),
+            "{planted:#}"
+        );
+
+        let socket = dir.path().join("hub.sock");
+        let bound = super::bind_role(&socket, "spoke").unwrap();
+        let again = super::bind_role(&socket, "spoke").unwrap_err();
+        assert!(
+            again
+                .to_string()
+                .starts_with("a spoke is already listening on "),
+            "{again:#}"
+        );
+        drop(bound);
+        let planted = dir.path().join("planted.sock");
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere"),
+            dir.path().join(".drover-planted.sock.lock"),
+        )
+        .unwrap();
+        let refused = super::bind_role(&planted, "spoke").unwrap_err();
+        assert!(
+            refused.to_string().starts_with("opening socket lock "),
+            "{refused:#}"
+        );
+    }
     #[test]
     fn an_old_spoke_and_an_offline_host_give_actionable_markview_errors() {
         let old = Hub::remote_markview_error(
