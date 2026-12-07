@@ -174,10 +174,7 @@ pub fn bind_control(dir: &Path, socket: &Path) -> Result<crate::daemon::BoundSoc
 /// A locator is discovery data only. The token proof still authenticates the
 /// selected hub, even when an explicit short daemon socket lives elsewhere.
 pub fn publish_locator(dir: &Path, socket: &Path) -> Result<()> {
-    use std::{
-        io::Write,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
+    use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(socket)?;
     let locator = Locator {
         socket: socket.into(),
@@ -185,21 +182,16 @@ pub fn publish_locator(dir: &Path, socket: &Path) -> Result<()> {
         inode: metadata.ino(),
     };
     let temporary = dir.join(format!(".login-control-{}", crate::random_hex(8)));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    let result = (|| {
-        file.write_all(serde_json::to_vec(&locator)?.as_slice())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, crate::state::login_control_path(dir))?;
-        crate::sync_landed_parent(&crate::state::login_control_path(dir))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+    let path = crate::state::login_control_path(dir);
+    let replaced = crate::durable::replace(
+        &path,
+        serde_json::to_vec(&locator)?.as_slice(),
+        crate::durable::Temp::Exclusive(&temporary),
+    )?;
+    match replaced.sync_error() {
+        None => Ok(()),
+        Some(source) => Err(crate::ChangeLanded { path, source }.into()),
     }
-    result
 }
 
 pub fn control_socket(dir: &Path) -> Result<std::path::PathBuf> {

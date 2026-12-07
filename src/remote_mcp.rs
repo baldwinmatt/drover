@@ -270,12 +270,7 @@ fn record_answer_conflict(dir: &Path, record: AnswerConflict) {
             std::fs::rename(tmp, &path)?;
             return crate::sync_parent(&path);
         }
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)?;
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        let mut f = crate::durable::private_create(&path, false)?;
         writeln!(f, "{line}")?;
         f.sync_all()?;
         Ok(())

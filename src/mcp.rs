@@ -726,14 +726,7 @@ pub(crate) fn launch_args_with_context(
         "args": args,
     }}});
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let mut file = crate::durable::private_create(&path, true)?;
     file.write_all(&serde_json::to_vec_pretty(&cfg)?)?;
     // The guidance is 1 KiB; on the command line it alone exceeds Herdr's
     // 1,024-byte terminal line limit, so Claude reads it from a private file.
@@ -742,16 +735,7 @@ pub(crate) fn launch_args_with_context(
         .to_str()
         .context("MCP guidance path is not UTF-8")?
         .to_owned();
-    let mut guidance = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&guidance_path)?;
-    std::fs::set_permissions(
-        &guidance_path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )?;
+    let mut guidance = crate::durable::private_create(&guidance_path, true)?;
     guidance.write_all(AGENT_GUIDANCE.as_bytes())?;
     Ok(vec![
         "--mcp-config".into(),

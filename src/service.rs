@@ -169,43 +169,15 @@ fn optional_owned(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
     let previous = optional_owned(path)?;
     let temporary = path.with_extension(format!("tmp-{}", crate::random_hex(8)));
-    let mut temporary_created = false;
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        temporary_created = true;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        if let Err(error) = crate::sync_parent(path) {
-            if let Some(previous) = &previous {
-                let mut restored = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temporary)?;
-                restored.write_all(previous)?;
-                restored.sync_all()?;
-                std::fs::rename(&temporary, path)?;
-            } else {
-                std::fs::remove_file(path)?;
-            }
-            crate::sync_parent(path)
-                .context("restoring service record after directory sync failure")?;
-            return Err(error);
-        }
-        Ok(())
-    })();
-    if temporary_created && temporary.exists() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
+    crate::durable::replace_restoring(
+        path,
+        bytes,
+        previous.as_deref(),
+        &temporary,
+        "restoring service record after directory sync failure",
+    )
 }
 fn executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -1544,10 +1516,14 @@ mod durability_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("service.json");
         write_private(&path, b"old").unwrap();
-        {
+        let error = {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-            write_private(&path, b"new").unwrap_err();
-        }
+            write_private(&path, b"new").unwrap_err()
+        };
+        assert!(
+            format!("{error:#}").contains("restoring service record after directory sync failure"),
+            "{error:#}"
+        );
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{mode:o}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
