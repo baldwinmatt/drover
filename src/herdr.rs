@@ -274,13 +274,14 @@ impl HerdrClient {
     /// to use or close. As with [`Self::create_tab`], only the error `kind` says
     /// whether the workspace may exist after a failure.
     pub async fn create_workspace(&self, cwd: &str, label: &str) -> Result<Workspace, HerdrError> {
+        // `--label=<value>` cannot be parsed as a flag, whatever the names say.
+        let label_arg = format!("--label={label}");
         let args = [
             "workspace",
             "create",
             "--cwd",
             cwd,
-            "--label",
-            label,
+            label_arg.as_str(),
             "--no-focus",
         ];
         let out = self.exec(&args, WORKSPACE_CREATE_TIMEOUT).await?;
@@ -461,6 +462,11 @@ impl HerdrClient {
                         .map(str::to_owned)
                 });
             let pane_busy = error_code.as_deref() == Some("agent_pane_busy");
+            // Herdr's explicit parameter refusal comes before any effect, so it
+            // alone proves that no workspace was created.
+            let workspace_refused = args.starts_with(&["workspace", "create"])
+                && out.status.code().is_some()
+                && error_code.as_deref() == Some("invalid_params");
             let not_running = error_code.as_deref() == Some("server_not_running")
                 && args.starts_with(&["api", "snapshot"]);
             return Err(HerdrError::new(
@@ -468,6 +474,8 @@ impl HerdrClient {
                     "signal"
                 } else if not_running {
                     SERVER_NOT_RUNNING
+                } else if workspace_refused {
+                    WORKSPACE_REFUSED
                 } else if line_limit {
                     "line_limit"
                 } else if pane_busy && args.starts_with(&["agent", "start"]) {
@@ -630,6 +638,9 @@ pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'st
 
 /// The error kind for a Herdr that cannot create or list labelled workspaces.
 pub const WORKSPACE_UNSUPPORTED: &str = "workspace_unsupported";
+/// The error kind for a `workspace create` Herdr refused before doing anything.
+/// No other create error proves that nothing was created.
+pub const WORKSPACE_REFUSED: &str = "workspace_refused";
 const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,21 +658,27 @@ pub fn workspace_marker(token: &str) -> String {
 /// text only: brackets are dropped so a name can never forge a marker.
 pub fn workspace_label(project: &str, workstream: &str, token: &str) -> String {
     let clean = |name: &str| {
-        name.chars()
+        let cleaned = name
+            .chars()
             .filter(|c| !c.is_control() && !matches!(c, '[' | ']'))
             .take(40)
-            .collect::<String>()
+            .collect::<String>();
+        match cleaned.trim() {
+            "" => "(unnamed)".to_string(),
+            name => name.to_string(),
+        }
     };
     format!(
         "{} / {} {}",
-        clean(project).trim(),
-        clean(workstream).trim(),
+        clean(project),
+        clean(workstream),
         workspace_marker(token)
     )
 }
 
+/// The marker must be the last token of the label, as Drover wrote it.
 pub fn label_has_marker(label: &str, token: &str) -> bool {
-    !token.is_empty() && label.contains(&workspace_marker(token))
+    !token.is_empty() && label.trim_end().ends_with(&workspace_marker(token))
 }
 
 fn parse_workspaces(bytes: &[u8]) -> Result<Vec<Workspace>, HerdrError> {
@@ -671,15 +688,18 @@ fn parse_workspaces(bytes: &[u8]) -> Result<Vec<Workspace>, HerdrError> {
     if let Some(inner) = root.get("snapshot") {
         root = inner;
     }
-    let list = root
-        .get("workspaces")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            HerdrError::new(
+    let Some(list) = root.get("workspaces").and_then(Value::as_array) else {
+        // A snapshot that is otherwise a snapshot but omits the list describes
+        // an empty session; anything else is not a Herdr we can use.
+        return if root.get("panes").is_some() {
+            Ok(Vec::new())
+        } else {
+            Err(HerdrError::new(
                 WORKSPACE_UNSUPPORTED,
                 "the Herdr snapshot does not list workspaces",
-            )
-        })?;
+            ))
+        };
+    };
     list.iter()
         .map(|w| {
             Ok(Workspace {

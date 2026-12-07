@@ -546,6 +546,14 @@ impl StateData {
         self.projects.retain(|p| !s.projects.contains(&p.id));
         self.workstreams.retain(|w| !s.workstreams.contains(&w.id));
         self.runs.retain(|r| !s.runs.contains(&r.id));
+        // Herdr workspace bindings and create journals go with their project or
+        // workstream, in this same commit. The workspaces themselves stay in
+        // Herdr: Drover never closes them.
+        let gone = |key: &crate::state::WorkspaceKey| {
+            s.projects.contains(&key.project_id) || s.workstreams.contains(&key.workstream_id)
+        };
+        self.herdr_workspaces.retain(|b| !gone(&b.key));
+        self.herdr_workspace_intents.retain(|i| !gone(&i.key));
         let question_ids: BTreeSet<_> = self
             .questions
             .iter()

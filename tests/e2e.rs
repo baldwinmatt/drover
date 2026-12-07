@@ -13806,13 +13806,8 @@ fn a_refused_workspace_create_fails_the_launch_before_any_tab() {
 
 #[test]
 fn missing_workspace_capability_is_a_named_refusal_without_a_fallback() {
-    for (name, env) in [
-        ("no workspace command", ("FAKE_HERDR_NO_WORKSPACE_API", "1")),
-        (
-            "snapshot lists no workspaces",
-            ("FAKE_HERDR_WORKSPACES", ""),
-        ),
-    ] {
+    {
+        let (name, env) = ("no workspace command", ("FAKE_HERDR_NO_WORKSPACE_API", "1"));
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls");
         let h = start_with(
@@ -14079,4 +14074,31 @@ fn names_starting_with_a_dash_cannot_break_the_workspace_label() {
         .unwrap()
         .to_string();
     assert!(label.starts_with("-x / -y [drover:"), "{label}");
+}
+
+#[test]
+fn a_snapshot_without_a_workspace_list_is_an_empty_session_not_an_unsupported_herdr() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_WORKSPACES", ""),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    // The capability probe passed and the session lists none, so Drover asked
+    // for a workspace (this fixture then refuses to make one).
+    assert_eq!(run["run"]["status"], "failed", "{run}");
+    let detail = run_detail(&h, &cookie, &run);
+    assert!(
+        detail.contains("could not create the workspace"),
+        "{detail}"
+    );
+    assert!(!detail.contains("0.9.5"), "{detail}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
 }

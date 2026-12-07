@@ -2787,7 +2787,10 @@ impl Hub {
                 return self.settle_workspace(&key, &found.workspace_id, &intent.token);
             }
             let age = crate::state::now_ms().saturating_sub(intent.started_ms);
-            if intent.outcome_unknown && age < WORKSPACE_CREATE_SETTLE.as_millis() as u64 {
+            // Whatever the journal says about its outcome, an entry that is still
+            // here was never settled: it may have created a workspace, so it is
+            // unknown. Its token is not replaced until the window has passed.
+            if age < WORKSPACE_CREATE_SETTLE.as_millis() as u64 {
                 return Placement::Refused(format!(
                     "A Herdr workspace create ({}) has an unknown outcome and is not retried \
                      yet; launch again shortly",
@@ -2822,21 +2825,30 @@ impl Hub {
                 self.match_unknown_workspace(client, &key, &token, &request_id)
                     .await
             }
+            // Only Herdr's own parameter refusal, or a Herdr that could not
+            // even start, proves nothing was created.
             Err(e)
                 if matches!(
                     e.kind.as_str(),
-                    "timeout" | "link_lost" | "ambiguous" | "bad_output" | "signal"
+                    crate::herdr::WORKSPACE_REFUSED | "not_installed"
                 ) =>
             {
+                match self.store.lock().unwrap().clear_workspace_intent(&key) {
+                    Ok(()) => Placement::Refused(format!(
+                        "Herdr could not create the workspace: {}",
+                        e.message
+                    )),
+                    Err(save) => Placement::Refused(format!(
+                        "Herdr could not create the workspace ({}), and Drover could not record \
+                         that in its workspace journal: {save:#}",
+                        e.message
+                    )),
+                }
+            }
+            // Every other error says nothing about whether it was created.
+            Err(_) => {
                 self.match_unknown_workspace(client, &key, &token, &request_id)
                     .await
-            }
-            Err(e) => {
-                let _ = self.store.lock().unwrap().clear_workspace_intent(&key);
-                Placement::Refused(format!(
-                    "Herdr could not create the workspace: {}",
-                    e.message
-                ))
             }
         }
     }
@@ -2869,11 +2881,17 @@ impl Hub {
         token: &str,
         request_id: &str,
     ) -> Placement {
-        let _ = self
+        if let Err(e) = self
             .store
             .lock()
             .unwrap()
-            .mark_workspace_outcome_unknown(key);
+            .mark_workspace_outcome_unknown(key)
+        {
+            return Placement::Refused(format!(
+                "The Herdr workspace create ({request_id}) has an unknown outcome, and Drover \
+                 could not record that in its workspace journal: {e:#}"
+            ));
+        }
         if let Ok(list) = client.workspaces().await {
             if let Some(found) = list
                 .iter()

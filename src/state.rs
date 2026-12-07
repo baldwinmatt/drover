@@ -1793,33 +1793,45 @@ impl Store {
             .cloned()
     }
 
+    /// Run `change` on the workspace records and save. A failed save restores
+    /// them, so memory never holds a binding or journal that disk does not.
+    fn save_workspace_records(&mut self, change: impl FnOnce(&mut StateData)) -> Result<()> {
+        let bindings = self.data.herdr_workspaces.clone();
+        let intents = self.data.herdr_workspace_intents.clone();
+        change(&mut self.data);
+        let saved = self.save();
+        if saved.is_err() {
+            self.data.herdr_workspaces = bindings;
+            self.data.herdr_workspace_intents = intents;
+        }
+        saved
+    }
+
     /// Journal a create before Herdr is asked. Fails, creating nothing, if the
     /// journal cannot be made durable.
     pub fn journal_workspace_create(&mut self, intent: WorkspaceIntent) -> Result<()> {
-        self.data
-            .herdr_workspace_intents
-            .retain(|i| i.key != intent.key);
-        self.data.herdr_workspace_intents.push(intent);
-        self.save()
+        self.save_workspace_records(|data| {
+            data.herdr_workspace_intents.retain(|i| i.key != intent.key);
+            data.herdr_workspace_intents.push(intent);
+        })
     }
 
     /// The create reply was lost: keep the entry so its marker can be matched.
     pub fn mark_workspace_outcome_unknown(&mut self, key: &WorkspaceKey) -> Result<()> {
-        if let Some(i) = self
-            .data
-            .herdr_workspace_intents
-            .iter_mut()
-            .find(|i| &i.key == key)
-        {
-            i.outcome_unknown = true;
-        }
-        self.save()
+        self.save_workspace_records(|data| {
+            if let Some(i) = data
+                .herdr_workspace_intents
+                .iter_mut()
+                .find(|i| &i.key == key)
+            {
+                i.outcome_unknown = true;
+            }
+        })
     }
 
-    /// Herdr confirmed nothing was created.
+    /// Herdr proved nothing was created.
     pub fn clear_workspace_intent(&mut self, key: &WorkspaceKey) -> Result<()> {
-        self.data.herdr_workspace_intents.retain(|i| &i.key != key);
-        self.save()
+        self.save_workspace_records(|data| data.herdr_workspace_intents.retain(|i| &i.key != key))
     }
 
     /// Bind (or rebind) the key to a workspace and settle its journal entry in
@@ -1830,23 +1842,19 @@ impl Store {
         workspace_id: &str,
         token: &str,
     ) -> Result<()> {
-        self.data.herdr_workspace_intents.retain(|i| &i.key != key);
-        let binding = WorkspaceBinding {
-            key: key.clone(),
-            workspace_id: workspace_id.into(),
-            token: token.into(),
-            created_ms: now_ms(),
-        };
-        match self
-            .data
-            .herdr_workspaces
-            .iter_mut()
-            .find(|b| &b.key == key)
-        {
-            Some(existing) => *existing = binding,
-            None => self.data.herdr_workspaces.push(binding),
-        }
-        self.save()
+        self.save_workspace_records(|data| {
+            data.herdr_workspace_intents.retain(|i| &i.key != key);
+            let binding = WorkspaceBinding {
+                key: key.clone(),
+                workspace_id: workspace_id.into(),
+                token: token.into(),
+                created_ms: now_ms(),
+            };
+            match data.herdr_workspaces.iter_mut().find(|b| &b.key == key) {
+                Some(existing) => *existing = binding,
+                None => data.herdr_workspaces.push(binding),
+            }
+        })
     }
 
     /// Mutate a run and persist. The change is kept in memory even if the
