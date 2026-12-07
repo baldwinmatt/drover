@@ -2113,6 +2113,27 @@ impl Store {
             Ok(view)
         })
     }
+    /// Record each answer on its question and bump the batch version. A
+    /// question missing from the state is an error, so the enclosing
+    /// transaction restores whatever earlier answers already changed.
+    fn apply_batch_answers(&mut self, index: usize, submission: &BatchSubmission) -> Result<()> {
+        for answer in &submission.answers {
+            let q = self
+                .data
+                .questions
+                .iter_mut()
+                .find(|q| q.id == answer.question_id)
+                .with_context(|| format!("missing question {}", answer.question_id))?;
+            q.status = QuestionStatus::AnswerSaved;
+            q.answer = Some(answer.answer.clone());
+            q.note = answer.note.clone();
+            q.shared_note = submission.shared_note.clone();
+            q.answered_ms = Some(now_ms());
+        }
+        self.data.question_batches[index].version += 1;
+        Ok(())
+    }
+
     /// Validate every answer against the version the owner reviewed, then save once.
     /// A receipt retry returns current state; altered retries and stale edits are refused.
     pub fn answer_question_batch(
@@ -2178,20 +2199,7 @@ impl Store {
         }
         let run_id = batch.run_id.clone();
         self.transaction(|this| {
-            for answer in &submission.answers {
-                let q = this
-                    .data
-                    .questions
-                    .iter_mut()
-                    .find(|q| q.id == answer.question_id)
-                    .unwrap();
-                q.status = QuestionStatus::AnswerSaved;
-                q.answer = Some(answer.answer.clone());
-                q.note = answer.note.clone();
-                q.shared_note = submission.shared_note.clone();
-                q.answered_ms = Some(now_ms());
-            }
-            this.data.question_batches[index].version += 1;
+            this.apply_batch_answers(index, &submission)?;
             this.data.question_batches[index]
                 .submissions
                 .push(submission);
@@ -3941,6 +3949,30 @@ mod tests {
         ] {
             assert!(!ledger.contains(secret));
         }
+    }
+    #[test]
+    fn a_batch_answer_for_a_missing_question_errors_and_the_transaction_restores() {
+        let (_dir, mut s, _, view) = batch_fixture();
+        let before = s.data.clone();
+        let mut input = batch_submission(&view);
+        input.answers.push(BatchAnswer {
+            question_id: "q-not-in-state".into(),
+            answer: "x".into(),
+            note: None,
+        });
+        let index = s
+            .data
+            .question_batches
+            .iter()
+            .position(|b| b.id == view.batch.id)
+            .unwrap();
+        // Validation in answer_question_batch refuses this first, so drive the
+        // closure's step directly: the earlier answers are applied, then the
+        // missing one must error rather than panic.
+        let result = s.transaction(|this| this.apply_batch_answers(index, &input));
+        assert!(result.is_err());
+        assert!(format!("{:#}", result.unwrap_err()).contains("q-not-in-state"));
+        assert_eq!(s.data, before);
     }
     #[test]
     fn batch_invalid_subset_and_storage_failure_save_nothing() {
