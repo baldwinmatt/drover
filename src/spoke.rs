@@ -812,6 +812,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_prompt_never_journals_or_returns_text_that_echoes_the_body() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("herdr");
+        let snapshot = r#"{"panes":[{"pane_id":"pane","terminal_id":"terminal","agent_status":"idle"}],"agents":[{"pane_id":"pane","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"conversation"}}]}"#;
+        // Like a Herdr that echoes its argv, prompt included, when it fails.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$3 $4\" in\n'api snapshot') printf '%s\\n' '{snapshot}' ;;\n*) echo \"bad argv: $*\" >&2; exit 1 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let herdr = HerdrClient::fixture_script(&script, "demo");
+        let spoke = Spoke::open(dir.path(), herdr).unwrap();
+        let mut run = {
+            let mut s = crate::state::Store::open(dir.path().join("hub.json")).unwrap();
+            let p = s.create_project("P").unwrap();
+            let w = s.create_workstream(&p.id, "W").unwrap();
+            s.create_run(&w.id, "claude", "/tmp", "demo").unwrap()
+        };
+        run.pane_id = Some("pane".into());
+        run.terminal_id = Some("terminal".into());
+        run.agent_session = Some("conversation".into());
+        run.status = crate::state::RunStatus::Running;
+        spoke.remote_mcp.prepare(run.clone()).unwrap();
+        let marker = "SECRET-MARKER-7f3a";
+        let reply = spoke
+            .handle(SpokeRequest::PromptRun {
+                request_id: "owner-prompt:req-1".into(),
+                run_id: run.id.clone(),
+                pane: "pane".into(),
+                prompt: marker.into(),
+            })
+            .await;
+        let error = reply.error.expect("the prompt failed");
+        assert!(!error.message.contains(marker), "{}", error.message);
+        let outcome = spoke
+            .handle(SpokeRequest::Outcome {
+                request_id: "owner-prompt:req-1".into(),
+            })
+            .await;
+        assert!(!outcome.data.to_string().contains(marker));
+        let journal = std::fs::read_to_string(dir.path().join("journal.json")).unwrap();
+        assert!(journal.contains("owner-prompt:req-1"), "{journal}");
+        assert!(!journal.contains(marker), "{journal}");
+    }
+
+    #[tokio::test]
     async fn an_operation_started_but_never_finished_is_ambiguous_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         {
