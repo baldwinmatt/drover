@@ -1327,6 +1327,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clean_wake_claim_types_once_and_a_reopen_does_not_wake_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, _, _, _) = wake_fixture(dir.path(), false).await;
+        mcp.wake().await;
+        assert_eq!(typed_prompts(dir.path()), 1);
+        assert_eq!(wake_outcomes(&mcp)[0], Some(InputOutcome::Submitted));
+        drop(mcp);
+        let mcp2 = wake_reopen(dir.path());
+        assert_eq!(wake_outcomes(&mcp2)[0], Some(InputOutcome::Submitted));
+        mcp2.wake().await;
+        // Only the second, never-woken question may type; the first stays Submitted.
+        assert_eq!(typed_prompts(dir.path()), 2);
+        assert_eq!(wake_outcomes(&mcp2)[0], Some(InputOutcome::Submitted));
+        mcp2.wake().await;
+        assert_eq!(typed_prompts(dir.path()), 2, "nothing is woken twice");
+    }
+
+    #[tokio::test]
+    async fn acks_and_answers_saved_landed_unsynced_neither_redeliver_nor_reuse_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, run, token) = landed_fixture(dir.path());
+        let asked = mcp.agent(&token, ask(&run, "Which?")).await.unwrap();
+        let id = asked["question"]["id"].as_str().unwrap().to_string();
+        let first = mcp.sync(&[], &[], 0).unwrap();
+        assert!(!first.events.is_empty());
+        let acked: Vec<String> = first.events.iter().map(|e| e.id.clone()).collect();
+        let high = first.events.iter().map(|e| e.sequence).max().unwrap();
+        let answer = RemoteAnswer {
+            run_id: run.id.clone(),
+            question_id: id.clone(),
+            answer: "yes".into(),
+            batch_id: None,
+            note: None,
+            shared_note: None,
+        };
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            mcp.sync(&acked, std::slice::from_ref(&answer), 0).unwrap();
+        }
+        assert!(mcp.durability_warning().is_some());
+        let again = mcp.sync(&[], &[], 0).unwrap();
+        assert!(
+            again.events.iter().all(|e| !acked.contains(&e.id)),
+            "acked events are not delivered again"
+        );
+        let reopened = Durable::open(dir.path().join("agent-state.json")).unwrap();
+        assert!(reopened.data.outbox.iter().all(|e| !acked.contains(&e.id)));
+        assert_eq!(reopened.data.questions[0].answer.as_deref(), Some("yes"));
+        // New events continue after the old high-water mark, in memory and on disk.
+        mcp.agent(&token, ask(&run, "Next?")).await.unwrap();
+        let next = mcp.sync(&[], &[], 0).unwrap();
+        assert!(!next.events.is_empty());
+        assert!(next.events.iter().all(|e| e.sequence > high));
+        let disk = Durable::open(dir.path().join("agent-state.json")).unwrap();
+        assert!(disk.data.next_sequence > high);
+        assert!(disk.data.outbox.iter().all(|e| e.sequence > high));
+    }
+
+    #[tokio::test]
     async fn answer_fetched_during_wake_probe_does_not_receive_input() {
         let dir = tempfile::tempdir().unwrap();
         let (mcp, run, token, ids) = wake_fixture(dir.path(), true).await;
