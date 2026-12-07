@@ -120,3 +120,89 @@ pub(crate) fn private_create(path: &Path, truncate: bool) -> std::io::Result<std
     file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(file)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn private_create_makes_a_new_file_private() {
+        let dir = tempfile::tempdir().unwrap();
+        for truncate in [true, false] {
+            let path = dir.path().join(format!("new-{truncate}"));
+            private_create(&path, truncate).unwrap();
+            assert_eq!(mode(&path), 0o600);
+        }
+    }
+
+    #[test]
+    fn private_create_tightens_an_existing_wider_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for truncate in [true, false] {
+            let path = dir.path().join(format!("old-{truncate}"));
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            private_create(&path, truncate).unwrap();
+            assert_eq!(mode(&path), 0o600, "truncate={truncate}");
+        }
+    }
+
+    #[test]
+    fn private_create_truncates_or_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let truncated = dir.path().join("truncate");
+        std::fs::write(&truncated, b"old").unwrap();
+        private_create(&truncated, true)
+            .unwrap()
+            .write_all(b"new")
+            .unwrap();
+        assert_eq!(std::fs::read(&truncated).unwrap(), b"new");
+        let appended = dir.path().join("append");
+        std::fs::write(&appended, b"old").unwrap();
+        private_create(&appended, false)
+            .unwrap()
+            .write_all(b"new")
+            .unwrap();
+        assert_eq!(std::fs::read(&appended).unwrap(), b"oldnew");
+    }
+
+    #[test]
+    fn replace_restoring_puts_back_the_previous_bytes_and_returns_the_sync_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        let temp = dir.path().join("record.tmp");
+        std::fs::write(&path, b"old").unwrap();
+        let error = {
+            let _fault = crate::DirectorySyncFault::inject_first(libc::EIO);
+            replace_restoring(&path, b"new", Some(b"old"), &temp, "restore").unwrap_err()
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Input/output error"), "{message}");
+        assert!(!message.contains("restore"), "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(mode(&path), 0o600);
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replace_restoring_removes_a_file_that_had_no_previous_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        let temp = dir.path().join("record.tmp");
+        let error = {
+            let _fault = crate::DirectorySyncFault::inject_first(libc::EIO);
+            replace_restoring(&path, b"new", None, &temp, "restore").unwrap_err()
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Input/output error"), "{message}");
+        assert!(!message.contains("restore"), "{message}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}

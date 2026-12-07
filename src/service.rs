@@ -1524,8 +1524,42 @@ mod durability_tests {
             format!("{error:#}").contains("restoring service record after directory sync failure"),
             "{error:#}"
         );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{mode:o}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_clean_restore_returns_the_original_sync_error_and_the_old_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.json");
+        write_private(&path, b"old").unwrap();
+        let error = {
+            let _fault = crate::DirectorySyncFault::inject_first(libc::EIO);
+            write_private(&path, b"new").unwrap_err()
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Input/output error"), "{message}");
+        assert!(!message.contains("restoring service record"), "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_clean_first_write_restore_returns_the_original_error_and_removes_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.json");
+        let error = {
+            let _fault = crate::DirectorySyncFault::inject_first(libc::EIO);
+            write_private(&path, b"new").unwrap_err()
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Input/output error"), "{message}");
+        assert!(!message.contains("restoring service record"), "{message}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

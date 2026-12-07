@@ -94,6 +94,7 @@ pub(crate) fn directory_sync_unsupported(error: &std::io::Error) -> bool {
 #[cfg(test)]
 thread_local! {
     static DIRECTORY_SYNC_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static DIRECTORY_SYNC_FAULT_ONCE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 /// Makes this thread's directory syncs fail with `errno` until dropped.
 #[cfg(test)]
@@ -104,11 +105,19 @@ impl DirectorySyncFault {
         DIRECTORY_SYNC_FAULT.with(|fault| fault.set(Some(errno)));
         Self
     }
+
+    /// Fails only the first directory sync on this thread with `errno`, then
+    /// clears itself, so a later sync (such as a restore) succeeds.
+    pub(crate) fn inject_first(errno: i32) -> Self {
+        DIRECTORY_SYNC_FAULT_ONCE.with(|fault| fault.set(Some(errno)));
+        Self
+    }
 }
 #[cfg(test)]
 impl Drop for DirectorySyncFault {
     fn drop(&mut self) {
         DIRECTORY_SYNC_FAULT.with(|fault| fault.set(None));
+        DIRECTORY_SYNC_FAULT_ONCE.with(|fault| fault.set(None));
     }
 }
 
@@ -126,6 +135,10 @@ pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let synced = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(code) = DIRECTORY_SYNC_FAULT_ONCE.with(|fault| fault.take()) {
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
         #[cfg(test)]
         if let Some(code) = DIRECTORY_SYNC_FAULT.with(|fault| fault.get()) {
             return Err(std::io::Error::from_raw_os_error(code));
