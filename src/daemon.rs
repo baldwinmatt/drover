@@ -4233,6 +4233,10 @@ impl Hub {
                         Ok(evidence)
                     })
                     .map_err(|_| "Authoritative source unavailable or changed".into());
+                // Defence in depth: the preview gate and the interactions lock
+                // already cover this today. It re-judges every rule, including
+                // the input hold, from the state read under this lock, so a
+                // later change to either cannot let Exit type behind input.
                 let fresh = crate::auto_close::evaluate(
                     &store.data,
                     &candidate,
@@ -16118,8 +16122,6 @@ esac
         assert!(hub.recorded_run(&run).is_err());
     }
 
-    /// A hub with one verified run whose pane status and prompt failures the
-    /// test controls through files next to a fixture `herdr` script.
     /// Enables the controls the real check refuses only for want of a native
     /// process proof, for the life of the guard.
     struct UnprovenControls;
@@ -16135,6 +16137,8 @@ esac
         }
     }
 
+    /// A hub with one verified run whose pane status and prompt failures the
+    /// test controls through files next to a fixture `herdr` script.
     struct PromptRig {
         hub: Arc<Hub>,
         dir: tempfile::TempDir,
