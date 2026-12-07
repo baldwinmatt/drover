@@ -1078,11 +1078,14 @@ impl RemoteMcp {
             if !matches!(live.agent_status.as_deref(), Some("idle" | "done")) {
                 continue;
             }
-            if self
-                .store
-                .lock()
-                .unwrap()
-                .edit(|d| {
+            // The claim is the at-most-once guard for typing into the pane. Only
+            // type when the claim is confirmed durable: a landed-but-unsynced
+            // rename may be lost in a crash, and the same answer would then be
+            // woken again. Leave it Sending; `Durable::open` turns a persisted
+            // Sending into DeliveryUnknown, so it is never retried.
+            let claim = {
+                let mut store = self.store.lock().unwrap();
+                let claimed = store.edit(|d| {
                     let q = d
                         .questions
                         .iter_mut()
@@ -1094,12 +1097,15 @@ impl RemoteMcp {
                     );
                     q.wake_outcome = Some(InputOutcome::Sending);
                     Ok(())
-                })
-                .is_err()
-            {
+                });
+                // Every save sets or clears the warning, so this is the claim's own.
+                claimed.map(|()| store.durability_warning.is_none())
+            };
+            let Ok(confirmed) = claim else { continue };
+            woken.insert(q.run_id.clone());
+            if !confirmed {
                 continue;
             }
-            woken.insert(q.run_id.clone());
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
             let outcome = if self.herdr.prompt(&live.pane_id, &prompt).await.is_ok() {
                 InputOutcome::Submitted
@@ -1265,6 +1271,58 @@ mod tests {
                 .lines()
                 .count(),
             1
+        );
+    }
+
+    fn typed_prompts(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("prompts")).map_or(0, |s| s.lines().count())
+    }
+
+    fn wake_outcomes(mcp: &RemoteMcp) -> Vec<Option<InputOutcome>> {
+        mcp.store
+            .lock()
+            .unwrap()
+            .data
+            .questions
+            .iter()
+            .map(|q| q.wake_outcome)
+            .collect()
+    }
+
+    fn wake_reopen(dir: &Path) -> RemoteMcp {
+        RemoteMcp::open(
+            dir,
+            &dir.join("s.sock"),
+            HerdrClient::new(dir.join("herdr").to_str().unwrap(), "demo"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wake_claim_that_landed_unsynced_types_nothing_and_is_never_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, _, _, _) = wake_fixture(dir.path(), false).await;
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            mcp.wake().await;
+        }
+        assert_eq!(typed_prompts(dir.path()), 0, "unconfirmed claim must not type");
+        assert_eq!(wake_outcomes(&mcp)[0], Some(InputOutcome::Sending));
+        assert_eq!(wake_outcomes(&mcp)[1], None, "one claim per run per pass");
+        // Restart: the persisted Sending becomes DeliveryUnknown, never retried.
+        drop(mcp);
+        let mcp2 = wake_reopen(dir.path());
+        assert_eq!(wake_outcomes(&mcp2)[0], Some(InputOutcome::DeliveryUnknown));
+        mcp2.wake().await;
+        assert_eq!(
+            typed_prompts(dir.path()),
+            1,
+            "only the never-claimed second question"
+        );
+        assert_eq!(
+            wake_outcomes(&mcp2)[0],
+            Some(InputOutcome::DeliveryUnknown),
+            "the interrupted claim is not woken again"
         );
     }
 
