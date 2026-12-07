@@ -4728,16 +4728,16 @@ fn a_remote_host_is_verified_and_a_run_launches_on_it() {
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
     assert_eq!(count(&r.spoke_log, &format!("agent start {id}")), 1);
     assert_eq!(count(&r._dir.path().join("hub-herdr.log"), "tab create"), 0);
-    // Remote grouping waits for spoke workspace operations: today's placement,
-    // with the reason shown, and no workspace call reaches the spoke or the hub's Herdr.
+    // Remote grouping goes through the spoke's workspace operations: the spoke's
+    // Herdr created the workspace and nothing reached the hub's own Herdr.
     assert!(
-        run["detail"]
+        !run["detail"]
             .as_str()
             .unwrap()
-            .contains("workspace grouping skipped: remote hosts"),
+            .contains("workspace grouping skipped"),
         "{run}"
     );
-    assert_eq!(count(&r.spoke_log, "workspace create"), 0);
+    assert_eq!(count(&r.spoke_log, "workspace create"), 1);
     assert_eq!(
         count(&r._dir.path().join("hub-herdr.log"), "workspace create"),
         0
@@ -14737,4 +14737,269 @@ fn synthetic_remote_markview_stop_with_the_spoke_offline_keeps_the_record_and_re
     let (status, stopped) = stop_markview(&r.hub, &r.cookie, &id);
     assert_eq!(status, 200, "{stopped}");
     assert!(!markview_port_open(port));
+}
+
+// ---- Remote Herdr workspaces through the spoke (ticket 22; SYNTHETIC: fake ssh and fake Herdr) ----
+
+fn remote_workspaces_path(r: &Remote) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.workspaces.json", r.panes.display()))
+}
+
+fn remote_workspaces(r: &Remote) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(remote_workspaces_path(r))
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap_or_default()
+}
+
+fn set_remote_workspaces(r: &Remote, workspaces: &[serde_json::Value]) {
+    std::fs::write(
+        remote_workspaces_path(r),
+        serde_json::to_vec(workspaces).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Launch on host `linux` and wait until the run leaves `launching`.
+fn remote_launch_settled(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> serde_json::Value {
+    let (st, v) = remote_launch(h, cookie, ws, cwd);
+    assert_eq!(st, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("the remote run to leave launching", || {
+        run_view(h, cookie, &id)["status"] != "launching"
+    });
+    run_view(h, cookie, &id)
+}
+
+fn connected_remote(spoke_env: &[(&str, &str)]) -> (Remote, String) {
+    let r = remote(spoke_env);
+    wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+        h["state"] == "connected" && h["spoke_id"].is_string()
+    });
+    let ws = named_workstream(&r.hub, &r.cookie, "Alpha", "Feature");
+    (r, ws)
+}
+
+#[test]
+fn remote_runs_share_one_owned_workspace_created_by_the_spoke() {
+    let (r, ws) = connected_remote(&[]);
+    let cwd = r._dir.path().to_str().unwrap();
+    let first = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    assert_eq!(first["status"], "running", "{first}");
+    let second = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    assert_eq!(second["status"], "running", "{second}");
+    // The spoke's Herdr created the workspace once; the hub's own Herdr saw nothing.
+    assert_eq!(count(&r.spoke_log, "workspace create --cwd"), 1);
+    assert_eq!(count(&r.spoke_log, "tab create --workspace w2 "), 2);
+    assert_eq!(count(&r.spoke_log, "tab create --workspace w1 "), 0);
+    let hub_log = r._dir.path().join("hub-herdr.log");
+    assert_eq!(count(&hub_log, "workspace create"), 0);
+    assert_eq!(count(&hub_log, "tab create"), 0);
+    let workspaces = remote_workspaces(&r);
+    assert_eq!(workspaces.len(), 1, "{workspaces:?}");
+    let binding = state_json(r._dir.path().join("hub").as_path())["herdr_workspaces"][0].clone();
+    assert_eq!(binding["host"], "linux", "{binding}");
+    assert_eq!(binding["workspace_id"], workspaces[0]["workspace_id"]);
+    let label = workspaces[0]["label"].as_str().unwrap();
+    assert!(label.starts_with("Alpha / Feature "), "{label}");
+    assert!(label.ends_with(&format!("[drover:{}]", binding["token"].as_str().unwrap())));
+    assert!(
+        !first["detail"]
+            .as_str()
+            .unwrap()
+            .contains("grouping skipped"),
+        "{first}"
+    );
+}
+
+#[test]
+fn a_remote_workspace_with_a_different_marker_is_refused_and_never_adopted() {
+    let (r, ws) = connected_remote(&[]);
+    let cwd = r._dir.path().to_str().unwrap();
+    let first = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    assert_eq!(first["status"], "running", "{first}");
+    let mut workspaces = remote_workspaces(&r);
+    workspaces[0]["label"] = "Somebody else's workspace".into();
+    set_remote_workspaces(&r, &workspaces);
+    let refused = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    assert_eq!(refused["status"], "failed", "{refused}");
+    let detail = refused["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("no longer carries Drover's marker"),
+        "{detail}"
+    );
+    assert!(detail.contains("will not adopt"), "{detail}");
+    assert_eq!(count(&r.spoke_log, "workspace create --cwd"), 1);
+    assert_eq!(count(&r.spoke_log, "tab create"), 1, "no tab anywhere");
+    assert_eq!(remote_workspaces(&r).len(), 1);
+    let pinned = run_view(&r.hub, &r.cookie, first["id"].as_str().unwrap());
+    assert_eq!(pinned["pane_id"], first["pane_id"]);
+}
+
+#[test]
+fn a_deleted_remote_workspace_is_recreated_rebound_and_recorded() {
+    let (r, ws) = connected_remote(&[]);
+    let cwd = r._dir.path().to_str().unwrap();
+    let first = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    assert_eq!(first["status"], "running", "{first}");
+    let hub_state = r._dir.path().join("hub");
+    let before = state_json(&hub_state)["herdr_workspaces"][0].clone();
+    set_remote_workspaces(&r, &[]);
+    let second = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    assert_eq!(second["status"], "running", "{second}");
+    assert_eq!(count(&r.spoke_log, "workspace create --cwd"), 2);
+    let after = state_json(&hub_state)["herdr_workspaces"][0].clone();
+    assert_ne!(after["token"], before["token"]);
+    assert_eq!(
+        after["workspace_id"],
+        remote_workspaces(&r)[0]["workspace_id"]
+    );
+    wait_until("workspace_recreated ledger entry", || {
+        std::fs::read_to_string(hub_state.join("ledger.jsonl"))
+            .unwrap_or_default()
+            .contains("workspace_recreated")
+    });
+    assert_eq!(count(&r.spoke_log, "tab close"), 0);
+}
+
+#[test]
+fn a_lost_remote_create_reply_is_matched_by_marker_and_never_retried() {
+    for mode in ["lost", "signal"] {
+        let (r, ws) = connected_remote(&[("FAKE_HERDR_WS_CREATE", mode)]);
+        let run = remote_launch_settled(&r.hub, &r.cookie, &ws, r._dir.path().to_str().unwrap());
+        assert_eq!(run["status"], "running", "{mode}: {run}");
+        assert_eq!(count(&r.spoke_log, "workspace create --cwd"), 1, "{mode}");
+        assert_eq!(remote_workspaces(&r).len(), 1, "{mode}");
+        let state = state_json(&r._dir.path().join("hub"));
+        assert_eq!(
+            state["herdr_workspaces"][0]["workspace_id"],
+            remote_workspaces(&r)[0]["workspace_id"],
+            "{mode}"
+        );
+        assert!(state.get("herdr_workspace_intents").is_none(), "{mode}");
+    }
+}
+
+#[test]
+fn a_spoke_whose_herdr_lacks_workspace_create_is_a_named_refusal_without_fallback() {
+    let (r, ws) = connected_remote(&[("FAKE_HERDR_NO_WORKSPACE_API", "1")]);
+    let run = remote_launch_settled(&r.hub, &r.cookie, &ws, r._dir.path().to_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    let detail = run["detail"].as_str().unwrap();
+    assert!(detail.contains("0.9.5 or newer is required"), "{detail}");
+    assert_eq!(count(&r.spoke_log, "tab create"), 0, "no fallback tab");
+}
+
+/// A stand-in for `drover` on a host that still runs PROTOCOL 5: it relays
+/// to the real relay but reports protocol 5 and answers a workspace operation
+/// the way an older spoke does, with `bad_request` and an unknown variant.
+fn write_old_spoke_shim(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("old-drover.py");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys
+child = subprocess.Popen([{real:?}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+for line in sys.stdin:
+    op = json.loads(line).get("op", "")
+    if op in ("workspace_probe", "workspaces", "create_workspace"):
+        out = {{"ok": False, "error": {{"kind": "bad_request", "message": "bad request: unknown variant `" + op + "`, expected one of `hello`"}}}}
+        print(json.dumps(out), flush=True)
+        continue
+    child.stdin.write(line); child.stdin.flush()
+    reply = child.stdout.readline()
+    if op == "hello":
+        out = json.loads(reply)
+        out["data"]["protocol"] = 5
+        out["data"]["capabilities"] = ["hello-build"]
+        reply = json.dumps(out) + "\n"
+    sys.stdout.write(reply); sys.stdout.flush()
+"#,
+            real = env!("CARGO_BIN_EXE_drover")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn an_older_spoke_gets_a_named_disabled_reason_and_the_run_still_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let spoke_log = p.join("spoke-herdr.log");
+    let panes = p.join("panes.json");
+    write_pane_snapshot(&panes, launched_snapshot()).unwrap();
+    let spoke = start_spoke(
+        &p.join("spoke"),
+        &[
+            ("FAKE_HERDR_LOG", spoke_log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let shim = write_old_spoke_shim(p);
+    let hub = start_args(
+        &p.join("hub"),
+        "demo",
+        FAKE_HERDR,
+        &[("FAKE_HERDR_LOG", p.join("hub-herdr.log").to_str().unwrap())],
+        &[
+            "--host".into(),
+            "linux=fakehost".into(),
+            "--ssh-bin".into(),
+            FAKE_SSH.into(),
+            "--remote-drover".into(),
+            shim.to_str().unwrap().into(),
+            "--spoke-socket".into(),
+            spoke.socket.to_str().unwrap().into(),
+        ],
+    );
+    let cookie = login(&hub);
+    wait_host(&hub, &cookie, "the older spoke to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = named_workstream(&hub, &cookie, "Alpha", "Feature");
+    let run = remote_launch_settled(&hub, &cookie, &ws, p.to_str().unwrap());
+    assert_eq!(run["status"], "running", "{run}");
+    let detail = run["detail"].as_str().unwrap();
+    assert!(detail.contains("workspace grouping skipped"), "{detail}");
+    assert!(detail.contains("protocol 6"), "{detail}");
+    // Today's placement: the session's first workspace; nothing reached its Herdr.
+    assert_eq!(count(&spoke_log, "workspace create"), 0);
+    assert_eq!(count(&spoke_log, "tab create --workspace w1 "), 1);
+    assert!(state_json(&p.join("hub")).get("herdr_workspaces").is_none());
+}
+
+#[test]
+fn the_spoke_offers_workspace_operations_under_protocol_6_and_a_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let spoke = start_spoke(
+        &dir.path().join("spoke"),
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let hello = spoke_rpc(&spoke, serde_json::json!({"op":"hello"}));
+    assert_eq!(hello["data"]["protocol"], 6, "{hello}");
+    assert!(hello["data"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&"herdr-workspaces".into()));
+    let probe = spoke_rpc(&spoke, serde_json::json!({"op":"workspace_probe"}));
+    assert_eq!(probe["ok"], true, "{probe}");
+    let create = serde_json::json!({"op":"create_workspace","request_id":"w-1","cwd":"/tmp","label":"A / B [drover:t]"});
+    let created = spoke_rpc(&spoke, create.clone());
+    assert_eq!(created["ok"], true, "{created}");
+    // A repeated request ID returns the journalled reply and creates nothing.
+    assert_eq!(spoke_rpc(&spoke, create)["data"], created["data"]);
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    let listed = spoke_rpc(&spoke, serde_json::json!({"op":"workspaces"}));
+    assert_eq!(listed["data"][0]["label"], "A / B [drover:t]", "{listed}");
+    // Bounds: an over-long label is refused before Herdr is called.
+    let long = spoke_rpc(
+        &spoke,
+        serde_json::json!({"op":"create_workspace","request_id":"w-2","cwd":"/tmp","label":"x".repeat(4096)}),
+    );
+    assert_eq!(long["ok"], false, "{long}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
 }
