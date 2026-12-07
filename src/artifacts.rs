@@ -1419,6 +1419,48 @@ pub struct MarkviewSession {
     /// Private file holding a review's stdout until its verdict is read.
     #[serde(default)]
     pub output: Option<String>,
+    /// The execution host that owns the Markview process: `local` or a managed host.
+    #[serde(default = "local_host")]
+    pub host: String,
+    /// How the owner's browser machine reaches a remote session. Absent for `local`.
+    #[serde(default)]
+    pub forward: Option<MarkviewForward>,
+}
+fn local_host() -> String {
+    crate::state::LOCAL_HOST.to_string()
+}
+/// The same-port path from the owner's browser machine to a remote Markview. Markview
+/// only annotates when the browser reaches it on the port it listens on, so the port
+/// number is the same at both ends.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MarkviewForward {
+    /// `running` (the hub started it), `command` (the owner runs `command`),
+    /// `port_mismatch` or `failed`. The last two are the read-only page states.
+    pub state: String,
+    pub port: u16,
+    /// The exact `ssh -L` command for the browser machine.
+    pub command: String,
+    pub detail: String,
+    /// Hub-started forward only: the executable and exact arguments Drover ran.
+    #[serde(default)]
+    pub ssh_bin: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub process: Option<crate::process_identity::ProcessIdentity>,
+}
+impl MarkviewForward {
+    fn public(&self) -> Self {
+        Self {
+            pid: 0,
+            process: None,
+            ssh_bin: String::new(),
+            args: Vec::new(),
+            ..self.clone()
+        }
+    }
 }
 impl MarkviewSession {
     /// The owner-facing view: no PID, process identity or state-directory path.
@@ -1427,8 +1469,14 @@ impl MarkviewSession {
             pid: 0,
             process: None,
             output: None,
+            forward: self.forward.as_ref().map(MarkviewForward::public),
             ..self.clone()
         }
+    }
+    /// The key under which a root's `created_dirs` entry is kept: roots on other
+    /// hosts are namespaced so they never collide with a hub-host path.
+    pub fn created_key(&self) -> String {
+        created_key(&self.host, &self.root)
     }
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.port)
@@ -1449,6 +1497,14 @@ impl MarkviewSession {
             flags.push("--recurse");
         }
         flags
+    }
+}
+pub const LOCAL_HOST: &str = crate::state::LOCAL_HOST;
+pub fn created_key(host: &str, root: &str) -> String {
+    if host == crate::state::LOCAL_HOST {
+        root.to_string()
+    } else {
+        format!("{host}:{root}")
     }
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1485,8 +1541,13 @@ pub fn markview_target(
 ) -> Result<MarkviewTarget> {
     anyhow::ensure!(
         host == "local",
-        "Markview opens only artifacts on the hub host; this artifact is on host {host}. Open it on its own host."
+        "Markview opens only artifacts on the hub host here; this artifact is on host {host}, whose spoke resolves and serves it."
     );
+    markview_target_here(identity_path, guard)
+}
+/// The same checks for a path on the machine running this code: the hub for a
+/// local artifact, or a spoke judging its own paths with its own HOME.
+pub fn markview_target_here(identity_path: &str, guard: &RootGuard) -> Result<MarkviewTarget> {
     let attached = absolute_path(identity_path)?;
     let resolved = resolved_local_path(&attached).map_err(|e| {
         anyhow::anyhow!("Source unavailable: {e:#}. Restore access or detach the artifact.")
@@ -2015,6 +2076,13 @@ pub fn check_markview_process(session: &MarkviewSession) -> ProcessCheck {
 /// Verify a PID's recorded start identity and full argv before anyone signals
 /// it. A reused PID or a look-alike argv never matches; a failed probe is `Unknown`.
 pub fn check_markview_process_with(session: &MarkviewSession, ps: &Path) -> ProcessCheck {
+    // A PID recorded for another host means nothing here; never look it up or signal it.
+    if session.host != crate::state::LOCAL_HOST {
+        return ProcessCheck::Mismatch(format!(
+            "session runs on host {}, not on this machine",
+            session.host
+        ));
+    }
     let args = match process_args(ps, session.pid) {
         Args::Found(args) => args,
         Args::NoProcess => return ProcessCheck::Gone,
@@ -2079,25 +2147,29 @@ impl StopError {
 /// Stop a recorded session only if its PID still verifies. Returns false when it was
 /// already gone.
 pub fn stop_markview_process(session: &MarkviewSession) -> Result<bool, StopError> {
-    match check_markview_process(session) {
+    stop_verified(session.pid, || check_markview_process(session))
+}
+/// Signal a PID only while `check` still says it is the recorded process.
+fn stop_verified(pid: u32, check: impl Fn() -> ProcessCheck) -> Result<bool, StopError> {
+    match check() {
         ProcessCheck::Gone => Ok(false),
         ProcessCheck::Mismatch(why) => Err(StopError::Mismatch(why)),
         ProcessCheck::Unknown(why) => Err(StopError::Unverified(why)),
         ProcessCheck::Match => {
-            let pid = session.pid as libc::pid_t;
+            let target = pid as libc::pid_t;
             // SAFETY: the PID was just verified against the recorded identity.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+            unsafe { libc::kill(target, libc::SIGTERM) };
             for round in 0..75 {
                 std::thread::sleep(std::time::Duration::from_millis(40));
-                if check_markview_process(session) == ProcessCheck::Gone {
+                if check() == ProcessCheck::Gone {
                     return Ok(true);
                 }
-                if round == 49 && check_markview_process(session) == ProcessCheck::Match {
+                if round == 49 && check() == ProcessCheck::Match {
                     // SAFETY: re-verified immediately above.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    unsafe { libc::kill(target, libc::SIGKILL) };
                 }
             }
-            Err(StopError::NotExited(session.pid))
+            Err(StopError::NotExited(pid))
         }
     }
 }
@@ -2125,6 +2197,409 @@ pub fn listener_is_loopback_only(port: u16) -> bool {
             .is_err()
         }
         _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote source hosts (ticket 24). The spoke owns the Markview process on its
+// host; the forward runs on the owner's browser machine on the same port number.
+// ---------------------------------------------------------------------------
+
+/// The exact `ssh -L` arguments the hub runs when it is the browser machine.
+pub fn forward_args(target: &str, port: u16) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-N",
+        "-T",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-L",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(format!("127.0.0.1:{port}:127.0.0.1:{port}"));
+    args.push(target.to_string());
+    args
+}
+/// The command to run on the browser machine when the hub is not that machine.
+pub fn forward_command(target: &str, port: u16) -> String {
+    format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} {target}")
+}
+/// Whether nothing is bound to this loopback port on this machine.
+pub fn port_is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+fn ps_binary() -> PathBuf {
+    // DROVER_PS_BIN is a diagnostic/test override for the process-listing program.
+    std::env::var_os("DROVER_PS_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ps"))
+}
+fn basename(token: &str) -> &str {
+    Path::new(token)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+}
+/// The listing must be the recorded executable followed by exactly the recorded arguments.
+fn forward_argv_matches(forward: &MarkviewForward, listing: &str) -> bool {
+    let tokens: Vec<&str> = listing.split_whitespace().collect();
+    let n = forward.args.len();
+    if forward.ssh_bin.is_empty() || tokens.len() <= n || tokens.len() > n + 2 {
+        return false;
+    }
+    let (program, rest) = tokens.split_at(tokens.len() - n);
+    rest.iter().zip(&forward.args).all(|(a, b)| a == b)
+        && program
+            .last()
+            .is_some_and(|t| basename(t) == basename(&forward.ssh_bin))
+}
+/// Verify a hub-started forward's PID start identity and full argv before any signal.
+pub fn check_forward_process(forward: &MarkviewForward) -> ProcessCheck {
+    let listing = match process_args(&ps_binary(), forward.pid) {
+        Args::Found(args) => args,
+        Args::NoProcess => return ProcessCheck::Gone,
+        Args::Failed(why) => return ProcessCheck::Unknown(why),
+    };
+    let Some(recorded) = &forward.process else {
+        return ProcessCheck::Mismatch(format!(
+            "process {} has no recorded start identity",
+            forward.pid
+        ));
+    };
+    match crate::process_identity::ProcessIdentity::read(forward.pid) {
+        Ok(now) if now.started == recorded.started && now.uid == recorded.uid => {}
+        Ok(_) => {
+            return ProcessCheck::Mismatch(format!(
+                "process {} started at a different time than the recorded forward",
+                forward.pid
+            ))
+        }
+        Err(e) => return ProcessCheck::Unknown(format!("process identity unreadable: {e:#}")),
+    }
+    if forward_argv_matches(forward, &listing) {
+        ProcessCheck::Match
+    } else {
+        ProcessCheck::Mismatch(format!(
+            "process {} is not the recorded forward on port {}",
+            forward.pid, forward.port
+        ))
+    }
+}
+/// Stop only a forward Drover started and can still verify. `Ok(false)` means it was gone.
+pub fn stop_forward(forward: &MarkviewForward) -> Result<bool, StopError> {
+    if forward.pid == 0 {
+        return Ok(false);
+    }
+    stop_verified(forward.pid, || check_forward_process(forward))
+}
+/// A forward that is not running, with the owner-facing reason.
+pub fn forward_note(
+    state: &str,
+    target: &str,
+    port: u16,
+    detail: impl Into<String>,
+) -> MarkviewForward {
+    MarkviewForward {
+        state: state.into(),
+        port,
+        command: forward_command(target, port),
+        detail: bounded_text(&detail.into()),
+        ssh_bin: String::new(),
+        args: Vec::new(),
+        pid: 0,
+        process: None,
+    }
+}
+
+/// What a spoke returns when it opens or reuses a session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteOpen {
+    pub session: MarkviewSession,
+    pub reused: bool,
+    pub created_dir: bool,
+}
+/// What a spoke finds when it checks a session the hub recorded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteCheck {
+    /// `match`, `gone`, `mismatch` or `unknown`.
+    pub state: String,
+    pub detail: String,
+    pub port_open: bool,
+    #[serde(default)]
+    pub verdict: Option<MarkviewVerdict>,
+}
+/// A failure kind the hub understands, with the message to show.
+pub type SpokeFailure = (&'static str, String);
+
+fn session_id_ok(id: &str) -> bool {
+    id.strip_prefix("mv_")
+        .is_some_and(|h| (1..=32).contains(&h.len()) && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+/// Reject a hub-supplied session whose fields could not have come from this spoke.
+pub fn spoke_session_sane(session: &MarkviewSession) -> bool {
+    session_id_ok(&session.id)
+        && session.pid > 0
+        && session.port > 0
+        && [&session.root, &session.target]
+            .iter()
+            .all(|p| Path::new(p).is_absolute() && p.len() <= crate::MAX_PATH_BYTES)
+}
+fn review_paths(state_dir: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let dir = state_dir.join("markview");
+    (
+        dir.join(format!("review-{id}.out")),
+        dir.join(format!("review-{id}.code")),
+    )
+}
+/// The spoke's view of one of its own sessions. The hub's record only names it.
+fn as_local(session: &MarkviewSession) -> MarkviewSession {
+    MarkviewSession {
+        host: crate::state::LOCAL_HOST.into(),
+        ..session.clone()
+    }
+}
+
+/// Open or reuse a Markview session on this host, judging every path here.
+pub fn spoke_open_markview(
+    state_dir: &Path,
+    path: &str,
+    review: bool,
+    port: Option<u16>,
+    id: &str,
+    reuse: Option<&MarkviewSession>,
+) -> Result<RemoteOpen, SpokeFailure> {
+    let fail = |e: anyhow::Error| ("markview", format!("{e:#}"));
+    if !session_id_ok(id) {
+        return Err(("bad_request", "invalid session id".into()));
+    }
+    let kind = if review {
+        MarkviewKind::Review
+    } else {
+        MarkviewKind::Serve
+    };
+    let guard = RootGuard::from_environment(state_dir);
+    let target = markview_target_here(path, &guard).map_err(fail)?;
+    let bin = markview_binary();
+    markview_probe(&bin, review).map_err(fail)?;
+    let root = target.root.to_string_lossy().into_owned();
+    let location = target.target.to_string_lossy().into_owned();
+    if let Some(old) = reuse.filter(|o| o.kind == kind && spoke_session_sane(o)) {
+        let old = as_local(old);
+        let same =
+            old.target == location && old.root == root && old.collection == target.collection;
+        match check_markview_process(&old) {
+            ProcessCheck::Match if same && markview_port_open(old.port) => {
+                return Ok(RemoteOpen {
+                    session: old,
+                    reused: true,
+                    created_dir: false,
+                })
+            }
+            ProcessCheck::Match => match stop_markview_process(&old) {
+                Err(e) if !e.record_may_end() => {
+                    return Err((
+                        "unverified",
+                        format!("Could not stop the stale Markview session: {e}"),
+                    ))
+                }
+                _ => {}
+            },
+            ProcessCheck::Unknown(why) => {
+                return Err((
+                    "unverified",
+                    format!(
+                    "Could not verify the existing Markview session: {why}. Try again in a moment."
+                ),
+                ))
+            }
+            ProcessCheck::Gone | ProcessCheck::Mismatch(_) => {}
+        }
+    }
+    let comments = prepare_comment_store(&target.root);
+    if review {
+        if let Some(why) = &comments.read_only {
+            return Err(("markview", format!("Review needs to save comments, but {why}. Make the directory writable, or open it read-only instead.")));
+        }
+    }
+    let annotate = comments.read_only.is_none();
+    let mut notice = comments
+        .read_only
+        .as_ref()
+        .map(|why| format!("Read-only session: {why}."));
+    if comments.created {
+        notice = Some(format!(
+            "Comments are saved in {root}/.markview, which Drover created. Drover never deletes it."
+        ));
+    }
+    let port = match port {
+        Some(p) if !port_is_free(p) => {
+            return Err((
+                "port_in_use",
+                format!("Port {p} is already in use on the source host."),
+            ))
+        }
+        Some(p) => p,
+        None => markview_free_port().map_err(fail)?,
+    };
+    let args = markview_args(kind, &target, annotate, port);
+    let log_dir = state_dir.join("markview");
+    let now = now_ms();
+    let mut session = MarkviewSession {
+        id: id.to_string(),
+        artifact_id: String::new(),
+        kind,
+        root,
+        target: location,
+        collection: target.collection,
+        annotate,
+        read_only: !annotate,
+        notice,
+        port,
+        pid: 0,
+        process: None,
+        started_ms: now,
+        last_used_ms: now,
+        ended_ms: None,
+        ended_reason: None,
+        verdict: None,
+        output: None,
+        host: crate::state::LOCAL_HOST.into(),
+        forward: None,
+    };
+    session.pid = match kind {
+        MarkviewKind::Serve => start_serve(&bin, &log_dir, &args).map_err(fail)?,
+        MarkviewKind::Review => {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            use std::os::unix::process::CommandExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&log_dir)
+                .map_err(|e| {
+                    fail(anyhow::anyhow!(
+                        "cannot create the Markview log directory: {e}"
+                    ))
+                })?;
+            let (output, code) = review_paths(state_dir, id);
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&output)
+                .map_err(|e| fail(anyhow::anyhow!("cannot create review output: {e}")))?;
+            let mut child = std::process::Command::new(&bin)
+                .args(&args)
+                .current_dir(&log_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(file)
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn()
+                .map_err(|e| fail(anyhow::anyhow!("Markview did not start: {e}")))?;
+            let pid = child.id();
+            // A signal is a negative code so it can never approve.
+            std::thread::spawn(move || {
+                use std::os::unix::process::ExitStatusExt;
+                if let Ok(status) = child.wait() {
+                    let value = status.code().or_else(|| status.signal().map(|n| -n));
+                    if let Some(value) = value {
+                        let _ = std::fs::write(code, value.to_string());
+                    }
+                }
+            });
+            session.output = Some(output.to_string_lossy().into_owned());
+            pid
+        }
+    };
+    for attempt in 0..2 {
+        session.process = crate::process_identity::ProcessIdentity::read(session.pid).ok();
+        if session.process.is_some() {
+            break;
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    if session.process.is_none() {
+        kill_unfinished_start(session.pid);
+        return Err(("markview", "Markview started, but Drover could not record its process identity, so it was stopped. Try again.".into()));
+    }
+    let problem = if !wait_for_port(port, std::time::Duration::from_secs(5)) {
+        Some("not ready")
+    } else if !listener_is_loopback_only(port) {
+        Some("not loopback")
+    } else if check_markview_process(&session) != ProcessCheck::Match {
+        Some("unverified")
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        kill_unfinished_start(session.pid);
+        return Err(("markview", match problem {
+            "not loopback" => "Markview is reachable beyond the source host's loopback address, so Drover stopped it and handed out no link.".to_string(),
+            "unverified" => "Markview started with a command line Drover could not verify against the expected flags, port and target, so it was stopped.".to_string(),
+            _ => {
+                let log = std::fs::read_to_string(markview_log_path(&log_dir, port))
+                    .or_else(|_| std::fs::read_to_string(session.output.clone().unwrap_or_default()))
+                    .unwrap_or_default();
+                format!("Markview started but did not answer on port {port}. {}", bounded_text(log.trim()))
+            }
+        }));
+    }
+    Ok(RemoteOpen {
+        session,
+        reused: false,
+        created_dir: comments.created,
+    })
+}
+/// Check a session the hub recorded; a finished review also yields its verdict.
+pub fn spoke_check_markview(state_dir: &Path, session: &MarkviewSession) -> RemoteCheck {
+    let local = as_local(session);
+    let (state, detail) = match check_markview_process(&local) {
+        ProcessCheck::Match => ("match", String::new()),
+        ProcessCheck::Gone => ("gone", String::new()),
+        ProcessCheck::Mismatch(why) => ("mismatch", why),
+        ProcessCheck::Unknown(why) => ("unknown", why),
+    };
+    let verdict = (state == "gone" && session.kind == MarkviewKind::Review).then(|| {
+        let (output, code) = review_paths(state_dir, &session.id);
+        let stdout = std::fs::read_to_string(output).unwrap_or_default();
+        let code = std::fs::read_to_string(code)
+            .ok()
+            .and_then(|c| c.trim().parse::<i32>().ok());
+        review_verdict(&stdout, code, || {
+            markview_annotations(&markview_binary(), Path::new(&session.target))
+        })
+    });
+    RemoteCheck {
+        state: state.into(),
+        detail,
+        port_open: state == "match" && markview_port_open(session.port),
+        verdict,
+    }
+}
+/// Stop a session only after the spoke verifies its start identity and exact argv.
+pub fn spoke_stop_markview(session: &MarkviewSession) -> Result<&'static str, SpokeFailure> {
+    match stop_markview_process(&as_local(session)) {
+        Ok(true) => Ok("stopped"),
+        Ok(false) => Ok("gone"),
+        Err(StopError::Mismatch(why)) => {
+            let _ = why;
+            Ok("mismatch")
+        }
+        Err(e @ StopError::Unverified(_)) => Err(("unverified", e.to_string())),
+        Err(e) => Err(("not_exited", e.to_string())),
     }
 }
 
@@ -2235,6 +2710,11 @@ impl Store {
             .context("unknown artifact")?;
         match &artifact.identity {
             ArtifactIdentity::File { host, path } => Ok((host.clone(), path.clone())),
+            // A remote path stays unresolved on the hub by design; its spoke resolves and
+            // verifies it when the session opens.
+            ArtifactIdentity::UnresolvedFile { host, path } if host != crate::state::LOCAL_HOST => {
+                Ok((host.clone(), path.clone()))
+            }
             ArtifactIdentity::UnresolvedFile { host, path } => bail!(
                 "Source unverified: {host}:{path} could not be resolved. Restore access, then reattach the artifact."
             ),
@@ -2246,7 +2726,7 @@ impl Store {
         self.artifact_transaction(|s| {
             let data = &mut s.data.artifact_data.markview;
             if created_dir {
-                data.created_dirs.insert(session.root.clone());
+                data.created_dirs.insert(session.created_key());
                 while data.created_dirs.len() > MARKVIEW_MAX_CREATED {
                     let first = data.created_dirs.iter().next().cloned();
                     if let Some(first) = first {
@@ -2290,6 +2770,25 @@ impl Store {
                 .find(|x| x.id == id)
                 .context("unknown Markview session")?;
             session.last_used_ms = now_ms();
+            Ok(())
+        })
+    }
+    /// Replace a session's forward record.
+    pub fn markview_set_forward(
+        &mut self,
+        id: &str,
+        forward: Option<MarkviewForward>,
+    ) -> Result<()> {
+        self.artifact_transaction(|s| {
+            let session = s
+                .data
+                .artifact_data
+                .markview
+                .sessions
+                .iter_mut()
+                .find(|x| x.id == id)
+                .context("unknown Markview session")?;
+            session.forward = forward;
             Ok(())
         })
     }
@@ -3278,6 +3777,8 @@ mod tests {
             ended_reason: None,
             verdict: None,
             output: None,
+            host: "local".into(),
+            forward: None,
         };
         assert!(matches!(
             check_markview_process(&session),
@@ -3339,6 +3840,8 @@ mod tests {
             ended_reason: None,
             verdict: None,
             output: None,
+            host: "local".into(),
+            forward: None,
         }
     }
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -3549,5 +4052,119 @@ mod tests {
             "a.md:3 No open annotations in the reviewed collection. is what I wrote".into()
         });
         assert_eq!(v.outcome, "no_verdict");
+    }
+    #[test]
+    fn a_session_recorded_for_another_host_is_never_looked_up_or_signaled_here() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut session = session_for(child.id(), 9, "/tmp/a.md");
+        session.host = "linux".into();
+        assert!(matches!(
+            check_markview_process(&session),
+            ProcessCheck::Mismatch(_)
+        ));
+        assert!(matches!(
+            stop_markview_process(&session),
+            Err(StopError::Mismatch(_))
+        ));
+        assert!(child.try_wait().unwrap().is_none(), "the PID was signaled");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn the_forward_command_and_arguments_use_the_same_port_at_both_ends() {
+        assert_eq!(
+            forward_command("me@box", 4321),
+            "ssh -N -L 127.0.0.1:4321:127.0.0.1:4321 me@box"
+        );
+        let args = forward_args("me@box", 4321);
+        let at = args.iter().position(|a| a == "-L").unwrap();
+        assert_eq!(args[at + 1], "127.0.0.1:4321:127.0.0.1:4321");
+        assert_eq!(args.last().unwrap(), "me@box");
+        assert!(args.contains(&"ExitOnForwardFailure=yes".to_string()));
+    }
+
+    #[test]
+    fn a_forward_must_match_its_recorded_program_and_exact_arguments() {
+        let forward = |ssh_bin: &str| {
+            let mut f = forward_note("running", "me@box", 4321, "");
+            f.ssh_bin = ssh_bin.into();
+            f.args = forward_args("me@box", 4321);
+            f
+        };
+        let f = forward("/usr/bin/ssh");
+        let listing = format!("/usr/bin/ssh {}", f.args.join(" "));
+        assert!(forward_argv_matches(&f, &listing));
+        // An interpreter in front of a wrapper script still names the recorded program last.
+        assert!(forward_argv_matches(
+            &forward("/opt/bin/ssh"),
+            &format!("/usr/bin/python3 /opt/bin/ssh {}", f.args.join(" "))
+        ));
+        // A different port, extra argument, other program or truncated line never matches.
+        assert!(!forward_argv_matches(&f, &listing.replace("4321", "4322")));
+        assert!(!forward_argv_matches(&f, &format!("{listing} -v")));
+        assert!(!forward_argv_matches(
+            &f,
+            &listing.replace("/usr/bin/ssh", "/usr/bin/sleep")
+        ));
+        assert!(!forward_argv_matches(&f, "/usr/bin/ssh -N"));
+        assert!(!forward_argv_matches(&forward(""), &listing));
+    }
+
+    #[test]
+    fn a_forward_stop_never_signals_a_process_that_is_not_the_recorded_forward() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut f = forward_note("running", "me@box", 4321, "");
+        f.ssh_bin = "sleep".into();
+        f.args = forward_args("me@box", 4321);
+        f.pid = child.id();
+        f.process = crate::process_identity::ProcessIdentity::read(child.id()).ok();
+        assert!(matches!(stop_forward(&f), Err(StopError::Mismatch(_))));
+        f.process = None;
+        assert!(matches!(stop_forward(&f), Err(StopError::Mismatch(_))));
+        assert!(child.try_wait().unwrap().is_none(), "the PID was signaled");
+        // A forward Drover never started (no PID) has nothing to stop.
+        f.pid = 0;
+        assert!(matches!(stop_forward(&f), Ok(false)));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_spoke_refuses_sessions_it_could_not_have_started() {
+        let mut s = session_for(5, 9, "/tmp/a.md");
+        s.id = "mv_0a1b2c".into();
+        s.root = "/tmp".into();
+        assert!(spoke_session_sane(&s));
+        for bad in [
+            MarkviewSession {
+                id: "../x".into(),
+                ..s.clone()
+            },
+            MarkviewSession {
+                pid: 0,
+                ..s.clone()
+            },
+            MarkviewSession {
+                port: 0,
+                ..s.clone()
+            },
+            MarkviewSession {
+                root: "relative".into(),
+                ..s.clone()
+            },
+            MarkviewSession {
+                target: "x".repeat(5000),
+                ..s.clone()
+            },
+        ] {
+            assert!(!spoke_session_sane(&bad), "{bad:?}");
+        }
     }
 }

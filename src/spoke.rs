@@ -21,7 +21,7 @@ pub const PROTOCOL: u32 = 5;
 /// Source identity recorded by the build script; Cargo stays at its version.
 pub const BUILD_LABEL: &str = env!("DROVER_BUILD_LABEL");
 /// Additive features this spoke offers. Peers ignore names they do not know.
-pub const CAPABILITIES: &[&str] = &["hello-build", "hello-capabilities"];
+pub const CAPABILITIES: &[&str] = &["hello-build", "hello-capabilities", "markview-sessions"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -91,6 +91,25 @@ pub enum SpokeRequest {
     /// What the spoke recorded for an earlier `request_id`.
     Outcome {
         request_id: String,
+    },
+    /// Open or reuse a Markview session this spoke owns on its own host.
+    MarkviewOpen {
+        path: String,
+        #[serde(default)]
+        review: bool,
+        #[serde(default)]
+        port: Option<u16>,
+        session_id: String,
+        #[serde(default)]
+        reuse: Option<Box<crate::artifacts::MarkviewSession>>,
+    },
+    /// Report whether a recorded Markview session is still this spoke's process.
+    MarkviewCheck {
+        session: Box<crate::artifacts::MarkviewSession>,
+    },
+    /// Stop a recorded Markview session after verifying its start identity and argv.
+    MarkviewStop {
+        session: Box<crate::artifacts::MarkviewSession>,
     },
 }
 
@@ -179,6 +198,7 @@ pub struct Spoke {
     herdr: HerdrClient,
     journal: Mutex<Journal>,
     pub remote_mcp: Arc<crate::remote_mcp::RemoteMcp>,
+    state_dir: PathBuf,
 }
 
 /// Load the spoke's persistent ID from `dir/spoke-id`, creating it once.
@@ -243,6 +263,7 @@ impl Spoke {
         state_lock: std::fs::File,
     ) -> Result<Self> {
         Ok(Self {
+            state_dir: dir.to_path_buf(),
             _state_lock: state_lock,
             authentication: Default::default(),
             spoke_id: load_or_create_id(dir)?,
@@ -466,6 +487,77 @@ impl Spoke {
             SpokeRequest::FocusPane { pane } => {
                 SpokeReply::from(self.herdr.focus_pane(&pane).await)
             }
+            SpokeRequest::MarkviewOpen {
+                path,
+                review,
+                port,
+                session_id,
+                reuse,
+            } => {
+                if path.len() > crate::MAX_PATH_BYTES {
+                    return bad_markview("path is too long");
+                }
+                let dir = self.state_dir.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    crate::artifacts::spoke_open_markview(
+                        &dir,
+                        &path,
+                        review,
+                        port,
+                        &session_id,
+                        reuse.as_deref(),
+                    )
+                })
+                .await;
+                match opened {
+                    Ok(Ok(open)) => SpokeReply::ok(serde_json::to_value(open).unwrap()),
+                    Ok(Err((kind, message))) => SpokeReply::err(HerdrError {
+                        kind: kind.into(),
+                        message,
+                    }),
+                    Err(e) => SpokeReply::err(HerdrError {
+                        kind: "markview".into(),
+                        message: format!("Markview open failed: {e}"),
+                    }),
+                }
+            }
+            SpokeRequest::MarkviewCheck { session } => {
+                if !crate::artifacts::spoke_session_sane(&session) {
+                    return bad_markview("not a session this spoke could have started");
+                }
+                let dir = self.state_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::artifacts::spoke_check_markview(&dir, &session)
+                })
+                .await
+                {
+                    Ok(check) => SpokeReply::ok(serde_json::to_value(check).unwrap()),
+                    Err(e) => SpokeReply::err(HerdrError {
+                        kind: "markview".into(),
+                        message: format!("Markview check failed: {e}"),
+                    }),
+                }
+            }
+            SpokeRequest::MarkviewStop { session } => {
+                if !crate::artifacts::spoke_session_sane(&session) {
+                    return bad_markview("not a session this spoke could have started");
+                }
+                match tokio::task::spawn_blocking(move || {
+                    crate::artifacts::spoke_stop_markview(&session)
+                })
+                .await
+                {
+                    Ok(Ok(outcome)) => SpokeReply::ok(json!({ "outcome": outcome })),
+                    Ok(Err((kind, message))) => SpokeReply::err(HerdrError {
+                        kind: kind.into(),
+                        message,
+                    }),
+                    Err(e) => SpokeReply::err(HerdrError {
+                        kind: "markview".into(),
+                        message: format!("Markview stop failed: {e}"),
+                    }),
+                }
+            }
             SpokeRequest::Outcome { request_id } => {
                 let j = self.journal.lock().unwrap();
                 SpokeReply::ok(match j.entries.get(&request_id) {
@@ -475,6 +567,13 @@ impl Spoke {
             }
         }
     }
+}
+
+fn bad_markview(why: &str) -> SpokeReply {
+    SpokeReply::err(HerdrError {
+        kind: "bad_request".into(),
+        message: format!("Markview request refused: {why}"),
+    })
 }
 
 /// What the journal says about an operation, as the hub reads it.
@@ -647,7 +746,7 @@ mod tests {
         assert_eq!(data["data"]["build"], env!("DROVER_BUILD_LABEL"));
         assert_eq!(
             data["data"]["capabilities"],
-            serde_json::json!(["hello-build", "hello-capabilities"])
+            serde_json::json!(["hello-build", "hello-capabilities", "markview-sessions"])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);
     }

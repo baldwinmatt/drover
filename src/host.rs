@@ -28,6 +28,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
+/// Opening a session waits for Markview to answer on the source host.
+const MARKVIEW_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1007,6 +1009,67 @@ impl Link {
             )
             .await?;
         serde_json::from_value(value).map_err(|e| bad("agent sync", e))
+    }
+
+    /// Open or reuse a Markview session on the spoke's host. The spoke judges the
+    /// path, root and deny list there; a lost reply is retried only by reopening.
+    pub async fn markview_open(
+        &self,
+        path: &str,
+        review: bool,
+        port: Option<u16>,
+        session_id: &str,
+        reuse: Option<crate::artifacts::MarkviewSession>,
+    ) -> Result<crate::artifacts::RemoteOpen, HerdrError> {
+        let value = self
+            .call(
+                SpokeRequest::MarkviewOpen {
+                    path: path.into(),
+                    review,
+                    port,
+                    session_id: session_id.into(),
+                    reuse: reuse.map(Box::new),
+                },
+                true,
+                MARKVIEW_TIMEOUT,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| bad("Markview session", e))
+    }
+    pub async fn markview_check(
+        &self,
+        session: &crate::artifacts::MarkviewSession,
+    ) -> Result<crate::artifacts::RemoteCheck, HerdrError> {
+        let value = self
+            .call(
+                SpokeRequest::MarkviewCheck {
+                    session: Box::new(session.clone()),
+                },
+                false,
+                CALL_TIMEOUT,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| bad("Markview check", e))
+    }
+    /// `stopped`, `gone` or `mismatch` (alive but not the recorded session; never signaled).
+    pub async fn markview_stop(
+        &self,
+        session: &crate::artifacts::MarkviewSession,
+    ) -> Result<String, HerdrError> {
+        let value = self
+            .call(
+                SpokeRequest::MarkviewStop {
+                    session: Box::new(session.clone()),
+                },
+                true,
+                MARKVIEW_TIMEOUT,
+            )
+            .await?;
+        value
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| bad("Markview stop", "no outcome"))
     }
 
     /// What the spoke recorded for `request_id`.

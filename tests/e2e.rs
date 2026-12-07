@@ -14102,3 +14102,489 @@ fn a_snapshot_without_a_workspace_list_is_an_empty_session_not_an_unsupported_he
     assert!(!detail.contains("0.9.5"), "{detail}");
     assert_eq!(count(&log, "workspace create --cwd"), 1);
 }
+
+// ---- Remote Markview sessions through a same-port forward (R07, ticket 24) ----
+// SYNTHETIC: the "remote" spoke is a real `drover spoke` process on this machine reached
+// through the fake ssh relay, with the stand-in `markview` above. Both "ends" share one
+// loopback, so the forward is a stand-in too: a wrapper `ssh` that records every `-L`
+// invocation and sleeps instead of tunnelling. No real ssh forward is ever started, and no
+// real host is used. The real remote proof is owner-run; see docs/artifacts.md.
+const FAKE_FORWARD_SSH: &str = r##"#!/usr/bin/env python3
+import os, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+if '-L' in args:
+    open(os.path.join(HERE, 'forward.log'), 'a').write(' '.join(args) + '\n')
+    if os.path.exists(os.path.join(HERE, 'forward-fails')):
+        sys.stderr.write('bind [127.0.0.1]: Address already in use\n')
+        sys.exit(255)
+    end = time.time() + 600
+    while time.time() < end:
+        time.sleep(0.2)
+    sys.exit(0)
+os.execv(sys.argv[0] + '.relay', [sys.argv[0] + '.relay'] + args)
+"##;
+
+struct MarkviewRemote {
+    _tools: MarkviewFixture,
+    wrapper: std::path::PathBuf,
+    // Declared before the hub and spoke so any leftover Markview or forward is stopped first.
+    _reaper: RemoteSessionReaper,
+    hub: Hub,
+    cookie: String,
+    dir: tempfile::TempDir,
+    hub_dir: std::path::PathBuf,
+    spoke: Spoke,
+}
+impl MarkviewRemote {
+    fn new(spoke_env: &[(&str, &str)], hub_env: &[(&str, &str)]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = MarkviewFixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = p.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wrapper = bin.join("ssh");
+        std::fs::write(&wrapper, FAKE_FORWARD_SSH).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(FAKE_SSH, bin.join("ssh.relay")).unwrap();
+        let tools_bin = tools.bin();
+        let mut env = vec![("DROVER_MARKVIEW_BIN", tools_bin.as_str())];
+        env.extend_from_slice(spoke_env);
+        let spoke = start_spoke(&p.join("spoke"), &env);
+        let mut hub_env = hub_env.to_vec();
+        hub_env.push(("FAKE_HERDR_LOG", "/dev/null"));
+        let extra: Vec<String> = [
+            "--host",
+            "linux=fakehost",
+            "--ssh-bin",
+            wrapper.to_str().unwrap(),
+            "--remote-drover",
+            env!("CARGO_BIN_EXE_drover"),
+            "--spoke-socket",
+            spoke.socket.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        std::fs::create_dir_all(p.join("hub")).unwrap();
+        let hub = start_args(&p.join("hub"), "demo", FAKE_HERDR, &hub_env, &extra);
+        let cookie = login(&hub);
+        wait_host(&hub, &cookie, "the host to connect", |h| {
+            h["state"] == "connected" && h["spoke_id"].is_string()
+        });
+        Self {
+            _reaper: RemoteSessionReaper(p.join("hub")),
+            _tools: tools,
+            wrapper,
+            hub,
+            cookie,
+            hub_dir: p.join("hub"),
+            dir,
+            spoke,
+        }
+    }
+    fn docs(&self, name: &str) -> std::path::PathBuf {
+        let docs = std::fs::canonicalize(self.dir.path())
+            .unwrap()
+            .join("remote-work")
+            .join(name);
+        std::fs::create_dir_all(&docs).unwrap();
+        docs
+    }
+    fn forwards(&self) -> Vec<String> {
+        std::fs::read_to_string(self.wrapper.with_file_name("forward.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+    /// Attach a file on the remote host `linux`; returns its artifact id.
+    fn attach(&self, path: &std::path::Path) -> String {
+        let (_, project) = post(
+            &self.hub,
+            &self.cookie,
+            "/api/projects",
+            r#"{"name":"Remote Markview"}"#,
+        );
+        let project_id = project["project"]["id"].as_str().unwrap().to_string();
+        let body = serde_json::json!({"scope":{"kind":"project","id":project_id},"reference":{"kind":"file","host":"linux","path":path},"group":"doc"}).to_string();
+        let (status, attached) = post(&self.hub, &self.cookie, "/api/artifacts/attach", &body);
+        assert_eq!(status, 200, "{attached}");
+        attached["artifact"]["id"].as_str().unwrap().to_string()
+    }
+    fn open(&self, artifact: &str, review: bool) -> (u16, serde_json::Value) {
+        open_markview(&self.hub, &self.cookie, artifact, review)
+    }
+    fn sessions(&self) -> serde_json::Value {
+        markview_data(&self.hub, &self.cookie)["sessions"].clone()
+    }
+}
+/// Stops every remote Markview and forward a test started, verifying identity first. The
+/// "remote" is this machine, so the recorded PID is checked as if local; the hub itself never does.
+struct RemoteSessionReaper(std::path::PathBuf);
+impl Drop for RemoteSessionReaper {
+    fn drop(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.0.join("state.json")) else {
+            return;
+        };
+        for session in json(&text)["artifact_data"]["markview"]["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Ok(mut session) =
+                serde_json::from_value::<drover::artifacts::MarkviewSession>(session.clone())
+            else {
+                continue;
+            };
+            if let Some(forward) = &session.forward {
+                let _ = drover::artifacts::stop_forward(forward);
+            }
+            if session.running() {
+                session.host = "local".into();
+                let _ = drover::artifacts::stop_markview_process(&session);
+            }
+        }
+    }
+}
+fn process_listing(pid: u64) -> String {
+    markview_args(pid)
+}
+fn recorded_session(hub_dir: &std::path::Path, id: &str) -> drover::artifacts::MarkviewSession {
+    let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+    let session = state["artifact_data"]["markview"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("no recorded session {id}"))
+        .clone();
+    serde_json::from_value(session).unwrap()
+}
+
+#[test]
+fn synthetic_remote_markview_without_a_declared_browser_shows_the_exact_ssh_command() {
+    let r = MarkviewRemote::new(&[], &[]);
+    let docs = r.docs("plain");
+    std::fs::write(docs.join("design.md"), "# Design\n").unwrap();
+    let artifact = r.attach(&docs.join("design.md"));
+    let (status, opened) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{opened}");
+    let session = &opened["session"];
+    let port = session["port"].as_u64().unwrap();
+    assert_eq!(session["host"], "linux");
+    assert_eq!(session["root"], docs.to_string_lossy().as_ref());
+    assert_eq!(session["forward"]["state"], "command");
+    assert_eq!(
+        session["forward"]["command"],
+        format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} fakehost")
+    );
+    assert!(session["forward"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("read-only page"));
+    assert_eq!(opened["url"], format!("http://127.0.0.1:{port}/"));
+    assert!(
+        r.forwards().is_empty(),
+        "the hub must not start a forward unless the owner declared the browser is on the hub: {:?}",
+        r.forwards()
+    );
+    // The spoke, not the hub, owns the process: the owner view hides PIDs and ssh internals.
+    assert_eq!(session["pid"], 0);
+    assert!(session["forward"]["pid"] == 0 && session["forward"]["args"] == serde_json::json!([]));
+    assert!(markview_port_open(port));
+    assert!(docs.join(".markview").is_dir());
+    let key = format!("linux:{}", docs.display());
+    assert!(markview_data(&r.hub, &r.cookie)["created_dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d == key.as_str()));
+    let id = session["id"].as_str().unwrap().to_string();
+    let recorded = recorded_session(&r.hub_dir, &id);
+    let args = process_listing(recorded.pid as u64);
+    assert!(
+        args.contains("--serve")
+            && args.contains("--annotate")
+            && args.contains(&format!("--port {port}")),
+        "{args}"
+    );
+    // Reopening reuses the verified remote session.
+    let (_, again) = r.open(&artifact, false);
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(again["session"]["id"], id.as_str());
+    let (status, stopped) = stop_markview(&r.hub, &r.cookie, &id);
+    assert_eq!(status, 200, "{stopped}");
+    assert!(!markview_port_open(port));
+    assert_eq!(process_listing(recorded.pid as u64), "");
+    assert!(docs.join(".markview").is_dir(), "never deleted");
+    assert!(r.sessions().as_array().unwrap().is_empty());
+}
+
+#[test]
+fn synthetic_remote_markview_starts_a_hub_forward_only_when_the_browser_is_declared_on_the_hub() {
+    let r = MarkviewRemote::new(&[], &[("DROVER_BROWSER_ON_HUB", "1")]);
+    let docs = r.docs("hub");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (status, opened) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{opened}");
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    let port = opened["session"]["port"].as_u64().unwrap();
+    assert_eq!(opened["session"]["forward"]["state"], "running");
+    let forward = recorded_session(&r.hub_dir, &id).forward.unwrap();
+    assert!(forward.pid > 0 && forward.process.is_some());
+    let expected = format!("-L 127.0.0.1:{port}:127.0.0.1:{port} fakehost");
+    let listing = process_listing(forward.pid as u64);
+    assert!(
+        listing.contains("-N")
+            && listing.contains(&expected)
+            && listing.contains("ExitOnForwardFailure=yes"),
+        "{listing}"
+    );
+    assert_eq!(r.forwards().len(), 1, "{:?}", r.forwards());
+    // Reuse keeps the same verified forward instead of starting another.
+    let (_, again) = r.open(&artifact, false);
+    assert_eq!(again["reused"], true);
+    assert_eq!(r.forwards().len(), 1);
+    assert_eq!(
+        recorded_session(&r.hub_dir, &id).forward.unwrap().pid,
+        forward.pid
+    );
+    // A stop ends the remote session and only Drover's own forward.
+    let (status, stopped) = stop_markview(&r.hub, &r.cookie, &id);
+    assert_eq!(status, 200, "{stopped}");
+    wait_for_state("the forward to exit", Duration::from_secs(5), || {
+        process_listing(forward.pid as u64).is_empty()
+    });
+    assert!(!markview_port_open(port));
+}
+
+#[test]
+fn synthetic_remote_markview_forward_loss_is_rebuilt_and_a_foreign_process_is_never_signaled() {
+    let r = MarkviewRemote::new(&[], &[("DROVER_BROWSER_ON_HUB", "1")]);
+    let docs = r.docs("loss");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (_, opened) = r.open(&artifact, false);
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    let first = recorded_session(&r.hub_dir, &id).forward.unwrap();
+    // Kill the forward as a network drop would; the next open rebuilds it.
+    stop_forward_for_test(&first);
+    wait_for_state("the forward to exit", Duration::from_secs(5), || {
+        process_listing(first.pid as u64).is_empty()
+    });
+    let (status, again) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reused"], true);
+    let second = recorded_session(&r.hub_dir, &id).forward.unwrap();
+    assert_ne!(second.pid, first.pid);
+    assert_eq!(r.forwards().len(), 2);
+    // Corrupt the recorded identity so it names a process Drover did not start: a stop must
+    // refuse to signal it and say so.
+    let mut foreign = Command::new("sleep").arg("30").spawn().unwrap();
+    let stopped_first = {
+        let mut f = second.clone();
+        f.pid = foreign.id();
+        drover::artifacts::stop_forward(&f)
+    };
+    assert!(
+        stopped_first.is_err(),
+        "a process that is not the recorded forward must not be signaled"
+    );
+    assert!(
+        foreign.try_wait().unwrap().is_none(),
+        "foreign process was signaled"
+    );
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    stop_markview(&r.hub, &r.cookie, &id);
+}
+fn stop_forward_for_test(forward: &drover::artifacts::MarkviewForward) {
+    drover::artifacts::stop_forward(forward).expect("stop the test's own forward");
+}
+
+#[test]
+fn synthetic_remote_markview_port_mismatch_is_a_read_only_page_failure_state() {
+    let r = MarkviewRemote::new(&[], &[("DROVER_BROWSER_ON_HUB", "1")]);
+    std::fs::write(r.wrapper.with_file_name("forward-fails"), "").unwrap();
+    let docs = r.docs("mismatch");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (status, opened) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{opened}");
+    let forward = &opened["session"]["forward"];
+    assert_eq!(forward["state"], "port_mismatch", "{opened}");
+    assert!(forward["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("Read-only page"));
+    let port = opened["session"]["port"].as_u64().unwrap();
+    assert_eq!(
+        forward["command"],
+        format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} fakehost")
+    );
+    assert_eq!(forward["pid"], 0);
+    // The session stays recorded so the owner can stop it; no forward process is left.
+    let id = opened["session"]["id"].as_str().unwrap();
+    assert!(r
+        .sessions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == id));
+    assert_eq!(stop_markview(&r.hub, &r.cookie, id).0, 200);
+}
+
+#[test]
+fn synthetic_remote_markview_idle_stop_ends_the_session_and_its_forward() {
+    let r = MarkviewRemote::new(
+        &[],
+        &[
+            ("DROVER_BROWSER_ON_HUB", "1"),
+            ("DROVER_MARKVIEW_IDLE_SECS", "1"),
+        ],
+    );
+    let docs = r.docs("idle");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (_, opened) = r.open(&artifact, false);
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    let port = opened["session"]["port"].as_u64().unwrap();
+    let recorded = recorded_session(&r.hub_dir, &id);
+    let (pid, forward_pid) = (recorded.pid as u64, recorded.forward.unwrap().pid as u64);
+    wait_for_state("the idle sweep", Duration::from_secs(25), || {
+        r.sessions().as_array().unwrap().is_empty()
+    });
+    assert!(!markview_port_open(port));
+    assert_eq!(process_listing(pid), "");
+    wait_for_state("the forward to exit", Duration::from_secs(5), || {
+        process_listing(forward_pid).is_empty()
+    });
+    let (status, reopened) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{reopened}");
+    assert_eq!(reopened["reused"], false);
+    stop_markview(
+        &r.hub,
+        &r.cookie,
+        reopened["session"]["id"].as_str().unwrap(),
+    );
+}
+
+#[test]
+fn synthetic_remote_markview_review_verdict_comes_from_the_spoke() {
+    let r = MarkviewRemote::new(&[], &[]);
+    let docs = r.docs("review");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    r._tools.set("verdict", "");
+    let (status, opened) = r.open(&artifact, true);
+    assert_eq!(status, 200, "{opened}");
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(opened["session"]["kind"], "review");
+    let args = process_listing(recorded_session(&r.hub_dir, &id).pid as u64);
+    assert!(
+        args.contains("--review") && args.contains("--gate"),
+        "{args}"
+    );
+    r._tools.set("verdict", "changes");
+    wait_for_state("the review verdict", Duration::from_secs(20), || {
+        r.sessions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str() && s["verdict"].is_object())
+    });
+    let finished = r
+        .sessions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(finished["verdict"]["outcome"], "changes_requested");
+    assert_eq!(finished["verdict"]["source"], "review_stdout");
+    assert!(finished["ended_ms"].is_u64());
+}
+
+#[test]
+fn synthetic_remote_markview_refuses_roots_by_the_remote_hosts_own_home() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(home_path.join(".ssh")).unwrap();
+    std::fs::create_dir_all(home_path.join("project")).unwrap();
+    std::fs::write(home_path.join("loose.md"), "# loose\n").unwrap();
+    std::fs::write(home_path.join(".ssh/notes.md"), "# keys\n").unwrap();
+    std::fs::write(home_path.join("project/ok.md"), "# ok\n").unwrap();
+    let r = MarkviewRemote::new(&[("HOME", home_path.to_str().unwrap())], &[]);
+    for (path, why) in [
+        (home_path.join("loose.md"), "home directory"),
+        (home_path.join(".ssh/notes.md"), "credentials"),
+    ] {
+        let artifact = r.attach(&path);
+        let (status, refused) = r.open(&artifact, false);
+        assert_eq!(status, 400, "{path:?}: {refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(
+            error.contains("Choose a narrower folder") && error.contains(why),
+            "{path:?}: {error}"
+        );
+    }
+    assert!(!home_path.join(".markview").exists());
+    // The hub's HOME is irrelevant: a root fine by the remote's own HOME opens.
+    let artifact = r.attach(&home_path.join("project/ok.md"));
+    let (status, opened) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{opened}");
+    stop_markview(&r.hub, &r.cookie, opened["session"]["id"].as_str().unwrap());
+    assert!(r.sessions().as_array().unwrap().is_empty());
+}
+
+#[test]
+fn synthetic_remote_markview_reports_actionable_failures() {
+    let r = MarkviewRemote::new(&[], &[]);
+    let docs = r.docs("fail");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    // Missing source on the remote host.
+    let gone = r.attach(&docs.join("nope.md"));
+    let (status, missing) = r.open(&gone, false);
+    assert_eq!(status, 400, "{missing}");
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("Source missing"),
+        "{missing}"
+    );
+    // Markview too old on the remote host.
+    r._tools.set("mode", "old");
+    let (status, old) = r.open(&artifact, false);
+    assert_eq!(status, 400, "{old}");
+    assert!(
+        old["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing or too old"),
+        "{old}"
+    );
+    r._tools.set("mode", "");
+    // A port already used on the source host is refused by the spoke with its own kind.
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let reply = spoke_rpc(
+        &r.spoke,
+        serde_json::json!({"op":"markview_open","path":docs.join("a.md"),"review":false,"port":port,"session_id":"mv_abc123"}),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["kind"], "port_in_use", "{reply}");
+    drop(taken);
+    // An unknown or forged session is never checked or signaled by the spoke.
+    let reply = spoke_rpc(
+        &r.spoke,
+        serde_json::json!({"op":"markview_stop","session":{"id":"nope","artifact_id":"","kind":"serve","root":"/","target":"/","collection":false,"annotate":true,"read_only":false,"port":1,"pid":1,"started_ms":0,"last_used_ms":0}}),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["kind"], "bad_request", "{reply}");
+}

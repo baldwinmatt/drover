@@ -8589,6 +8589,11 @@ impl Hub {
                 .context("unknown artifact")?;
             (id, host, path)
         };
+        if host != crate::state::LOCAL_HOST {
+            return self
+                .open_remote_markview(artifact, host, path, review)
+                .await;
+        }
         // One open per artifact at a time: resolve, spawn and record stay serial.
         let _serial = markview_open_lock(&artifact).lock_owned().await;
         let guard = av::RootGuard::from_environment(&self.settings.lock().unwrap().state_dir);
@@ -8611,7 +8616,12 @@ impl Hub {
             .unwrap()
             .markview_sessions()
             .iter()
-            .filter(|s| s.running() && s.artifact_id == artifact && s.kind == kind)
+            .filter(|s| {
+                s.running()
+                    && s.artifact_id == artifact
+                    && s.kind == kind
+                    && s.host == crate::state::LOCAL_HOST
+            })
             .cloned()
             .collect();
         for session in existing {
@@ -8723,6 +8733,8 @@ impl Hub {
             ended_reason: None,
             verdict: None,
             output: None,
+            host: crate::state::LOCAL_HOST.into(),
+            forward: None,
         };
         let (pid, child) = match kind {
             MarkviewKind::Serve => {
@@ -8852,6 +8864,414 @@ impl Hub {
         }
         Ok((session, false))
     }
+    /// The owner declared (DROVER_BROWSER_ON_HUB=1) that their browser runs on the hub
+    /// machine, so the hub starts the same-port forward itself. Hub reachability is never
+    /// inferred as browser reachability: without this, Drover only shows the command.
+    fn browser_on_hub() -> bool {
+        matches!(
+            std::env::var("DROVER_BROWSER_ON_HUB").ok().as_deref(),
+            Some("1") | Some("true")
+        )
+    }
+    fn remote_markview_error(host: &str, e: crate::herdr::HerdrError) -> anyhow::Error {
+        match e.kind.as_str() {
+            "host_unreachable" | "link_lost" => anyhow::anyhow!(
+                "Host {host} is not reachable ({}), so Markview was not changed there. Restore the connection and try again.",
+                e.message
+            ),
+            "spoke_unsupported" => anyhow::anyhow!(
+                "{}. Upgrade Drover on host {host} to open Markview sessions there.",
+                e.message
+            ),
+            _ => anyhow::anyhow!("{}", e.message),
+        }
+    }
+    fn remote_link(&self, host: &str) -> Result<Arc<crate::host::Link>> {
+        self.remotes
+            .lock()
+            .unwrap()
+            .get(host)
+            .cloned()
+            .with_context(|| format!("Host {host} is not configured on this hub"))
+    }
+    /// Open an owned Markview session on a managed host through its spoke, then make it
+    /// reachable from the owner's browser machine on the same port number.
+    async fn open_remote_markview(
+        self: &Arc<Self>,
+        artifact: String,
+        host: String,
+        path: String,
+        review: bool,
+    ) -> Result<(crate::artifacts::MarkviewSession, bool)> {
+        use crate::artifacts::{self as av, MarkviewKind};
+        let kind = if review {
+            MarkviewKind::Review
+        } else {
+            MarkviewKind::Serve
+        };
+        let link = self.remote_link(&host)?;
+        anyhow::ensure!(
+            link.is_connected(),
+            "Host {host} is not connected, so Markview cannot start there. Restore the connection, then open it again."
+        );
+        let _serial = markview_open_lock(&artifact).lock_owned().await;
+        let existing = self
+            .store
+            .lock()
+            .unwrap()
+            .markview_sessions()
+            .iter()
+            .find(|s| s.running() && s.artifact_id == artifact && s.kind == kind && s.host == host)
+            .cloned();
+        let on_hub = Self::browser_on_hub();
+        let id = format!("mv_{}", crate::random_hex(6));
+        let mut opened = None;
+        for attempt in 0..5 {
+            // The hub is the browser machine: pick a port free here, and let the spoke
+            // refuse it if it is taken there. Otherwise the spoke picks one free on its host.
+            let port = if on_hub {
+                Some(av::markview_free_port()?)
+            } else {
+                None
+            };
+            match link
+                .markview_open(&path, review, port, &id, existing.clone())
+                .await
+            {
+                Ok(o) => {
+                    opened = Some(o);
+                    break;
+                }
+                Err(e) if e.kind == "port_in_use" && attempt < 4 => continue,
+                Err(e) => return Err(Self::remote_markview_error(&host, e)),
+            }
+        }
+        let opened = opened.context("no free port found for the same-port forward")?;
+        let mut session = opened.session;
+        let reused_id = existing.as_ref().map(|e| e.id.as_str());
+        let expected_id = if opened.reused {
+            reused_id
+        } else {
+            Some(id.as_str())
+        };
+        anyhow::ensure!(
+            opened.reused == (reused_id == Some(session.id.as_str()))
+                && Some(session.id.as_str()) == expected_id
+                && session.kind == kind
+                && av::spoke_session_sane(&session),
+            "Host {host} returned a Markview session that does not match the request, so Drover ignored it."
+        );
+        if let Some(old) = existing.as_ref().filter(|_| !opened.reused) {
+            self.store.lock().unwrap().markview_end(
+                &old.id,
+                "source changed or listener lost",
+                None,
+            )?;
+            if let Err(why) = self.stop_session_forward(old).await {
+                eprintln!(
+                    "Markview forward of ended session {} was not stopped: {why}",
+                    old.id
+                );
+            }
+        }
+        if opened.reused {
+            let mut store = self.store.lock().unwrap();
+            store.markview_touch(&session.id)?;
+            session = store
+                .markview_session(&session.id)
+                .context("session ended")?;
+        } else {
+            let now = crate::state::now_ms();
+            session.host = host.clone();
+            session.artifact_id = artifact.clone();
+            session.started_ms = now;
+            session.last_used_ms = now;
+            session.forward = None;
+            let created_before = self
+                .store
+                .lock()
+                .unwrap()
+                .markview_created_dir(&av::created_key(&host, &session.root));
+            if !opened.created_dir && created_before && session.annotate {
+                session.notice = Some(format!(
+                    "Comments are saved in {}/.markview, which Drover created. Drover never deletes it.",
+                    session.root
+                ));
+            }
+            let recorded = self
+                .store
+                .lock()
+                .unwrap()
+                .markview_record(session.clone(), opened.created_dir);
+            if let Err(e) = recorded {
+                // Never leave a process on the source host that no record can stop.
+                let _ = link.markview_stop(&session).await;
+                return Err(e);
+            }
+        }
+        let forward = self
+            .ensure_forward(&link, &session, on_hub)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("The session is open on {host}, but its forward failed: {e:#}")
+            })?;
+        self.store
+            .lock()
+            .unwrap()
+            .markview_set_forward(&session.id, Some(forward.clone()))?;
+        session.forward = Some(forward);
+        Ok((session, opened.reused))
+    }
+    /// The same-port path from the owner's browser machine. When the hub is that machine
+    /// it starts `ssh -L` and records its PID; otherwise it only describes the command.
+    async fn ensure_forward(
+        &self,
+        link: &Arc<crate::host::Link>,
+        session: &crate::artifacts::MarkviewSession,
+        on_hub: bool,
+    ) -> Result<crate::artifacts::MarkviewForward> {
+        use crate::artifacts as av;
+        let (target, port) = (link.cfg.target.clone(), session.port);
+        if !on_hub {
+            return Ok(av::forward_note(
+                "command",
+                &target,
+                port,
+                format!(
+                    "Run this on the machine where your browser runs, then open http://127.0.0.1:{port}/. Use the same port number at both ends: a different local port loads a read-only page. Drover cannot tell whether that machine can reach {} from here."
+                    , link.cfg.target
+                ),
+            ));
+        }
+        if let Some(previous) = session
+            .forward
+            .clone()
+            .filter(|f| f.state == "running" && f.pid > 0)
+        {
+            let probe = previous.clone();
+            let (check, open) = tokio::task::spawn_blocking(move || {
+                (
+                    av::check_forward_process(&probe),
+                    av::markview_port_open(probe.port),
+                )
+            })
+            .await?;
+            if check == av::ProcessCheck::Match && open {
+                return Ok(previous);
+            }
+            let stale = previous.clone();
+            match tokio::task::spawn_blocking(move || av::stop_forward(&stale)).await? {
+                Err(e) if !e.record_may_end() => {
+                    anyhow::bail!("could not stop the stale forward: {e}")
+                }
+                _ => {}
+            }
+        }
+        let ssh_bin = link.cfg.ssh_bin.clone();
+        if ssh_bin.chars().any(char::is_whitespace) {
+            return Ok(av::forward_note(
+                "failed",
+                &target,
+                port,
+                "The configured ssh program has whitespace in its path, so Drover cannot verify the forward it would start. Run the command below yourself.",
+            ));
+        }
+        let args = av::forward_args(&target, port);
+        let mut child = match tokio::process::Command::new(&ssh_bin)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                return Ok(av::forward_note(
+                    "failed",
+                    &target,
+                    port,
+                    format!("Could not run {ssh_bin}: {e}. Run the command below yourself."),
+                ))
+            }
+        };
+        let Some(pid) = child.id() else {
+            return Ok(av::forward_note(
+                "failed",
+                &target,
+                port,
+                "ssh exited immediately.",
+            ));
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut problem = None;
+        let mut listening: Option<std::time::Instant> = None;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                problem = Some(if av::port_is_free(port) {
+                    ("failed", format!("ssh exited ({status}) before the forward was ready. Check the host's SSH access, or run the command below yourself."))
+                } else {
+                    ("port_mismatch", format!("Read-only page: ssh could not take port {port} on this machine ({status}), so the browser cannot reach Markview on the same port number. Free the port and open it again."))
+                });
+                break;
+            }
+            // A listener alone proves nothing: another program could hold the port while
+            // ssh fails to bind it. ssh must also stay up through a short grace period.
+            if av::markview_port_open(port) {
+                let settled = *listening.get_or_insert_with(std::time::Instant::now);
+                if settled.elapsed() >= Duration::from_millis(400) {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                av::kill_unfinished_start(pid);
+                problem = Some(("failed", format!("ssh did not open port {port} on this machine in time, so Drover stopped it. Run the command below yourself.")));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some((state, detail)) = problem {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            return Ok(av::forward_note(state, &target, port, detail));
+        }
+        // Reap it whenever it exits; the recorded identity, not this handle, guards signals.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        let mut forward = av::forward_note(
+            "running",
+            &target,
+            port,
+            format!("Drover started this forward from the hub machine; it stops with the session. It assumes your browser runs on the hub machine: open http://127.0.0.1:{port}/ there."),
+        );
+        forward.ssh_bin = ssh_bin;
+        forward.args = args;
+        forward.pid = pid;
+        forward.process = crate::process_identity::ProcessIdentity::read(pid).ok();
+        let verify = forward.clone();
+        let verified = forward.process.is_some()
+            && tokio::task::spawn_blocking(move || av::check_forward_process(&verify)).await?
+                == av::ProcessCheck::Match;
+        if !verified {
+            av::kill_unfinished_start(pid);
+            return Ok(av::forward_note(
+                "failed",
+                &target,
+                port,
+                "Drover could not verify the forward's process identity and command line, so it stopped it. Run the command below yourself.",
+            ));
+        }
+        Ok(forward)
+    }
+    /// Stop the hub-started forward of a session, if it still verifies as Drover's own.
+    async fn stop_session_forward(
+        &self,
+        session: &crate::artifacts::MarkviewSession,
+    ) -> std::result::Result<(), String> {
+        let Some(forward) = session.forward.clone().filter(|f| f.pid > 0) else {
+            return Ok(());
+        };
+        match tokio::task::spawn_blocking(move || crate::artifacts::stop_forward(&forward)).await {
+            Ok(Ok(_)) => Ok(()),
+            // Alive but not ours: nothing was signaled and there is nothing left to own.
+            Ok(Err(e)) if e.record_may_end() => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    async fn stop_remote_markview(&self, session: crate::artifacts::MarkviewSession) -> Result<()> {
+        let link = self.remote_link(&session.host)?;
+        let outcome = link
+            .markview_stop(&session)
+            .await
+            .map_err(|e| Self::remote_markview_error(&session.host, e))?;
+        let reason = match outcome.as_str() {
+            "stopped" => "stopped by owner",
+            "gone" => "exited",
+            _ => "process no longer verified",
+        };
+        // Keep the record if the forward cannot be verified, so a retry can still stop it.
+        if let Err(why) = self.stop_session_forward(&session).await {
+            anyhow::bail!("The session stopped, but its forward could not be verified: {why}; Drover did not signal it. Try again.");
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .markview_end(&session.id, reason, None)?;
+        if outcome == "mismatch" {
+            anyhow::bail!(
+                "The process on {} is not the recorded Markview session; Drover did not signal it",
+                session.host
+            );
+        }
+        Ok(())
+    }
+    /// Remote sessions: the spoke verifies the process; the hub only ends records and forwards.
+    async fn remote_markview_sweep(self: &Arc<Self>, session: crate::artifacts::MarkviewSession) {
+        use crate::artifacts as av;
+        let idle = std::env::var("DROVER_MARKVIEW_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|s| s * 1000)
+            .unwrap_or(av::MARKVIEW_IDLE_MS);
+        let Ok(link) = self.remote_link(&session.host) else {
+            return;
+        };
+        if !link.is_connected() {
+            // Nothing can be verified or stopped now; keep the record for later.
+            return;
+        }
+        let Ok(check) = link.markview_check(&session).await else {
+            return;
+        };
+        let ended = match check.state.as_str() {
+            "gone" | "mismatch" => {
+                if self.stop_session_forward(&session).await.is_err() {
+                    return;
+                }
+                let reason = if check.state == "gone" {
+                    "exited".to_string()
+                } else {
+                    check.detail.clone()
+                };
+                self.store
+                    .lock()
+                    .unwrap()
+                    .markview_end(&session.id, &reason, check.verdict)
+            }
+            // A review waiting for a person is never idle-stopped.
+            "match"
+                if session.kind == av::MarkviewKind::Serve
+                    && crate::state::now_ms().saturating_sub(session.last_used_ms) >= idle =>
+            {
+                match link.markview_stop(&session).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "Markview idle stop on {} will retry: {}",
+                            session.host, e.message
+                        );
+                        return;
+                    }
+                }
+                if let Err(why) = self.stop_session_forward(&session).await {
+                    eprintln!("Markview forward stop will retry: {why}");
+                    return;
+                }
+                self.store.lock().unwrap().markview_end(
+                    &session.id,
+                    "stopped after the idle timeout",
+                    None,
+                )
+            }
+            _ => return,
+        };
+        if let Err(e) = ended {
+            eprintln!("Markview session bookkeeping failed: {e:#}");
+        }
+    }
     async fn stop_markview(&self, session_id: &str) -> Result<()> {
         let session = self
             .store
@@ -8859,6 +9279,9 @@ impl Hub {
             .unwrap()
             .markview_session(session_id)
             .context("unknown Markview session")?;
+        if session.host != crate::state::LOCAL_HOST {
+            return self.stop_remote_markview(session).await;
+        }
         let stopping = session.clone();
         let outcome =
             tokio::task::spawn_blocking(move || crate::artifacts::stop_markview_process(&stopping))
@@ -8893,7 +9316,10 @@ impl Hub {
             .filter(|s| s.running())
             .cloned()
             .collect();
-        for session in sessions {
+        for session in sessions.iter().filter(|s| s.host != av::LOCAL_HOST) {
+            self.remote_markview_sweep(session.clone()).await;
+        }
+        for session in sessions.into_iter().filter(|s| s.host == av::LOCAL_HOST) {
             let checked = {
                 let session = session.clone();
                 tokio::task::spawn_blocking(move || av::check_markview_process(&session)).await
