@@ -860,6 +860,21 @@ impl Delivery {
     }
 }
 
+/// Why input to a run's pane has to wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputHold {
+    OwnerPrompt,
+    SavedAnswer,
+}
+impl InputHold {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::OwnerPrompt => "An owner prompt is being delivered",
+            Self::SavedAnswer => "A saved answer is being delivered",
+        }
+    }
+}
+
 impl StateData {
     /// An unknown owner prompt the owner has not dismissed: the existing
     /// uncertain-input attention condition.
@@ -883,6 +898,31 @@ impl StateData {
                     _ => false,
                 }
         })
+    }
+
+    /// A saved-answer wake has claimed the pane and has not recorded how it ended.
+    pub fn wake_sending(&self, run_id: &str) -> bool {
+        self.questions
+            .iter()
+            .any(|q| q.run_id == run_id && q.wake_outcome == Some(InputOutcome::Sending))
+    }
+
+    /// Input is being typed into the run's pane right now: an owner prompt in
+    /// `Submitting`, or a saved-answer wake in `Sending`. Esc is the one
+    /// control that must not land in the middle of that; once the text is in
+    /// (`Submitted`) Esc is how the owner stops the turn it started.
+    pub fn typing_hold(&self, run_id: &str) -> Option<InputHold> {
+        if self
+            .deliveries
+            .iter()
+            .any(|d| d.run_id == run_id && d.state == DeliveryState::Submitting)
+        {
+            Some(InputHold::OwnerPrompt)
+        } else if self.wake_sending(run_id) {
+            Some(InputHold::SavedAnswer)
+        } else {
+            None
+        }
     }
 }
 
@@ -2225,6 +2265,10 @@ impl Store {
     }
 
     pub fn set_wake_outcome(&mut self, id: &str, outcome: InputOutcome) -> Result<()> {
+        self.set_wake_outcome_at(id, outcome, now_ms())
+    }
+
+    pub fn set_wake_outcome_at(&mut self, id: &str, outcome: InputOutcome, at: u64) -> Result<()> {
         let index = self
             .data
             .questions
@@ -2234,7 +2278,7 @@ impl Store {
         let previous = self.data.questions[index].wake_outcome;
         if matches!(outcome, InputOutcome::Sending | InputOutcome::Submitted) {
             let run_id = self.data.questions[index].run_id.clone();
-            self.wake_typed_ms.insert(run_id, now_ms());
+            self.wake_typed_ms.insert(run_id, at);
         }
         self.data.questions[index].wake_outcome = Some(outcome);
         if let Err(e) = self.save() {
@@ -3233,6 +3277,42 @@ impl Store {
         })
     }
 
+    /// Whether the run's pane is taking or just took typed input, for Exit,
+    /// auto-close and the next saved-answer wake: an owner prompt being typed,
+    /// awaiting its first turn or settling, or a saved-answer wake typed (or
+    /// being typed, or failed after typing may have begun) within the settle
+    /// window. One predicate, so no input source types behind another.
+    pub fn settling_hold(&self, run_id: &str, now: u64) -> Option<InputHold> {
+        if self.data.prompt_in_flight(run_id, now) {
+            Some(InputHold::OwnerPrompt)
+        } else if self.wake_holds(run_id, now) {
+            Some(InputHold::SavedAnswer)
+        } else {
+            None
+        }
+    }
+
+    pub fn input_settling(&self, run_id: &str, now: u64) -> bool {
+        self.settling_hold(run_id, now).is_some()
+    }
+
+    /// Test clock: pretend the run's last wake was recorded `by_ms` earlier.
+    #[cfg(test)]
+    pub fn backdate_wake_marker(&mut self, run_id: &str, by_ms: u64) {
+        if let Some(typed) = self.wake_typed_ms.get_mut(run_id) {
+            *typed = typed.saturating_sub(by_ms);
+        }
+    }
+
+    /// A saved-answer wake is mid-send, or was recorded within the settle window.
+    fn wake_holds(&self, run_id: &str, now: u64) -> bool {
+        self.data.wake_sending(run_id)
+            || self
+                .wake_typed_ms
+                .get(run_id)
+                .is_some_and(|typed| now.saturating_sub(*typed) < DELIVERY_SETTLE_MS)
+    }
+
     /// The head that may be attempted now: the first record that holds the
     /// queue, only while it is still `queued`, nothing was submitted (or woken
     /// into the pane) a moment ago, and no earlier uncertain attempt stands in front of it.
@@ -3259,10 +3339,7 @@ impl Store {
                 && matches!(d.state, DeliveryState::Submitted | DeliveryState::Delivered)
                 && now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
         });
-        let wake_settling = self
-            .wake_typed_ms
-            .get(run_id)
-            .is_some_and(|typed| now.saturating_sub(*typed) < DELIVERY_SETTLE_MS);
+        let wake_settling = self.wake_holds(run_id, now);
         (!settling && !wake_settling).then(|| head.clone())
     }
 
@@ -4037,20 +4114,86 @@ mod tests {
         let now = now_ms();
         // No wake: unchanged.
         assert!(store.next_deliverable(&run.id, now).is_some());
-        for outcome in [InputOutcome::Sending, InputOutcome::Submitted] {
-            let before = now_ms();
-            store.set_wake_outcome(&question.id, outcome).unwrap();
-            let after = now_ms();
-            assert!(store.next_deliverable(&run.id, after).is_none());
-            assert!(store
-                .next_deliverable(&run.id, before + DELIVERY_SETTLE_MS - 1)
-                .is_none());
-            assert!(store
-                .next_deliverable(&run.id, after + DELIVERY_SETTLE_MS)
-                .is_some());
-            // Another run's prompt is never held by this run's wake.
-            assert!(store.next_deliverable(&other.id, after).is_some());
+        // A wake still being typed holds the queue however long the send takes.
+        store
+            .set_wake_outcome(&question.id, InputOutcome::Sending)
+            .unwrap();
+        assert!(store.next_deliverable(&run.id, now_ms()).is_none());
+        assert!(store
+            .next_deliverable(&run.id, now_ms() + 10 * DELIVERY_SETTLE_MS)
+            .is_none());
+        let before = now_ms();
+        store
+            .set_wake_outcome(&question.id, InputOutcome::Submitted)
+            .unwrap();
+        let after = now_ms();
+        assert!(store.next_deliverable(&run.id, after).is_none());
+        assert!(store
+            .next_deliverable(&run.id, before + DELIVERY_SETTLE_MS - 1)
+            .is_none());
+        assert!(store
+            .next_deliverable(&run.id, after + DELIVERY_SETTLE_MS)
+            .is_some());
+        // Another run's prompt is never held by this run's wake.
+        assert!(store.next_deliverable(&other.id, after).is_some());
+    }
+
+    #[test]
+    fn typing_and_settling_holds_are_one_rule_per_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let other = store.create_run(&ws.id, "claude", "/tmp", "other").unwrap();
+        store.enqueue_owner_prompt(&run.id, "req", "go").unwrap();
+        let now = 1_000_000;
+        let hold = |store: &Store| {
+            (
+                store.data.typing_hold(&run.id),
+                store.settling_hold(&run.id, now),
+            )
+        };
+        assert_eq!(hold(&store), (None, None));
+        // Owner prompt: typing only while Submitting; settling until delivered + window.
+        let steps = [
+            (DeliveryState::Submitting, Some(InputHold::OwnerPrompt)),
+            (DeliveryState::Submitted, None),
+            (DeliveryState::Delivered, None),
+        ];
+        for (state, typing) in steps {
+            store.data.deliveries[0].state = state;
+            store.data.deliveries[0].updated_ms = now - 1_000;
+            assert_eq!(
+                hold(&store),
+                (typing, Some(InputHold::OwnerPrompt)),
+                "{state:?}"
+            );
         }
+        store.data.deliveries[0].updated_ms = now - DELIVERY_SETTLE_MS;
+        assert_eq!(hold(&store), (None, None), "delivered and settled");
+        // Saved-answer wake: typing only while Sending; settling within the window after.
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        store.data.questions[0].wake_outcome = Some(InputOutcome::Sending);
+        assert_eq!(
+            hold(&store),
+            (Some(InputHold::SavedAnswer), Some(InputHold::SavedAnswer))
+        );
+        store.data.questions[0].wake_outcome = None;
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, now - 1_000)
+            .unwrap();
+        assert_eq!(hold(&store), (None, Some(InputHold::SavedAnswer)));
+        store
+            .set_wake_outcome_at(
+                &question.id,
+                InputOutcome::Submitted,
+                now - DELIVERY_SETTLE_MS,
+            )
+            .unwrap();
+        assert_eq!(hold(&store), (None, None));
+        assert_eq!(store.settling_hold(&other.id, now), None);
+        assert!(!store.input_settling(&other.id, now));
     }
 
     #[test]

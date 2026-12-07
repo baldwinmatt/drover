@@ -58,6 +58,8 @@ impl Evaluation {
 }
 
 /// Evidence comes from a new authoritative read, never the map cache alone.
+/// `input_settling` is `Store::input_settling` for this run at `now`.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate(
     data: &StateData,
     run: &Run,
@@ -65,6 +67,7 @@ pub fn evaluate(
     controls: &Capability,
     identity: Option<Identity>,
     source: Result<Option<TicketEvidence>, String>,
+    input_settling: bool,
     now: u64,
 ) -> Evaluation {
     let mut rules = Vec::new();
@@ -115,10 +118,8 @@ pub fn evaluate(
     );
     rule(
         "input",
-        !run.controls_unsettled()
-            && run.uncertain_input_ids().is_empty()
-            && !data.prompt_in_flight(&run.id, now),
-        "An input or control outcome is unresolved, or an owner prompt is being delivered",
+        !run.controls_unsettled() && run.uncertain_input_ids().is_empty() && !input_settling,
+        "An input or control outcome is unresolved, or input is still being delivered",
     );
     let result_reason = match run.completion_outcome {
         Some(crate::state::CompletionOutcome::Blocked) => "The agent explicitly reports a blocker",
@@ -552,6 +553,7 @@ mod tests {
             &capability(),
             Some(Identity::of(run, "synthetic policy proof".into())),
             source,
+            false,
             100_000,
         )
     }
@@ -822,40 +824,77 @@ mod tests {
             &unverified,
             None,
             Ok(None),
+            false,
             100_000
         )
         .eligible());
     }
     #[test]
-    fn an_owner_prompt_in_flight_fails_the_input_rule_until_it_settles() {
+    fn input_still_settling_fails_the_input_rule_until_it_settles() {
+        use crate::state::{DeliveryState, InputOutcome, DELIVERY_SETTLE_MS};
         let (_dir, mut store, run) = fixture();
         let other = store
             .create_run(&run.workstream_id, "codex", "/tmp", "other")
             .unwrap();
-        assert!(policy(&store.data, &run, true, Ok(None)).eligible());
+        // The same store predicate the daemon passes to evaluate.
+        let held = |store: &crate::state::Store, run: &Run| {
+            evaluate(
+                &store.data,
+                run,
+                true,
+                &capability(),
+                Some(Identity::of(run, "synthetic policy proof".into())),
+                Ok(None),
+                store.input_settling(&run.id, 100_000),
+                100_000,
+            )
+        };
+        assert!(held(&store, &run).eligible());
         store
             .enqueue_owner_prompt(&run.id, "req-1", "follow up")
             .unwrap();
         // Queued prompts are not typed yet; the pane is untouched.
-        store.data.deliveries[0].state = crate::state::DeliveryState::Submitted;
+        store.data.deliveries[0].state = DeliveryState::Submitted;
         store.data.deliveries[0].updated_ms = 99_000;
-        let held = policy(&store.data, &run, true, Ok(None));
-        assert!(!held.eligible());
-        assert!(held.reason().contains("owner prompt"), "{}", held.reason());
-        store.data.deliveries[0].state = crate::state::DeliveryState::Delivered;
+        let blocked = held(&store, &run);
+        assert!(!blocked.eligible());
+        assert!(
+            blocked.reason().contains("input is still being delivered"),
+            "{}",
+            blocked.reason()
+        );
+        store.data.deliveries[0].state = DeliveryState::Delivered;
         store.data.deliveries[0].updated_ms = 100_000 - 1_000;
-        assert!(!policy(&store.data, &run, true, Ok(None)).eligible());
-        store.data.deliveries[0].updated_ms = 100_000 - crate::state::DELIVERY_SETTLE_MS;
-        assert!(policy(&store.data, &run, true, Ok(None)).eligible());
-        store.data.deliveries[0].state = crate::state::DeliveryState::Submitted;
-        let unrelated = policy(&store.data, &other, true, Ok(None));
+        assert!(!held(&store, &run).eligible());
+        store.data.deliveries[0].updated_ms = 100_000 - DELIVERY_SETTLE_MS;
+        assert!(held(&store, &run).eligible());
+        // A saved-answer wake typed a moment ago holds it too.
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 99_000)
+            .unwrap();
+        store.data.questions[0].status = QuestionStatus::Delivered;
+        assert!(!held(&store, &run).eligible());
+        store
+            .set_wake_outcome_at(
+                &question.id,
+                InputOutcome::Submitted,
+                100_000 - DELIVERY_SETTLE_MS,
+            )
+            .unwrap();
+        assert!(held(&store, &run).eligible());
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 99_000)
+            .unwrap();
+        let unrelated = held(&store, &other);
         assert!(
             unrelated
                 .rules
                 .iter()
                 .find(|r| r.name == "input")
                 .unwrap()
-                .passed
+                .passed,
+            "an unrelated run is unaffected"
         );
     }
     #[test]

@@ -3661,7 +3661,7 @@ impl Hub {
         let prompt_blocks = {
             let store = self.store.lock().unwrap();
             store.data.unresolved_prompt(&run.id)
-                || store.data.prompt_in_flight(&run.id, crate::state::now_ms())
+                || store.input_settling(&run.id, crate::state::now_ms())
         };
         !prompt_blocks && run.host == LOCAL_HOST && self.prompt_eligible(run)
     }
@@ -3965,27 +3965,28 @@ impl Hub {
         let exited_approval_pending = run.pending_exited_approval();
         let native_request_pending = run.pending_native_approval();
         // An owner prompt whose delivery is unknown is uncertain input too.
-        let (uncertain_prompt, prompt_in_flight) = {
+        let (uncertain_prompt, exit_hold, interrupt_hold) = {
             let store = self.store.lock().unwrap();
             (
                 store.data.unresolved_prompt(&run.id),
-                store.data.prompt_in_flight(&run.id, crate::state::now_ms()),
+                store.settling_hold(&run.id, crate::state::now_ms()),
+                store.data.typing_hold(&run.id),
             )
         };
-        let gated = |action| {
+        let gated = |action, hold: Option<crate::state::InputHold>| {
             if uncertain_prompt {
                 crate::run_controls::Capability {
                     enabled: false,
                     method: None,
                     reason: "Reconcile uncertain input before another control action".into(),
                 }
-            } else if prompt_in_flight {
-                // No other input may be typed behind an owner prompt that is
-                // still being delivered or settling.
+            } else if let Some(hold) = hold {
+                // No other input may be typed behind input that is still being
+                // delivered or settling.
                 crate::run_controls::Capability {
                     enabled: false,
                     method: None,
-                    reason: "An owner prompt is being delivered".into(),
+                    reason: hold.reason().into(),
                 }
             } else {
                 crate::run_controls::capability(&run, pane, proof.as_ref(), action)
@@ -3993,8 +3994,8 @@ impl Hub {
         };
         Ok(View {
             identity,
-            interrupt: gated(Action::Interrupt),
-            exit: gated(Action::Exit),
+            interrupt: gated(Action::Interrupt, interrupt_hold),
+            exit: gated(Action::Exit, exit_hold),
             attempts: run.control_actions,
             exited_ms: run.exited_ms,
             claimed_work,
@@ -4193,6 +4194,7 @@ impl Hub {
                     &capability,
                     Some(expected.clone()),
                     source,
+                    store.input_settling(id, crate::state::now_ms()),
                     crate::state::now_ms(),
                 );
                 if !fresh.eligible() || !guard.same_context(&fresh) {
@@ -4380,6 +4382,7 @@ impl Hub {
             controls.map(|c| &c.exit).unwrap_or(&unknown),
             controls.map(|c| c.identity.clone()),
             source,
+            store.input_settling(&run.id, crate::state::now_ms()),
             crate::state::now_ms(),
         ))
     }
@@ -16791,6 +16794,52 @@ esac
     }
 
     #[tokio::test]
+    async fn two_answered_questions_on_one_run_are_woken_a_settle_window_apart() {
+        let rig = PromptRig::new("idle");
+        let (first, second) = {
+            let mut store = rig.hub.store.lock().unwrap();
+            let mut ids = Vec::new();
+            for n in 0..2 {
+                let q = store.ask_question(&rig.run, &format!("Q{n}"), &[]).unwrap();
+                store.answer_question(&q.id, "A").unwrap();
+                store
+                    .data
+                    .questions
+                    .iter_mut()
+                    .find(|item| item.id == q.id)
+                    .unwrap()
+                    .answered_ms = Some(0);
+                ids.push(q.id);
+            }
+            (ids[0].clone(), ids[1].clone())
+        };
+        let outcome = |id: &str| {
+            rig.hub
+                .store
+                .lock()
+                .unwrap()
+                .question(id)
+                .unwrap()
+                .wake_outcome
+        };
+        rig.hub.wake_saved_answers().await;
+        assert_eq!(outcome(&first), Some(InputOutcome::Submitted));
+        assert_eq!(outcome(&second), None);
+        // The second tick lands inside the window: no wake typed behind the first.
+        rig.hub.wake_saved_answers().await;
+        assert_eq!(outcome(&second), None, "inside the settle window");
+        assert_eq!(rig.sends().len(), 1);
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .backdate_wake_marker(&rig.run, crate::state::DELIVERY_SETTLE_MS);
+        rig.hub.wake_saved_answers().await;
+        assert_eq!(outcome(&second), Some(InputOutcome::Submitted));
+        assert_eq!(rig.sends().len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_dropped_send_still_settles_when_the_store_mutex_is_poisoned() {
         let rig = PromptRig::new("working");
         rig.send("req-1", "x").await.unwrap();
@@ -16907,24 +16956,31 @@ esac
     }
 
     #[tokio::test]
-    async fn exit_and_interrupt_wait_while_an_owner_prompt_is_being_delivered() {
+    async fn exit_waits_for_the_whole_delivery_window_and_interrupt_only_while_typing() {
         let rig = PromptRig::new("working");
         rig.send("req-1", "first").await.unwrap();
         rig.status("idle");
         rig.hub.deliver_owner_prompts().await;
         assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        let held = "owner prompt is being delivered";
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(
+            controls.exit.reason.contains(held),
+            "{}",
+            controls.exit.reason
+        );
+        assert!(
+            !controls.interrupt.reason.contains(held),
+            "Esc after Enter stops the turn just started: {}",
+            controls.interrupt.reason
+        );
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Submitting;
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
         for capability in [&controls.exit, &controls.interrupt] {
-            assert!(!capability.enabled, "{}", capability.reason);
-            assert!(
-                capability
-                    .reason
-                    .contains("owner prompt is being delivered"),
-                "{}",
-                capability.reason
-            );
+            assert!(!capability.enabled);
+            assert!(capability.reason.contains(held), "{}", capability.reason);
         }
-        // Delivered under the settle window still waits; past it the hold ends.
+        // Delivered under the settle window still holds Exit; past it the hold ends.
         {
             let mut store = rig.hub.store.lock().unwrap();
             let record = &mut store.data.deliveries[0];
@@ -16932,18 +16988,13 @@ esac
             record.updated_ms = crate::state::now_ms();
         }
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
-        assert!(controls
-            .exit
-            .reason
-            .contains("owner prompt is being delivered"));
+        assert!(controls.exit.reason.contains(held));
+        assert!(!controls.interrupt.reason.contains(held));
         rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
             crate::state::now_ms() - crate::state::DELIVERY_SETTLE_MS - 1;
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
         assert!(
-            !controls
-                .exit
-                .reason
-                .contains("owner prompt is being delivered"),
+            !controls.exit.reason.contains(held),
             "{}",
             controls.exit.reason
         );
