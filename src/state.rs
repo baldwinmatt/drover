@@ -4202,6 +4202,68 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_earlier_than_a_stamp_holds_until_it_catches_up_without_panicking() {
+        let (_dir, mut store, run, question) = wake_fixture();
+        // A wake recorded at 1_000_000; the clock reads earlier, then recovers.
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 1_000_000)
+            .unwrap();
+        store.enqueue_owner_prompt(&run.id, "req-1", "go").unwrap();
+        for now in [0, 1, 999_999, 1_000_000, 1_000_000 + DELIVERY_SETTLE_MS - 1] {
+            assert!(store.input_settling(&run.id, now), "marker held at {now}");
+            assert!(store.next_deliverable(&run.id, now).is_none(), "{now}");
+        }
+        assert!(!store.input_settling(&run.id, 1_000_000 + DELIVERY_SETTLE_MS));
+        // A later outcome stamped with an earlier time does not panic or underflow.
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::DeliveryUnknown, 10)
+            .unwrap();
+        assert_eq!(store.wake_marker(&run.id), Some(10));
+        assert!(store.input_settling(&run.id, 5));
+        assert!(!store.input_settling(&run.id, 10 + DELIVERY_SETTLE_MS));
+    }
+
+    #[test]
+    fn a_clock_earlier_than_a_deliverys_updated_ms_keeps_the_prompt_in_flight() {
+        let (_dir, mut store, run, _question) = wake_fixture();
+        store.enqueue_owner_prompt(&run.id, "req-1", "a").unwrap();
+        store.enqueue_owner_prompt(&run.id, "req-2", "b").unwrap();
+        store.claim_delivery(&run.id, "req-1").unwrap();
+        store
+            .settle_delivery(&run.id, "req-1", DeliveryState::Submitted, "typed")
+            .unwrap();
+        store
+            .settle_delivery(&run.id, "req-1", DeliveryState::Delivered, "seen")
+            .unwrap();
+        store.data.deliveries[0].updated_ms = 5_000_000;
+        for now in [0, 4_999_999, 5_000_000, 5_000_000 + DELIVERY_SETTLE_MS - 1] {
+            assert!(store.data.prompt_in_flight(&run.id, now), "{now}");
+            assert!(store.input_settling(&run.id, now), "{now}");
+            assert!(store.next_deliverable(&run.id, now).is_none(), "{now}");
+        }
+        assert!(!store
+            .data
+            .prompt_in_flight(&run.id, 5_000_000 + DELIVERY_SETTLE_MS));
+        assert!(store
+            .next_deliverable(&run.id, 5_000_000 + DELIVERY_SETTLE_MS)
+            .is_some());
+        // An edit hold stamped in the future holds until the clock reaches it.
+        store.data.deliveries[0].state = DeliveryState::Delivered;
+        store.data.deliveries[0].updated_ms = 0;
+        store.data.delivery_edits.insert(
+            "req-2".into(),
+            DeliveryEdit {
+                revision: 1,
+                edited_ms: 0,
+                hold_until_ms: 9_000_000,
+                original_hash: String::new(),
+            },
+        );
+        assert!(store.next_deliverable(&run.id, 8_999_999).is_none());
+        assert!(store.next_deliverable(&run.id, 9_000_000).is_some());
+    }
+
+    #[test]
     fn typing_and_settling_holds_are_one_rule_per_run() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(state_path(dir.path())).unwrap();
