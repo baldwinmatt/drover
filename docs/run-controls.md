@@ -92,4 +92,15 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing lo
 
 **Request IDs.** A terminal record that was pruned (see Privacy) no longer deduplicates its request ID, so a very late retry of an old ID would queue again. The browser mints a new ID after every definitive result, so this does not arise in normal use.
 
+## Herdr workspaces
+
+Local launches (direct, workflow, map and linked fresh run) go into a Herdr workspace that Drover owns for the run's workstream. The binding key is `(project ID, workstream ID, host, exact Herdr target)`, never a display name, so same-named workstreams in different projects and different Herdr targets get separate workspaces. The binding is a workspace ID plus a Drover token, stored in the hub state and written at the end of the workspace label as `[drover:<token>]`. Renames are not pushed: the label is set at creation.
+
+- **Create.** Under a hub lock, after journalling a request ID and token in the hub state. If the outcome is unknown (timeout, lost or malformed reply, signal), Drover lists the workspaces and matches the token; it does not create again. An unmatched unknown create blocks a new one for 30 seconds, then a fresh token is used.
+- **Verify before every launch.** The bound workspace must exist and its label must carry the token. Present with a missing or different marker (relabelled, or Herdr reused the ID for another workspace): the launch is refused with a named reason, the workspace is never adopted, and no other workspace is used. Restore the marker or close that workspace to continue.
+- **Deleted workspace.** If the ID is absent, the next launch recreates the workspace with a new token, rebinds it and records a `workspace_recreated` ledger event. Existing runs stay pinned to their panes; nothing is moved.
+- **Never closed.** Drover never closes a workspace it owns and leaves the root tab that `workspace create` adds alone.
+- **Capability probe.** Herdr 0.9.5 or newer is required, tested by a probe (`workspace create --help` offers `--cwd`, `--label` and `--no-focus`, and the snapshot lists workspaces), not by parsing the version. A failed probe refuses the launch with the named reason. Herdr Core stays disabled, and an unreachable server refuses the launch with Herdr's error.
+- **Grouping skipped, with a reason shown in the run detail:** a run with no workstream, and any remote host (workspace operations arrive with the spoke protocol bump). They keep the session's first workspace.
+
 Not part of this release: remote runs, agent messaging, wakes, handoffs, discovery and watchers.
