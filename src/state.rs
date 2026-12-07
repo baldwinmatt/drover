@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_NAME: usize = 200;
 pub(crate) const MAX_TEXT: usize = 4000;
+/// The longest task prompt, in characters.
+pub(crate) const MAX_TASK_PROMPT: usize = 16000;
 pub(crate) const MAX_CHOICES: usize = 10;
 /// The longest choice, in characters.
 pub(crate) const MAX_CHOICE_CHARS: usize = MAX_NAME;

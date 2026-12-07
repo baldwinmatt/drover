@@ -1499,8 +1499,10 @@ pub fn execute_sync(op: SourceOperation) -> Result<SourceReply> {
                         "ticket is not an unclaimed frontier ticket or an owner decision claimed by a Drover run of this map"
                     );
                     ensure!(
-                        !trimmed_answer.is_empty() && answer.chars().count() <= 4000,
-                        "decision answer must contain 1 to 4000 characters"
+                        !trimmed_answer.is_empty()
+                            && answer.chars().count() <= crate::state::MAX_TEXT,
+                        "decision answer must contain 1 to {} characters",
+                        crate::state::MAX_TEXT
                     );
                     let text = format!(
                         "{}\n## Answer\n\n{}\n\n{marker}\n",
@@ -1720,8 +1722,9 @@ pub fn seed_settings(
 ) -> Result<crate::workflow::EffectiveLaunch> {
     check_workstream(data, project, ws)?;
     ensure!(
-        prompt.chars().count() <= 16000,
-        "task prompt exceeds 16000 characters"
+        prompt.chars().count() <= crate::state::MAX_TASK_PROMPT,
+        "task prompt exceeds {} characters",
+        crate::state::MAX_TASK_PROMPT
     );
     let host = options
         .host
@@ -2608,8 +2611,9 @@ pub(crate) fn preview_settings(
     };
     let prompt = if let Some(owner) = &options.prompt {
         ensure!(
-            owner.chars().count() <= 16000,
-            "owner task exceeds 16000 characters"
+            owner.chars().count() <= crate::state::MAX_TASK_PROMPT,
+            "owner task exceeds {} characters",
+            crate::state::MAX_TASK_PROMPT
         );
         let owner = owner.trim();
         if owner.is_empty() {

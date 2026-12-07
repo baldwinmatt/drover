@@ -1401,8 +1401,9 @@ impl Hub {
         crate::workflow::supported_cli(cli)?;
         let prompt = prompt.unwrap_or_default().trim().to_string();
         anyhow::ensure!(
-            prompt.chars().count() <= 16000,
-            "task exceeds16000 characters"
+            prompt.chars().count() <= crate::state::MAX_TASK_PROMPT,
+            "task exceeds {} characters",
+            crate::state::MAX_TASK_PROMPT
         );
         let final_prompt = if prompt.is_empty() {
             String::new()
@@ -10144,8 +10145,9 @@ impl Hub {
         self.require_map(id)?;
         crate::planning::valid_id(request_id)?;
         anyhow::ensure!(
-            !answer.trim().is_empty() && answer.chars().count() <= 4000,
-            "decision answer must contain 1 to 4000 characters"
+            !answer.trim().is_empty() && answer.chars().count() <= crate::state::MAX_TEXT,
+            "decision answer must contain 1 to {} characters",
+            crate::state::MAX_TEXT
         );
         let lock = self.observation_lock(id);
         let _guard = lock.lock().await;

@@ -1322,6 +1322,36 @@ fn fake_herdr_rejects_arguments_outside_the_agent_start_contract() {
 }
 
 #[test]
+fn a_launch_task_over_the_prompt_limit_is_refused_with_its_limit_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let cwd = dir.path().to_str().unwrap();
+    let body =
+        |count: usize| serde_json::json!({ "cwd": cwd, "prompt": "x".repeat(count) }).to_string();
+    let (status, refused) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &body(16001),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"], "task exceeds 16000 characters");
+    // The limit itself is not an error of this kind.
+    let (_, at_limit) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &body(16000),
+    );
+    assert_ne!(
+        at_limit["error"], "task exceeds 16000 characters",
+        "{at_limit}"
+    );
+}
+
+#[test]
 fn launch_records_a_durable_run_and_starts_claude() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("herdr.log");
