@@ -1268,6 +1268,71 @@ async function checkSource(id) {
  catch(e){banner('Cannot check source launch: '+e.message);}
 }
 const decisionPendingPrefix='drover.mapDecision:';
+// ---- Batch dispatch: browser-driven, one single-ticket launch at a time ----
+const dispatchBatchMax=8,batchLaunchPrefix='drover.batchLaunch:',dispatchPicks=new Map(),batchReconciled=new Set();
+let dispatchPreview=null,dispatchRun=null;
+const batchPromptKey=(m,n)=>'dbatch:'+m+':prompt:'+n,batchWsKey=m=>'dbatch:'+m+':ws',batchRequestId=(b,n)=>b+'-'+String(n).padStart(2,'0');
+function batchRecords(mapId) {const out=[];try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k?.startsWith(batchLaunchPrefix)){const x=JSON.parse(localStorage.getItem(k)||'null');if(x?.map_id===mapId&&Array.isArray(x.rows))out.push(x);}}}catch{}return out;}
+function persistBatch(rec) {try{localStorage.setItem(batchLaunchPrefix+rec.batch_id,JSON.stringify(rec));}catch{}}
+function batchTitle(map,n) {return map.snapshot?.tickets.find(t=>t.number===n)?.title??'';}
+function batchPanel(map,frontier,ws) {
+ const picks=dispatchPicks.get(map.id)??new Set();for(const n of [...picks])if(!frontier.some(t=>t.number===n))picks.delete(n);
+ const full=picks.size>=dispatchBatchMax,pv=dispatchPreview?.map_id===map.id?dispatchPreview:null,num=n=>String(n).padStart(2,'0');
+ let body=`<p class="muted">Pick up to ${dispatchBatchMax} frontier tickets (${picks.size} picked). They launch one at a time, in ascending ticket number, each as its own ordinary run into one destination workstream. Closing this tab stops the batch.</p>`;
+ for(const t of frontier) {const on=picks.has(t.number);body+=`<div data-batch-row="${t.number}"><label><input type="checkbox" data-batch-pick="${esc(map.id)}:${t.number}" ${on?'checked':''} ${!on&&full?'disabled':''}> ${num(t.number)} · ${esc(t.title)}</label>${on?`<label>Appended prompt<textarea data-key="${esc(batchPromptKey(map.id,t.number))}" maxlength="16000" aria-label="Appended prompt for ticket ${t.number}" placeholder="Optional text appended to this ticket's generated task"></textarea></label>`:''}</div>`;}
+ body+=`<label>Destination workstream<select data-key="${esc(batchWsKey(map.id))}" data-default="${esc(ws??'')}" aria-label="Batch destination workstream"><option value="">Choose a destination workstream</option>${wsOptions(map.project_id,ws)}</select></label><button class="b" data-batch-preview="${esc(map.id)}" ${picks.size&&!dispatchRun?'':'disabled'}>Preview batch</button>`;
+ if(pv) {
+  const ready=pv.rows.filter(r=>r.preview);
+  body+=`<div class="card" data-batch-confirmation><h3>Confirm batch</h3><p data-batch-hosts>${Object.entries(pv.hosts).map(([h,l])=>`${esc(h)}: ${l.live} live · ${l.waiting} waiting for the owner`).join(' | ')||'No live runs'} (information only; there is no live-run limit)</p>`;
+  for(const r of pv.rows) body+=r.preview?`<div data-batch-preview-row="${r.ticket}" data-batch-ready><strong>${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))}</strong> · ready · ${esc(wsOf(r.preview.settings.workstream_id)?.name??r.preview.settings.workstream_id)} · ${esc(r.preview.settings.host)}${r.preview.options.prompt?`<pre style="white-space:pre-wrap">${esc(r.preview.options.prompt)}</pre>`:''}</div>`:`<div data-batch-preview-row="${r.ticket}" data-batch-ineligible><strong>${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))}</strong> · will not launch: ${esc(r.error)}</div>`;
+  body+=`<button class="b primary" data-batch-confirm ${ready.length&&!dispatchRun?'':'disabled'}>Claim and dispatch ${ready.length} ticket${ready.length===1?'':'s'}</button></div>`;
+ }
+ for(const rec of batchRecords(map.id).sort((a,b)=>a.batch_id<b.batch_id?-1:1)) {
+  body+=`<div class="card" data-batch-record="${esc(rec.batch_id)}"><h3>Batch ${esc(rec.batch_id)}</h3>${rec.rows.map(r=>`<p data-batch-state="${r.ticket}" data-state="${esc(r.state)}">${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))} · ${esc(r.state)}${r.detail?' · '+esc(r.detail):''}${r.run_id?' · '+lnk('run:'+r.run_id,'open run'):''}</p>`).join('')}${dispatchRun?.batch_id===rec.batch_id?'':`<button class="b" data-batch-dismiss="${esc(rec.batch_id)}">Dismiss</button>`}</div>`;
+  if(!dispatchRun&&!batchReconciled.has(rec.batch_id)&&rec.rows.some(r=>['pending','checking','starting','unknown outcome'].includes(r.state))){batchReconciled.add(rec.batch_id);queueMicrotask(()=>reconcileBatch(rec.batch_id));}
+ }
+ return panelGroup('batch-dispatch:'+map.id,'Batch dispatch',null,body,false,'batch-dispatch');
+}
+async function reconcileBatch(id) {
+ let rec;try{rec=JSON.parse(localStorage.getItem(batchLaunchPrefix+id)||'null');}catch{}
+ if(!rec||dispatchRun?.batch_id===id)return;
+ for(const row of rec.rows) {
+  if(['pending','checking'].includes(row.state)){row.state='not started';row.detail='The tab closed before this row was attempted';continue;}
+  if(!['starting','unknown outcome'].includes(row.state))continue;
+  try {const result=await api('/source-launches/'+encodeURIComponent(row.request_id));validateLaunchStatus(result);if(result.run){row.state=result.run.status==='failed'?'failed':'started';row.run_id=result.run.id;row.detail=result.run.status==='failed'?result.run.detail:'';}else{row.state='not started';row.detail='No accepted run is recorded for this request';}}
+  catch{row.state='unknown outcome';row.detail='Could not check the accepted request; check it before launching this ticket again';batchReconciled.delete(id);}
+ }
+ persistBatch(rec);render();
+}
+async function previewBatch(mapId) {
+ if(!mutationsAvailable()){showConnectionBlock();return;}
+ const map=mapOf(mapId),picks=[...(dispatchPicks.get(mapId)??[])].sort((a,b)=>a-b);if(!map||!picks.length)return;
+ const tickets=picks.map(n=>({ticket:n,prompt:valueOf(batchPromptKey(mapId,n),'')||null})),workstream=valueOf(batchWsKey(mapId),map.default_workstream_id??'')||null;
+ return act(async()=>{const result=await post('/source-launches/batch-preview',{map_id:mapId,tickets,options:{workstream_id:workstream}});dispatchPreview={map_id:mapId,batch_id:'b'+crypto.randomUUID().replaceAll('-','').slice(0,10),tickets,workstream,rows:result.batch_preview.rows,hosts:result.batch_preview.hosts};},'Batch preview refused');
+}
+async function runBatch() {
+ const pv=dispatchPreview;if(!pv||dispatchRun)return;
+ if(!mutationsAvailable()){showConnectionBlock();return;}
+ const map=mapOf(pv.map_id),now=pv.tickets.map(t=>valueOf(batchPromptKey(pv.map_id,t.ticket),'')||null);
+ if(!map||pv.tickets.some((t,i)=>t.prompt!==now[i])||pv.workstream!==(valueOf(batchWsKey(pv.map_id),map.default_workstream_id??'')||null)){dispatchPreview=null;render();banner('Batch inputs changed since preview. Preview again.');return;}
+ const rec={batch_id:pv.batch_id,map_id:pv.map_id,rows:pv.rows.map(r=>({ticket:r.ticket,request_id:batchRequestId(pv.batch_id,r.ticket),state:r.preview?'pending':'not eligible',detail:r.preview?'':r.error}))};
+ dispatchPreview=null;dispatchRun=rec;dispatchPicks.delete(pv.map_id);persistBatch(rec);render();
+ let stop=false;
+ try {
+  for(const row of rec.rows) {
+   if(row.state!=='pending')continue;
+   if(stop){row.state='not started';row.detail='The batch stopped before this row';persistBatch(rec);continue;}
+   const src=pv.rows.find(r=>r.ticket===row.ticket);let fresh;
+   row.state='checking';persistBatch(rec);render();
+   try {fresh=(await post('/source-launches/batch-row',{expected:src.preview,ticket_digest:src.ticket_digest})).source_preview;}
+   catch(e) {if(e.definitive){row.state=/^changed since preview/.test(e.message)?'changed since preview':'failed';row.detail=e.message;}else{row.state='not started';row.detail='The hub could not be reached: '+e.message;stop=true;}persistBatch(rec);render();continue;}
+   row.state='starting';row.detail='';persistBatch(rec);render();
+   try {const result=await post('/source-launches',{request_id:row.request_id,expected:fresh});validateLaunchStatus(result);if(!result.run)throw Error('The launch response was incomplete');row.state=result.run.status==='failed'?'failed':'started';row.run_id=result.run.id;row.detail=result.run.status==='failed'?result.run.detail:'';}
+   catch(e) {if(e.definitive){row.state='failed';row.detail=e.message;}else{row.state='unknown outcome';row.detail='Check this request before launching the ticket again';stop=true;}}
+   persistBatch(rec);render();
+  }
+ } finally {dispatchRun=null;await refresh(true);render();}
+}
 function decisionAuthority(map) {return {registration:map.source,registration_revision:map.registration_revision,checkout:map.snapshot.checkout,location:map.snapshot.location};}
 function decisionAuthorityKey(authority) {return authority?JSON.stringify([authority.registration.host,authority.registration.spoke_id,authority.checkout,authority.location,authority.registration_revision]):null;}
 function sameDecisionAuthority(a,b) {return !!a&&!!b&&decisionAuthorityKey(a)===decisionAuthorityKey(b);}
@@ -1369,6 +1434,7 @@ function mapPanel(map,selectedTicket) {
  const number=n=>String(n).padStart(2,'0');
  let h=`<div class="map-toolbar"><div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div>${map.archive?`<button class="b" data-map-lifecycle="${esc(map.id)}" data-action="restore">Restore map</button>`:`<button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="archive">Archive map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="detach">Detach map</button>`}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><dl class="kv"><dt>Status</dt><dd>${progress?`<span data-map-summary>${progress.resolved}/${progress.total} resolved · Frontier: ${frontier.length?frontier.map(t=>number(t.number)).join(', '):'none'}${map.unavailable?' · stale — last valid snapshot':''}</span><small class="muted" data-map-frontier-count> · ${frontier.length} frontier</small>`:`<span data-map-summary>${esc(mapSummaryText(map))}</span>`}</dd><dt>Workstream</dt><dd>${wsOf(ws)?lnk('ws:'+ws,wsOf(ws).name):'No available default workstream'}</dd><dt>Source map</dt><dd class="mono">${esc(map.source.host)}:${esc(map.source.path)}</dd><dt>Observed</dt><dd>${snapshot?'Last valid '+ago(snapshot.read_ms)+' ago':'Not yet read'}</dd></dl>${map.archive?`<div class="perr" data-map-archived>Archived ${ago(map.archive.at_ms)} ago. Refresh, dispatch and decisions are off, and this map is out of Needs you. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.</div>`:''}${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; ${progress?'last valid state is shown':'no valid snapshot is available'}.</div>`:''}`;
  for(const number of map.retired_numbers??[]){const rc=D.planning.reconciliations?.[map.id]?.[number];if(rc){h+=`<p data-reconcile="${number}">Ticket ${number} now reads <strong>${esc(rc.new_title)}</strong> (${esc(rc.new_path)}) but earlier work was started on <strong>${esc(rc.old_title)}</strong> (${esc(rc.old_path)}): ${plural(rc.run_ids.length,'run')} and ${plural(rc.decision_ids.length,'recorded decision')} keep that history and are not rebound. Dispatch and decisions are off for this ticket only. Review them, then <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Accept new ticket ${number}</button>.</p>`;continue;}h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;}
+ if(progress&&!map.unavailable&&!map.archive&&frontier.length)h+=batchPanel(map,frontier,ws);
  for(const group of progress?['frontier','claimed','blocked','resolved']:[]) {
  const members=tickets.filter(t=>mapTicketGroup(t)===group);
  if(group==='frontier'&&!members.length)continue;
@@ -1814,6 +1880,10 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-release-retired]'))) {const [id,number]=t.dataset.releaseRetired.split(':');return act(()=>post('/maps/'+encodeURIComponent(id)+'/retired/'+number+'/release',{registration_revision:Number(t.dataset.registration)}),'Ticket release refused');}
   if((t=c('[data-map-lifecycle]'))) {const id=t.dataset.mapLifecycle,action=t.dataset.action,project=mapOf(id)?.project_id;return act(async()=>{const preview=(await post('/maps/'+encodeURIComponent(id)+'/lifecycle/preview',{action})).lifecycle_preview;if(preview.blockers.length)throw new Error('a linked run is still live or a decision is pending: '+preview.blockers.map(b=>b.run_id+' ('+b.reason+')').join('; '));if(!confirm(mapLifecycleConfirmation(preview)))return;invalidateSourcePreview();await post('/maps/'+encodeURIComponent(id)+'/lifecycle',{action,registration_revision:preview.registration_revision});if(action==='detach'&&project)go('proj:'+project);},{archive:'Map archive refused',restore:'Map restore refused',detach:'Map detach refused'}[action]);}
   if((t=c('[data-refresh-map]'))) {invalidateSourcePreview();return act(()=>post('/maps/'+encodeURIComponent(t.dataset.refreshMap)+'/refresh',{}),'Map refresh refused');}
+  if((t=c('[data-batch-pick]'))) {const [id,n]=t.dataset.batchPick.split(':'),set=dispatchPicks.get(id)??new Set();if(t.checked&&set.size<dispatchBatchMax)set.add(Number(n));else set.delete(Number(n));dispatchPicks.set(id,set);if(dispatchPreview?.map_id===id)dispatchPreview=null;return render();}
+  if((t=c('[data-batch-preview]'))) return previewBatch(t.dataset.batchPreview);
+  if(c('[data-batch-confirm]')) return runBatch();
+  if((t=c('[data-batch-dismiss]'))) {try{localStorage.removeItem(batchLaunchPrefix+t.dataset.batchDismiss);}catch{}return render();}
   if(c('[data-confirm-source]')) return confirmSource(sourcePreview);
   if((t=c('[data-check-source]'))) return checkSource(t.dataset.checkSource);
   if((t=c('[data-retry-source]'))) return confirmSource(readSourcePending(t.dataset.retrySource),true);
