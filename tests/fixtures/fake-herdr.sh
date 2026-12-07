@@ -9,6 +9,11 @@
 # While the file $FAKE_HERDR_TRUST exists, `agent start` is blocked on Claude Code's
 # trust dialog, which `agent read` shows.
 # Every call is appended to $FAKE_HERDR_LOG when set.
+# Workspaces live in the JSON file $FAKE_HERDR_WORKSPACES (snapshots list them, `workspace
+# create` adds one; a test edits the file to close one or change a label). Without it the
+# snapshot has no workspace list. FAKE_HERDR_NO_WORKSPACE_API=1 removes `workspace create`
+# from the CLI; FAKE_HERDR_WS_CREATE=fail refuses it, =lost creates the workspace but
+# answers with garbage, =signal creates it and dies; FAKE_HERDR_WS_CREATE_DELAY=<s> slows it.
 # Global diagnostics use no session selector.
 if [ "$1" = "--version" ]; then echo 'herdr 0.9.5'; exit 0; fi
 if [ "$1 $2" = "integration status" ]; then
@@ -43,13 +48,31 @@ fi
 case "$1 $2" in
 "api snapshot")
 # $FAKE_HERDR_PANES, when set to a file, replaces the default snapshot.
-if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then cat "$FAKE_HERDR_PANES"; exit 0; fi
-cat <<'JSON'
+snapshot() {
+  if [ -n "$FAKE_HERDR_WORKSPACES" ]; then python3 "$(dirname "$0")/fake-herdr-workspaces.py" inject; else cat; fi
+}
+if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then snapshot < "$FAKE_HERDR_PANES"; exit 0; fi
+snapshot <<'JSON'
 {"id":"req_1","result":{"type":"session_snapshot","snapshot":{
  "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
           {"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1","focused":false,"agent_status":"idle"}],
  "agents":[{"pane_id":"w1:p1","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"sess-1"}}]}}}
 JSON
+;;
+"workspace create")
+  case "$*" in *" --help"*)
+    if [ "$FAKE_HERDR_NO_WORKSPACE_API" = 1 ]; then echo "error: unrecognized subcommand 'workspace'" >&2; exit 2; fi
+    printf 'Create a workspace\n\nOptions:\n      --cwd <PATH>\n      --label <TEXT>\n      --focus\n      --no-focus\n'
+    exit 0;;
+  esac
+  [ -n "$FAKE_HERDR_WORKSPACES" ] || { echo '{"error":{"code":"invalid_params","message":"fixture has no workspace state"}}' >&2; exit 1; }
+  label=$(python3 -c 'import sys; a=sys.argv[1:]; print(a[a.index("--label")+1])' "$@")
+  case "$FAKE_HERDR_WS_CREATE" in
+    fail) echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;
+    lost) python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label" >/dev/null; echo 'not json'; exit 0;;
+    signal) python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label" >/dev/null; kill -TERM "$$";;
+  esac
+  python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label"
 ;;
 "tab create")
   if [ -n "$FAKE_HERDR_CLAIM_CHECK" ]; then

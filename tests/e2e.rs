@@ -438,6 +438,10 @@ fn start_selection(
     let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
     configure_test_child(&mut command, env);
     command
+        .env(
+            "FAKE_HERDR_WORKSPACES",
+            dir.join("fake-herdr-workspaces.json"),
+        )
         .envs(env.iter().copied())
         .env("PATH", authentication_path)
         .args(["hub", "--state-dir"])
@@ -1362,8 +1366,14 @@ fn launch_records_a_durable_run_and_starts_claude() {
     // Herdr was asked to create a tab in the snapshot's workspace, then start
     // claude in that pane — nothing else.
     let calls = std::fs::read_to_string(&log).unwrap();
+    // The run's workstream owns a workspace; the tab goes there, not into the
+    // snapshot's first workspace.
     assert!(
-        calls.contains("demo tab create --workspace w1 --cwd"),
+        calls.contains("demo workspace create --cwd") && calls.contains("[drover:"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("demo tab create --workspace w2 --cwd"),
         "{calls}"
     );
     assert!(
@@ -2190,7 +2200,10 @@ fn launch_preserves_trailing_spaces_in_an_absolute_checkout_path() {
     assert_eq!(status, 200, "{response}");
     assert_eq!(response["run"]["cwd"], cwd);
     wait_until("Herdr launch using the exact path", || {
-        count(&log, &format!("--cwd {cwd} --label")) == 1
+        count(
+            &log,
+            &format!("tab create --workspace w2 --cwd {cwd} --label"),
+        ) == 1
     });
 }
 
@@ -4715,6 +4728,20 @@ fn a_remote_host_is_verified_and_a_run_launches_on_it() {
     assert_eq!(count(&r.spoke_log, "tab create"), 1);
     assert_eq!(count(&r.spoke_log, &format!("agent start {id}")), 1);
     assert_eq!(count(&r._dir.path().join("hub-herdr.log"), "tab create"), 0);
+    // Remote grouping waits for spoke workspace operations: today's placement,
+    // with the reason shown, and no workspace call reaches the spoke or the hub's Herdr.
+    assert!(
+        run["detail"]
+            .as_str()
+            .unwrap()
+            .contains("workspace grouping skipped: remote hosts"),
+        "{run}"
+    );
+    assert_eq!(count(&r.spoke_log, "workspace create"), 0);
+    assert_eq!(
+        count(&r._dir.path().join("hub-herdr.log"), "workspace create"),
+        0
+    );
     assert_eq!(host_view(&r.hub, &r.cookie, "linux")["affected_runs"], 1);
     // Focus goes through the spoke.
     let (st, _) = post(&r.hub, &r.cookie, &format!("/api/runs/{id}/focus"), "");
@@ -13403,4 +13430,466 @@ fn batch_bodies_refuse_unknown_fields_and_digest_alone_marks_a_row_changed() {
         &serde_json::json!({"expected":rows[0]["preview"],"ticket_digest":rows[0]["ticket_digest"]}).to_string(),
     );
     assert_eq!(status, 200, "{v}");
+}
+
+// ---- Herdr workspaces owned per project and workstream (synthetic fixture) ----
+
+fn named_workstream(h: &Hub, cookie: &str, project: &str, workstream: &str) -> String {
+    let (status, created) = post(
+        h,
+        cookie,
+        "/api/projects",
+        &serde_json::json!({ "name": project }).to_string(),
+    );
+    assert_eq!(status, 200, "{created}");
+    let pid = created["project"]["id"].as_str().unwrap().to_string();
+    let (status, created) = post(
+        h,
+        cookie,
+        &format!("/api/projects/{pid}/workstreams"),
+        &serde_json::json!({ "name": workstream }).to_string(),
+    );
+    assert_eq!(status, 200, "{created}");
+    created["workstream"]["id"].as_str().unwrap().to_string()
+}
+
+fn fake_workspaces_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("fake-herdr-workspaces.json")
+}
+
+fn fake_workspaces(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(fake_workspaces_path(dir))
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap_or_default()
+}
+
+fn set_fake_workspaces(dir: &std::path::Path, workspaces: &[serde_json::Value]) {
+    std::fs::write(
+        fake_workspaces_path(dir),
+        serde_json::to_vec(workspaces).unwrap(),
+    )
+    .unwrap();
+}
+
+fn marker_of(label: &str) -> String {
+    let start = label.find("[drover:").expect("label has a marker");
+    label[start..].to_string()
+}
+
+fn state_json(dir: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap()
+}
+
+fn stop(mut h: Hub) {
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+}
+
+#[test]
+fn a_workstream_gets_one_owned_workspace_that_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let env = [("FAKE_HERDR_LOG", log.to_str().unwrap())];
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(first["run"]["status"], "running", "{first}");
+    let (_, second) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(second["run"]["status"], "running", "{second}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    assert_eq!(count(&log, "tab create --workspace w2 "), 2);
+    let workspaces = fake_workspaces(dir.path());
+    assert_eq!(workspaces.len(), 1, "{workspaces:?}");
+    let label = workspaces[0]["label"].as_str().unwrap();
+    assert!(label.starts_with("Alpha / Feature [drover:"), "{label}");
+    let token = state_json(dir.path())["herdr_workspaces"][0]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(label.ends_with(&format!("[drover:{token}]")), "{label}");
+    assert!(state_json(dir.path())
+        .get("herdr_workspace_intents")
+        .is_none());
+    stop(h);
+
+    // The binding is persisted: a restarted hub reuses it without creating.
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let (_, third) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(third["run"]["status"], "running", "{third}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    assert_eq!(count(&log, "tab create --workspace w2 "), 3);
+}
+
+#[test]
+fn same_named_workstreams_in_different_projects_get_distinct_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let one = named_workstream(&h, &cookie, "Alpha", "Shared name");
+    let two = named_workstream(&h, &cookie, "Beta", "Shared name");
+    let cwd = dir.path().to_str().unwrap();
+    for ws in [&one, &two] {
+        let (_, run) = launch(&h, &cookie, ws, cwd);
+        assert_eq!(run["run"]["status"], "running", "{run}");
+    }
+    let state = state_json(dir.path());
+    let bindings = state["herdr_workspaces"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_ne!(bindings[0]["workspace_id"], bindings[1]["workspace_id"]);
+    assert_ne!(bindings[0]["token"], bindings[1]["token"]);
+    assert_ne!(bindings[0]["project_id"], bindings[1]["project_id"]);
+}
+
+#[test]
+fn concurrent_launches_reuse_one_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_WS_CREATE_DELAY", "0.5"),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let runs: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                let worker = scope.spawn(|| launch(&h, &cookie, &ws, cwd));
+                // Stagger inside the slow create so the launches overlap.
+                std::thread::sleep(Duration::from_millis(100));
+                worker
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    for (_, run) in &runs {
+        assert_eq!(run["run"]["status"], "running", "{run}");
+    }
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    assert_eq!(count(&log, "tab create --workspace w2 "), 3);
+    assert_eq!(fake_workspaces(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_present_workspace_with_a_different_marker_is_refused_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(first["run"]["status"], "running", "{first}");
+    let pinned_pane = first["run"]["pane_id"].clone();
+    // The owner relabels it, or Herdr reuses its ID for something unrelated.
+    let mut workspaces = fake_workspaces(dir.path());
+    workspaces[0]["label"] = "Somebody else's workspace".into();
+    workspaces.push(serde_json::json!({"workspace_id": "w9", "label": "Other [drover:other]"}));
+    set_fake_workspaces(dir.path(), &workspaces);
+    let (_, refused) = launch(&h, &cookie, &ws, cwd);
+    let run = &refused["run"];
+    assert_eq!(run["status"], "failed", "{run}");
+    let detail = run_view(&h, &cookie, run["id"].as_str().unwrap())["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        detail.contains("no longer carries Drover's marker"),
+        "{detail}"
+    );
+    assert!(detail.contains("will not adopt"), "{detail}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1, "never recreated");
+    assert_eq!(count(&log, "tab create"), 1, "no tab in any workspace");
+    assert_eq!(fake_workspaces(dir.path()).len(), 2, "nothing was created");
+    let after = run_view(&h, &cookie, first["run"]["id"].as_str().unwrap());
+    assert_eq!(
+        after["pane_id"], pinned_pane,
+        "the existing run stays pinned"
+    );
+}
+
+#[test]
+fn a_deleted_workspace_is_recreated_rebound_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(first["run"]["status"], "running", "{first}");
+    let before = state_json(dir.path())["herdr_workspaces"][0].clone();
+    // The owner closed the workspace in Herdr.
+    set_fake_workspaces(dir.path(), &[]);
+    let (_, second) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(second["run"]["status"], "running", "{second}");
+    assert_eq!(count(&log, "workspace create --cwd"), 2);
+    let after = state_json(dir.path())["herdr_workspaces"][0].clone();
+    assert_ne!(after["token"], before["token"], "a new marker is minted");
+    assert_eq!(
+        fake_workspaces(dir.path())[0]["workspace_id"],
+        after["workspace_id"]
+    );
+    wait_until("workspace_recreated ledger entry", || {
+        std::fs::read_to_string(dir.path().join("ledger.jsonl"))
+            .unwrap_or_default()
+            .contains("workspace_recreated")
+    });
+    let after_first = run_view(&h, &cookie, first["run"]["id"].as_str().unwrap());
+    assert_eq!(after_first["pane_id"], first["run"]["pane_id"]);
+    assert_eq!(count(&log, "tab close"), 0, "Drover never closes anything");
+}
+
+#[test]
+fn a_lost_create_reply_is_matched_by_marker_and_never_retried() {
+    for mode in ["lost", "signal"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let h = start_with(
+            dir.path(),
+            "demo",
+            &[
+                ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+                ("FAKE_HERDR_WS_CREATE", mode),
+            ],
+        );
+        let cookie = login(&h);
+        let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+        let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+        assert_eq!(run["run"]["status"], "running", "{mode}: {run}");
+        assert_eq!(count(&log, "workspace create --cwd"), 1, "{mode}");
+        assert_eq!(fake_workspaces(dir.path()).len(), 1, "{mode}");
+        let state = state_json(dir.path());
+        assert_eq!(
+            state["herdr_workspaces"][0]["workspace_id"],
+            fake_workspaces(dir.path())[0]["workspace_id"]
+        );
+        assert!(state.get("herdr_workspace_intents").is_none(), "{mode}");
+    }
+}
+
+#[test]
+fn a_journalled_create_is_found_by_its_marker_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let env = [("FAKE_HERDR_LOG", log.to_str().unwrap())];
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    stop(h);
+    // The hub died after journalling and after Herdr created the workspace.
+    let mut state = state_json(dir.path());
+    let project_id = state["projects"][0]["id"].clone();
+    state["herdr_workspace_intents"] = serde_json::json!([{
+        "project_id": project_id,
+        "workstream_id": ws,
+        "host": "local",
+        "target": {"backend": "tui", "session": "demo", "socket": null, "machine": null},
+        "request_id": "workspace_test",
+        "token": "journalled-token",
+        "started_ms": 1,
+        "outcome_unknown": true
+    }]);
+    std::fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    set_fake_workspaces(
+        dir.path(),
+        &[
+            serde_json::json!({"workspace_id": "w5", "label": "Alpha / Feature [drover:journalled-token]"}),
+        ],
+    );
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "running", "{run}");
+    assert_eq!(
+        count(&log, "workspace create --cwd"),
+        0,
+        "matched, not retried"
+    );
+    assert_eq!(count(&log, "tab create --workspace w5 "), 1);
+    let state = state_json(dir.path());
+    assert_eq!(state["herdr_workspaces"][0]["workspace_id"], "w5");
+    assert!(state.get("herdr_workspace_intents").is_none());
+}
+
+#[test]
+fn an_unmatched_unknown_create_is_not_retried_until_it_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let env = [("FAKE_HERDR_LOG", log.to_str().unwrap())];
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    stop(h);
+    let mut state = state_json(dir.path());
+    let project_id = state["projects"][0]["id"].clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    state["herdr_workspace_intents"] = serde_json::json!([{
+        "project_id": project_id,
+        "workstream_id": ws,
+        "host": "local",
+        "target": {"backend": "tui", "session": "demo", "socket": null, "machine": null},
+        "request_id": "workspace_in_flight",
+        "token": "not-in-herdr",
+        "started_ms": now,
+        "outcome_unknown": true
+    }]);
+    std::fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "failed", "{run}");
+    let detail = run_view(&h, &cookie, run["run"]["id"].as_str().unwrap())["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(detail.contains("unknown outcome"), "{detail}");
+    assert_eq!(count(&log, "workspace create --cwd"), 0);
+    assert_eq!(count(&log, "tab create"), 0);
+}
+
+#[test]
+fn a_refused_workspace_create_fails_the_launch_before_any_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_WS_CREATE", "fail"),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "failed", "{run}");
+    let detail = run_view(&h, &cookie, run["run"]["id"].as_str().unwrap())["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        detail.contains("could not create the workspace"),
+        "{detail}"
+    );
+    assert_eq!(count(&log, "tab create"), 0);
+    assert!(state_json(dir.path())
+        .get("herdr_workspace_intents")
+        .is_none());
+}
+
+#[test]
+fn missing_workspace_capability_is_a_named_refusal_without_a_fallback() {
+    for (name, env) in [
+        ("no workspace command", ("FAKE_HERDR_NO_WORKSPACE_API", "1")),
+        (
+            "snapshot lists no workspaces",
+            ("FAKE_HERDR_WORKSPACES", ""),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let h = start_with(
+            dir.path(),
+            "demo",
+            &[("FAKE_HERDR_LOG", log.to_str().unwrap()), env],
+        );
+        let cookie = login(&h);
+        let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+        let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+        assert_eq!(run["run"]["status"], "failed", "{name}: {run}");
+        let detail = run_view(&h, &cookie, run["run"]["id"].as_str().unwrap())["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            detail.contains("Workspace grouping is unavailable")
+                && detail.contains("Herdr 0.9.5 or newer"),
+            "{name}: {detail}"
+        );
+        assert_eq!(
+            count(&log, "tab create"),
+            0,
+            "{name}: no fallback workspace"
+        );
+    }
+}
+
+#[test]
+fn a_changed_herdr_target_binds_a_separate_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("FAKE_HERDR_ALLOW_SESSION", "other")];
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(first["run"]["status"], "running", "{first}");
+    stop(h);
+    let h = start_with(dir.path(), "other", &env);
+    let cookie = login(&h);
+    let (_, second) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(second["run"]["status"], "running", "{second}");
+    let state = state_json(dir.path());
+    let bindings = state["herdr_workspaces"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2, "one binding per exact Herdr target");
+    assert_eq!(bindings[0]["target"]["session"], "demo");
+    assert_eq!(bindings[1]["target"]["session"], "other");
+    assert_ne!(bindings[0]["token"], bindings[1]["token"]);
+}
+
+#[test]
+fn renames_are_not_pushed_and_do_not_change_the_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(first["run"]["status"], "running", "{first}");
+    let label_before = fake_workspaces(dir.path())[0]["label"].clone();
+    let (status, renamed) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/edit"),
+        r#"{"name":"Renamed feature","slug":"renamed-feature"}"#,
+    );
+    assert_eq!(status, 200, "{renamed}");
+    let (_, second) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(second["run"]["status"], "running", "{second}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    assert_eq!(count(&log, "workspace rename"), 0);
+    assert_eq!(fake_workspaces(dir.path())[0]["label"], label_before);
+    assert!(marker_of(label_before.as_str().unwrap()).starts_with("[drover:"));
 }
