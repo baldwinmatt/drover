@@ -208,14 +208,18 @@ assert.match(await page.$eval(`[data-batch-record="${batch}"] [data-batch-state=
  await page.evaluate(()=>{const o=window.fetch.bind(window);window.statusPatch={};window.fetch=async(i,opt)=>{const r=await o(i,opt);const m=String(i).match(/\/api\/source-launches\/([^/?]+)$/);if(m&&window.statusPatch[m[1]]){const b=await r.json();b.run={...b.run,...window.statusPatch[m[1]]};return new Response(JSON.stringify(b),{status:200,headers:{'content-type':'application/json'}});}return r;};});
  await page.evaluate((patches)=>{Object.assign(window.statusPatch,patches);},{
   [rid(hubBatch,9)]:{status:'failed',source_stage:'starting',detail:'Herdr started the agent and the pane then failed'},
-  [rid(authBatch,12)]:{status:'failed',source_stage:'released',detail:'Launch refused before any input reached the shell'},
+  [rid(authBatch,12)]:{status:'failed',source_stage:'released',start_refused_before_input:true,detail:'Launch refused before any input reached the shell'},
+  // The hub also releases the claim of a run that reached Herdr, so released alone proves nothing.
+  [rid(ownerBatch,20)]:{status:'failed',source_stage:'released',detail:'Herdr reported the agent pane exited during startup'},
+  // A pre-launch failure whose release was retained, with wording outside the three known phrases, is still proven by its fields.
+  [rid(ownerBatch,22)]:{status:'failed',source_stage:'claimed',no_herdr_launch_attempt:true,detail:'Unrecognised wording. Ticket claim retained because release could not be confirmed: link lost'},
   [rid(closeBatch,30)]:{status:'failed',detail:'Ticket claim outcome unknown; nothing launched; reconciling own claim: link lost'},
   [rid(batch,1)]:{status:'failed',detail:'Ticket claim refused; nothing launched: tracker changed'}});
- const stale=page.evaluate((map,rows)=>{for(const k of Object.keys(localStorage))if(k.startsWith('drover.batchLaunch:'))localStorage.removeItem(k);localStorage.setItem('drover.batchLaunch:bclass',JSON.stringify({batch_id:'bclass',map_id:map,rows:rows.map(([ticket,request_id])=>({ticket,request_id,state:'starting',detail:''}))}));},map,[[1,rid(batch,1)],[9,rid(hubBatch,9)],[12,rid(authBatch,12)],[30,rid(closeBatch,30)]]);
+ const stale=page.evaluate((map,rows)=>{for(const k of Object.keys(localStorage))if(k.startsWith('drover.batchLaunch:'))localStorage.removeItem(k);localStorage.setItem('drover.batchLaunch:bclass',JSON.stringify({batch_id:'bclass',map_id:map,rows:rows.map(([ticket,request_id])=>({ticket,request_id,state:'starting',detail:''}))}));},map,[[1,rid(batch,1)],[9,rid(hubBatch,9)],[12,rid(authBatch,12)],[20,rid(ownerBatch,20)],[22,rid(ownerBatch,22)],[30,rid(closeBatch,30)]]);
  await stale;
  await page.evaluate(async id=>{go('map:'+id);render();},map);await openPanel(page,33);
  await page.waitForFunction(()=>![...document.querySelectorAll('[data-batch-record="bclass"] [data-batch-state]')].some(e=>['starting','pending'].includes(e.dataset.state)),{timeout:20000});
- assert.deepEqual(await ends(page,'bclass'),{1:'claim refused',9:'started',12:'failed before launch',30:'outcome unknown'});
+ assert.deepEqual(await ends(page,'bclass'),{1:'claim refused',9:'started',12:'failed before launch',20:'started',22:'failed before launch',30:'outcome unknown'});
  assert.match(await page.$eval('[data-batch-record="bclass"] [data-batch-state="9"]',e=>e.textContent),/failed.*open run/);
  checks.push('a run that failed after it was accepted is shown started with its failure and run link, never failed before launch');
  // "Already started" needs a live Drover run of this ticket holding the claim.
