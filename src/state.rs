@@ -3337,19 +3337,24 @@ impl Store {
                 .is_some_and(|typed| now.saturating_sub(*typed) < DELIVERY_SETTLE_MS)
     }
 
-    /// The head that may be attempted now: the first record that holds the
-    /// queue, only while it is still `queued`, nothing was submitted (or woken
-    /// into the pane) a moment ago, and no earlier uncertain attempt stands in front of it.
-    pub fn next_deliverable(&self, run_id: &str, now: u64) -> Option<Delivery> {
-        let head = self
-            .data
+    /// The first record that holds the run's queue, only while it is still
+    /// `queued`: the prompt that is waiting its turn, whatever it waits for.
+    pub fn waiting_head(&self, run_id: &str) -> Option<Delivery> {
+        self.data
             .deliveries
             .iter()
             .filter(|d| d.run_id == run_id)
-            .find(|d| d.holds_queue())?;
-        if head.state != DeliveryState::Queued {
-            return None;
-        }
+            .find(|d| d.holds_queue())
+            .filter(|head| head.state == DeliveryState::Queued)
+            .cloned()
+    }
+
+    /// The head that may be attempted now: the waiting head, once it is not
+    /// held by a recent edit and no input is settling into the pane (the one
+    /// shared predicate, `input_settling`). An earlier uncertain attempt stands
+    /// in front of it as the head itself, so it is never skipped.
+    pub fn next_deliverable(&self, run_id: &str, now: u64) -> Option<Delivery> {
+        let head = self.waiting_head(run_id)?;
         if self
             .data
             .delivery_edits
@@ -3358,13 +3363,7 @@ impl Store {
         {
             return None;
         }
-        let settling = self.data.deliveries.iter().any(|d| {
-            d.run_id == run_id
-                && matches!(d.state, DeliveryState::Submitted | DeliveryState::Delivered)
-                && now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
-        });
-        let wake_settling = self.wake_holds(run_id, now);
-        (!settling && !wake_settling).then(|| head.clone())
+        (!self.input_settling(run_id, now)).then_some(head)
     }
 
     /// Persist intent to send. Only the head can be claimed, and only once.
@@ -4160,6 +4159,46 @@ mod tests {
             .is_some());
         // Another run's prompt is never held by this run's wake.
         assert!(store.next_deliverable(&other.id, after).is_some());
+    }
+
+    #[test]
+    fn delivery_admission_follows_the_shared_in_flight_predicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        store.enqueue_owner_prompt(&run.id, "req-1", "a").unwrap();
+        store.enqueue_owner_prompt(&run.id, "req-2", "b").unwrap();
+        store.claim_delivery(&run.id, "req-1").unwrap();
+        store
+            .settle_delivery(&run.id, "req-1", DeliveryState::Submitted, "typed")
+            .unwrap();
+        store
+            .settle_delivery(&run.id, "req-1", DeliveryState::Delivered, "seen")
+            .unwrap();
+        store.data.deliveries[0].updated_ms = 1_000_000;
+        store.data.delivery_edits.clear();
+        // Across the whole window and its edges, the queue head is admitted
+        // exactly when the shared predicate says nothing is in flight.
+        for now in [
+            0,
+            999_999,
+            1_000_000,
+            1_000_000 + DELIVERY_SETTLE_MS - 1,
+            1_000_000 + DELIVERY_SETTLE_MS,
+            1_000_000 + 10 * DELIVERY_SETTLE_MS,
+        ] {
+            assert_eq!(
+                store.next_deliverable(&run.id, now).is_some(),
+                !store.data.prompt_in_flight(&run.id, now),
+                "at {now}"
+            );
+        }
+        assert!(store.data.prompt_in_flight(&run.id, 1_000_000));
+        assert!(store
+            .next_deliverable(&run.id, 1_000_000 + DELIVERY_SETTLE_MS)
+            .is_some());
     }
 
     #[test]
