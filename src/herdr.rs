@@ -978,6 +978,17 @@ exit 1
     }
 
     #[test]
+    fn the_marker_must_be_the_last_token_of_the_label_and_names_get_a_placeholder() {
+        assert!(label_has_marker("Alpha / Feature [drover:abc]", "abc"));
+        assert!(!label_has_marker("Alpha [drover:abc] / Feature", "abc"));
+        assert!(!label_has_marker("Alpha [drover:abc] [other]", "abc"));
+        assert_eq!(
+            workspace_label("[]", "\n", "t"),
+            "(unnamed) / (unnamed) [drover:t]"
+        );
+    }
+
+    #[test]
     fn parses_snapshot_workspaces_and_a_created_workspace() {
         let snapshot = br#"{"result":{"snapshot":{"workspaces":[{"workspace_id":"w1","label":"A"},{"workspace_id":"w2"}]}}}"#;
         assert_eq!(
@@ -993,7 +1004,11 @@ exit 1
                 },
             ]
         );
-        let missing = parse_workspaces(br#"{"result":{"panes":[]}}"#).unwrap_err();
+        // A snapshot that is otherwise a snapshot but omits the list is an empty session.
+        assert!(parse_workspaces(br#"{"result":{"snapshot":{"panes":[]}}}"#)
+            .unwrap()
+            .is_empty());
+        let missing = parse_workspaces(br#"{"result":{"unrelated":true}}"#).unwrap_err();
         assert_eq!(missing.kind, WORKSPACE_UNSUPPORTED);
         assert_eq!(parse_workspaces(b"nope").unwrap_err().kind, "bad_output");
         let created = br#"{"result":{"type":"workspace_created","workspace":{"workspace_id":"w3","label":"L"},"root_pane":{"pane_id":"w3:p1"}}}"#;

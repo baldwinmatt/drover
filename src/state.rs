@@ -4301,6 +4301,42 @@ mod tests {
         assert!(Store::open(&path).is_err());
     }
     #[test]
+    fn workspace_journal_changes_roll_back_when_the_state_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let key = WorkspaceKey {
+            project_id: "p".into(),
+            workstream_id: "w".into(),
+            host: "local".into(),
+            target: crate::herdr::HerdrTarget::tui("demo"),
+        };
+        let intent = |token: &str| WorkspaceIntent {
+            key: key.clone(),
+            request_id: "r".into(),
+            token: token.into(),
+            started_ms: 1,
+            outcome_unknown: false,
+        };
+        store.journal_workspace_create(intent("one")).unwrap();
+        // A directory in the way of the temporary file makes every save fail.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store.journal_workspace_create(intent("two")).is_err());
+        assert_eq!(store.workspace_intent(&key).unwrap().token, "one");
+        assert!(store.mark_workspace_outcome_unknown(&key).is_err());
+        assert!(!store.workspace_intent(&key).unwrap().outcome_unknown);
+        assert!(store.bind_workspace(&key, "w9", "one").is_err());
+        assert!(store.workspace_binding(&key).is_none());
+        assert!(store.workspace_intent(&key).is_some(), "the journal stays");
+        assert!(store.clear_workspace_intent(&key).is_err());
+        assert!(store.workspace_intent(&key).is_some());
+        std::fs::remove_dir(tmp).unwrap();
+        store.bind_workspace(&key, "w9", "one").unwrap();
+        assert!(store.workspace_intent(&key).is_none());
+    }
+
+    #[test]
     fn explicit_rebind_allows_replacement_herdr_target() {
         let dir = tempfile::tempdir().unwrap();
         let path = state_path(dir.path());

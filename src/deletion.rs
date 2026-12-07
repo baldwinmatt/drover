@@ -722,6 +722,75 @@ mod tests {
         s.delete_records(&p, &p.confirmation, &runs).unwrap();
     }
     #[test]
+    fn deleting_a_workstream_or_project_prunes_its_workspace_bindings_and_intents() {
+        use crate::state::{WorkspaceBinding, WorkspaceIntent, WorkspaceKey};
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let first = store.create_workstream(&project.id, "First").unwrap();
+        let second = store.create_workstream(&project.id, "Second").unwrap();
+        let other = store.create_project("Other").unwrap();
+        let other_ws = store.create_workstream(&other.id, "Kept").unwrap();
+        let key = |p: &str, w: &str| WorkspaceKey {
+            project_id: p.into(),
+            workstream_id: w.into(),
+            host: "local".into(),
+            target: crate::herdr::HerdrTarget::tui("demo"),
+        };
+        for (p, w) in [
+            (&project.id, &first.id),
+            (&project.id, &second.id),
+            (&other.id, &other_ws.id),
+        ] {
+            store.data.herdr_workspaces.push(WorkspaceBinding {
+                key: key(p, w),
+                workspace_id: format!("w-{w}"),
+                token: format!("token-{w}"),
+                created_ms: 1,
+            });
+            store.data.herdr_workspace_intents.push(WorkspaceIntent {
+                key: key(p, w),
+                request_id: "r".into(),
+                token: format!("intent-{w}"),
+                started_ms: 1,
+                outcome_unknown: true,
+            });
+        }
+        store.save().unwrap();
+        for target in [
+            Target::Workstream(first.id.clone()),
+            Target::Project(project.id.clone()),
+        ] {
+            archive(&mut store, &target);
+            delete(&mut store, &target);
+            let reopened = Store::open(&path).unwrap();
+            let gone = |w: &str| {
+                reopened
+                    .data
+                    .herdr_workspaces
+                    .iter()
+                    .all(|b| b.key.workstream_id != w)
+                    && reopened
+                        .data
+                        .herdr_workspace_intents
+                        .iter()
+                        .all(|i| i.key.workstream_id != w)
+            };
+            match &target {
+                Target::Workstream(_) => {
+                    assert!(gone(&first.id));
+                    assert!(!gone(&second.id), "a sibling keeps its binding");
+                }
+                _ => {
+                    assert!(gone(&second.id));
+                    assert!(!gone(&other_ws.id), "another project keeps its binding");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn deletion_retains_exited_native_requests_and_unsettled_control_evidence() {
         use crate::run_controls::{Action, Attempt, Identity, Outcome};
         let dir = tempfile::tempdir().unwrap();

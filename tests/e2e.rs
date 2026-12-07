@@ -13893,3 +13893,190 @@ fn renames_are_not_pushed_and_do_not_change_the_binding() {
     assert_eq!(fake_workspaces(dir.path())[0]["label"], label_before);
     assert!(marker_of(label_before.as_str().unwrap()).starts_with("[drover:"));
 }
+
+// ---- Herdr workspace create journal, cycle 1 ----
+
+fn seed_workspace_intent(
+    dir: &std::path::Path,
+    workstream: &str,
+    token: &str,
+    started_ms: u64,
+    outcome_unknown: bool,
+) {
+    let mut state = state_json(dir);
+    let project_id = state["projects"][0]["id"].clone();
+    state["herdr_workspace_intents"] = serde_json::json!([{
+        "project_id": project_id,
+        "workstream_id": workstream,
+        "host": "local",
+        "target": {"backend": "tui", "session": "demo", "socket": null, "machine": null},
+        "request_id": "workspace_seeded",
+        "token": token,
+        "started_ms": started_ms,
+        "outcome_unknown": outcome_unknown
+    }]);
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn run_detail(h: &Hub, cookie: &str, run: &serde_json::Value) -> String {
+    run_view(h, cookie, run["run"]["id"].as_str().unwrap())["detail"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_journal_entry_never_marked_unknown_still_blocks_a_second_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let env = [("FAKE_HERDR_LOG", log.to_str().unwrap())];
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    stop(h);
+    // The hub died after journalling and before it recorded any outcome.
+    seed_workspace_intent(dir.path(), &ws, "first-token", now_millis(), false);
+    let h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "failed", "{run}");
+    assert!(run_detail(&h, &cookie, &run).contains("unknown outcome"));
+    assert_eq!(count(&log, "workspace create --cwd"), 0, "no second create");
+    let state = state_json(dir.path());
+    assert_eq!(
+        state["herdr_workspace_intents"][0]["token"], "first-token",
+        "the unresolved token is never overwritten"
+    );
+    // Once Herdr shows its marker the same entry binds, with no create.
+    set_fake_workspaces(
+        dir.path(),
+        &[
+            serde_json::json!({"workspace_id": "w4", "label": "Alpha / Feature [drover:first-token]"}),
+        ],
+    );
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "running", "{run}");
+    assert_eq!(count(&log, "workspace create --cwd"), 0);
+    assert_eq!(
+        state_json(dir.path())["herdr_workspaces"][0]["workspace_id"],
+        "w4"
+    );
+}
+
+#[test]
+fn an_old_unmatched_journal_entry_allows_a_fresh_token_after_the_settle_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    stop(h);
+    seed_workspace_intent(dir.path(), &ws, "stale-token", 1, false);
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "running", "{run}");
+    let state = state_json(dir.path());
+    assert_ne!(state["herdr_workspaces"][0]["token"], "stale-token");
+    assert!(state.get("herdr_workspace_intents").is_none());
+}
+
+#[test]
+fn an_unrecognised_create_error_is_unknown_and_matched_by_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_WS_CREATE", "error_after"),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "running", "{run}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    assert_eq!(fake_workspaces(dir.path()).len(), 1, "no duplicate");
+    assert_eq!(
+        state_json(dir.path())["herdr_workspaces"][0]["workspace_id"],
+        fake_workspaces(dir.path())[0]["workspace_id"]
+    );
+}
+
+#[test]
+fn an_unrecognised_create_error_with_no_workspace_keeps_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_WS_CREATE", "error_nothing"),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(first["run"]["status"], "failed", "{first}");
+    assert!(run_detail(&h, &cookie, &first).contains("unknown outcome"));
+    let token = state_json(dir.path())["herdr_workspace_intents"][0]["token"].clone();
+    assert!(token.is_string(), "the journal entry is kept");
+    let (_, second) = launch(&h, &cookie, &ws, cwd);
+    assert_eq!(second["run"]["status"], "failed", "{second}");
+    assert_eq!(count(&log, "workspace create --cwd"), 1, "not retried");
+    assert_eq!(
+        state_json(dir.path())["herdr_workspace_intents"][0]["token"],
+        token,
+        "the token is never overwritten"
+    );
+    assert_eq!(count(&log, "tab create"), 0);
+}
+
+#[test]
+fn a_journal_that_cannot_be_cleared_fails_the_launch_with_a_named_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_WS_CREATE", "fail_blocksave"),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "failed", "{run}");
+    let detail = run_detail(&h, &cookie, &run);
+    assert!(
+        detail.contains("could not record") && detail.contains("workspace"),
+        "{detail}"
+    );
+    assert_eq!(count(&log, "tab create"), 0);
+}
+
+#[test]
+fn names_starting_with_a_dash_cannot_break_the_workspace_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "-x", "-y");
+    let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["run"]["status"], "running", "{run}");
+    let label = fake_workspaces(dir.path())[0]["label"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(label.starts_with("-x / -y [drover:"), "{label}");
+}

@@ -13,7 +13,9 @@
 # create` adds one; a test edits the file to close one or change a label). Unset, a default
 # file is used (see below); set empty, the snapshot lists none. FAKE_HERDR_NO_WORKSPACE_API=1
 # removes `workspace create` from the CLI; FAKE_HERDR_WS_CREATE=fail refuses it, =lost creates the workspace but
-# answers with garbage, =signal creates it and dies; FAKE_HERDR_WS_CREATE_DELAY=<s> slows it.
+# answers with garbage, =signal creates it and dies, =error_after creates it then exits 1 with an
+# unrecognised error, =error_nothing does that without creating, =fail_blocksave refuses and then
+# makes the hub's state file unsaveable; FAKE_HERDR_WS_CREATE_DELAY=<s> slows it.
 # Global diagnostics use no session selector.
 if [ "$1" = "--version" ]; then echo 'herdr 0.9.5'; exit 0; fi
 if [ "$1 $2" = "integration status" ]; then
@@ -60,11 +62,11 @@ case "$1 $2" in
 snapshot() {
   if [ -n "$FAKE_HERDR_WORKSPACES" ]; then
     WS=$(cat "$FAKE_HERDR_WORKSPACES" 2>/dev/null); [ -n "$WS" ] || WS='[]'
-    WS=$WS awk '!done && (i = index($0, "\"panes\"")) { $0 = substr($0, 1, i - 1) "\"workspaces\":" ENVIRON["WS"] "," substr($0, i); done = 1 } { print }'
+    WS=$WS awk '!done && (i = index($0, "\"panes\"")) { $0 = substr($0, 1, i - 1) "\"workspaces\":" ENVIRON["WS"] "," substr($0, i); done = 1 } { print } END { if (!done) { print "fake-herdr: no \"panes\" in the snapshot to add workspaces to" > "/dev/stderr"; exit 1 } }'
   else cat; fi
 }
-if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then snapshot < "$FAKE_HERDR_PANES"; exit 0; fi
-snapshot <<'JSON'
+if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then snapshot < "$FAKE_HERDR_PANES" || exit 1; exit 0; fi
+snapshot <<'JSON' || exit 1
 {"id":"req_1","result":{"type":"session_snapshot","snapshot":{
  "panes":[{"pane_id":"w1:p1","terminal_id":"term_a","workspace_id":"w1","tab_id":"w1:t1","focused":true,"agent_status":"working"},
           {"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1","focused":false,"agent_status":"idle"}],
@@ -79,9 +81,29 @@ JSON
   esac
   [ -n "$FAKE_HERDR_WORKSPACES" ] || { echo '{"error":{"code":"invalid_params","message":"fixture has no workspace state"}}' >&2; exit 1; }
   find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'fake-herdr-*.workspaces.json*' -mmin +240 -delete 2>/dev/null
-  label=$(python3 -c 'import sys; a=sys.argv[1:]; print(a[a.index("--label")+1])' "$@")
+  # Like Herdr's parser, a label given as a separate argument may not start with `-`.
+  label=$(python3 - "$@" <<'PYLABEL'
+import json, sys
+args = sys.argv[1:]
+for i, arg in enumerate(args):
+    if arg.startswith("--label="):
+        print(arg[len("--label="):]); sys.exit(0)
+    if arg == "--label":
+        value = args[i + 1]
+        if value.startswith("-"):
+            print(json.dumps({"error": {"code": "invalid_params", "message": "unexpected argument '%s' found" % value}}), file=sys.stderr)
+            sys.exit(2)
+        print(value); sys.exit(0)
+sys.exit(2)
+PYLABEL
+  ) || exit $?
   case "$FAKE_HERDR_WS_CREATE" in
     fail) echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;
+    # Refused before any effect, and the state directory can no longer be saved.
+    fail_blocksave) mkdir -p "$(dirname "$FAKE_HERDR_WORKSPACES")/state.json.tmp"; echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;
+    # A non-zero exit that proves nothing about whether the workspace exists.
+    error_nothing) echo '{"error":{"code":"internal","message":"server hiccup"}}' >&2; exit 1;;
+    error_after) python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label" >/dev/null; echo '{"error":{"code":"internal","message":"server hiccup"}}' >&2; exit 1;;
     lost) python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label" >/dev/null; echo 'not json'; exit 0;;
     signal) python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label" >/dev/null; kill -TERM "$$";;
   esac
