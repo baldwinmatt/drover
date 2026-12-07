@@ -2268,6 +2268,11 @@ impl Store {
         self.set_wake_outcome_at(id, outcome, now_ms())
     }
 
+    /// Record how a saved-answer wake went. Sending, Submitted and
+    /// DeliveryUnknown all mean input may have reached the pane (a send that
+    /// returned an error may still have typed), so each stamps the run's
+    /// marker at the moment the outcome is recorded, after the send returned.
+    /// The marker is set only once the save landed.
     pub fn set_wake_outcome_at(&mut self, id: &str, outcome: InputOutcome, at: u64) -> Result<()> {
         let index = self
             .data
@@ -2276,15 +2281,20 @@ impl Store {
             .position(|q| q.id == id)
             .context("unknown question")?;
         let previous = self.data.questions[index].wake_outcome;
-        if matches!(outcome, InputOutcome::Sending | InputOutcome::Submitted) {
-            let run_id = self.data.questions[index].run_id.clone();
-            self.wake_typed_ms.insert(run_id, at);
-        }
         self.data.questions[index].wake_outcome = Some(outcome);
         if let Err(e) = self.save() {
             self.data.questions[index].wake_outcome = previous;
             return Err(e);
         }
+        if matches!(
+            outcome,
+            InputOutcome::Sending | InputOutcome::Submitted | InputOutcome::DeliveryUnknown
+        ) {
+            let run_id = self.data.questions[index].run_id.clone();
+            self.wake_typed_ms.insert(run_id, at);
+        }
+        self.wake_typed_ms
+            .retain(|_, typed| at.saturating_sub(*typed) < DELIVERY_SETTLE_MS);
         Ok(())
     }
 
@@ -3296,6 +3306,11 @@ impl Store {
         self.settling_hold(run_id, now).is_some()
     }
 
+    #[cfg(test)]
+    pub fn wake_marker(&self, run_id: &str) -> Option<u64> {
+        self.wake_typed_ms.get(run_id).copied()
+    }
+
     /// Test clock: pretend the run's last wake was recorded `by_ms` earlier.
     #[cfg(test)]
     pub fn backdate_wake_marker(&mut self, run_id: &str, by_ms: u64) {
@@ -4197,7 +4212,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wake_that_was_never_typed_does_not_hold_the_queue() {
+    fn a_wake_that_never_happened_does_not_hold_the_queue_but_an_errored_send_does() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(state_path(dir.path())).unwrap();
         let project = store.create_project("P").unwrap();
@@ -4205,10 +4220,117 @@ mod tests {
         let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
         let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
         store.enqueue_owner_prompt(&run.id, "req", "go").unwrap();
+        assert!(store.next_deliverable(&run.id, 1_000_000).is_some());
+        // A send that returned an error may still have typed.
         store
-            .set_wake_outcome(&question.id, InputOutcome::DeliveryUnknown)
+            .set_wake_outcome_at(&question.id, InputOutcome::DeliveryUnknown, 1_000_000)
             .unwrap();
-        assert!(store.next_deliverable(&run.id, now_ms()).is_some());
+        assert!(store.next_deliverable(&run.id, 1_000_000).is_none());
+        assert!(store
+            .next_deliverable(&run.id, 1_000_000 + DELIVERY_SETTLE_MS - 1)
+            .is_none());
+        assert!(store
+            .next_deliverable(&run.id, 1_000_000 + DELIVERY_SETTLE_MS)
+            .is_some());
+    }
+
+    fn wake_fixture() -> (tempfile::TempDir, Store, Run, Question) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        (dir, store, run, question)
+    }
+
+    #[test]
+    fn each_wake_outcome_that_may_have_typed_stamps_the_marker_when_it_is_recorded() {
+        for outcome in [
+            InputOutcome::Sending,
+            InputOutcome::Submitted,
+            InputOutcome::DeliveryUnknown,
+        ] {
+            let (_dir, mut store, run, question) = wake_fixture();
+            assert_eq!(store.wake_marker(&run.id), None);
+            store
+                .set_wake_outcome_at(&question.id, outcome, 5_000)
+                .unwrap();
+            assert_eq!(store.wake_marker(&run.id), Some(5_000), "{outcome:?}");
+        }
+        // The stamp follows the moment the outcome is recorded, so a slow send
+        // that returns long after the claim is still covered.
+        let (_dir, mut store, run, question) = wake_fixture();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Sending, 1_000)
+            .unwrap();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 31_000)
+            .unwrap();
+        assert_eq!(store.wake_marker(&run.id), Some(31_000));
+    }
+
+    #[test]
+    fn a_wake_outcome_whose_save_failed_leaves_no_marker_and_keeps_the_previous_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store
+            .set_wake_outcome_at(&question.id, InputOutcome::Sending, 5_000)
+            .is_err());
+        assert_eq!(store.wake_marker(&run.id), None, "no marker without a save");
+        std::fs::remove_dir(&tmp).unwrap();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Sending, 6_000)
+            .unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 9_000)
+            .is_err());
+        assert_eq!(
+            store.wake_marker(&run.id),
+            Some(6_000),
+            "previous value kept"
+        );
+        assert_eq!(
+            store.question(&question.id).unwrap().wake_outcome,
+            Some(InputOutcome::Sending)
+        );
+    }
+
+    #[test]
+    fn markers_older_than_the_settle_window_are_pruned_when_an_outcome_is_recorded() {
+        let (_dir, mut store, run, question) = wake_fixture();
+        let other = store
+            .create_run(&run.workstream_id, "claude", "/tmp", "other")
+            .unwrap();
+        let other_question = store.ask_question(&other.id, "Which?", &[]).unwrap();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 1_000)
+            .unwrap();
+        store
+            .set_wake_outcome_at(&other_question.id, InputOutcome::Submitted, 1_000 + 3_000)
+            .unwrap();
+        assert_eq!(
+            store.wake_marker(&run.id),
+            Some(1_000),
+            "still inside the window"
+        );
+        store
+            .set_wake_outcome_at(
+                &other_question.id,
+                InputOutcome::DeliveryUnknown,
+                1_000 + DELIVERY_SETTLE_MS,
+            )
+            .unwrap();
+        assert_eq!(store.wake_marker(&run.id), None, "pruned");
+        assert!(store.wake_marker(&other.id).is_some());
     }
 
     #[test]
