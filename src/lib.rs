@@ -7,6 +7,7 @@ pub mod browser_login;
 pub mod continuation;
 pub mod daemon;
 pub mod deletion;
+pub(crate) mod durable;
 pub mod github;
 pub mod herdr;
 pub mod history;

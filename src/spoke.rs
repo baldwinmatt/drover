@@ -193,25 +193,14 @@ impl Journal {
     }
 
     fn save(&self) -> Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let tmp = self.path.with_extension("json.tmp");
         // The journal names working directories, panes and agent sessions;
         // like every other spoke state file it is private to the owner.
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        // A leftover temp file keeps its old mode; mode() applies on creation only.
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-
-        f.write_all(&serde_json::to_vec_pretty(&self.entries)?)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &self.path)?;
-        drop(f);
-        crate::sync_parent(&self.path)
+        crate::durable::replace(
+            &self.path,
+            &serde_json::to_vec_pretty(&self.entries)?,
+            crate::durable::Temp::Fixed("json.tmp"),
+        )?
+        .require_synced()
     }
 }
 

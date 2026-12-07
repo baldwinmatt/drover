@@ -220,21 +220,12 @@ impl Durable {
     }
 }
 fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("json.tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    f.write_all(&serde_json::to_vec_pretty(value)?)?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)?;
-    drop(f);
-    crate::sync_parent(path)
+    crate::durable::replace(
+        path,
+        &serde_json::to_vec_pretty(value)?,
+        crate::durable::Temp::Fixed("json.tmp"),
+    )?
+    .require_synced()
 }
 const ANSWER_CONFLICTS_FILE: &str = "answer-conflicts.jsonl";
 const MAX_ANSWER_CONFLICTS: usize = 100;
