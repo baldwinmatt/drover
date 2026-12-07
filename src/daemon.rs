@@ -2770,7 +2770,7 @@ impl Hub {
                     return Placement::Refused(format!(
                         "Herdr workspace {} no longer carries Drover's marker {}, so it is not \
                          Drover's workspace. Drover will not adopt it or launch into another \
-                         workspace. Restore the marker at the end of its label to continue",
+                         workspace. Restore the marker at the end of its label, or close that workspace, to continue",
                         found.workspace_id,
                         crate::herdr::workspace_marker(&binding.token)
                     ))
@@ -16589,5 +16589,208 @@ esac
             }
             _ => panic!("an unusable Herdr must not fall back to another workspace"),
         }
+    }
+
+    /// Live proof against a real Herdr, never run by default. Set
+    /// `DROVER_LIVE_HERDR_SESSION=drover-ff21-<unique>`: a NEW session name that
+    /// this test starts, uses and deletes. Run with
+    /// `cargo test --locked --lib live_herdr_workspace_proof -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs a real Herdr and an isolated session name"]
+    async fn live_herdr_workspace_proof() {
+        use std::process::{Command, Stdio};
+        let session = std::env::var("DROVER_LIVE_HERDR_SESSION").expect("session name");
+        assert!(
+            session.starts_with("drover-ff21-") && session.len() > 14,
+            "refusing a session name that could be the owner's"
+        );
+        let herdr = |args: &[&str]| {
+            let out = Command::new("herdr")
+                .args(["--session", &session])
+                .args(args)
+                .env_remove("HERDR_SESSION")
+                .env_remove("HERDR_SOCKET_PATH")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        // Reaps the server child on every path, including a failed assertion.
+        struct Server(std::process::Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let start_server = || {
+            let child = Command::new("herdr")
+                .args(["--session", &session, "server"])
+                .env_remove("HERDR_SESSION")
+                .env_remove("HERDR_SOCKET_PATH")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            for _ in 0..100 {
+                if herdr(&["api", "snapshot"]).contains("session_snapshot") {
+                    return Server(child);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(Server(child));
+            panic!("the named Herdr server did not start");
+        };
+        let mut server = start_server();
+        let dir = tempfile::tempdir().unwrap();
+        let open_hub = || {
+            let mut h = hub(dir.path());
+            {
+                let mut store = h.store.lock().unwrap();
+                store.data.local_herdr_target = Some(crate::herdr::HerdrTarget::tui(&session));
+                store.save().unwrap();
+            }
+            Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::new("herdr", session.as_str());
+            h
+        };
+        let marked = || -> Vec<(String, String)> {
+            let snapshot: serde_json::Value =
+                serde_json::from_str(&herdr(&["api", "snapshot"])).unwrap();
+            snapshot["result"]["snapshot"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["label"].as_str().unwrap_or("").contains("[drover:"))
+                .map(|w| {
+                    (
+                        w["workspace_id"].as_str().unwrap().to_string(),
+                        w["label"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let id_of = |placement: Placement| match placement {
+            Placement::Workspace(id) => id,
+            Placement::Ungrouped(r) => panic!("ungrouped: {r}"),
+            Placement::Refused(r) => panic!("refused: {r}"),
+        };
+        let hub1 = open_hub();
+        let run = {
+            let mut store = hub1.store.lock().unwrap();
+            let p = store.create_project("Live proof project").unwrap();
+            let w = store.create_workstream(&p.id, "Live proof work").unwrap();
+            store.create_run(&w.id, "claude", "/tmp", &session).unwrap()
+        };
+        let endpoint = Herdr::Local(hub1.herdr.clone());
+
+        // 1. Concurrent creates: three launches, one workspace.
+        let (a, b, c) = tokio::join!(
+            hub1.workspace_placement(&run, &endpoint),
+            hub1.workspace_placement(&run, &endpoint),
+            hub1.workspace_placement(&run, &endpoint)
+        );
+        let (a, b, c) = (id_of(a), id_of(b), id_of(c));
+        assert!(a == b && b == c, "{a} {b} {c}");
+        let created = marked();
+        assert_eq!(created.len(), 1, "{created:?}");
+        println!(
+            "LIVE create + concurrent: one workspace {a} labelled {:?}",
+            created[0].1
+        );
+
+        // 2. Restart persistence: stop and restart the Herdr server and the hub.
+        herdr(&["server", "stop"]);
+        let _ = server.0.wait();
+        server = start_server();
+        let after_restart = marked();
+        println!("LIVE Herdr restart: workspaces with a marker afterwards: {after_restart:?}");
+        drop(endpoint);
+        drop(hub1);
+        let hub2 = open_hub();
+        let endpoint = Herdr::Local(hub2.herdr.clone());
+        assert_eq!(
+            after_restart, created,
+            "the label token survives a Herdr restart"
+        );
+        assert_eq!(id_of(hub2.workspace_placement(&run, &endpoint).await), a);
+        assert_eq!(marked().len(), 1, "the reopened hub reused the binding");
+        println!("LIVE hub reopened from its state file: reused {a}");
+
+        // 3. A relabelled workspace is refused, never adopted.
+        herdr(&["workspace", "rename", &a, "Not Drover's"]);
+        match hub2.workspace_placement(&run, &endpoint).await {
+            Placement::Refused(reason) => println!("LIVE relabelled workspace refused: {reason}"),
+            _ => panic!("a relabelled workspace must be refused"),
+        }
+        herdr(&["workspace", "rename", &a, &created[0].1]);
+        assert_eq!(id_of(hub2.workspace_placement(&run, &endpoint).await), a);
+
+        // 4. ID reuse after close. Herdr restarts its IDs once no workspace is
+        // left: close the bound workspace, restart, and an unrelated workspace
+        // takes the bound ID. It is present with another marker, so it is refused.
+        herdr(&["workspace", "close", &a]);
+        herdr(&["server", "stop"]);
+        let _ = server.0.wait();
+        server = start_server();
+        herdr(&[
+            "workspace",
+            "create",
+            "--cwd",
+            "/tmp",
+            "--label",
+            "Unrelated",
+            "--no-focus",
+        ]);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&herdr(&["api", "snapshot"])).unwrap();
+        let unrelated = snapshot["result"]["snapshot"]["workspaces"][0]["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        println!("LIVE closed {a}; after a Herdr restart an unrelated workspace is {unrelated} (ID reused: {})", unrelated == a);
+        assert_eq!(unrelated, a, "Herdr reuses the ID");
+        match hub2.workspace_placement(&run, &endpoint).await {
+            Placement::Refused(reason) => println!("LIVE reused ID refused: {reason}"),
+            _ => panic!("a reused ID must be refused, not adopted"),
+        }
+        assert_eq!(marked().len(), 0, "nothing was created or relabelled");
+        herdr(&["workspace", "close", &unrelated]);
+        let again = id_of(hub2.workspace_placement(&run, &endpoint).await);
+        println!("LIVE after the unrelated workspace closed, recreated as {again}");
+        let tokens: Vec<String> = hub2
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .herdr_workspaces
+            .iter()
+            .map(|b| b.token.clone())
+            .collect();
+        assert_eq!(tokens.len(), 1);
+        assert!(
+            !created[0].1.contains(&tokens[0]),
+            "a new marker was minted"
+        );
+        assert!(hub2
+            .store
+            .lock()
+            .unwrap()
+            .ledger_events()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "workspace_recreated"));
+
+        herdr(&["server", "stop"]);
+        let _ = server.0.wait();
+        let deleted = Command::new("herdr")
+            .args(["session", "delete", &session])
+            .env_remove("HERDR_SESSION")
+            .env_remove("HERDR_SOCKET_PATH")
+            .output()
+            .unwrap();
+        println!(
+            "LIVE session delete: {}",
+            String::from_utf8_lossy(&deleted.stdout)
+        );
     }
 }
