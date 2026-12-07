@@ -4424,12 +4424,8 @@ fn host_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
         .clone()
 }
 
-fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+fn wait_until(what: &str, f: impl FnMut() -> bool) {
+    wait_for_state(what, Duration::from_secs(20), f);
 }
 
 fn wait_host(h: &Hub, cookie: &str, what: &str, f: impl Fn(&serde_json::Value) -> bool) {
