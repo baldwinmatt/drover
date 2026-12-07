@@ -959,7 +959,19 @@ impl RemoteMcp {
             }
         }
     }
-    pub async fn prompt_run(&self, run_id: &str, pane: &str, prompt: &str) -> Result<()> {
+    /// Type one prompt into the run's own pane, only while it is a verified
+    /// idle instance. Every refusal before the send carries a kind that proves
+    /// nothing was typed, so the hub can settle it as failed rather than unknown.
+    pub async fn prompt_run(
+        &self,
+        run_id: &str,
+        pane: &str,
+        prompt: &str,
+    ) -> Result<(), HerdrError> {
+        let refuse = |kind: &str, message: &str| HerdrError {
+            kind: kind.into(),
+            message: message.into(),
+        };
         let _guard = self.input.lock().await;
         let run = self
             .store
@@ -969,26 +981,21 @@ impl RemoteMcp {
             .channels
             .get(run_id)
             .map(|c| c.run.clone())
-            .context("unknown remote run")?;
-        ensure!(
-            run.pane_id.as_deref() == Some(pane),
-            "prompt targets another pane"
-        );
+            .ok_or_else(|| refuse("unknown_run", "unknown remote run"))?;
+        if run.pane_id.as_deref() != Some(pane) {
+            return Err(refuse("identity_mismatch", "prompt targets another pane"));
+        }
         let panes = self
             .herdr
             .panes()
             .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
+            .map_err(|e| refuse("snapshot_failed", &e.message))?;
         let live = crate::verify::matching_instance(&run, &panes, &self.herdr.session)
-            .map_err(|e| anyhow::anyhow!(e.reason))?;
-        ensure!(
-            matches!(live.agent_status.as_deref(), Some("idle" | "done")),
-            "run is not verified idle"
-        );
-        self.herdr
-            .prompt(pane, prompt)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))
+            .map_err(|e| refuse("identity_mismatch", &e.reason))?;
+        if !matches!(live.agent_status.as_deref(), Some("idle" | "done")) {
+            return Err(refuse("not_idle", "run is not verified idle"));
+        }
+        self.herdr.prompt(pane, prompt).await
     }
 
     async fn wake(&self) {

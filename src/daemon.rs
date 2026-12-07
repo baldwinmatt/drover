@@ -983,6 +983,25 @@ impl Drop for AnswerWait<'_> {
     }
 }
 
+const REMOTE_PROMPT_UNKNOWN: &str = "The send did not report a result; the prompt may have reached the pane and will not be sent again";
+
+/// A remote refusal that proves nothing was typed, as fixed text. Anything
+/// else (a lost reply, a timeout, an ambiguous journal entry) is uncertain.
+fn nothing_sent(kind: &str) -> Option<String> {
+    let reason = match kind {
+        "host_unreachable" => "the host was unreachable",
+        "identity_mismatch" | "unknown_run" => "the run no longer matches its pane",
+        "not_idle" => "the run was no longer idle",
+        "snapshot_failed" => "the host's panes could not be read",
+        "spoke_unsupported" => "the spoke does not support prompts",
+        "not_installed" => "Herdr is not installed on the host",
+        "agent_pane_busy" => "the agent pane was busy",
+        "line_limit" => "Herdr refused the prompt",
+        _ => return None,
+    };
+    Some(format!("Nothing was sent: {reason}"))
+}
+
 fn launch_tab_label(run: &Run) -> String {
     format!("{} {}", run.cli, run.id)
 }
@@ -2990,15 +3009,17 @@ impl Hub {
         let (outage, unresolved) = {
             let store = self.store.lock().unwrap();
             (
-                store.data.host_outages.contains_key(&self.herdr.session),
+                run.host == LOCAL_HOST && store.data.host_outages.contains_key(&self.herdr.session),
                 store.data.unresolved_prompt(&run.id),
             )
         };
+        let session = self.run_session(run);
         crate::run_controls::prompt_capability(
             run,
             &crate::run_controls::PromptInputs {
                 unresolved_prompt: unresolved,
                 host_outage: outage,
+                host_offline: self.host_offline(run),
                 endpoint: self
                     .endpoint_for_run(run)
                     .map(|_| ())
@@ -3007,9 +3028,28 @@ impl Hub {
                     .as_ref()
                     .map(Vec::as_slice)
                     .map_err(|e| e.message.clone()),
-                session: &self.herdr.session,
+                session: &session,
             },
         )
+    }
+
+    /// The Herdr session of the endpoint that runs this run.
+    fn run_session(&self, run: &Run) -> String {
+        self.herdr_for(&run.host)
+            .map(|endpoint| endpoint.session())
+            .unwrap_or_else(|_| self.herdr.session.clone())
+    }
+
+    /// A remote run whose host has no connected spoke. Owner prompts for it
+    /// stay queued, and nothing is sent, until the link returns.
+    fn host_offline(&self, run: &Run) -> bool {
+        run.host != LOCAL_HOST
+            && self
+                .remotes
+                .lock()
+                .unwrap()
+                .get(&run.host)
+                .is_none_or(|link| !link.is_connected())
     }
 
     async fn owner_prompts(&self, run_id: &str) -> Result<Response> {
@@ -3098,8 +3138,8 @@ impl Hub {
             .cap_submitted(run_id, crate::state::now_ms());
         // Evidence is only as new as the snapshot, not the moment it is read.
         let snapshot_ms = crate::state::now_ms();
-        let Ok(panes) = self.herdr.panes().await else {
-            self.hold_owner_prompt(run_id, "Host outage; waiting for Herdr");
+        let Ok(panes) = self.host_panes(&run.host).await else {
+            self.hold_owner_prompt(run_id, &self.unobserved_reason(&run));
             return;
         };
         // The 60 s clock runs only on ticks that actually observed the pane.
@@ -3137,15 +3177,18 @@ impl Hub {
         let Ok(run) = self.recorded_run(run_id) else {
             return;
         };
-        let Ok(panes) = self.herdr.panes().await else {
-            self.hold_owner_prompt(run_id, "Host outage; waiting for Herdr");
+        let Ok(panes) = self.host_panes(&run.host).await else {
+            self.hold_owner_prompt(run_id, &self.unobserved_reason(&run));
             return;
         };
         if let Some(reason) = self.prompt_wait_reason(&run, &panes) {
             self.hold_owner_prompt(run_id, &reason);
             return;
         }
-        let Some(pane) = self.wake_pane(&run, &panes) else {
+        let Some(pane) = self.prompt_pane(&run, &panes) else {
+            return;
+        };
+        let Ok(endpoint) = self.endpoint_for_run(&run) else {
             return;
         };
         let claimed = {
@@ -3170,25 +3213,31 @@ impl Hub {
             request_id: &claimed.request_id,
             armed: true,
         };
-        let (state, detail) = match self.herdr.prompt(&pane.pane_id, &claimed.content).await {
-            Ok(()) => (
-                DeliveryState::Submitted,
-                "Sent to the terminal; receipt is not confirmed".to_string(),
-            ),
-            // Fixed text per kind: Herdr's own message could echo the argv.
-            Err(e) if matches!(e.kind.as_str(), "not_installed" | "line_limit" | "agent_pane_busy") => (
-                DeliveryState::Failed,
-                match e.kind.as_str() {
-                    "not_installed" => "Nothing was sent: Herdr is not installed".to_string(),
-                    "agent_pane_busy" => "Nothing was sent: the agent pane was busy".to_string(),
-                    _ => "Nothing was sent: Herdr refused the prompt".to_string(),
-                },
-            ),
-            Err(_) => (
-                DeliveryState::Unknown,
-                "The send did not report a result; the prompt may have reached the pane and will not be sent again"
-                    .to_string(),
-            ),
+        let (state, detail) = match &endpoint {
+            Herdr::Local(_) => match self.herdr.prompt(&pane.pane_id, &claimed.content).await {
+                Ok(()) => (
+                    DeliveryState::Submitted,
+                    "Sent to the terminal; receipt is not confirmed".to_string(),
+                ),
+                // Fixed text per kind: Herdr's own message could echo the argv.
+                Err(e) if matches!(e.kind.as_str(), "not_installed" | "line_limit" | "agent_pane_busy") => (
+                    DeliveryState::Failed,
+                    match e.kind.as_str() {
+                        "not_installed" => "Nothing was sent: Herdr is not installed".to_string(),
+                        "agent_pane_busy" => "Nothing was sent: the agent pane was busy".to_string(),
+                        _ => "Nothing was sent: Herdr refused the prompt".to_string(),
+                    },
+                ),
+                Err(_) => (
+                    DeliveryState::Unknown,
+                    "The send did not report a result; the prompt may have reached the pane and will not be sent again"
+                        .to_string(),
+                ),
+            },
+            Herdr::Remote(link) => {
+                self.remote_prompt_outcome(&run, link, &claimed.request_id, &claimed.content)
+                    .await
+            }
         };
         guard.armed = false;
         self.store.lock().unwrap().settle_delivery_forced(
@@ -3201,31 +3250,34 @@ impl Hub {
 
     /// Why the head cannot be sent right now; `None` when the run is verified idle.
     fn prompt_wait_reason(&self, run: &Run, panes: &[Pane]) -> Option<String> {
-        let host_outage = self
-            .store
-            .lock()
-            .unwrap()
-            .data
-            .host_outages
-            .contains_key(&self.herdr.session);
+        let host_outage = run.host == LOCAL_HOST
+            && self
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .host_outages
+                .contains_key(&self.herdr.session);
+        let session = self.run_session(run);
         let gate = crate::run_controls::prompt_capability(
             run,
             &crate::run_controls::PromptInputs {
                 // The head itself holds the queue; only other uncertain input counts here.
                 unresolved_prompt: false,
                 host_outage,
+                host_offline: self.host_offline(run),
                 endpoint: self
                     .endpoint_for_run(run)
                     .map(|_| ())
                     .map_err(|e| format!("{e:#}")),
                 panes: Ok(panes),
-                session: &self.herdr.session,
+                session: &session,
             },
         );
         if !gate.enabled {
             return Some(gate.reason);
         }
-        let idle = self.wake_pane(run, panes).is_some();
+        let idle = self.prompt_pane(run, panes).is_some();
         (!idle).then(|| "Waiting for the run to be verified idle".to_string())
     }
 
@@ -3233,6 +3285,57 @@ impl Hub {
         let mut store = self.store.lock().unwrap();
         if let Some(head) = store.next_deliverable(run_id, u64::MAX) {
             store.note_delivery_wait(run_id, &head.request_id, reason);
+        }
+    }
+
+    /// Why the pane could not be read at all: a named offline host for a remote
+    /// run, otherwise the local Herdr outage.
+    fn unobserved_reason(&self, run: &Run) -> String {
+        if self.host_offline(run) {
+            "Host offline: waiting for the spoke to reconnect".to_string()
+        } else {
+            "Host outage; waiting for Herdr".to_string()
+        }
+    }
+
+    /// Send one claimed prompt to a remote run and settle it from evidence.
+    /// The spoke journals the key before typing and never types it twice. A
+    /// refusal that proves nothing was typed is `failed`. Anything else, such
+    /// as a lost reply, asks the spoke what it journalled: a recorded success
+    /// is `submitted`, and anything still uncertain is `unknown`. Never resent.
+    async fn remote_prompt_outcome(
+        &self,
+        run: &Run,
+        link: &Arc<Link>,
+        request_id: &str,
+        content: &str,
+    ) -> (DeliveryState, String) {
+        let endpoint = Herdr::Remote(link.clone());
+        let error = match endpoint.owner_prompt(run, request_id, content).await {
+            Ok(()) => {
+                return (
+                    DeliveryState::Submitted,
+                    "Sent to the terminal; receipt is not confirmed".to_string(),
+                )
+            }
+            Err(error) => error,
+        };
+        if let Some(detail) = nothing_sent(&error.kind) {
+            return (DeliveryState::Failed, detail);
+        }
+        // The reply is lost or ambiguous. The journal on the spoke is the only
+        // evidence; an absent entry is not proof, as the request may still arrive.
+        match link.outcome(&Herdr::owner_prompt_key(request_id)).await {
+            Ok(Outcome::Done(Ok(_))) => (
+                DeliveryState::Submitted,
+                "Sent to the terminal; the reply was lost but the spoke recorded the send"
+                    .to_string(),
+            ),
+            Ok(Outcome::Done(Err(recorded))) => match nothing_sent(&recorded.kind) {
+                Some(detail) => (DeliveryState::Failed, detail),
+                None => (DeliveryState::Unknown, REMOTE_PROMPT_UNKNOWN.to_string()),
+            },
+            _ => (DeliveryState::Unknown, REMOTE_PROMPT_UNKNOWN.to_string()),
         }
     }
 
@@ -3248,15 +3351,16 @@ impl Hub {
         panes: &[Pane],
         snapshot_ms: u64,
     ) -> PaneObservation {
+        let session = self.run_session(run);
         if run.archived_ms.is_some()
             || run.exited_ms.is_some()
-            || run.host != LOCAL_HOST
-            || run.herdr_session != self.herdr.session
+            || self.host_offline(run)
+            || run.herdr_session != session
             || self.endpoint_for_run(run).is_err()
         {
             return PaneObservation::Unobserved;
         }
-        let pane = match crate::verify::matching_instance(run, panes, &self.herdr.session) {
+        let pane = match crate::verify::matching_instance(run, panes, &session) {
             Ok(pane) => pane,
             Err(v) => {
                 let pane_listed = panes
@@ -3297,17 +3401,37 @@ impl Hub {
             store.data.unresolved_prompt(&run.id)
                 || store.data.prompt_in_flight(&run.id, crate::state::now_ms())
         };
-        !prompt_blocks
-            && run.archived_ms.is_none()
+        !prompt_blocks && run.host == LOCAL_HOST && self.prompt_eligible(run)
+    }
+    /// The run's own conversation can take typed input from the hub: running,
+    /// pinned, unarchived, with a verified endpoint on its own host.
+    fn prompt_eligible(&self, run: &Run) -> bool {
+        run.archived_ms.is_none()
             && run.exited_ms.is_none()
             && !run.controls_unsettled()
-            && run.host == LOCAL_HOST
             && self.endpoint_for_run(run).is_ok()
             && run.status == RunStatus::Running
-            && run.herdr_session == self.herdr.session
+            && run.herdr_session == self.run_session(run)
             && run.agent_session.is_some()
             && run.pane_id.is_some()
             && run.terminal_id.is_some()
+    }
+    /// The run's pane when it is a verified idle instance on its own host.
+    fn prompt_pane(&self, run: &Run, panes: &[Pane]) -> Option<Pane> {
+        if !self.prompt_eligible(run)
+            || verify(run, panes, &self.run_session(run))
+                .controls
+                .is_empty()
+        {
+            return None;
+        }
+        panes
+            .iter()
+            .find(|p| {
+                Some(&p.pane_id) == run.pane_id.as_ref()
+                    && matches!(p.agent_status.as_deref(), Some("idle" | "done"))
+            })
+            .cloned()
     }
     fn wake_pane(&self, run: &Run, panes: &[Pane]) -> Option<Pane> {
         if !self.wake_eligible(run) || verify(run, panes, &self.herdr.session).controls.is_empty() {

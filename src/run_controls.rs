@@ -500,6 +500,8 @@ pub struct PromptInputs<'a> {
     pub unresolved_prompt: bool,
     /// The local Herdr session is in a recorded outage.
     pub host_outage: bool,
+    /// A remote run's host has no connected, pinned spoke.
+    pub host_offline: bool,
     /// The run's recorded target matches the execution endpoint, or why not.
     pub endpoint: std::result::Result<(), String>,
     /// A fresh snapshot of the host's panes, or why there is none.
@@ -514,9 +516,6 @@ pub fn prompt_capability(run: &Run, input: &PromptInputs<'_>) -> Capability {
     if run.archived_ms.is_some() {
         return Capability::disabled("Restore this archived run first");
     }
-    if run.host != crate::state::LOCAL_HOST {
-        return Capability::disabled("Owner prompts reach local runs only in this release");
-    }
     if run.exited_ms.is_some() {
         return Capability::disabled("Agent exited; resume it explicitly first");
     }
@@ -529,6 +528,11 @@ pub fn prompt_capability(run: &Run, input: &PromptInputs<'_>) -> Capability {
     {
         return Capability::disabled(
             "Earlier input may have reached the pane. Inspect it and resolve the uncertain input first",
+        );
+    }
+    if input.host_offline {
+        return Capability::disabled(
+            "Host offline: the remote host's spoke is disconnected. Queued prompts wait for it to reconnect",
         );
     }
     if input.host_outage {

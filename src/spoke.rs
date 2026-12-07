@@ -397,12 +397,7 @@ impl Spoke {
                 prompt,
             } => {
                 self.once(&request_id, || async {
-                    SpokeReply::from(
-                        self.remote_mcp
-                            .prompt_run(&run_id, &pane, &prompt)
-                            .await
-                            .map_err(Into::into),
-                    )
+                    SpokeReply::from(self.remote_mcp.prompt_run(&run_id, &pane, &prompt).await)
                 })
                 .await
             }
@@ -788,6 +783,32 @@ mod tests {
             })
             .await;
         assert_eq!(parse_outcome(&none.data), Outcome::Unrecorded);
+    }
+
+    #[tokio::test]
+    async fn a_refused_owner_prompt_is_journalled_with_a_kind_proving_nothing_was_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
+        let request = || SpokeRequest::PromptRun {
+            request_id: "owner-prompt:req-1".into(),
+            run_id: "run_missing".into(),
+            pane: "w1:p9".into(),
+            prompt: "hello".into(),
+        };
+        let first = spoke.handle(request()).await;
+        assert_eq!(first.error.as_ref().unwrap().kind, "unknown_run");
+        // The same key returns the journalled reply and never runs again.
+        let again = spoke.handle(request()).await;
+        assert_eq!(again.error, first.error);
+        let out = spoke
+            .handle(SpokeRequest::Outcome {
+                request_id: "owner-prompt:req-1".into(),
+            })
+            .await;
+        match parse_outcome(&out.data) {
+            Outcome::Done(Err(e)) => assert_eq!(e.kind, "unknown_run"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -1213,6 +1213,51 @@ impl Herdr {
             }
         }
     }
+    /// The spoke's idempotency key for an owner prompt, kept apart from the
+    /// other journalled operations so a request ID can never collide with one.
+    pub fn owner_prompt_key(request_id: &str) -> String {
+        format!("owner-prompt:{request_id}")
+    }
+
+    /// Send one owner prompt to a remote run's pane. The spoke journals the
+    /// key before typing, so a repeat can never type it twice. A local run is
+    /// sent by the hub itself, never through here.
+    pub async fn owner_prompt(
+        &self,
+        run: &crate::state::Run,
+        request_id: &str,
+        prompt: &str,
+    ) -> Result<(), HerdrError> {
+        let pane = run
+            .pane_id
+            .as_deref()
+            .ok_or_else(|| bad("run", "missing pane"))?;
+        match self {
+            Self::Local(_) => Err(bad("owner prompt", "a local prompt is sent by the hub")),
+            Self::Remote(link) => {
+                let key = Self::owner_prompt_key(request_id);
+                let identity = RequestIdentity {
+                    id: &key,
+                    spoke: run.spoke_id.as_deref(),
+                    session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
+                };
+                link.bound_call(
+                    SpokeRequest::PromptRun {
+                        request_id: key.clone(),
+                        run_id: run.id.clone(),
+                        pane: pane.into(),
+                        prompt: prompt.into(),
+                    },
+                    &identity,
+                    // A 5s snapshot plus 5s prompt, with transport grace.
+                    Duration::from_secs(15),
+                )
+                .await
+                .map(|_| ())
+            }
+        }
+    }
     pub async fn source_operation(
         &self,
         identity: RequestIdentity<'_>,

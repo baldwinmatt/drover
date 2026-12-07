@@ -12821,3 +12821,307 @@ fn synthetic_markview_refuses_a_root_holding_an_aliased_token_file() {
         "{refused}"
     );
 }
+
+/// Owner prompts to a remote run, over the existing PROTOCOL 5 `prompt_run`.
+/// The queue is seeded into the hub's state file, which the hub resumes, so
+/// these tests exercise delivery rather than the enqueue route. All of it is
+/// synthetic: a real spoke process, a fake SSH relay and a fake Herdr.
+mod remote_owner_prompts {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    fn op(dir: &std::path::Path, request: serde_json::Value) -> serde_json::Value {
+        let mut stream = UnixStream::connect(dir.join("hub.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        json(&line)
+    }
+
+    struct Rig {
+        r: Remote,
+        run: String,
+        capture: std::path::PathBuf,
+        hold: std::path::PathBuf,
+    }
+    impl Rig {
+        fn hub_dir(&self) -> std::path::PathBuf {
+            self.r._dir.path().join("hub")
+        }
+        fn hub_env(&self) -> Vec<(&str, String)> {
+            vec![
+                ("FAKE_SSH_DOWN", self.r.down.to_str().unwrap().into()),
+                ("FAKE_SSH_PIDFILE", self.r.pids.to_str().unwrap().into()),
+                ("FAKE_SSH_PROMPT_HOLD", self.hold.to_str().unwrap().into()),
+            ]
+        }
+        fn panes(&self, terminal: &str, pane: &str, status: &str) {
+            write_pane_snapshot(
+                &self.r.panes,
+                serde_json::json!({"result":{"panes":[{"pane_id":pane,"terminal_id":terminal,"workspace_id":"w1","tab_id":"w1:t9","agent_status":status,"agent":"claude","agent_session":"sess-r","cwd":"/work"}]}}).to_string(),
+            )
+            .unwrap();
+        }
+        /// Restart the hub with `prompts` (request ID, text) queued for the run.
+        fn restart_with_queue(&mut self, prompts: &[(&str, &str)]) {
+            self.r.hub.child.kill().unwrap();
+            self.r.hub.child.wait().unwrap();
+            let path = self.hub_dir().join("state.json");
+            let mut state = json(&std::fs::read_to_string(&path).unwrap());
+            let now = 1_000u64;
+            state["deliveries"] = prompts
+                .iter()
+                .map(|(id, text)| {
+                    serde_json::json!({
+                        "request_id": id, "run_id": self.run, "origin": "owner",
+                        "state": "queued", "content": text, "content_hash": "seed",
+                        "salt": "seed", "created_ms": now, "updated_ms": now,
+                        "detail": "Queued until the run is verified idle"
+                    })
+                })
+                .collect();
+            std::fs::write(&path, state.to_string()).unwrap();
+            let env = self.hub_env();
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.r.hub = start_remote_hub(&self.hub_dir(), &self.r.spoke, &env);
+            self.r.cookie = login(&self.r.hub);
+            wait_host(&self.r.hub, &self.r.cookie, "the host to connect", |h| {
+                h["state"] == "connected"
+            });
+        }
+        fn records(&self) -> Vec<serde_json::Value> {
+            op(
+                &self.hub_dir(),
+                serde_json::json!({"op":"owner_prompts","run_id":self.run}),
+            )["owner_prompts"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+        fn states(&self) -> Vec<String> {
+            self.records()
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        p["request_id"].as_str().unwrap(),
+                        p["state"].as_str().unwrap()
+                    )
+                })
+                .collect()
+        }
+        fn wait_states(&self, want: &[&str]) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let got = self.states();
+                if got == want {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "wanted {want:?}, got {got:?}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        fn detail(&self, index: usize) -> String {
+            self.records()[index]["detail"].as_str().unwrap().into()
+        }
+        fn sends(&self) -> usize {
+            count(&self.r.spoke_log, "agent prompt")
+        }
+        fn journal(&self) -> serde_json::Value {
+            json(&std::fs::read_to_string(self.r._dir.path().join("spoke/journal.json")).unwrap())
+        }
+        fn link_down(&self) {
+            std::fs::write(&self.r.down, "").unwrap();
+            cut_relays(&self.r.pids);
+        }
+        /// For a short while, nothing is sent and the states do not change.
+        fn stays(&self, want: &[&str], sends: usize) {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until {
+                assert_eq!(self.states(), want);
+                assert_eq!(self.sends(), sends, "an unexpected prompt was typed");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// A running remote run on a connected spoke, busy until a test says so.
+    fn rig() -> Rig {
+        let capture_dir = tempfile::tempdir().unwrap();
+        let capture = capture_dir.path().join("typed");
+        let capture_path = capture.to_str().unwrap().to_string();
+        let r = remote(&[("FAKE_HERDR_PROMPT_CAPTURE", &capture_path)]);
+        // Keep the capture directory alive as long as the rig.
+        std::mem::forget(capture_dir);
+        wait_host(&r.hub, &r.cookie, "the host to connect", |h| {
+            h["state"] == "connected"
+        });
+        let mut rig = Rig {
+            hold: r._dir.path().join("hold-prompt"),
+            run: String::new(),
+            capture,
+            r,
+        };
+        rig.panes("term_new", "w1:p9", "working");
+        let ws = workstream(&rig.r.hub, &rig.r.cookie);
+        let (st, v) = remote_launch(&rig.r.hub, &rig.r.cookie, &ws, "/tmp");
+        assert_eq!(st, 200, "{v}");
+        rig.run = v["run"]["id"].as_str().unwrap().to_string();
+        wait_until("the run to be pinned and verified", || {
+            let run = run_view(&rig.r.hub, &rig.r.cookie, &rig.run);
+            run["status"] == "running"
+                && run["verification"]["state"] == "verified"
+                && run["agent_session"].is_string()
+        });
+        rig
+    }
+
+    #[test]
+    fn a_queued_prompt_is_sent_once_through_the_spoke_journal_and_never_again() {
+        let mut rig = rig();
+        rig.restart_with_queue(&[("req-1", "first remote prompt"), ("req-2", "second")]);
+        // Busy, so it waits and nothing is typed.
+        rig.stays(&["req-1:queued", "req-2:queued"], 0);
+        rig.panes("term_new", "w1:p9", "idle");
+        rig.wait_states(&["req-1:submitted", "req-2:queued"]);
+        assert_eq!(rig.sends(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&rig.capture).unwrap(),
+            "first remote prompt"
+        );
+        // The spoke journalled the key, and `Outcome` reports its result.
+        let journal = rig.journal();
+        assert_eq!(journal["owner-prompt:req-1"]["reply"]["ok"], true);
+        assert!(journal.get("owner-prompt:req-2").is_none(), "{journal}");
+        let outcome = spoke_rpc(
+            &rig.r.spoke,
+            serde_json::json!({"op":"outcome","request_id":"owner-prompt:req-1"}),
+        );
+        assert_eq!(outcome["data"]["found"], true, "{outcome}");
+        assert_eq!(outcome["data"]["reply"]["ok"], true, "{outcome}");
+        // The second waits behind the first until a turn is seen.
+        rig.stays(&["req-1:submitted", "req-2:queued"], 1);
+        rig.panes("term_new", "w1:p9", "working");
+        rig.wait_states(&["req-1:delivered", "req-2:queued"]);
+        // A restart keeps the records and types nothing twice.
+        rig.restart_keep();
+        rig.stays(&["req-1:delivered", "req-2:queued"], 1);
+        // Neither the spoke journal nor the hub ledger carries a body.
+        let journal =
+            std::fs::read_to_string(rig.r._dir.path().join("spoke/journal.json")).unwrap();
+        assert!(!journal.contains("first remote prompt"));
+        let ledger =
+            std::fs::read_to_string(rig.hub_dir().join("ledger.jsonl")).unwrap_or_default();
+        assert!(!ledger.contains("first remote prompt"));
+    }
+
+    #[test]
+    fn a_disconnected_spoke_holds_the_queue_and_the_head_reverifies_on_reconnect() {
+        let mut rig = rig();
+        rig.restart_with_queue(&[("req-1", "first"), ("req-2", "second")]);
+        rig.panes("term_new", "w1:p9", "idle");
+        rig.link_down();
+        wait_host(&rig.r.hub, &rig.r.cookie, "the host to go offline", |h| {
+            h["state"] == "unreachable"
+        });
+        // The run is idle on the host, but the host is offline: held, not sent.
+        wait_until("the named offline reason", || {
+            rig.detail(0).contains("Host offline")
+        });
+        rig.stays(&["req-1:queued", "req-2:queued"], 0);
+        // While away, the pane is replaced under the same pane ID.
+        rig.panes("term_other", "w1:p9", "idle");
+        std::fs::remove_file(&rig.r.down).unwrap();
+        wait_host(&rig.r.hub, &rig.r.cookie, "the host to reconnect", |h| {
+            h["state"] == "connected"
+        });
+        // The head reverifies terminal identity and refuses the replacement.
+        wait_until("the head to name the mismatch", || {
+            !rig.detail(0).contains("Host offline")
+        });
+        rig.stays(&["req-1:queued", "req-2:queued"], 0);
+        // Put the recorded terminal back: now it is verified and proceeds, once.
+        rig.panes("term_new", "w1:p9", "idle");
+        rig.wait_states(&["req-1:submitted", "req-2:queued"]);
+        assert_eq!(rig.sends(), 1);
+        assert_eq!(std::fs::read_to_string(&rig.capture).unwrap(), "first");
+    }
+
+    #[test]
+    fn a_target_replaced_on_a_remote_cell_never_receives_the_prompt() {
+        let mut rig = rig();
+        rig.restart_with_queue(&[("req-1", "must not land elsewhere")]);
+        // Same pane ID, different terminal.
+        rig.panes("term_other", "w1:p9", "idle");
+        rig.stays(&["req-1:queued"], 0);
+        assert!(rig.detail(0).contains("unverified") || rig.detail(0).contains("Target"));
+        // The recorded pane is gone and another pane holds an idle agent.
+        rig.panes("term_new", "w1:p10", "idle");
+        rig.stays(&["req-1:queued"], 0);
+        assert!(!rig.capture.exists(), "text was typed into another pane");
+    }
+
+    #[test]
+    fn a_lost_acknowledgment_with_the_spoke_unreachable_is_unknown_and_never_resent() {
+        let mut rig = rig();
+        std::fs::write(&rig.hold, "hold the successful reply").unwrap();
+        rig.restart_with_queue(&[("req-1", "first"), ("req-2", "second")]);
+        rig.panes("term_new", "w1:p9", "idle");
+        wait_until("the successful reply to be held", || {
+            rig.hold.with_extension("observed").exists()
+        });
+        assert_eq!(rig.sends(), 1);
+        // The reply is lost and the link stays down, so the hub cannot ask.
+        rig.link_down();
+        std::fs::remove_file(&rig.hold).unwrap();
+        rig.wait_states(&["req-1:unknown", "req-2:queued"]);
+        std::fs::remove_file(&rig.r.down).unwrap();
+        wait_host(&rig.r.hub, &rig.r.cookie, "the host to reconnect", |h| {
+            h["state"] == "connected"
+        });
+        // Not sent again, and the second prompt waits behind the uncertain head.
+        rig.stays(&["req-1:unknown", "req-2:queued"], 1);
+        rig.restart_keep();
+        rig.stays(&["req-1:unknown", "req-2:queued"], 1);
+    }
+
+    #[test]
+    fn a_lost_acknowledgment_is_settled_from_the_spoke_journal_when_it_can_be_read() {
+        let mut rig = rig();
+        std::fs::write(&rig.hold, "hold the successful reply").unwrap();
+        rig.restart_with_queue(&[("req-1", "first")]);
+        rig.panes("term_new", "w1:p9", "idle");
+        wait_until("the successful reply to be held", || {
+            rig.hold.with_extension("observed").exists()
+        });
+        // Cut only this connection; the host reconnects at once and is asked.
+        cut_relays(&rig.r.pids);
+        std::fs::remove_file(&rig.hold).unwrap();
+        rig.wait_states(&["req-1:submitted"]);
+        assert!(
+            rig.detail(0).contains("spoke recorded"),
+            "{}",
+            rig.detail(0)
+        );
+        rig.stays(&["req-1:submitted"], 1);
+    }
+
+    impl Rig {
+        /// Restart the hub without changing its queue.
+        fn restart_keep(&mut self) {
+            self.r.hub.child.kill().unwrap();
+            self.r.hub.child.wait().unwrap();
+            let env = self.hub_env();
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.r.hub = start_remote_hub(&self.hub_dir(), &self.r.spoke, &env);
+            self.r.cookie = login(&self.r.hub);
+            wait_host(&self.r.hub, &self.r.cookie, "the host to connect", |h| {
+                h["state"] == "connected"
+            });
+        }
+    }
+}
