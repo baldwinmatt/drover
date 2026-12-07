@@ -200,6 +200,39 @@ assert.match(await page.$eval(`[data-batch-record="${batch}"] [data-batch-state=
  assert.equal((await runs()).length,runsBefore,'nothing launches after the tab closes');assert.equal(status(31),'open');assert.equal(status(32),'open');
  assert.equal(hooks.launchPosts[rid(closeBatch,31)]??0,0);assert.equal(hooks.launchPosts[rid(closeBatch,32)]??0,0);
  checks.push('closing the tab stops the batch at once; no row launches afterwards');
+ // A failed run that was accepted is not "failed before launch"; the hub's claim wording drives the claim states.
+ // Synthetic: real accepted runs, with the status reply rewritten in the page to the failure under test.
+ const claimRefusedRun=(await runs()).find(r=>r.source_request_id===rid(batch,3));assert(claimRefusedRun,'the refused claim left a run record');
+ const refusedDetail=(await api('/runs/'+claimRefusedRun.id+'/detail/v1')).run.detail;
+ assert.equal(await page.evaluate(d=>batchHubWording.claimRefused.test(d),refusedDetail),true,'the UI constant matches the hub wording: '+refusedDetail);
+ await page.evaluate(()=>{const o=window.fetch.bind(window);window.statusPatch={};window.fetch=async(i,opt)=>{const r=await o(i,opt);const m=String(i).match(/\/api\/source-launches\/([^/?]+)$/);if(m&&window.statusPatch[m[1]]){const b=await r.json();b.run={...b.run,...window.statusPatch[m[1]]};return new Response(JSON.stringify(b),{status:200,headers:{'content-type':'application/json'}});}return r;};});
+ await page.evaluate((patches)=>{Object.assign(window.statusPatch,patches);},{
+  [rid(hubBatch,9)]:{status:'failed',source_stage:'starting',detail:'Herdr started the agent and the pane then failed'},
+  [rid(authBatch,12)]:{status:'failed',source_stage:'released',detail:'Launch refused before any input reached the shell'},
+  [rid(closeBatch,30)]:{status:'failed',detail:'Ticket claim outcome unknown; nothing launched; reconciling own claim: link lost'},
+  [rid(batch,1)]:{status:'failed',detail:'Ticket claim refused; nothing launched: tracker changed'}});
+ const stale=page.evaluate((map,rows)=>{for(const k of Object.keys(localStorage))if(k.startsWith('drover.batchLaunch:'))localStorage.removeItem(k);localStorage.setItem('drover.batchLaunch:bclass',JSON.stringify({batch_id:'bclass',map_id:map,rows:rows.map(([ticket,request_id])=>({ticket,request_id,state:'starting',detail:''}))}));},map,[[1,rid(batch,1)],[9,rid(hubBatch,9)],[12,rid(authBatch,12)],[30,rid(closeBatch,30)]]);
+ await stale;
+ await page.evaluate(async id=>{go('map:'+id);render();},map);await openPanel(page,33);
+ await page.waitForFunction(()=>![...document.querySelectorAll('[data-batch-record="bclass"] [data-batch-state]')].some(e=>['starting','pending'].includes(e.dataset.state)),{timeout:20000});
+ assert.deepEqual(await ends(page,'bclass'),{1:'claim refused',9:'started',12:'failed before launch',30:'outcome unknown'});
+ assert.match(await page.$eval('[data-batch-record="bclass"] [data-batch-state="9"]',e=>e.textContent),/failed.*open run/);
+ checks.push('a run that failed after it was accepted is shown started with its failure and run link, never failed before launch');
+ // "Already started" needs a live Drover run of this ticket holding the claim.
+ const held=await page.evaluate(async map=>{
+  await refresh(true);
+  const t=mapOf(map).snapshot.tickets.find(x=>x.number===1),run=D.runs.find(r=>r.source_request_id===t.claim);
+  const patched=(o,patch,fn)=>{const old={};for(const k in patch){old[k]=o[k];o[k]=patch[k];}try{return fn();}finally{Object.assign(o,old);}};
+  const out={hasRun:!!run,claim:t.claim,drover:t.drover_claim,live:!!batchHeld(map,1)};
+  out.archived=patched(run,{archived_ms:Date.now()},()=>!!batchHeld(map,1));
+  out.finished=patched(run,{completed_ms:Date.now()},()=>!!batchHeld(map,1));
+  out.external=patched(t,{claim:'external-claimant',drover_claim:false},()=>!!batchHeld(map,1));
+  const row={ticket:1,state:'changed since preview',detail:'the ticket changed'};
+  const old=run.source_request_id;run.source_request_id='unrelated';
+  try{out.noRunHeld=!!batchHeld(map,1);await batchMarkHeld(map,row,false);}finally{run.source_request_id=old;}
+  out.row=row.state;return out;},map);
+ assert.deepEqual(held,{hasRun:true,claim:held.claim,drover:true,live:true,archived:false,finished:false,external:false,noRunHeld:false,row:'changed since preview'});
+ checks.push('already started requires a live run holding Drover\'s own claim; archived, finished, external or run-less claims are not, and changed since preview is never overwritten');
  // Reload reconciliation through SourceLaunchStatus without resending is covered by batch-preview.test.mjs
  // ("reload reconciles through the launch status without resending"); Check again above exercised it with a real accepted run.
  assert.deepEqual(errors,[]);
