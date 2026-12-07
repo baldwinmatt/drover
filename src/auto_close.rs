@@ -115,8 +115,10 @@ pub fn evaluate(
     );
     rule(
         "input",
-        !run.controls_unsettled() && run.uncertain_input_ids().is_empty(),
-        "An input or control outcome is unresolved",
+        !run.controls_unsettled()
+            && run.uncertain_input_ids().is_empty()
+            && !data.prompt_in_flight(&run.id, now),
+        "An input or control outcome is unresolved, or an owner prompt is being delivered",
     );
     let result_reason = match run.completion_outcome {
         Some(crate::state::CompletionOutcome::Blocked) => "The agent explicitly reports a blocker",
@@ -823,6 +825,38 @@ mod tests {
             100_000
         )
         .eligible());
+    }
+    #[test]
+    fn an_owner_prompt_in_flight_fails_the_input_rule_until_it_settles() {
+        let (_dir, mut store, run) = fixture();
+        let other = store
+            .create_run(&run.workstream_id, "codex", "/tmp", "other")
+            .unwrap();
+        assert!(policy(&store.data, &run, true, Ok(None)).eligible());
+        store
+            .enqueue_owner_prompt(&run.id, "req-1", "follow up")
+            .unwrap();
+        // Queued prompts are not typed yet; the pane is untouched.
+        store.data.deliveries[0].state = crate::state::DeliveryState::Submitted;
+        store.data.deliveries[0].updated_ms = 99_000;
+        let held = policy(&store.data, &run, true, Ok(None));
+        assert!(!held.eligible());
+        assert!(held.reason().contains("owner prompt"), "{}", held.reason());
+        store.data.deliveries[0].state = crate::state::DeliveryState::Delivered;
+        store.data.deliveries[0].updated_ms = 100_000 - 1_000;
+        assert!(!policy(&store.data, &run, true, Ok(None)).eligible());
+        store.data.deliveries[0].updated_ms = 100_000 - crate::state::DELIVERY_SETTLE_MS;
+        assert!(policy(&store.data, &run, true, Ok(None)).eligible());
+        store.data.deliveries[0].state = crate::state::DeliveryState::Submitted;
+        let unrelated = policy(&store.data, &other, true, Ok(None));
+        assert!(
+            unrelated
+                .rules
+                .iter()
+                .find(|r| r.name == "input")
+                .unwrap()
+                .passed
+        );
     }
     #[test]
     fn source_freshness_answer_review_and_context_changes_cancel_the_grace() {

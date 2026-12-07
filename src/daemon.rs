@@ -3965,13 +3965,27 @@ impl Hub {
         let exited_approval_pending = run.pending_exited_approval();
         let native_request_pending = run.pending_native_approval();
         // An owner prompt whose delivery is unknown is uncertain input too.
-        let uncertain_prompt = self.store.lock().unwrap().data.unresolved_prompt(&run.id);
+        let (uncertain_prompt, prompt_in_flight) = {
+            let store = self.store.lock().unwrap();
+            (
+                store.data.unresolved_prompt(&run.id),
+                store.data.prompt_in_flight(&run.id, crate::state::now_ms()),
+            )
+        };
         let gated = |action| {
             if uncertain_prompt {
                 crate::run_controls::Capability {
                     enabled: false,
                     method: None,
                     reason: "Reconcile uncertain input before another control action".into(),
+                }
+            } else if prompt_in_flight {
+                // No other input may be typed behind an owner prompt that is
+                // still being delivered or settling.
+                crate::run_controls::Capability {
+                    enabled: false,
+                    method: None,
+                    reason: "An owner prompt is being delivered".into(),
                 }
             } else {
                 crate::run_controls::capability(&run, pane, proof.as_ref(), action)
@@ -16890,6 +16904,49 @@ esac
         let error = rig.send("req-1", "x").await.unwrap_err().to_string();
         assert!(error.contains("unverified"), "{error}");
         assert!(rig.sends().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exit_and_interrupt_wait_while_an_owner_prompt_is_being_delivered() {
+        let rig = PromptRig::new("working");
+        rig.send("req-1", "first").await.unwrap();
+        rig.status("idle");
+        rig.hub.deliver_owner_prompts().await;
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        for capability in [&controls.exit, &controls.interrupt] {
+            assert!(!capability.enabled, "{}", capability.reason);
+            assert!(
+                capability
+                    .reason
+                    .contains("owner prompt is being delivered"),
+                "{}",
+                capability.reason
+            );
+        }
+        // Delivered under the settle window still waits; past it the hold ends.
+        {
+            let mut store = rig.hub.store.lock().unwrap();
+            let record = &mut store.data.deliveries[0];
+            record.state = DeliveryState::Delivered;
+            record.updated_ms = crate::state::now_ms();
+        }
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(controls
+            .exit
+            .reason
+            .contains("owner prompt is being delivered"));
+        rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
+            crate::state::now_ms() - crate::state::DELIVERY_SETTLE_MS - 1;
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(
+            !controls
+                .exit
+                .reason
+                .contains("owner prompt is being delivered"),
+            "{}",
+            controls.exit.reason
+        );
     }
 
     #[tokio::test]
