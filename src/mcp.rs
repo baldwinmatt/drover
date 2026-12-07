@@ -1456,4 +1456,34 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+
+    #[test]
+    fn launch_files_are_private_even_when_left_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = dir.path().join("mcp");
+        std::fs::create_dir(&mcp).unwrap();
+        let run = "run_0123456789abcdef";
+        let files = [
+            mcp.join(format!("{run}.json")),
+            mcp.join(format!("{run}.guidance.txt")),
+        ];
+        for file in &files {
+            std::fs::write(file, "old").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        launch_setup(
+            &mcp,
+            Path::new("/usr/bin/drover"),
+            &dir.path().join("s.sock"),
+            run,
+            "claude",
+        )
+        .unwrap();
+        for file in &files {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}: {mode:o}", file.display());
+            assert_ne!(std::fs::read_to_string(file).unwrap(), "old");
+        }
+    }
 }

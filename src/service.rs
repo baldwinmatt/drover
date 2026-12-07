@@ -1522,4 +1522,34 @@ mod durability_tests {
             "retry sees no service"
         );
     }
+
+    #[test]
+    fn a_failed_first_write_removes_the_record_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.json");
+        let error = {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            write_private(&path, b"new").unwrap_err()
+        };
+        assert!(
+            format!("{error:#}").contains("restoring service record after directory sync failure"),
+            "{error:#}"
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_restored_record_is_private_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.json");
+        write_private(&path, b"old").unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            write_private(&path, b"new").unwrap_err();
+        }
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

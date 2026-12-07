@@ -344,4 +344,44 @@ mod durability_tests {
         let _fault = crate::DirectorySyncFault::inject(libc::EINVAL);
         publish_locator(dir.path(), &socket).unwrap();
     }
+
+    #[test]
+    fn the_locator_is_private_and_lands_despite_a_sync_error_without_a_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        std::fs::write(&socket, b"").unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            publish_locator(dir.path(), &socket).unwrap_err();
+        }
+        let path = crate::state::login_control_path(dir.path());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+        assert!(
+            control_socket(dir.path()).is_ok(),
+            "the locator is readable"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "only the socket and the locator: {names:?}");
+    }
+
+    #[test]
+    fn a_failed_locator_rename_removes_its_temp_file_and_is_not_a_landed_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        std::fs::write(&socket, b"").unwrap();
+        let path = crate::state::login_control_path(dir.path());
+        std::fs::create_dir(&path).unwrap();
+        let error = publish_locator(dir.path(), &socket).unwrap_err();
+        assert!(error.downcast_ref::<crate::ChangeLanded>().is_none());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no temp file left: {names:?}");
+    }
 }

@@ -4661,4 +4661,123 @@ mod durability_tests {
         assert_eq!(store.data.projects.len(), 1, "memory must roll back");
         assert_eq!(store.storage_warning(), None);
     }
+    #[test]
+    fn a_leftover_world_readable_temp_file_ends_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, "old").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        store.create_project("Private").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+        assert!(!tmp.exists(), "the temp file was renamed over the state");
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_the_fixed_temp_file_behind() {
+        // Pinned as it is today: the state writer never removes its temp file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        store.create_project("Before").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        store.create_project("Lost").unwrap_err();
+        assert!(path.with_extension("json.tmp").is_file());
+        assert_eq!(store.data.projects.len(), 1, "memory rolled back");
+    }
+
+    fn remote_fixture() -> (tempfile::TempDir, PathBuf, Store, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run(&workstream.id, "claude", "/tmp", "demo")
+            .unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.host = "linux".into();
+                r.spoke_id = Some("spoke".into());
+                r.pane_id = Some("pane".into());
+                r.terminal_id = Some("terminal".into());
+            })
+            .unwrap();
+        (dir, path, store, run.id)
+    }
+
+    fn remote_status(
+        run_id: &str,
+        id: &str,
+        message: &str,
+        pinned: bool,
+    ) -> crate::remote_mcp::RemoteEvent {
+        crate::remote_mcp::RemoteEvent {
+            sequence: 1,
+            id: id.into(),
+            run_id: run_id.into(),
+            emitted_ms: 1,
+            instance: pinned.then(|| crate::remote_mcp::RemoteInstance {
+                pane_id: "pane".into(),
+                terminal_id: "terminal".into(),
+                agent_session: Some("pinned conversation".into()),
+            }),
+            payload: crate::remote_mcp::RemotePayload::Status {
+                message: message.into(),
+                completed: false,
+                completion_outcome: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_failed_save_rolls_back_a_remote_event_and_a_retry_persists() {
+        let (dir, path, mut store, run) = remote_fixture();
+        let before = store.data.clone();
+        let jam = dir.path().join("state.json.tmp");
+        std::fs::create_dir(&jam).unwrap();
+        let event = remote_status(&run, "event-1", "Working", true);
+        store
+            .apply_remote_event("linux", "spoke", "demo", &event)
+            .unwrap_err();
+        assert_eq!(store.data, before, "the event and its receipt roll back");
+        std::fs::remove_dir(&jam).unwrap();
+        store
+            .apply_remote_event("linux", "spoke", "demo", &event)
+            .unwrap();
+        let reopened = Store::open(path).unwrap();
+        assert!(reopened.remote_event_seen("spoke", "event-1"));
+        assert_eq!(
+            reopened.data.runs[0].agent_session.as_deref(),
+            Some("pinned conversation")
+        );
+    }
+
+    #[test]
+    fn a_remote_event_that_fails_after_mutating_is_rolled_back() {
+        // Audit: apply_remote_event restores on any error, not only a save error.
+        let (_dir, _path, mut store, run) = remote_fixture();
+        let before = store.data.clone();
+        let event = remote_status(&run, "event-2", "   ", true);
+        store
+            .apply_remote_event("linux", "spoke", "demo", &event)
+            .unwrap_err();
+        assert_eq!(store.data, before, "the pinned conversation rolls back");
+        assert!(!store.remote_event_seen("spoke", "event-2"));
+    }
+
+    #[test]
+    fn a_failed_report_save_rolls_back_the_completion() {
+        let (dir, _path, mut store, run) = remote_fixture();
+        let before = store.data.clone();
+        std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+        store.report_completion(&run, "Done", true).unwrap_err();
+        assert_eq!(store.data, before);
+        assert!(store.report_completion("missing", "Done", true).is_err());
+        assert_eq!(store.data, before, "an unknown run changes nothing");
+    }
 }

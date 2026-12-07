@@ -1047,4 +1047,35 @@ mod tests {
         assert!(a.starts_with("spoke_"));
         assert_eq!(load_or_create_id(dir.path()).unwrap(), a);
     }
+
+    #[test]
+    fn a_failed_directory_sync_reports_an_error_with_the_new_journal_on_disk() {
+        // Pinned as it is today: Err is returned although the rename landed.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        let mut journal = Journal::open(path.clone()).unwrap();
+        journal
+            .entries
+            .insert("run:start".into(), JournalEntry { reply: None });
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            assert!(journal.save().is_err());
+        }
+        assert!(Journal::open(path.clone())
+            .unwrap()
+            .entries
+            .contains_key("run:start"));
+        let _fault = crate::DirectorySyncFault::inject(libc::EOPNOTSUPP);
+        journal.save().unwrap();
+    }
+
+    #[test]
+    fn a_failed_journal_rename_leaves_the_fixed_temp_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        let journal = Journal::open(path.clone()).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(journal.save().is_err());
+        assert!(path.with_extension("json.tmp").is_file());
+    }
 }

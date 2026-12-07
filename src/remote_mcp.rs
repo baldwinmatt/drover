@@ -2976,4 +2976,127 @@ mod durability_tests {
         let _fault = crate::DirectorySyncFault::inject(libc::EOPNOTSUPP);
         private_json(&path, &1).unwrap();
     }
+
+    #[test]
+    fn private_json_lands_the_file_before_reporting_a_directory_sync_error() {
+        // Pinned as it is today: Err is returned although the rename landed.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.json");
+        let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+        assert!(private_json(&path, &1).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1");
+    }
+
+    #[test]
+    fn private_json_makes_a_leftover_world_readable_temp_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.json");
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, "old").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        private_json(&path, &1).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn a_failed_private_json_rename_leaves_the_fixed_temp_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(private_json(&path, &1).is_err());
+        assert!(path.with_extension("json.tmp").is_file());
+    }
+
+    #[test]
+    fn an_edit_restores_memory_even_though_the_landed_file_keeps_the_change() {
+        // Pinned surprising behavior (owner: do not change here): a directory
+        // sync error after the rename makes edit() restore memory, so disk
+        // holds the new data and memory the old.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-state.json");
+        let mut durable = Durable::open(path.clone()).unwrap();
+        let before = durable.data.next_sequence;
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            assert!(durable
+                .edit(|data| {
+                    data.next_sequence += 10;
+                    Ok(())
+                })
+                .is_err());
+        }
+        assert_eq!(durable.data.next_sequence, before, "memory restored");
+        assert_eq!(
+            Durable::open(path).unwrap().data.next_sequence,
+            before + 10,
+            "disk kept the landed change"
+        );
+    }
+
+    fn conflict(question: &str) -> AnswerConflict {
+        AnswerConflict {
+            run_id: "run".into(),
+            question_id: question.into(),
+            answered_ms: 1,
+            conflict_ms: 2,
+        }
+    }
+
+    fn full_conflict_file(dir: &Path) -> PathBuf {
+        let path = dir.join(ANSWER_CONFLICTS_FILE);
+        let lines: String = (0..MAX_ANSWER_CONFLICTS)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&conflict(&format!("q{i}"))).unwrap()
+                )
+            })
+            .collect();
+        std::fs::write(&path, lines).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_answer_conflict_rewrite_is_best_effort_and_lands_despite_a_sync_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_conflict_file(dir.path());
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            record_answer_conflict(dir.path(), conflict("newest"));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"newest\""), "the rewrite landed");
+        assert!(!text.contains("\"q0\""), "the oldest record was dropped");
+        assert_eq!(text.lines().count(), MAX_ANSWER_CONFLICTS);
+    }
+
+    #[test]
+    fn a_leftover_temp_file_keeps_its_mode_in_the_answer_conflict_rewrite() {
+        // Pinned surprising behavior: unlike private_json, this rewrite does
+        // not tighten a leftover temp file, so a 0o644 temp stays 0o644.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_conflict_file(dir.path());
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, "old").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        record_answer_conflict(dir.path(), conflict("newest"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "{mode:o}");
+    }
+
+    #[test]
+    fn the_answer_conflict_append_makes_a_wider_existing_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ANSWER_CONFLICTS_FILE);
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        record_answer_conflict(dir.path(), conflict("first"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("first"));
+    }
 }
