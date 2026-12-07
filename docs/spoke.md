@@ -6,7 +6,7 @@ This page is the one place for setting up, upgrading and diagnosing a managed ex
 
 | Setting | Default | Override |
 | --- | --- | --- |
-| Spoke state directory (spoke ID, operation journal, outbox, private MCP state, `answer-conflicts.jsonl`) | `$HOME/.drover/spoke` on the execution host | `drover spoke --state-dir` |
+| Spoke state directory (spoke ID, operation journal, outbox, private MCP state, `answer-conflicts.jsonl`, `markview/`) | `$HOME/.drover/spoke` on the execution host | `drover spoke --state-dir` |
 | Spoke socket | `<spoke state dir>/spoke.sock` | `drover spoke --socket`. The hub's relay looks in `$HOME/.drover/spoke/spoke.sock` unless told otherwise, so a custom spoke `--state-dir` or `--socket` needs a matching hub `--spoke-socket` |
 | Herdr instance on the execution host | the host's normal instance (the spoke passes session `default`) | `drover spoke --herdr-session <name>` (a named session never falls back to the normal one) |
 | Herdr executable (spoke) | `herdr` | `drover spoke --herdr-bin` |
