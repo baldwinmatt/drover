@@ -126,7 +126,7 @@ try{
  await select(`${card} button[data-markview-open]`);
  await page.waitForSelector(`${card} [data-markview-forward="command"]`,{timeout:30000});
  let rs=(await api('/artifacts')).artifact_data.markview.sessions.find(x=>x.host==='linux');
- const expected=`ssh -N -L 127.0.0.1:${rs.port}:127.0.0.1:${rs.port} fakehost`;
+ const expected=`ssh -N -L 127.0.0.1:${rs.port}:127.0.0.1:${rs.port} -- fakehost`;
  assert.equal(await page.$eval(`${card} code[data-markview-forward-command]`,e=>e.textContent),expected);
  assert.equal(await page.$eval(`${card} code[data-markview-forward-command]`,e=>e.children.length),0,'the command is text, never markup');
  assert(await page.$eval(`${card} [data-markview-forward="command"]`,e=>/read-only page/i.test(e.textContent)),'the same-port rule is stated');
@@ -142,7 +142,7 @@ try{
  assert(await page.$eval(`${card} [data-copy-forward]`,e=>/Copied/.test(e.textContent)&&document.activeElement===e),'poll re-render keeps copied state and focus');
  await select(`${card} [data-stop-markview]`);await page.waitForFunction(c=>!document.querySelector(c+' [data-markview-session]'),{timeout:15000,polling:100},card);
  // Declared on the hub: the hub starts the forward and records it; no command to run.
- await stopHub();hubEnv={DROVER_BROWSER_ON_HUB:'1'};await start();
+ await stopHub();hubEnv={DROVER_BROWSER_ON_HUB:'1',DROVER_TEST_REMOTE_SHARES_LOOPBACK:'1'};await start();
  await page.bringToFront();await page.reload();await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');await page.evaluate(()=>refresh(true));await page.waitForSelector(card);await waitUp();
  await select(`${card} button[data-markview-open]`);
  await page.waitForSelector(`${card} [data-markview-forward="running"]`,{timeout:30000});

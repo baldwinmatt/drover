@@ -14153,8 +14153,11 @@ impl MarkviewRemote {
         let mut env = vec![("DROVER_MARKVIEW_BIN", tools_bin.as_str())];
         env.extend_from_slice(spoke_env);
         let spoke = start_spoke(&p.join("spoke"), &env);
+        let (down, pids) = (p.join("ssh-down"), p.join("ssh-pids"));
         let mut hub_env = hub_env.to_vec();
         hub_env.push(("FAKE_HERDR_LOG", "/dev/null"));
+        hub_env.push(("FAKE_SSH_DOWN", down.to_str().unwrap()));
+        hub_env.push(("FAKE_SSH_PIDFILE", pids.to_str().unwrap()));
         let extra: Vec<String> = [
             "--host",
             "linux=fakehost",
@@ -14293,7 +14296,7 @@ fn synthetic_remote_markview_without_a_declared_browser_shows_the_exact_ssh_comm
     assert_eq!(session["forward"]["state"], "command");
     assert_eq!(
         session["forward"]["command"],
-        format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} fakehost")
+        format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} -- fakehost")
     );
     assert!(session["forward"]["detail"]
         .as_str()
@@ -14356,7 +14359,7 @@ fn synthetic_remote_markview_starts_a_hub_forward_only_when_the_browser_is_decla
     assert_eq!(opened["session"]["forward"]["state"], "running");
     let forward = recorded_session(&r.hub_dir, &id).forward.unwrap();
     assert!(forward.pid > 0 && forward.process.is_some());
-    let expected = format!("-L 127.0.0.1:{port}:127.0.0.1:{port} fakehost");
+    let expected = format!("-L 127.0.0.1:{port}:127.0.0.1:{port} -- fakehost");
     let listing = process_listing(forward.pid as u64);
     assert!(
         listing.contains("-N")
@@ -14456,7 +14459,7 @@ fn synthetic_remote_markview_port_mismatch_is_a_read_only_page_failure_state() {
     let port = opened["session"]["port"].as_u64().unwrap();
     assert_eq!(
         forward["command"],
-        format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} fakehost")
+        format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} -- fakehost")
     );
     assert_eq!(forward["pid"], 0);
     // The session stays recorded so the owner can stop it; no forward process is left.
@@ -14699,4 +14702,39 @@ fn synthetic_remote_markview_a_forward_lost_after_open_is_shown_without_a_reopen
     assert!(shown["ended_ms"].is_null());
     assert_eq!(r.forwards().len(), 1);
     stop_markview(&r.hub, &r.cookie, &id);
+}
+
+#[test]
+fn synthetic_remote_markview_stop_with_the_spoke_offline_keeps_the_record_and_retries() {
+    let r = MarkviewRemote::new(&[], &[]);
+    let docs = r.docs("offline");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (_, opened) = r.open(&artifact, false);
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    let port = opened["session"]["port"].as_u64().unwrap();
+    let (down, pids) = (r.dir.path().join("ssh-down"), r.dir.path().join("ssh-pids"));
+    std::fs::write(&down, "").unwrap();
+    cut_relays(&pids);
+    let (status, refused) = stop_markview(&r.hub, &r.cookie, &id);
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("not reachable"),
+        "{refused}"
+    );
+    // Nothing was signaled or forgotten: the record and the process remain.
+    assert!(r
+        .sessions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == id.as_str() && s["ended_ms"].is_null()));
+    assert!(markview_port_open(port));
+    std::fs::remove_file(&down).unwrap();
+    wait_host(&r.hub, &r.cookie, "the host to reconnect", |h| {
+        h["state"] == "connected"
+    });
+    let (status, stopped) = stop_markview(&r.hub, &r.cookie, &id);
+    assert_eq!(status, 200, "{stopped}");
+    assert!(!markview_port_open(port));
 }

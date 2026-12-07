@@ -8961,17 +8961,24 @@ impl Hub {
                 && av::spoke_session_sane(&session),
             "Host {host} returned a Markview session that does not match the request, so Drover ignored it."
         );
-        if let Some(old) = existing.as_ref().filter(|_| !opened.reused) {
-            self.store.lock().unwrap().markview_end(
-                &old.id,
-                "source changed or listener lost",
-                None,
-            )?;
-            if let Err(why) = self.stop_session_forward(old).await {
-                eprintln!(
-                    "Markview forward of ended session {} was not stopped: {why}",
+        // The old record goes only when the spoke confirms its process is stopped or gone,
+        // and only after its own forward is stopped; otherwise it stays so a later stop can run.
+        if let Some(old) = existing
+            .as_ref()
+            .filter(|_| !opened.reused && opened.old_ended)
+        {
+            match self.stop_session_forward(old).await {
+                Ok(()) => {
+                    self.store.lock().unwrap().markview_end(
+                        &old.id,
+                        "source changed or listener lost",
+                        None,
+                    )?;
+                }
+                Err(why) => eprintln!(
+                    "Markview forward of replaced session {} was not stopped: {why}; its record is kept",
                     old.id
-                );
+                ),
             }
         }
         if opened.reused {
@@ -9009,12 +9016,20 @@ impl Hub {
                 return Err(e);
             }
         }
-        let forward = self
-            .ensure_forward(&link, &session, on_hub)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("The session is open on {host}, but its forward failed: {e:#}")
-            })?;
+        // The session already has a record, so a forward problem is a warning on the card,
+        // never a failed open; an old forward that could not be stopped keeps its record.
+        let forward = match self.ensure_forward(&link, &session, on_hub).await {
+            Ok(forward) => forward,
+            Err(e) => {
+                let mut kept = session.forward.clone().unwrap_or_else(|| {
+                    av::forward_note("failed", &link.cfg.target, session.port, "")
+                });
+                kept.detail = av::bounded_text(&format!(
+                    "The session is open on {host}, but its forward could not be set up: {e:#}. Open it again, or run the command below on your browser machine."
+                ));
+                kept
+            }
+        };
         self.store
             .lock()
             .unwrap()
@@ -9033,6 +9048,11 @@ impl Hub {
         use crate::artifacts as av;
         let (target, port) = (link.cfg.target.clone(), session.port);
         if !on_hub {
+            // A forward this hub started earlier must be stopped, through its recorded
+            // identity and exact argv, before its record is replaced by a command note.
+            if let Err(why) = self.stop_session_forward(session).await {
+                anyhow::bail!("could not stop the earlier forward: {why}");
+            }
             return Ok(av::forward_note(
                 "command",
                 &target,
@@ -9076,6 +9096,14 @@ impl Hub {
                 "The configured ssh program has whitespace in its path, so Drover cannot verify the forward it would start. Run the command below yourself.",
             ));
         }
+        // Under the same-machine test fixture the source host's own listener shares this
+        // loopback; no real deployment sets this.
+        let ignore = std::env::var_os("DROVER_TEST_REMOTE_SHARES_LOOPBACK").map(|_| session.pid);
+        if let Some(reason) =
+            tokio::task::spawn_blocking(move || av::port_conflict(port, ignore)).await?
+        {
+            return Ok(av::forward_note("port_mismatch", &target, port, reason));
+        }
         let args = av::forward_args(&target, port);
         let mut child = match tokio::process::Command::new(&ssh_bin)
             .args(&args)
@@ -9115,12 +9143,25 @@ impl Hub {
                 });
                 break;
             }
-            // A listener alone proves nothing: another program could hold the port while
-            // ssh fails to bind it. ssh must also stay up through a short grace period.
+            // An open port alone proves nothing: ssh binds its listener only after it has
+            // connected, and another program may already hold the port. The listener must
+            // belong to the spawned PID. Where the platform cannot say (no lsof), the
+            // pre-spawn check and a grace period are the only evidence; that residual
+            // window is documented.
             if av::markview_port_open(port) {
                 let settled = *listening.get_or_insert_with(std::time::Instant::now);
-                if settled.elapsed() >= Duration::from_millis(400) {
-                    break;
+                let proof =
+                    tokio::task::spawn_blocking(move || av::listener_proof(port, pid, ignore))
+                        .await?;
+                match proof {
+                    av::Proof::Owned => break,
+                    av::Proof::Foreign => {
+                        av::kill_unfinished_start(pid);
+                        problem = Some(("port_mismatch", format!("Read-only page: another program holds port {port} on this machine, so the browser cannot reach Markview through the forward on the same port number. Free the port and open it again.")));
+                        break;
+                    }
+                    av::Proof::Unproven if settled.elapsed() >= Duration::from_millis(400) => break,
+                    _ => {}
                 }
             }
             if std::time::Instant::now() >= deadline {
@@ -9266,10 +9307,59 @@ impl Hub {
                     None,
                 )
             }
+            "match" => {
+                self.note_lost_forward(&session, &link).await;
+                return;
+            }
             _ => return,
         };
         if let Err(e) = ended {
             eprintln!("Markview session bookkeeping failed: {e:#}");
+        }
+    }
+    /// A hub-started forward that died, or no longer verifies as Drover's, is shown as
+    /// failed with the command to run. It is never signaled or restarted silently.
+    async fn note_lost_forward(
+        &self,
+        session: &crate::artifacts::MarkviewSession,
+        link: &Arc<crate::host::Link>,
+    ) {
+        use crate::artifacts as av;
+        let Some(forward) = session
+            .forward
+            .clone()
+            .filter(|f| f.state == "running" && f.pid > 0)
+        else {
+            return;
+        };
+        let probe = forward.clone();
+        let Ok(check) =
+            tokio::task::spawn_blocking(move || av::check_forward_process(&probe)).await
+        else {
+            return;
+        };
+        if matches!(
+            check,
+            av::ProcessCheck::Match | av::ProcessCheck::Unknown(_)
+        ) {
+            return;
+        }
+        let note = av::forward_note(
+            "failed",
+            &link.cfg.target,
+            forward.port,
+            format!(
+                "Forward lost: the ssh forward on port {} is no longer running, so the browser cannot reach Markview and the page is unreachable or read-only. Open it again to rebuild it, or run the command below on your browser machine.",
+                forward.port
+            ),
+        );
+        if let Err(e) = self
+            .store
+            .lock()
+            .unwrap()
+            .markview_set_forward(&session.id, Some(note))
+        {
+            eprintln!("Markview forward state could not be saved: {e:#}");
         }
     }
     async fn stop_markview(&self, session_id: &str) -> Result<()> {
@@ -10798,6 +10888,28 @@ fn release_error_is_permanent(error: &HerdrError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_old_spoke_and_an_offline_host_give_actionable_markview_errors() {
+        let old = Hub::remote_markview_error(
+            "linux",
+            crate::herdr::HerdrError {
+                kind: "spoke_unsupported".into(),
+                message: "host does not recognize `markview_open` (build x)".into(),
+            },
+        )
+        .to_string();
+        assert!(old.contains("markview_open") && old.contains("Upgrade Drover on host linux"));
+        let offline = Hub::remote_markview_error(
+            "linux",
+            crate::herdr::HerdrError {
+                kind: "host_unreachable".into(),
+                message: "connection refused".into(),
+            },
+        )
+        .to_string();
+        assert!(offline.contains("not reachable") && offline.contains("not changed"));
+    }
+
     #[tokio::test]
     async fn oversized_request_is_rejected_before_contacting_the_daemon() {
         let result = call(

@@ -542,8 +542,9 @@ impl Spoke {
                 if !crate::artifacts::spoke_session_sane(&session) {
                     return bad_markview("not a session this spoke could have started");
                 }
+                let dir = self.state_dir.clone();
                 match tokio::task::spawn_blocking(move || {
-                    crate::artifacts::spoke_stop_markview(&session)
+                    crate::artifacts::spoke_stop_markview(&dir, &session)
                 })
                 .await
                 {

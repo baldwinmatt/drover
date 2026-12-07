@@ -2226,12 +2226,13 @@ pub fn forward_args(target: &str, port: u16) -> Vec<String> {
     .map(|s| s.to_string())
     .collect();
     args.push(format!("127.0.0.1:{port}:127.0.0.1:{port}"));
+    args.push("--".to_string());
     args.push(target.to_string());
     args
 }
 /// The command to run on the browser machine when the hub is not that machine.
 pub fn forward_command(target: &str, port: u16) -> String {
-    format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} {target}")
+    format!("ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} -- {target}")
 }
 /// Whether nothing is bound to this loopback port on this machine.
 pub fn port_is_free(port: u16) -> bool {
@@ -2328,24 +2329,80 @@ pub enum Listeners {
     /// The platform tool is missing or failed, so ownership cannot be proven.
     Unknown,
 }
-pub fn listeners_with(_bin: &Path, _port: u16) -> Listeners {
-    Listeners::Unknown
+pub fn listeners_with(bin: &Path, port: u16) -> Listeners {
+    let spec = format!("-iTCP:{port}");
+    match run_bounded(
+        bin,
+        &["-nP", &spec, "-sTCP:LISTEN", "-t"],
+        None,
+        std::time::Duration::from_secs(3),
+    ) {
+        // lsof exits 1 with no output when nothing matches.
+        Ok(o) if o.code == Some(0) || (o.code == Some(1) && o.stdout.trim().is_empty()) => {
+            Listeners::Pids(
+                o.stdout
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<u32>().ok())
+                    .collect(),
+            )
+        }
+        _ => Listeners::Unknown,
+    }
+}
+fn listeners_on_port(port: u16) -> Listeners {
+    // DROVER_LSOF_BIN is a diagnostic/test override for the listener-listing program.
+    let bin = std::env::var_os("DROVER_LSOF_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("lsof"));
+    listeners_with(&bin, port)
 }
 /// A reason the port cannot carry a new forward, or None. `ignore` is a PID whose
 /// listener does not count (only a same-machine test fixture sets it).
-pub fn port_conflict(_port: u16, _ignore: Option<u32>) -> Option<String> {
-    None
+pub fn port_conflict(port: u16, ignore: Option<u32>) -> Option<String> {
+    if port_is_free(port) {
+        return None;
+    }
+    if let (Some(ignored), Listeners::Pids(pids)) = (ignore, listeners_on_port(port)) {
+        if !pids.is_empty() && pids.iter().all(|p| *p == ignored) {
+            return None;
+        }
+    }
+    Some(format!(
+        "Read-only page: port {port} is already in use on this machine by another program, so the browser cannot reach Markview on the same port number as the source host, and annotate and review would not work. Free the port and open it again, or run the command below on a machine where it is free."
+    ))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Proof {
+    /// The spawned ssh holds the listener.
     Owned,
+    /// Another process holds it.
     Foreign,
+    /// Nothing listens yet.
     Waiting,
+    /// This platform cannot say who listens (no `lsof`), or the listener is the
+    /// source host's own on a shared loopback in a test fixture.
     Unproven,
 }
 /// Whether the listener on `port` belongs to the spawned ssh `pid`.
-pub fn listener_proof(_port: u16, _pid: u32, _ignore: Option<u32>) -> Proof {
-    Proof::Unproven
+pub fn listener_proof(port: u16, pid: u32, ignore: Option<u32>) -> Proof {
+    match listeners_on_port(port) {
+        Listeners::Unknown => Proof::Unproven,
+        Listeners::Pids(mut pids) => {
+            pids.retain(|p| Some(*p) != ignore);
+            if pids.contains(&pid) {
+                Proof::Owned
+            } else if pids.is_empty() {
+                if ignore.is_some() {
+                    Proof::Unproven
+                } else {
+                    Proof::Waiting
+                }
+            } else {
+                Proof::Foreign
+            }
+        }
+    }
 }
 
 /// What a spoke returns when it opens or reuses a session.
@@ -2354,6 +2411,10 @@ pub struct RemoteOpen {
     pub session: MarkviewSession,
     pub reused: bool,
     pub created_dir: bool,
+    /// The spoke confirms any session the hub asked it to replace is stopped or gone.
+    /// The hub keeps the old record when this is false.
+    #[serde(default)]
+    pub old_ended: bool,
 }
 /// What a spoke finds when it checks a session the hub recorded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2420,6 +2481,8 @@ pub fn spoke_open_markview(
     markview_probe(&bin, review).map_err(fail)?;
     let root = target.root.to_string_lossy().into_owned();
     let location = target.target.to_string_lossy().into_owned();
+    // Confirmed only when the old session is positively stopped, gone or not Markview's.
+    let mut old_ended = reuse.is_none();
     if let Some(old) = reuse.filter(|o| o.kind == kind && spoke_session_sane(o)) {
         let old = as_local(old);
         let same =
@@ -2430,6 +2493,7 @@ pub fn spoke_open_markview(
                     session: old,
                     reused: true,
                     created_dir: false,
+                    old_ended: false,
                 })
             }
             ProcessCheck::Match => match stop_markview_process(&old) {
@@ -2439,7 +2503,7 @@ pub fn spoke_open_markview(
                         format!("Could not stop the stale Markview session: {e}"),
                     ))
                 }
-                _ => {}
+                _ => old_ended = true,
             },
             ProcessCheck::Unknown(why) => {
                 return Err((
@@ -2449,7 +2513,7 @@ pub fn spoke_open_markview(
                 ),
                 ))
             }
-            ProcessCheck::Gone | ProcessCheck::Mismatch(_) => {}
+            ProcessCheck::Gone | ProcessCheck::Mismatch(_) => old_ended = true,
         }
     }
     let comments = prepare_comment_store(&target.root);
@@ -2588,6 +2652,7 @@ pub fn spoke_open_markview(
         session,
         reused: false,
         created_dir: comments.created,
+        old_ended,
     })
 }
 /// Check a session the hub recorded; a finished review also yields its verdict.
@@ -2617,17 +2682,24 @@ pub fn spoke_check_markview(state_dir: &Path, session: &MarkviewSession) -> Remo
     }
 }
 /// Stop a session only after the spoke verifies its start identity and exact argv.
-pub fn spoke_stop_markview(session: &MarkviewSession) -> Result<&'static str, SpokeFailure> {
-    match stop_markview_process(&as_local(session)) {
+pub fn spoke_stop_markview(
+    state_dir: &Path,
+    session: &MarkviewSession,
+) -> Result<&'static str, SpokeFailure> {
+    let outcome = match stop_markview_process(&as_local(session)) {
         Ok(true) => Ok("stopped"),
         Ok(false) => Ok("gone"),
-        Err(StopError::Mismatch(why)) => {
-            let _ = why;
-            Ok("mismatch")
-        }
+        Err(StopError::Mismatch(_)) => Ok("mismatch"),
         Err(e @ StopError::Unverified(_)) => Err(("unverified", e.to_string())),
         Err(e) => Err(("not_exited", e.to_string())),
+    };
+    if outcome.is_ok() && session_id_ok(&session.id) {
+        // The review's output may hold annotations; nothing needs it once the session is over.
+        let (output, code) = review_paths(state_dir, &session.id);
+        let _ = std::fs::remove_file(output);
+        let _ = std::fs::remove_file(code);
     }
+    outcome
 }
 
 /// Read a review's outcome. Approval needs exit code 0 AND an approving final
@@ -4105,7 +4177,7 @@ mod tests {
     fn the_forward_command_and_arguments_use_the_same_port_at_both_ends() {
         assert_eq!(
             forward_command("me@box", 4321),
-            "ssh -N -L 127.0.0.1:4321:127.0.0.1:4321 me@box"
+            "ssh -N -L 127.0.0.1:4321:127.0.0.1:4321 -- me@box"
         );
         let args = forward_args("me@box", 4321);
         let at = args.iter().position(|a| a == "-L").unwrap();
