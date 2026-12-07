@@ -3363,15 +3363,34 @@ impl Store {
     /// in front of it as the head itself, so it is never skipped.
     pub fn next_deliverable(&self, run_id: &str, now: u64) -> Option<Delivery> {
         let head = self.waiting_head(run_id)?;
-        if self
-            .data
-            .delivery_edits
-            .get(&head.request_id)
-            .is_some_and(|e| now < e.hold_until_ms)
-        {
+        if self.delivery_edit_held(&head.request_id, now) {
             return None;
         }
         (!self.input_settling(run_id, now)).then_some(head)
+    }
+
+    /// Whether a recent edit holds this prompt back at `now`.
+    pub fn delivery_edit_held(&self, request_id: &str, now: u64) -> bool {
+        self.data
+            .delivery_edits
+            .get(request_id)
+            .is_some_and(|e| now < e.hold_until_ms)
+    }
+
+    /// When a saved-answer wake is what keeps the waiting head from being sent,
+    /// say so on the head. A recent-edit hold is checked first: it holds the
+    /// head whatever the wake is doing, so it is the cause to show (and its
+    /// own wait note is not overwritten).
+    pub fn note_saved_answer_wait(&mut self, run_id: &str, now: u64) {
+        let Some(waiting) = self.waiting_head(run_id) else {
+            return;
+        };
+        if self.delivery_edit_held(&waiting.request_id, now)
+            || self.settling_hold(run_id, now) != Some(InputHold::SavedAnswer)
+        {
+            return;
+        }
+        self.note_delivery_wait(run_id, &waiting.request_id, InputHold::SavedAnswer.reason());
     }
 
     /// Persist intent to send. Only the head can be claimed, and only once.
@@ -4296,6 +4315,40 @@ mod tests {
     }
 
     #[test]
+    fn a_recent_edit_hold_is_checked_before_the_saved_answer_wait_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        store.enqueue_owner_prompt(&run.id, "req", "go").unwrap();
+        let queued = store.waiting_head(&run.id).unwrap().detail;
+        let now = 1_000_000;
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Submitted, now - 1_000)
+            .unwrap();
+        store.data.delivery_edits.insert(
+            "req".into(),
+            DeliveryEdit {
+                revision: 1,
+                edited_ms: now - 500,
+                hold_until_ms: now + 1_500,
+                original_hash: String::new(),
+            },
+        );
+        // Both holds apply, but the edit hold is the cause: no wake note.
+        store.note_saved_answer_wait(&run.id, now);
+        assert_eq!(store.waiting_head(&run.id).unwrap().detail, queued);
+        // Once the edit hold has passed, the wake is what is holding it.
+        store.note_saved_answer_wait(&run.id, now + 1_500);
+        assert_eq!(
+            store.waiting_head(&run.id).unwrap().detail,
+            InputHold::SavedAnswer.reason()
+        );
+    }
+
+    #[test]
     fn typing_and_settling_holds_are_one_rule_per_run() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(state_path(dir.path())).unwrap();
@@ -4511,6 +4564,14 @@ mod tests {
         assert!(store
             .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 9_000)
             .is_err());
+        // The text is already in the pane, so memory keeps the outcome and the
+        // marker even though the save failed.
+        assert_eq!(
+            store.question(&question.id).unwrap().wake_outcome,
+            Some(InputOutcome::Submitted),
+            "kept in memory after the failed save"
+        );
+        assert_eq!(store.wake_marker(&run.id), Some(9_000));
         std::fs::remove_dir(&tmp).unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(

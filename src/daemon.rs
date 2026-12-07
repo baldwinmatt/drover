@@ -931,6 +931,8 @@ struct Hub {
     local_map_reads: Arc<Mutex<HashSet<String>>>,
     active_waits: Mutex<HashMap<String, usize>>,
     resuming_prompts: Mutex<HashSet<String>>,
+    /// Questions whose failed wake claim has been logged in this process.
+    wake_claim_failures_logged: Mutex<HashSet<String>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,
 }
 
@@ -3442,17 +3444,9 @@ impl Hub {
             let mut store = self.store.lock().unwrap();
             let now = crate::state::now_ms();
             let head = store.next_deliverable(run_id, now);
-            if head.is_none()
-                && store.settling_hold(run_id, now) == Some(crate::state::InputHold::SavedAnswer)
-            {
+            if head.is_none() {
                 // Say why the queued prompt waits; when it is delivered is unchanged.
-                if let Some(waiting) = store.waiting_head(run_id) {
-                    store.note_delivery_wait(
-                        run_id,
-                        &waiting.request_id,
-                        crate::state::InputHold::SavedAnswer.reason(),
-                    );
-                }
+                store.note_saved_answer_wait(run_id, now);
             }
             head
         };
@@ -3790,10 +3784,8 @@ impl Hub {
                 }) {
                     continue;
                 }
-                if store
-                    .set_wake_outcome(&q.id, InputOutcome::Sending)
-                    .is_err()
-                {
+                if let Err(error) = store.set_wake_outcome(&q.id, InputOutcome::Sending) {
+                    self.log_wake_claim_failure(&q.id, &error);
                     continue;
                 }
             }
@@ -3810,6 +3802,24 @@ impl Hub {
             }
             snapshot = None;
         }
+    }
+
+    /// Log a failed `Sending` claim, once per question for this process: under
+    /// a persistent save failure every tick would otherwise repeat it. Returns
+    /// whether it was logged.
+    fn log_wake_claim_failure(&self, question_id: &str, error: &anyhow::Error) -> bool {
+        if !self
+            .wake_claim_failures_logged
+            .lock()
+            .unwrap()
+            .insert(question_id.to_string())
+        {
+            return false;
+        }
+        eprintln!(
+            "could not save the wake claim for question {question_id}; the wake is skipped until saving works: {error:#}"
+        );
+        true
     }
 
     fn host_views(&self) -> Vec<HostView> {
@@ -8211,6 +8221,7 @@ pub async fn run_configured(
         local_map_reads: Arc::default(),
         active_waits: Mutex::new(HashMap::new()),
         resuming_prompts: Mutex::new(HashSet::new()),
+        wake_claim_failures_logged: Mutex::default(),
         history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
     });
     // Store::open preserves Running and turns interrupted input intents into
@@ -11546,8 +11557,20 @@ mod tests {
             local_map_reads: Arc::default(),
             active_waits: Mutex::new(HashMap::new()),
             resuming_prompts: Mutex::new(HashSet::new()),
+            wake_claim_failures_logged: Mutex::default(),
             history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
         })
+    }
+
+    #[test]
+    fn a_failed_wake_claim_is_logged_once_per_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _, _) = authentication_hub(dir.path(), "{}");
+        let error = anyhow::anyhow!("disk full");
+        assert!(hub.log_wake_claim_failure("q-1", &error));
+        assert!(!hub.log_wake_claim_failure("q-1", &error));
+        assert!(!hub.log_wake_claim_failure("q-1", &error));
+        assert!(hub.log_wake_claim_failure("q-2", &error));
     }
 
     fn authentication_hub(
