@@ -17393,6 +17393,94 @@ esac
     }
 
     #[tokio::test]
+    async fn the_request_path_refuses_interrupt_only_while_input_is_being_typed() {
+        use crate::run_controls::Action;
+        use crate::state::InputOutcome;
+        let _controls = UnprovenControls::enabled();
+        let rig = PromptRig::new("idle");
+        let identity = rig
+            .hub
+            .run_controls_locked(&rig.run)
+            .await
+            .unwrap()
+            .identity;
+        rig.send("req-1", "first").await.unwrap();
+        let intents = || {
+            rig.hub
+                .recorded_run(&rig.run)
+                .unwrap()
+                .control_actions
+                .len()
+        };
+        let interrupt = |request: &'static str| {
+            let identity = identity.clone();
+            let rig = &rig;
+            async move {
+                rig.hub
+                    .control_run(&rig.run, request, Action::Interrupt, identity)
+                    .await
+            }
+        };
+        // Submitting: the text is being typed, so Interrupt and Exit are refused.
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Submitting;
+        let error = interrupt("int-1").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("owner prompt is being delivered"),
+            "{error}"
+        );
+        assert_eq!(intents(), 0, "no intent was recorded");
+        let error = rig
+            .hub
+            .control_run(&rig.run, "exit-1", Action::Exit, identity.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("owner prompt is being delivered"),
+            "{error}"
+        );
+        // A wake in Sending is the same.
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Delivered;
+        rig.settle();
+        let question = {
+            let mut store = rig.hub.store.lock().unwrap();
+            let q = store.ask_question(&rig.run, "Which?", &[]).unwrap();
+            store
+                .set_wake_outcome(&q.id, InputOutcome::Sending)
+                .unwrap();
+            q.id
+        };
+        let error = interrupt("int-2").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("saved answer is being delivered"),
+            "{error}"
+        );
+        assert_eq!(intents(), 0);
+        // Submitted (owner prompt or wake): Esc is how the owner stops the turn.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .set_wake_outcome(&question, InputOutcome::Submitted)
+            .unwrap();
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Submitted;
+        interrupt("int-3").await.unwrap();
+        assert_eq!(intents(), 1, "Interrupt was admitted while Submitted");
+        // While Exit is still held for the window.
+        let error = rig
+            .hub
+            .control_run(&rig.run, "exit-2", Action::Exit, identity)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("is being delivered"), "{error}");
+    }
+
+    #[tokio::test]
     async fn auto_close_execute_refuses_while_input_is_in_flight() {
         use crate::auto_close::Phase;
         let _controls = UnprovenControls::enabled();
