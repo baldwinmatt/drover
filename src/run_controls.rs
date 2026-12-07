@@ -411,7 +411,7 @@ pub fn capability(
     capability_on_platform(run, pane, proof, action, std::env::consts::OS)
 }
 
-fn capability_on_platform(
+pub(crate) fn capability_on_platform(
     run: &Run,
     pane: Option<&Pane>,
     proof: Option<&VersionProof>,

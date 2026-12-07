@@ -3955,23 +3955,27 @@ impl Hub {
         proof: Option<&crate::run_controls::VersionProof>,
         action: crate::run_controls::Action,
     ) -> crate::run_controls::Capability {
-        let capability = crate::run_controls::capability(run, pane, proof, action);
-        // Native proof needs a live foreground CLI process, which no test has.
-        // Tests may enable a control only where the real check refused solely
+        // Native proof needs a live foreground CLI process, which no test has,
+        // and native controls are measured on macOS only. Tests may enable a
+        // control only where the real check, judged as on macOS, refused solely
         // for want of that proof; every other real reason stays.
         #[cfg(test)]
-        if !capability.enabled
-            && ENABLE_UNPROVEN_CONTROLS.get()
-            && pane.is_some()
-            && capability.reason.contains("could not be verified")
-        {
-            return crate::run_controls::Capability {
-                enabled: true,
-                method: Some("test control".into()),
-                reason: "test control".into(),
-            };
+        if ENABLE_UNPROVEN_CONTROLS.get() {
+            let capability =
+                crate::run_controls::capability_on_platform(run, pane, proof, action, "macos");
+            if !capability.enabled
+                && pane.is_some()
+                && capability.reason.contains("could not be verified")
+            {
+                return crate::run_controls::Capability {
+                    enabled: true,
+                    method: Some("test control".into()),
+                    reason: "test control".into(),
+                };
+            }
+            return capability;
         }
-        capability
+        crate::run_controls::capability(run, pane, proof, action)
     }
     async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
         use crate::run_controls::{Action, Identity, View};
