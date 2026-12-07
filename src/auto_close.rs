@@ -898,6 +898,40 @@ mod tests {
         );
     }
     #[test]
+    fn a_wake_still_sending_with_no_fresh_marker_alone_holds_the_input_rule() {
+        let (_dir, mut store, run) = fixture();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        // Only the outcome: no marker was stamped, no owner prompt exists.
+        store.data.questions[0].wake_outcome = Some(crate::state::InputOutcome::Sending);
+        store.data.questions[0].status = QuestionStatus::Delivered;
+        assert_eq!(store.wake_marker(&run.id), None);
+        assert_eq!(store.data.questions[0].id, question.id);
+        let held = |store: &crate::state::Store, now: u64| {
+            evaluate(
+                &store.data,
+                &run,
+                true,
+                &capability(),
+                Some(Identity::of(&run, "synthetic policy proof".into())),
+                Ok(None),
+                store.input_settling(&run.id, now),
+                now,
+            )
+        };
+        for now in [100_000, 100_000 + 10 * crate::state::DELIVERY_SETTLE_MS] {
+            let blocked = held(&store, now);
+            let failed: Vec<_> = blocked
+                .rules
+                .iter()
+                .filter(|r| !r.passed)
+                .map(|r| r.name.as_str())
+                .collect();
+            assert_eq!(failed, ["input"], "only the input rule fails at {now}");
+        }
+        store.data.questions[0].wake_outcome = Some(crate::state::InputOutcome::Submitted);
+        assert!(held(&store, 100_000).eligible(), "no marker, not sending");
+    }
+    #[test]
     fn source_freshness_answer_review_and_context_changes_cancel_the_grace() {
         let (_dir, store, mut run) = fixture();
         let evidence = ticket();
