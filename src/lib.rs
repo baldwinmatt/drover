@@ -125,9 +125,9 @@ impl Drop for DirectorySyncFault {
 /// tolerates only "directory fsync unsupported" errors; a real I/O error is
 /// returned for the caller to roll back, or to report that the change landed.
 /// Rule: the landing policy belongs to the caller of `durable::replace`.
-/// state.json: rename landed, keep + report. Settings and the service record
-/// restore the old file so disk and memory agree. The spoke journal and remote
-/// MCP state return the error with the new file on disk. The browser login
+/// state.json and remote MCP state: rename landed, keep and warn. Settings and
+/// the service record restore the old file so disk and memory agree. The spoke
+/// journal returns the error with the new file on disk. The browser login
 /// locator reports `ChangeLanded`.
 pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
     let directory = path
