@@ -19,3 +19,19 @@ Starting a run leaves the ticket's single "needs your decision" Needs-you item a
 `POST /api/source-launches/batch-preview` previews up to 8 frontier tickets of one map (a fixed constant; no select-all) for one destination workstream, returned in ascending ticket number. Each row is an ordinary single-ticket preview with its own ticket digest, or the reason that ticket is not dispatchable; previewing claims nothing. The only per-row override is a prompt appended to the generated task; the CLI, model and workstream are shared by the batch. Live-run counts per host are information only: runs waiting on the owner are shown separately and nothing is capped by them.
 
 Claiming one ticket changes the map revision that every sibling preview carries, so each row is re-derived just before it launches (`POST /api/source-launches/batch-row`, then the ordinary single launch with that fresh preview and a `{batch_id}-{ticket:02}` request ID). The row proceeds only when its own ticket digest, eligibility and effective settings still match; otherwise the request fails with "changed since preview". Changes to other tickets are tolerated.
+
+## Batch launch from the browser
+
+After the single confirmation the browser launches the batch one row at a time, in ascending ticket number, each through the ordinary single-ticket launch. There is no hub-side batch job and no schema change: the batch ID exists only in the browser and inside each request ID, and no run field carries it. Each row's one-use authentication admission is requested just before that row launches, so a refused admission fails only that row, before launch.
+
+Every row ends in exactly one state:
+
+- **started**: the launch was accepted. A started run is never rolled back by a later row.
+- **already started**: a Drover run already holds the ticket (it was started elsewhere before this row's turn).
+- **claim refused**: the ticket claim was refused; nothing launched.
+- **changed since preview**: the row's own ticket or effective settings changed after the preview. Changes to other tickets are tolerated.
+- **not started**: the row was not attempted: it was not eligible at preview, or the batch stopped, or the tab closed.
+- **failed before launch**: the row was refused or its admission was declined before anything launched.
+- **outcome unknown**: the launch reply was lost or the claim outcome is uncertain. The request is never resent; the read-only launch status settles it.
+
+A failed row never stops the batch. It stops, with every remaining row "not started", only on lost authentication, an unreachable hub, or an unknown outcome that leaves a shared resource uncertain. Closing or reloading the tab stops the batch: rows it had not attempted become "not started" and a reload reconciles the rest read-only. Owner-decision tickets are selectable but never checked by default, and each row shows a warning that the agent cannot record the decision.
