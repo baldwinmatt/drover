@@ -993,6 +993,14 @@ impl Link {
             .map(|data| peer_build(&data))
     }
 
+    /// The protocol number in the spoke's Hello; `None` if unreachable.
+    pub async fn spoke_protocol(&self) -> Option<u64> {
+        self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
+            .await
+            .ok()
+            .and_then(|data| data.get("protocol").and_then(Value::as_u64))
+    }
+
     /// Check the link; opens it if needed.
     pub async fn ping(&self) -> bool {
         self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
@@ -1302,6 +1310,13 @@ impl Herdr {
         }
     }
 
+    /// The spoke's protocol, when this is a remote host that answers.
+    pub async fn spoke_protocol(&self) -> Option<u64> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(link) => link.spoke_protocol().await,
+        }
+    }
     pub async fn prepare_run(&self, run: &crate::state::Run) -> Result<Vec<String>, HerdrError> {
         match self {
             Self::Local(_) => Err(bad("prepare run", "local setup must use the hub")),

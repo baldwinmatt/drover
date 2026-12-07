@@ -15000,6 +15000,130 @@ fn an_older_spoke_gets_a_named_disabled_reason_and_the_run_still_launches() {
     assert!(state_json(&p.join("hub")).get("herdr_workspaces").is_none());
 }
 
+/// A stand-in for `drover` on the execution host, relaying to the real relay.
+/// `protocol` is what its Hello reports. `inline_guidance` makes its
+/// `prepare_run` reply carry the 1.3 KB agent guidance inline, as a protocol 5
+/// spoke does. `refuse_create` answers `create_workspace` the way the real
+/// spoke answers a label or directory it will not pass to Herdr.
+fn write_shim_spoke(
+    dir: &std::path::Path,
+    protocol: u32,
+    inline_guidance: bool,
+    refuse_create: bool,
+) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("shim-drover.py");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys
+child = subprocess.Popen([{real:?}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+for line in sys.stdin:
+    op = json.loads(line).get("op", "")
+    if op == "create_workspace" and {refuse_create}:
+        out = {{"ok": False, "error": {{"kind": "bad_request", "message": "workspace create needs an absolute directory and a label of at most 512 bytes; nothing was sent to Herdr"}}}}
+        print(json.dumps(out), flush=True)
+        continue
+    child.stdin.write(line); child.stdin.flush()
+    reply = child.stdout.readline()
+    out = json.loads(reply)
+    if op == "hello":
+        out["data"]["protocol"] = {protocol}
+    if op == "prepare_run" and {inline_guidance}:
+        out["data"] += ["--append-system-prompt", "G" * 1300]
+    sys.stdout.write(json.dumps(out) + "\n"); sys.stdout.flush()
+"#,
+            real = env!("CARGO_BIN_EXE_drover"),
+            refuse_create = if refuse_create { "True" } else { "False" },
+            inline_guidance = if inline_guidance { "True" } else { "False" },
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A hub whose host `linux` is reached through `write_shim_spoke`.
+fn shimmed_remote(
+    protocol: u32,
+    inline_guidance: bool,
+    refuse_create: bool,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Hub,
+    String,
+    String,
+    Spoke,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let spoke_log = p.join("spoke-herdr.log");
+    let panes = p.join("panes.json");
+    write_pane_snapshot(&panes, launched_snapshot()).unwrap();
+    let spoke = start_spoke(
+        &p.join("spoke"),
+        &[
+            ("FAKE_HERDR_LOG", spoke_log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let shim = write_shim_spoke(p, protocol, inline_guidance, refuse_create);
+    let hub = start_args(
+        &p.join("hub"),
+        "demo",
+        FAKE_HERDR,
+        &[("FAKE_HERDR_LOG", p.join("hub-herdr.log").to_str().unwrap())],
+        &[
+            "--host".into(),
+            "linux=fakehost".into(),
+            "--ssh-bin".into(),
+            FAKE_SSH.into(),
+            "--remote-drover".into(),
+            shim.to_str().unwrap().into(),
+            "--spoke-socket".into(),
+            spoke.socket.to_str().unwrap().into(),
+        ],
+    );
+    let cookie = login(&hub);
+    wait_host(&hub, &cookie, "the shimmed spoke to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = named_workstream(&hub, &cookie, "Alpha", "Feature");
+    (dir, spoke_log, hub, cookie, ws, spoke)
+}
+
+#[test]
+fn a_protocol_5_spokes_inline_guidance_launch_says_the_spoke_must_be_upgraded() {
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(5, true, false);
+    let run = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    let detail = run["detail"].as_str().unwrap();
+    assert!(detail.contains("speaks protocol 5"), "{detail}");
+    assert!(detail.contains("Upgrade Drover on that host"), "{detail}");
+    assert!(detail.contains("tools/upgrade-spoke.py"), "{detail}");
+    assert!(
+        !detail.contains("Shorten the Drover state directory"),
+        "{detail}"
+    );
+    assert_eq!(count(&spoke_log, "tab create"), 0, "nothing reached Herdr");
+}
+
+#[test]
+fn a_current_spokes_overlong_launch_keeps_the_shorten_the_path_message() {
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, true, false);
+    let run = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    let detail = run["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Shorten the Drover state directory path or the model name"),
+        "{detail}"
+    );
+    assert!(!detail.contains("Upgrade Drover"), "{detail}");
+    assert_eq!(count(&spoke_log, "tab create"), 0, "nothing reached Herdr");
+}
+
 #[test]
 fn the_spoke_offers_workspace_operations_under_protocol_6_and_a_capability() {
     let dir = tempfile::tempdir().unwrap();

@@ -5642,14 +5642,31 @@ impl Hub {
         // Nothing reaches Herdr for a command its terminal would refuse.
         let line = crate::herdr::launch_line_len(&run.cli, &agent_args);
         if line > crate::herdr::LAUNCH_LINE_BUDGET {
-            return fail(
-                format!(
+            // A protocol 5 spoke returns the Claude guidance inline, which no
+            // shorter path or model name can fix; only upgrading the spoke can.
+            let older_spoke = if remote && run.cli == "claude" {
+                herdr
+                    .spoke_protocol()
+                    .await
+                    .filter(|protocol| *protocol < u64::from(crate::spoke::PROTOCOL))
+            } else {
+                None
+            };
+            let detail = match older_spoke {
+                Some(protocol) => format!(
+                    "the spoke on host {} speaks protocol {protocol}, older than this hub's protocol {}, and returns the {} launch command with the agent guidance inline, about {line} bytes, over the {}-byte limit for a terminal line; nothing was sent to Herdr. Upgrade Drover on that host and restart its spoke (python3 tools/upgrade-spoke.py user@host path/to/drover; see docs/spoke.md, Upgrade a host)",
+                    run.host,
+                    crate::spoke::PROTOCOL,
+                    cli_label(&run.cli),
+                    crate::herdr::LAUNCH_LINE_BUDGET
+                ),
+                None => format!(
                     "the {} launch command is about {line} bytes, over the {}-byte limit for a terminal line; nothing was sent to Herdr. Shorten the Drover state directory path or the model name",
                     cli_label(&run.cli),
                     crate::herdr::LAUNCH_LINE_BUDGET
                 ),
-                true,
-            );
+            };
+            return fail(detail, true);
         }
         let label = continuation_label(&run);
         let tab = match herdr
