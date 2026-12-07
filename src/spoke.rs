@@ -1048,7 +1048,11 @@ mod tests {
             .insert("run:start".into(), JournalEntry { reply: None });
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-            assert!(journal.save().is_err());
+            let error = journal.save().unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Input/output error"),
+                "{error:#}"
+            );
         }
         assert!(Journal::open(path.clone())
             .unwrap()

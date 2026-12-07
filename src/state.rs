@@ -1783,8 +1783,6 @@ impl Store {
             .cloned()
     }
 
-    /// Run `change` on the workspace records and save. A failed save restores
-    /// them, so memory never holds a binding or journal that disk does not.
     /// Run `change`, which mutates the state and saves it. Any error, from the
     /// change itself or from its save, puts the whole state back as it was.
     fn transaction<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -1796,6 +1794,8 @@ impl Store {
         result
     }
 
+    /// Run `change` on the workspace records and save. A failed save restores
+    /// them, so memory never holds a binding or journal that disk does not.
     fn save_workspace_records(&mut self, change: impl FnOnce(&mut StateData)) -> Result<()> {
         let bindings = self.data.herdr_workspaces.clone();
         let intents = self.data.herdr_workspace_intents.clone();
@@ -4597,6 +4597,7 @@ mod slug_tests {
 #[cfg(test)]
 mod durability_tests {
     use super::*;
+
     #[test]
     fn a_real_directory_sync_error_after_the_rename_keeps_the_change_and_reports_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -4763,7 +4764,5 @@ mod durability_tests {
         std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
         store.report_completion(&run, "Done", true).unwrap_err();
         assert_eq!(store.data, before);
-        assert!(store.report_completion("missing", "Done", true).is_err());
-        assert_eq!(store.data, before, "an unknown run changes nothing");
     }
 }

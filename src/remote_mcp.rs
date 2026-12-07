@@ -2969,7 +2969,11 @@ mod durability_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote.json");
         let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-        assert!(private_json(&path, &1).is_err());
+        let error = private_json(&path, &1).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Input/output error"),
+            "{error:#}"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "1");
     }
 
@@ -3045,7 +3049,7 @@ mod durability_tests {
     }
 
     #[test]
-    fn the_answer_conflict_rewrite_is_best_effort_and_lands_despite_a_sync_error() {
+    fn the_answer_conflict_rewrite_lands_and_never_panics_on_a_sync_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = full_conflict_file(dir.path());
         {
@@ -3060,8 +3064,10 @@ mod durability_tests {
 
     #[test]
     fn a_leftover_temp_file_keeps_its_mode_in_the_answer_conflict_rewrite() {
-        // Pinned surprising behavior: unlike private_json, this rewrite does
-        // not tighten a leftover temp file, so a 0o644 temp stays 0o644.
+        // Pinned surprising behavior, a KNOWN GAP: unlike private_json and the
+        // append branch, which tighten to 0o600, this rewrite does not tighten
+        // a leftover temp file, so a 0o644 temp stays 0o644. A later fix should
+        // flip this assertion to 0o600 on purpose.
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = full_conflict_file(dir.path());

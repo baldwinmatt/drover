@@ -345,7 +345,11 @@ mod durability_tests {
         std::fs::write(&socket, b"").unwrap();
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-            publish_locator(dir.path(), &socket).unwrap_err();
+            let error = publish_locator(dir.path(), &socket).unwrap_err();
+            let landed = error
+                .downcast_ref::<crate::ChangeLanded>()
+                .unwrap_or_else(|| panic!("not a ChangeLanded: {error:#}"));
+            assert_eq!(landed.path, crate::state::login_control_path(dir.path()));
         }
         let path = crate::state::login_control_path(dir.path());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
