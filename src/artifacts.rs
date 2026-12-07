@@ -2321,6 +2321,33 @@ pub fn forward_note(
     }
 }
 
+/// Which processes listen on a loopback port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listeners {
+    Pids(Vec<u32>),
+    /// The platform tool is missing or failed, so ownership cannot be proven.
+    Unknown,
+}
+pub fn listeners_with(_bin: &Path, _port: u16) -> Listeners {
+    Listeners::Unknown
+}
+/// A reason the port cannot carry a new forward, or None. `ignore` is a PID whose
+/// listener does not count (only a same-machine test fixture sets it).
+pub fn port_conflict(_port: u16, _ignore: Option<u32>) -> Option<String> {
+    None
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Owned,
+    Foreign,
+    Waiting,
+    Unproven,
+}
+/// Whether the listener on `port` belongs to the spawned ssh `pid`.
+pub fn listener_proof(_port: u16, _pid: u32, _ignore: Option<u32>) -> Proof {
+    Proof::Unproven
+}
+
 /// What a spoke returns when it opens or reuses a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteOpen {
@@ -4166,5 +4193,51 @@ mod tests {
         ] {
             assert!(!spoke_session_sane(&bad), "{bad:?}");
         }
+    }
+    fn lsof_available() -> bool {
+        std::process::Command::new("lsof")
+            .arg("-v")
+            .output()
+            .is_ok()
+    }
+
+    #[test]
+    fn a_foreign_listener_is_a_port_conflict_and_a_free_port_is_not() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let reason = port_conflict(port, None).expect("a held port conflicts");
+        assert!(reason.contains("Read-only page"), "{reason}");
+        // Only a fixture that shares loopback with the source host may ignore a PID.
+        if lsof_available() {
+            assert!(port_conflict(port, Some(std::process::id())).is_none());
+        }
+        assert!(port_conflict(port, Some(std::process::id() + 1)).is_some());
+        drop(held);
+        assert!(port_conflict(port, None).is_none());
+    }
+
+    #[test]
+    fn a_listener_is_proven_only_when_it_belongs_to_the_spawned_pid() {
+        if !lsof_available() {
+            eprintln!("SKIPPED: lsof is not available");
+            return;
+        }
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(listener_proof(port, std::process::id(), None), Proof::Owned);
+        assert_eq!(
+            listener_proof(port, std::process::id() + 1, None),
+            Proof::Foreign,
+            "a foreign program holding the port is not the spawned ssh"
+        );
+        drop(held);
+        assert_eq!(
+            listener_proof(port, std::process::id(), None),
+            Proof::Waiting
+        );
+        assert_eq!(
+            listeners_with(Path::new("/nonexistent/lsof"), port),
+            Listeners::Unknown
+        );
     }
 }

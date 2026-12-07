@@ -14134,6 +14134,7 @@ struct MarkviewRemote {
     cookie: String,
     dir: tempfile::TempDir,
     hub_dir: std::path::PathBuf,
+    hub_args: Vec<String>,
     spoke: Spoke,
 }
 impl MarkviewRemote {
@@ -14169,6 +14170,7 @@ impl MarkviewRemote {
         .collect();
         std::fs::create_dir_all(p.join("hub")).unwrap();
         let hub = start_args(&p.join("hub"), "demo", FAKE_HERDR, &hub_env, &extra);
+        let hub_args = extra.clone();
         let cookie = login(&hub);
         wait_host(&hub, &cookie, "the host to connect", |h| {
             h["state"] == "connected" && h["spoke_id"].is_string()
@@ -14180,9 +14182,22 @@ impl MarkviewRemote {
             hub,
             cookie,
             hub_dir: p.join("hub"),
+            hub_args,
             dir,
             spoke,
         }
+    }
+    /// Stop the hub and start another on the same state with different environment.
+    fn restart_hub(&mut self, hub_env: &[(&str, &str)]) {
+        self.hub.child.kill().ok();
+        self.hub.child.wait().ok();
+        let mut env = hub_env.to_vec();
+        env.push(("FAKE_HERDR_LOG", "/dev/null"));
+        self.hub = start_args(&self.hub_dir, "demo", FAKE_HERDR, &env, &self.hub_args);
+        self.cookie = login(&self.hub);
+        wait_host(&self.hub, &self.cookie, "the host to connect", |h| {
+            h["state"] == "connected" && h["spoke_id"].is_string()
+        });
     }
     fn docs(&self, name: &str) -> std::path::PathBuf {
         let docs = std::fs::canonicalize(self.dir.path())
@@ -14324,7 +14339,13 @@ fn synthetic_remote_markview_without_a_declared_browser_shows_the_exact_ssh_comm
 
 #[test]
 fn synthetic_remote_markview_starts_a_hub_forward_only_when_the_browser_is_declared_on_the_hub() {
-    let r = MarkviewRemote::new(&[], &[("DROVER_BROWSER_ON_HUB", "1")]);
+    let r = MarkviewRemote::new(
+        &[],
+        &[
+            ("DROVER_BROWSER_ON_HUB", "1"),
+            ("DROVER_TEST_REMOTE_SHARES_LOOPBACK", "1"),
+        ],
+    );
     let docs = r.docs("hub");
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     let artifact = r.attach(&docs.join("a.md"));
@@ -14363,7 +14384,13 @@ fn synthetic_remote_markview_starts_a_hub_forward_only_when_the_browser_is_decla
 
 #[test]
 fn synthetic_remote_markview_forward_loss_is_rebuilt_and_a_foreign_process_is_never_signaled() {
-    let r = MarkviewRemote::new(&[], &[("DROVER_BROWSER_ON_HUB", "1")]);
+    let r = MarkviewRemote::new(
+        &[],
+        &[
+            ("DROVER_BROWSER_ON_HUB", "1"),
+            ("DROVER_TEST_REMOTE_SHARES_LOOPBACK", "1"),
+        ],
+    );
     let docs = r.docs("loss");
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
     let artifact = r.attach(&docs.join("a.md"));
@@ -14407,7 +14434,13 @@ fn stop_forward_for_test(forward: &drover::artifacts::MarkviewForward) {
 
 #[test]
 fn synthetic_remote_markview_port_mismatch_is_a_read_only_page_failure_state() {
-    let r = MarkviewRemote::new(&[], &[("DROVER_BROWSER_ON_HUB", "1")]);
+    let r = MarkviewRemote::new(
+        &[],
+        &[
+            ("DROVER_BROWSER_ON_HUB", "1"),
+            ("DROVER_TEST_REMOTE_SHARES_LOOPBACK", "1"),
+        ],
+    );
     std::fs::write(r.wrapper.with_file_name("forward-fails"), "").unwrap();
     let docs = r.docs("mismatch");
     std::fs::write(docs.join("a.md"), "# A\n").unwrap();
@@ -14587,4 +14620,83 @@ fn synthetic_remote_markview_reports_actionable_failures() {
     );
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["error"]["kind"], "bad_request", "{reply}");
+}
+
+#[test]
+fn synthetic_remote_markview_reopen_without_the_declaration_stops_the_old_forward_it_owns() {
+    let mut r = MarkviewRemote::new(
+        &[],
+        &[
+            ("DROVER_BROWSER_ON_HUB", "1"),
+            ("DROVER_TEST_REMOTE_SHARES_LOOPBACK", "1"),
+        ],
+    );
+    let docs = r.docs("orphan");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (_, opened) = r.open(&artifact, false);
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    let first = recorded_session(&r.hub_dir, &id).forward.unwrap();
+    assert!(first.pid > 0);
+    // The owner drops the declaration and restarts the hub; the session is reused.
+    r.restart_hub(&[]);
+    let (status, again) = r.open(&artifact, false);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["reused"], true);
+    // The running ssh -L must not be orphaned: it is stopped through its recorded
+    // identity before the record is replaced by the command note.
+    wait_for_state("the old forward to exit", Duration::from_secs(5), || {
+        process_listing(first.pid as u64).is_empty()
+    });
+    assert_eq!(again["session"]["forward"]["state"], "command");
+    assert_eq!(recorded_session(&r.hub_dir, &id).forward.unwrap().pid, 0);
+    stop_markview(&r.hub, &r.cookie, &id);
+}
+
+#[test]
+fn synthetic_remote_markview_a_forward_lost_after_open_is_shown_without_a_reopen() {
+    let r = MarkviewRemote::new(
+        &[],
+        &[
+            ("DROVER_BROWSER_ON_HUB", "1"),
+            ("DROVER_TEST_REMOTE_SHARES_LOOPBACK", "1"),
+        ],
+    );
+    let docs = r.docs("lost");
+    std::fs::write(docs.join("a.md"), "# A\n").unwrap();
+    let artifact = r.attach(&docs.join("a.md"));
+    let (_, opened) = r.open(&artifact, false);
+    let id = opened["session"]["id"].as_str().unwrap().to_string();
+    let forward = recorded_session(&r.hub_dir, &id).forward.unwrap();
+    stop_forward_for_test(&forward);
+    wait_for_state("the forward to exit", Duration::from_secs(5), || {
+        process_listing(forward.pid as u64).is_empty()
+    });
+    wait_for_state("the loss to be shown", Duration::from_secs(20), || {
+        r.sessions()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id.as_str() && s["forward"]["state"] == "failed")
+    });
+    let shown = r
+        .sessions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert!(shown["forward"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Forward lost"));
+    assert!(shown["forward"]["command"]
+        .as_str()
+        .unwrap()
+        .starts_with("ssh -N -L"));
+    // The session stays recorded and is not restarted silently.
+    assert!(shown["ended_ms"].is_null());
+    assert_eq!(r.forwards().len(), 1);
+    stop_markview(&r.hub, &r.cookie, &id);
 }
