@@ -947,6 +947,10 @@ pub struct Store {
     /// In memory only: set while the last state write landed but its directory
     /// sync failed. Cleared by the next write whose sync succeeds.
     durability_warning: Option<String>,
+    /// In memory only (no persisted field): when a saved-answer wake was last
+    /// typed into each run's pane, so the next owner prompt waits out the
+    /// settle window instead of landing right behind it.
+    wake_typed_ms: std::collections::HashMap<String, u64>,
     history_deleted: std::sync::Arc<std::collections::BTreeSet<String>>,
     pub data: StateData,
 }
@@ -1035,6 +1039,7 @@ impl Store {
             path,
             ledger_purge_error: None,
             durability_warning: None,
+            wake_typed_ms: Default::default(),
             committed: data.clone(),
             history_deleted: std::sync::Arc::new(data.ledger_deleted.clone()),
             data,
@@ -2227,6 +2232,10 @@ impl Store {
             .position(|q| q.id == id)
             .context("unknown question")?;
         let previous = self.data.questions[index].wake_outcome;
+        if matches!(outcome, InputOutcome::Sending | InputOutcome::Submitted) {
+            let run_id = self.data.questions[index].run_id.clone();
+            self.wake_typed_ms.insert(run_id, now_ms());
+        }
         self.data.questions[index].wake_outcome = Some(outcome);
         if let Err(e) = self.save() {
             self.data.questions[index].wake_outcome = previous;
@@ -3225,8 +3234,8 @@ impl Store {
     }
 
     /// The head that may be attempted now: the first record that holds the
-    /// queue, only while it is still `queued`, nothing was submitted a moment
-    /// ago, and no earlier uncertain attempt stands in front of it.
+    /// queue, only while it is still `queued`, nothing was submitted (or woken
+    /// into the pane) a moment ago, and no earlier uncertain attempt stands in front of it.
     pub fn next_deliverable(&self, run_id: &str, now: u64) -> Option<Delivery> {
         let head = self
             .data
@@ -3250,7 +3259,11 @@ impl Store {
                 && matches!(d.state, DeliveryState::Submitted | DeliveryState::Delivered)
                 && now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
         });
-        (!settling).then(|| head.clone())
+        let wake_settling = self
+            .wake_typed_ms
+            .get(run_id)
+            .is_some_and(|typed| now.saturating_sub(*typed) < DELIVERY_SETTLE_MS);
+        (!settling && !wake_settling).then(|| head.clone())
     }
 
     /// Persist intent to send. Only the head can be claimed, and only once.
@@ -4005,6 +4018,54 @@ mod tests {
             assert!(store.begin_trust_decision(&run.id, "stale", true).is_err());
             assert!(store.data.runs.last().unwrap().trust_decision.is_none());
         }
+    }
+
+    #[test]
+    fn a_wake_just_typed_holds_back_the_next_owner_prompt_for_the_settle_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let other = store.create_run(&ws.id, "claude", "/tmp", "other").unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        for id in [&run.id, &other.id] {
+            store
+                .enqueue_owner_prompt(id, &format!("req-{id}"), "go")
+                .unwrap();
+        }
+        let now = now_ms();
+        // No wake: unchanged.
+        assert!(store.next_deliverable(&run.id, now).is_some());
+        for outcome in [InputOutcome::Sending, InputOutcome::Submitted] {
+            let before = now_ms();
+            store.set_wake_outcome(&question.id, outcome).unwrap();
+            let after = now_ms();
+            assert!(store.next_deliverable(&run.id, after).is_none());
+            assert!(store
+                .next_deliverable(&run.id, before + DELIVERY_SETTLE_MS - 1)
+                .is_none());
+            assert!(store
+                .next_deliverable(&run.id, after + DELIVERY_SETTLE_MS)
+                .is_some());
+            // Another run's prompt is never held by this run's wake.
+            assert!(store.next_deliverable(&other.id, after).is_some());
+        }
+    }
+
+    #[test]
+    fn a_wake_that_was_never_typed_does_not_hold_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        store.enqueue_owner_prompt(&run.id, "req", "go").unwrap();
+        store
+            .set_wake_outcome(&question.id, InputOutcome::DeliveryUnknown)
+            .unwrap();
+        assert!(store.next_deliverable(&run.id, now_ms()).is_some());
     }
 
     #[test]
