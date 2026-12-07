@@ -109,6 +109,10 @@ struct Durable {
     /// In memory only: set while the last save landed but its directory sync
     /// failed. Cleared by the next save whose sync is confirmed.
     durability_warning: Option<String>,
+    /// Test seam: what the last save logged (`Some(true)` warned, `Some(false)`
+    /// cleared); `None` when it stayed quiet.
+    #[cfg(test)]
+    last_log: Option<bool>,
 }
 impl Durable {
     fn open(path: PathBuf) -> Result<Self> {
@@ -129,6 +133,8 @@ impl Durable {
             path,
             data,
             durability_warning: None,
+            #[cfg(test)]
+            last_log: None,
         };
         if !s.data.herdr_targets_migrated {
             s.edit(|data| {
@@ -186,15 +192,30 @@ impl Durable {
         }
         private_replace(&self.path, &self.data)
     }
+    /// Logs only on the transition into the warned state, and once when it
+    /// clears, so a persistent fault does not print on every save.
     fn record_sync(&mut self, replaced: crate::durable::Replaced) {
+        let was_warned = self.durability_warning.is_some();
         self.durability_warning = replaced.sync_error().map(|error| {
-            let message = format!(
+            format!(
                 "Durability not confirmed: execution-host state {} was written but its directory sync failed ({error:#}); recent changes may not survive a power loss",
                 self.path.display()
-            );
-            eprintln!("{message}");
-            message
+            )
         });
+        let now_warned = self.durability_warning.is_some();
+        if was_warned != now_warned {
+            match &self.durability_warning {
+                Some(message) => eprintln!("{message}"),
+                None => eprintln!(
+                    "Durability confirmed again: execution-host state {} synced",
+                    self.path.display()
+                ),
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_log = (was_warned != now_warned).then_some(now_warned);
+        }
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
         let old = self.data.clone();
@@ -1306,7 +1327,11 @@ mod tests {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
             mcp.wake().await;
         }
-        assert_eq!(typed_prompts(dir.path()), 0, "unconfirmed claim must not type");
+        assert_eq!(
+            typed_prompts(dir.path()),
+            0,
+            "unconfirmed claim must not type"
+        );
         assert_eq!(wake_outcomes(&mcp)[0], Some(InputOutcome::Sending));
         assert_eq!(wake_outcomes(&mcp)[1], None, "one claim per run per pass");
         // Restart: the persisted Sending becomes DeliveryUnknown, never retried.
@@ -1383,6 +1408,32 @@ mod tests {
         let disk = Durable::open(dir.path().join("agent-state.json")).unwrap();
         assert!(disk.data.next_sequence > high);
         assert!(disk.data.outbox.iter().all(|e| e.sequence > high));
+    }
+
+    #[test]
+    fn the_durability_warning_is_logged_only_when_it_first_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut durable = Durable::open(dir.path().join("agent-state.json")).unwrap();
+        let bump = |durable: &mut Durable| {
+            durable
+                .edit(|d| {
+                    d.next_sequence += 1;
+                    Ok(())
+                })
+                .unwrap();
+            durable.last_log.take()
+        };
+        let fault = crate::DirectorySyncFault::inject(libc::EIO);
+        assert_eq!(
+            bump(&mut durable),
+            Some(true),
+            "first landed-unsynced save logs"
+        );
+        assert_eq!(bump(&mut durable), None, "repeats stay quiet");
+        assert_eq!(bump(&mut durable), None);
+        drop(fault);
+        assert_eq!(bump(&mut durable), Some(false), "clearing is logged once");
+        assert_eq!(bump(&mut durable), None);
     }
 
     #[tokio::test]
