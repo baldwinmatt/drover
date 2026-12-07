@@ -1651,16 +1651,29 @@ async fn preview_source(State(app): State<Shared>, Json(b): Json<SourcePreviewBo
     .await
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceBatchBody {
     map_id: String,
     tickets: Vec<crate::planning::BatchTicket>,
     #[serde(default)]
     options: crate::planning::SourceOptions,
 }
-async fn preview_source_batch(
-    State(app): State<Shared>,
-    Json(b): Json<SourceBatchBody>,
-) -> Response {
+/// Batch bodies refuse unknown fields with a 400 naming the field, so a per-ticket
+/// override Drover does not support is never silently ignored.
+fn strict_body<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, Response> {
+    serde_json::from_value(body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response()
+    })
+}
+async fn preview_source_batch(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    let b: SourceBatchBody = match strict_body(body) {
+        Ok(b) => b,
+        Err(refusal) => return refusal,
+    };
     forward(
         &app,
         Request::PreviewSourceBatch {
@@ -1672,11 +1685,16 @@ async fn preview_source_batch(
     .await
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchRowBody {
     expected: crate::planning::SourcePreview,
     ticket_digest: String,
 }
-async fn rederive_batch_row(State(app): State<Shared>, Json(b): Json<BatchRowBody>) -> Response {
+async fn rederive_batch_row(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    let b: BatchRowBody = match strict_body(body) {
+        Ok(b) => b,
+        Err(refusal) => return refusal,
+    };
     forward(
         &app,
         Request::RederiveBatchRow {

@@ -9699,19 +9699,7 @@ impl Hub {
                 prompt: t.prompt.clone(),
                 ..options.clone()
             };
-            let derived = async {
-                let preview = crate::planning::preview_settings(
-                    &self.store.lock().unwrap().data,
-                    &request,
-                    &row_options,
-                    &self.herdr.session,
-                )?;
-                self.verify_workflow_host(&preview.settings).await?;
-                let digest =
-                    crate::planning::ticket_digest(&self.store.lock().unwrap().data, &request)?;
-                Ok::<_, anyhow::Error>((preview, digest))
-            }
-            .await;
+            let derived = self.derive_batch_row(&request, &row_options).await;
             rows.push(match derived {
                 Ok((preview, digest)) => crate::planning::BatchRow {
                     ticket: t.ticket,
@@ -9723,7 +9711,7 @@ impl Hub {
                     ticket: t.ticket,
                     preview: None,
                     ticket_digest: None,
-                    error: Some(format!("{e:#}")),
+                    error: Some(e.to_string()),
                 },
             });
         }
@@ -9743,17 +9731,46 @@ impl Hub {
         ticket_digest: &str,
     ) -> Result<crate::planning::SourcePreview> {
         let changed = |why: String| anyhow::anyhow!("changed since preview: {why}");
-        let fresh = self
-            .source_preview(&expected.request, &expected.options)
+        anyhow::ensure!(
+            matches!(expected.request, crate::planning::SourceRequest::Map { .. }),
+            "batch rows are map tickets"
+        );
+        if let crate::planning::SourceRequest::Map { map_id, .. } = &expected.request {
+            self.refresh_map(map_id)
+                .await
+                .map_err(|e| changed(e.to_string()))?;
+        }
+        let (fresh, digest) = self
+            .derive_batch_row(&expected.request, &expected.options)
             .await
-            .map_err(|e| changed(format!("{e:#}")))?;
-        let digest =
-            crate::planning::ticket_digest(&self.store.lock().unwrap().data, &expected.request)?;
+            .map_err(|e| changed(e.to_string()))?;
         anyhow::ensure!(
             digest == ticket_digest && crate::planning::same_row(expected, &fresh),
             "changed since preview: the ticket or its launch settings changed"
         );
         Ok(fresh)
+    }
+    /// A row's preview and its ticket digest from one store snapshot, then the
+    /// ordinary host verification. Does not refresh the map.
+    async fn derive_batch_row(
+        &self,
+        request: &crate::planning::SourceRequest,
+        options: &crate::planning::SourceOptions,
+    ) -> Result<(crate::planning::SourcePreview, String)> {
+        let (preview, digest) = {
+            let store = self.store.lock().unwrap();
+            (
+                crate::planning::preview_settings(
+                    &store.data,
+                    request,
+                    options,
+                    &self.herdr.session,
+                )?,
+                crate::planning::ticket_digest(&store.data, request)?,
+            )
+        };
+        self.verify_workflow_host(&preview.settings).await?;
+        Ok((preview, digest))
     }
     fn source_launch_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.source_launches

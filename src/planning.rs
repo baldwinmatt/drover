@@ -388,6 +388,7 @@ pub const MAX_BATCH_ROWS: usize = 8;
 /// One requested batch row: a ticket and an optional prompt appended to the
 /// generated task. No per-ticket CLI, model or workstream override exists.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct BatchTicket {
     pub ticket: u32,
     #[serde(default)]

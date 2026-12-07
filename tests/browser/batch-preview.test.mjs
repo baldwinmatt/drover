@@ -133,7 +133,7 @@ try{
  await other.waitForSelector(group);if(!await other.$eval(group,e=>e.open))await other.click(group+' > summary');
  await other.waitForSelector('[data-batch-record]');await new Promise(r=>setTimeout(r,8000));
  assert.deepEqual(await live(),before,'another tab leaves a live batch alone');
- assert.match(await other.$eval('[data-batch-record]',e=>e.textContent),/running in another tab/);
+ assert.match(await other.$eval('[data-batch-record]',e=>e.textContent),/running in another tab/i);
  // Closing the owner tab lets its heartbeat go stale; then the second tab reconciles it.
  await page.close();release();
  await other.waitForFunction(()=>[...document.querySelectorAll('[data-batch-state]')].every(e=>e.dataset.state==='not started'),{timeout:30000});
