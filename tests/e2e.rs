@@ -1236,26 +1236,7 @@ fn daemon_replies_after_client_half_closes() {
 
 /// Create a project and workstream; return the workstream ID.
 fn workstream(h: &Hub, cookie: &str) -> String {
-    let host = format!("127.0.0.1:{}", h.port);
-    let c = Some(cookie);
-    let (_, _, b) = req(
-        h.port,
-        "POST",
-        "/api/projects",
-        &host,
-        c,
-        Some(r#"{"name":"P"}"#),
-    );
-    let pid = json(&b)["project"]["id"].as_str().unwrap().to_string();
-    let (_, _, b) = req(
-        h.port,
-        "POST",
-        &format!("/api/projects/{pid}/workstreams"),
-        &host,
-        c,
-        Some(r#"{"name":"W"}"#),
-    );
-    json(&b)["workstream"]["id"].as_str().unwrap().to_string()
+    named_workstream(h, cookie, "P", "W")
 }
 
 /// Launch and poll until the run leaves `launching`.
