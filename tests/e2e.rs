@@ -13331,3 +13331,76 @@ fn batch_preview_returns_single_ticket_rows_claims_nothing_and_rederives_each_ro
         "{v}"
     );
 }
+
+#[test]
+fn batch_bodies_refuse_unknown_fields_and_digest_alone_marks_a_row_changed() {
+    let root = tempfile::tempdir().unwrap();
+    planning_fixture(root.path());
+    let state = tempfile::tempdir().unwrap();
+    let h = start(state.path(), "original");
+    let c = login(&h);
+    let (p, w) = planning_project(&h, &c, root.path(), "local");
+    let map = register_synthetic_map(&h, &c, &p, &w, "local");
+    let batch = |body: serde_json::Value| {
+        post(
+            &h,
+            &c,
+            "/api/source-launches/batch-preview",
+            &body.to_string(),
+        )
+    };
+    for (body, field) in [
+        (
+            serde_json::json!({"map_id":map,"tickets":[{"ticket":1,"model":"x"}]}),
+            "model",
+        ),
+        (
+            serde_json::json!({"map_id":map,"tickets":[{"ticket":1,"workstream_id":"w2"}]}),
+            "workstream_id",
+        ),
+        (
+            serde_json::json!({"map_id":map,"tickets":[{"ticket":1}],"extra":1}),
+            "extra",
+        ),
+    ] {
+        let (status, v) = batch(body);
+        assert_eq!(status, 400, "{v}");
+        assert!(v.to_string().contains(field), "{field}: {v}");
+    }
+    let (status, v) =
+        batch(serde_json::json!({"map_id":map,"tickets":[{"ticket":1},{"ticket":2}]}));
+    assert_eq!(status, 200, "{v}");
+    let rows = v["batch_preview"]["rows"].clone();
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/batch-row",
+        &serde_json::json!({"expected":rows[0]["preview"],"ticket_digest":rows[0]["ticket_digest"],"extra":1}).to_string(),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("extra"), "{v}");
+    // Everything else equal; only the digest differs.
+    for digest in [serde_json::json!("0000"), rows[1]["ticket_digest"].clone()] {
+        let (status, v) = post(
+            &h,
+            &c,
+            "/api/source-launches/batch-row",
+            &serde_json::json!({"expected":rows[0]["preview"],"ticket_digest":digest}).to_string(),
+        );
+        assert_eq!(status, 400, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("changed since preview"),
+            "{v}"
+        );
+    }
+    let (status, v) = post(
+        &h,
+        &c,
+        "/api/source-launches/batch-row",
+        &serde_json::json!({"expected":rows[0]["preview"],"ticket_digest":rows[0]["ticket_digest"]}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
+}

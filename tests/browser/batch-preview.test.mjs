@@ -35,8 +35,9 @@ try{
  lifecycle=await startSyntheticHub({binary,stateDir:state,fixtureRoot:dir,listen:`127.0.0.1:${port}`,env:{...env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:calls}});
  for(let i=0;;i++){try{if((await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'fixture hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();await page.setViewport({width:1280,height:1400});page.on('pageerror',e=>errors.push(String(e)));
- let batchRowPosts=0,launchPosts=0;await page.setRequestInterception(true);
- page.on('request',request=>{const path=new URL(request.url()).pathname;if(request.method()==='POST'&&path==='/api/source-launches/batch-row')batchRowPosts++;if(request.method()==='POST'&&path==='/api/source-launches')launchPosts++;request.continue();});
+ let batchRowPosts=0,launchPosts=0,statusReads=0,failStatus=false,holdBatchRow=null;
+ const intercept=async request=>{const path=new URL(request.url()).pathname;if(request.method()==='POST'&&path==='/api/source-launches/batch-row'){batchRowPosts++;if(holdBatchRow)await holdBatchRow;}if(request.method()==='POST'&&path==='/api/source-launches')launchPosts++;if(request.method()==='GET'&&path.startsWith('/api/source-launches/')){statusReads++;if(failStatus){await request.respond({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic status outage'})});return;}}try{await request.continue();}catch{}};
+ await page.setRequestInterception(true);page.on('request',intercept);
  await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());
  // The synthetic owner consents to each row's one-use authentication warning when it appears.
  await page.evaluate(()=>{window.authClicks=0;setInterval(()=>{const b=document.querySelector('[data-authentication-anyway]');if(b&&!b.disabled){window.authClicks++;b.click();}},50);});
@@ -104,6 +105,40 @@ try{
  assert.deepEqual(after,[['1','started'],['2','not started'],['4','not started'],['3','changed since preview']]);
  assert.equal((await api('/run-summaries/v1')).runs.length,10,'reconciliation launches nothing');
  assert.equal(launchPosts,10,'reload never resends a launch');checks.push('reload reconciles through the launch status without resending');
+ // A failing status check backs off, stops after bounded retries and offers a manual check.
+ const record=(id,rows)=>({batch_id:id,map_id:map,rows});
+ const seed=(id,rows,extra={})=>page.evaluate((id,value)=>localStorage.setItem('drover.batchLaunch:'+id,JSON.stringify(value)),id,{...record(id,rows),...extra});
+ await page.evaluate(()=>{for(const k of Object.keys(localStorage))if(k.startsWith('drover.batchLaunch:'))localStorage.removeItem(k);});
+ await seed('bloop',[{ticket:2,request_id:'bloop-02',state:'starting',detail:''}]);
+ failStatus=true;statusReads=0;await page.reload();await page.waitForFunction(()=>authenticated&&D.projects.length>0);await page.evaluate(id=>go('map:'+id),map);await openPanel(2);
+ await new Promise(r=>setTimeout(r,7000));const settledReads=statusReads;
+ assert(settledReads>=1&&settledReads<=3,'bounded status retries: '+settledReads);
+ await new Promise(r=>setTimeout(r,5000));assert.equal(statusReads,settledReads,'no further status reads without an explicit check');
+ assert.equal(await page.$eval('[data-batch-record="bloop"] [data-batch-state="2"]',e=>e.dataset.state),'unknown outcome');
+ failStatus=false;await page.$eval('[data-batch-check="bloop"]',e=>e.click());
+ await page.waitForFunction(()=>document.querySelector('[data-batch-record="bloop"] [data-batch-state="2"]')?.dataset.state==='not started',{timeout:10000});
+ checks.push('a failing status check backs off, stops and offers a manual check');
+ // A second tab never rewrites another tab's live batch; a stale one is reconciled.
+ await page.evaluate(()=>{for(const k of Object.keys(localStorage))if(k.startsWith('drover.batchLaunch:'))localStorage.removeItem(k);});
+ ticket(3);await page.evaluate(async id=>{await api('/maps/'+id+'/refresh',{method:'POST',body:'{}'});await refresh(true);},map);
+ await openPanel(2);await setPick(2,true);await setPick(3,true);
+ await page.$eval(`[data-batch-preview="${map}"]`,e=>e.click());await page.waitForFunction(()=>document.querySelectorAll('[data-batch-ready]').length===2);
+ let release;holdBatchRow=new Promise(r=>{release=r;});
+ await page.$eval('[data-batch-confirm]',e=>e.click());
+ await page.waitForFunction(()=>[...document.querySelectorAll('[data-batch-state]')].some(e=>e.dataset.state==='checking'));
+ const live=()=>page.evaluate(()=>Object.fromEntries(Object.entries(localStorage).filter(([k])=>k.startsWith('drover.batchLaunch:')).map(([k,v])=>[k,JSON.parse(v).rows.map(r=>r.state)])));
+ const before=await live();assert.deepEqual(Object.values(before)[0],['checking','pending']);
+ const other=await browser.newPage();other.on('pageerror',e=>errors.push(String(e)));
+ await other.goto(`http://127.0.0.1:${port}`);await other.waitForFunction(()=>authenticated&&D.projects.length>0);await other.evaluate(id=>go('map:'+id),map);
+ await other.waitForSelector(group);if(!await other.$eval(group,e=>e.open))await other.click(group+' > summary');
+ await other.waitForSelector('[data-batch-record]');await new Promise(r=>setTimeout(r,8000));
+ assert.deepEqual(await live(),before,'another tab leaves a live batch alone');
+ assert.match(await other.$eval('[data-batch-record]',e=>e.textContent),/running in another tab/);
+ // Closing the owner tab lets its heartbeat go stale; then the second tab reconciles it.
+ await page.close();release();
+ await other.waitForFunction(()=>[...document.querySelectorAll('[data-batch-state]')].every(e=>e.dataset.state==='not started'),{timeout:30000});
+ checks.push('a second tab leaves a live batch alone and reconciles a stale one');
+ await other.close();
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({ok:true,checks,browser:await browser.version()}));complete=true;
 }catch(error){console.error(error);process.exitCode=1;console.error(JSON.stringify({checks,fixture_root:dir,errors}));}
