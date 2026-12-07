@@ -17110,6 +17110,203 @@ esac
         );
     }
 
+    /// An idle rig run that reported success, with auto-close on for its project.
+    fn auto_close_rig() -> PromptRig {
+        let rig = PromptRig::new("idle");
+        {
+            let mut store = rig.hub.store.lock().unwrap();
+            store
+                .report_completion_outcome(
+                    &rig.run,
+                    "done",
+                    true,
+                    Some(crate::state::CompletionOutcome::Succeeded),
+                )
+                .unwrap();
+        }
+        let project = {
+            let store = rig.hub.store.lock().unwrap();
+            store.data.projects[0].id.clone()
+        };
+        let mut settings = rig.hub.settings.lock().unwrap();
+        let view = settings.view();
+        let mut config = view.stored;
+        config.project_auto_close.insert(project, true);
+        settings.save(view.revision, config).unwrap();
+        drop(settings);
+        rig
+    }
+
+    #[tokio::test]
+    async fn a_typed_wake_holds_exit_for_the_window_and_interrupt_only_while_it_is_sending() {
+        use crate::state::InputOutcome;
+        let _controls = UnprovenControls::enabled();
+        let rig = PromptRig::new("idle");
+        let question = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .ask_question(&rig.run, "Which?", &[])
+            .unwrap()
+            .id;
+        let held = "saved answer is being delivered";
+        // Sending: input is being typed, so both wait.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .set_wake_outcome(&question, InputOutcome::Sending)
+            .unwrap();
+        let view = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(view.exit.reason.contains(held), "{}", view.exit.reason);
+        assert!(
+            view.interrupt.reason.contains(held),
+            "{}",
+            view.interrupt.reason
+        );
+        // Submitted and DeliveryUnknown (a send that errored may have typed):
+        // Exit waits out the window, Interrupt is free.
+        for outcome in [InputOutcome::Submitted, InputOutcome::DeliveryUnknown] {
+            rig.hub
+                .store
+                .lock()
+                .unwrap()
+                .set_wake_outcome(&question, outcome)
+                .unwrap();
+            let view = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+            assert!(!view.exit.enabled, "{outcome:?}");
+            assert!(view.exit.reason.contains(held), "{}", view.exit.reason);
+            assert!(
+                view.interrupt.enabled,
+                "{outcome:?}: {}",
+                view.interrupt.reason
+            );
+        }
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .backdate_wake_marker(&rig.run, crate::state::DELIVERY_SETTLE_MS);
+        let view = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(view.exit.enabled, "{}", view.exit.reason);
+        assert!(view.interrupt.enabled);
+    }
+
+    #[tokio::test]
+    async fn the_request_path_refuses_exit_while_input_is_in_flight() {
+        use crate::run_controls::Action;
+        let _controls = UnprovenControls::enabled();
+        let rig = PromptRig::new("idle");
+        let identity = rig
+            .hub
+            .run_controls_locked(&rig.run)
+            .await
+            .unwrap()
+            .identity;
+        rig.send("req-1", "first").await.unwrap();
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        let refused = rig
+            .hub
+            .control_run(&rig.run, "exit-1", Action::Exit, identity.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("owner prompt is being delivered"),
+            "{refused}"
+        );
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert!(run.control_actions.is_empty(), "no intent was recorded");
+        assert_eq!(rig.sends().len(), 1, "only the owner prompt was typed");
+        // A typed saved-answer wake holds it for the same reason.
+        rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Delivered;
+        rig.settle();
+        {
+            let mut store = rig.hub.store.lock().unwrap();
+            let q = store.ask_question(&rig.run, "Which?", &[]).unwrap();
+            store
+                .set_wake_outcome(&q.id, crate::state::InputOutcome::Submitted)
+                .unwrap();
+        }
+        let refused = rig
+            .hub
+            .control_run(&rig.run, "exit-2", Action::Exit, identity.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("saved answer is being delivered"),
+            "{refused}"
+        );
+        assert!(rig
+            .hub
+            .recorded_run(&rig.run)
+            .unwrap()
+            .control_actions
+            .is_empty());
+        // Once everything has settled the request is admitted past the hold
+        // (it is then refused for want of a native process proof, with an
+        // intent recorded: the contrast that proves the hold did the refusing).
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .backdate_wake_marker(&rig.run, crate::state::DELIVERY_SETTLE_MS);
+        rig.hub
+            .control_run(&rig.run, "exit-3", Action::Exit, identity)
+            .await
+            .unwrap();
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert_eq!(run.control_actions.len(), 1);
+        assert_eq!(rig.sends().len(), 1, "nothing typed without a native proof");
+    }
+
+    #[tokio::test]
+    async fn auto_close_execute_refuses_while_input_is_in_flight() {
+        use crate::auto_close::Phase;
+        let _controls = UnprovenControls::enabled();
+        let rig = auto_close_rig();
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        let evaluation = rig
+            .hub
+            .auto_close_evaluation(&rig.run, Ok(None), Some(&controls))
+            .unwrap();
+        assert!(evaluation.eligible(), "{}", evaluation.reason());
+        let started = {
+            let mut store = rig.hub.store.lock().unwrap();
+            let mut state = store.data.runs[0].auto_close.clone();
+            state.observe(evaluation, crate::state::now_ms());
+            assert_eq!(state.phase, Phase::Grace);
+            let started = state.started_ms.unwrap();
+            store.set_auto_close(&rig.run, state).unwrap();
+            started
+        };
+        // A prompt is submitted after the grace began.
+        rig.send("req-1", "first").await.unwrap();
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        let refused = rig
+            .hub
+            .auto_close_execute(&rig.run, started)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("Auto-close eligibility"),
+            "the evaluation itself fails the input rule: {refused}"
+        );
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert_ne!(run.auto_close.phase, Phase::Closing);
+        let recorded = run.auto_close.evaluation.as_ref().unwrap();
+        for name in ["input", "verified_exit"] {
+            let rule = recorded.rules.iter().find(|r| r.name == name).unwrap();
+            assert!(!rule.passed, "{name} is held while the prompt is in flight");
+        }
+        assert!(run.control_actions.is_empty());
+        assert_eq!(rig.sends().len(), 1, "no /exit was typed");
+    }
+
     #[tokio::test]
     async fn an_uncertain_send_is_never_retried_and_holds_later_prompts_until_dismissed() {
         let rig = PromptRig::new("working");
