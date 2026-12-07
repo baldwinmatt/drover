@@ -121,6 +121,29 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             ));
         }
     }
+    // A deleted Herdr workspace was recreated and rebound; the old ID is recorded.
+    for binding in &new.herdr_workspaces {
+        if let Some(previous) = old.herdr_workspaces.iter().find(|b| b.key == binding.key) {
+            // Herdr may hand the freed ID to the new workspace, so the token decides.
+            if previous.token != binding.token {
+                out.push(event(
+                    new,
+                    "workspace_recreated",
+                    "drover",
+                    EventContext {
+                        ws: Some(&binding.key.workstream_id),
+                        project: Some(&binding.key.project_id),
+                        run: None,
+                        artifact: None,
+                    },
+                    Some(format!(
+                        "{} replaced absent {}",
+                        binding.workspace_id, previous.workspace_id
+                    )),
+                ));
+            }
+        }
+    }
     // Deletion history retains identifiers and fixed labels, never deleted private payloads.
     for r in old
         .runs

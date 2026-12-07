@@ -868,6 +868,20 @@ fn github_interval(name: &str, default_ms: u64) -> Duration {
     )
 }
 
+/// The result of choosing where a launch's tab goes.
+enum Placement {
+    /// The workstream's owned, marker-verified workspace.
+    Workspace(String),
+    /// Today's placement (the session's first workspace), with the reason
+    /// grouping does not apply.
+    Ungrouped(String),
+    /// Nothing is launched; the reason names why.
+    Refused(String),
+}
+
+/// How long an unknown workspace create is awaited before a new one is allowed.
+const WORKSPACE_CREATE_SETTLE: Duration = Duration::from_secs(30);
+
 struct Hub {
     authentication: crate::cli_auth::Cache,
     authentication_admissions: Mutex<HashMap<String, crate::cli_auth::Observation>>,
@@ -883,6 +897,8 @@ struct Hub {
     /// Woken whenever an owner saves an answer.
     answered: tokio::sync::Notify,
     interactions: tokio::sync::Mutex<()>,
+    /// Serialises every Herdr workspace lookup, create and rebind.
+    workspace_lock: tokio::sync::Mutex<()>,
     host_observations: Mutex<Weak<tokio::sync::OnceCell<PaneSnapshot>>>,
     host_snapshot: Mutex<Option<PaneSnapshot>>,
     github_observations: tokio::sync::Mutex<()>,
@@ -2679,6 +2695,197 @@ impl Hub {
             }
         }
         herdr.panes().await
+    }
+
+    /// Where a launch goes. A run with a workstream gets that workstream's owned
+    /// workspace on this host and Herdr target, created once, found again by
+    /// its label marker and never adopted or substituted. Everything else either
+    /// keeps today's placement with a stated reason or is refused with one.
+    async fn workspace_placement(&self, run: &Run, herdr: &Herdr) -> Placement {
+        let Herdr::Local(client) = herdr else {
+            return Placement::Ungrouped(
+                "remote hosts group runs once the spoke supports workspace operations".into(),
+            );
+        };
+        let Some(target) = run.herdr_target.clone() else {
+            return Placement::Refused("run target is uncertain; no fallback was attempted".into());
+        };
+        if target.backend != crate::herdr::HerdrBackend::Tui {
+            return Placement::Refused(
+                "Workspace grouping is disabled for a Herdr Core target".into(),
+            );
+        }
+        let names = {
+            let store = self.store.lock().unwrap();
+            store
+                .data
+                .workstreams
+                .iter()
+                .find(|w| w.id == run.workstream_id)
+                .and_then(|w| {
+                    let project = store.data.projects.iter().find(|p| p.id == w.project_id)?;
+                    Some((project.id.clone(), project.name.clone(), w.name.clone()))
+                })
+        };
+        let Some((project_id, project_name, workstream_name)) = names else {
+            return Placement::Ungrouped("the run has no workstream".into());
+        };
+        let key = crate::state::WorkspaceKey {
+            project_id,
+            workstream_id: run.workstream_id.clone(),
+            host: run.host.clone(),
+            target,
+        };
+        let _lock = self.workspace_lock.lock().await;
+        let unavailable = |e: HerdrError| {
+            if e.kind == crate::herdr::WORKSPACE_UNSUPPORTED {
+                Placement::Refused(format!(
+                    "Workspace grouping is unavailable (Herdr 0.9.5 or newer is required): {}",
+                    e.message
+                ))
+            } else {
+                Placement::Refused(format!("Herdr unavailable: {}", e.message))
+            }
+        };
+        if let Err(e) = client.probe_workspace_support().await {
+            return unavailable(e);
+        }
+        let workspaces = match client.workspaces().await {
+            Ok(list) => list,
+            Err(e) => return unavailable(e),
+        };
+        let (binding, intent) = {
+            let store = self.store.lock().unwrap();
+            (store.workspace_binding(&key), store.workspace_intent(&key))
+        };
+        if let Some(binding) = &binding {
+            match workspaces
+                .iter()
+                .find(|w| w.workspace_id == binding.workspace_id)
+            {
+                Some(found) if crate::herdr::label_has_marker(&found.label, &binding.token) => {
+                    return Placement::Workspace(found.workspace_id.clone())
+                }
+                Some(found) => {
+                    return Placement::Refused(format!(
+                        "Herdr workspace {} no longer carries Drover's marker {}, so it is not \
+                         Drover's workspace. Drover will not adopt it or launch into another \
+                         workspace. Restore the marker at the end of its label to continue",
+                        found.workspace_id,
+                        crate::herdr::workspace_marker(&binding.token)
+                    ))
+                }
+                // Absent: the owner closed it. Recreate below and rebind.
+                None => {}
+            }
+        }
+        if let Some(intent) = &intent {
+            if let Some(found) = workspaces
+                .iter()
+                .find(|w| crate::herdr::label_has_marker(&w.label, &intent.token))
+            {
+                return self.settle_workspace(&key, &found.workspace_id, &intent.token);
+            }
+            let age = crate::state::now_ms().saturating_sub(intent.started_ms);
+            if intent.outcome_unknown && age < WORKSPACE_CREATE_SETTLE.as_millis() as u64 {
+                return Placement::Refused(format!(
+                    "A Herdr workspace create ({}) has an unknown outcome and is not retried \
+                     yet; launch again shortly",
+                    intent.request_id
+                ));
+            }
+        }
+        let token = crate::random_hex(16);
+        let request_id = format!("workspace_{}", crate::random_hex(8));
+        let label = crate::herdr::workspace_label(&project_name, &workstream_name, &token);
+        let journalled =
+            self.store
+                .lock()
+                .unwrap()
+                .journal_workspace_create(crate::state::WorkspaceIntent {
+                    key: key.clone(),
+                    request_id: request_id.clone(),
+                    token: token.clone(),
+                    started_ms: crate::state::now_ms(),
+                    outcome_unknown: false,
+                });
+        if let Err(e) = journalled {
+            return Placement::Refused(format!(
+                "could not journal the workspace create; nothing was sent to Herdr: {e:#}"
+            ));
+        }
+        match client.create_workspace(&run.cwd, &label).await {
+            Ok(created) if crate::herdr::label_has_marker(&created.label, &token) => {
+                self.settle_workspace(&key, &created.workspace_id, &token)
+            }
+            Ok(_) => {
+                self.match_unknown_workspace(client, &key, &token, &request_id)
+                    .await
+            }
+            Err(e)
+                if matches!(
+                    e.kind.as_str(),
+                    "timeout" | "link_lost" | "ambiguous" | "bad_output" | "signal"
+                ) =>
+            {
+                self.match_unknown_workspace(client, &key, &token, &request_id)
+                    .await
+            }
+            Err(e) => {
+                let _ = self.store.lock().unwrap().clear_workspace_intent(&key);
+                Placement::Refused(format!(
+                    "Herdr could not create the workspace: {}",
+                    e.message
+                ))
+            }
+        }
+    }
+
+    fn settle_workspace(
+        &self,
+        key: &crate::state::WorkspaceKey,
+        workspace_id: &str,
+        token: &str,
+    ) -> Placement {
+        match self
+            .store
+            .lock()
+            .unwrap()
+            .bind_workspace(key, workspace_id, token)
+        {
+            Ok(()) => Placement::Workspace(workspace_id.into()),
+            Err(e) => Placement::Refused(format!(
+                "could not record the workspace binding; nothing was launched: {e:#}"
+            )),
+        }
+    }
+
+    /// After a create whose outcome is unknown: list and match the journalled
+    /// marker. Never create again here.
+    async fn match_unknown_workspace(
+        &self,
+        client: &HerdrClient,
+        key: &crate::state::WorkspaceKey,
+        token: &str,
+        request_id: &str,
+    ) -> Placement {
+        let _ = self
+            .store
+            .lock()
+            .unwrap()
+            .mark_workspace_outcome_unknown(key);
+        if let Ok(list) = client.workspaces().await {
+            if let Some(found) = list
+                .iter()
+                .find(|w| crate::herdr::label_has_marker(&w.label, token))
+            {
+                return self.settle_workspace(key, &found.workspace_id, token);
+            }
+        }
+        Placement::Refused(format!(
+            "The Herdr workspace create ({request_id}) has an unknown outcome and its marker was \
+             not found; it was not retried. Launch again shortly"
+        ))
     }
 
     fn endpoint_for_run(&self, run: &Run) -> Result<Herdr> {
@@ -5255,15 +5462,25 @@ impl Hub {
             Err(e) => return fail(format!("{e:#}"), true),
         };
         let remote = matches!(herdr, Herdr::Remote(_));
-        let workspace = match herdr.panes().await {
-            Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
-            Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
-        };
-        let Some(workspace) = workspace else {
-            return fail(
-                "the Herdr session has no workspace to launch into".into(),
-                true,
-            );
+        let (workspace, grouping_note) = match self.workspace_placement(&run, &herdr).await {
+            Placement::Workspace(id) => (id, String::new()),
+            Placement::Refused(reason) => return fail(reason, true),
+            Placement::Ungrouped(reason) => {
+                let workspace = match herdr.panes().await {
+                    Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
+                    Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
+                };
+                let Some(workspace) = workspace else {
+                    return fail(
+                        "the Herdr session has no workspace to launch into".into(),
+                        true,
+                    );
+                };
+                (
+                    workspace,
+                    format!(" (workspace grouping skipped: {reason})"),
+                )
+            }
         };
         let (mut agent_args, mut env) = if remote {
             match herdr.prepare_run(&run).await {
@@ -5355,7 +5572,7 @@ impl Hub {
         self.set(&run.id, |r| {
             r.pane_id = Some(tab.pane_id.clone());
             r.terminal_id = tab.terminal_id.clone();
-            r.detail = format!("Starting {}", cli_label(&run.cli));
+            r.detail = format!("Starting {}{grouping_note}", cli_label(&run.cli));
         });
         let resume = run
             .continuations
@@ -5447,7 +5664,7 @@ impl Hub {
                 }
                 self.set(&run.id, |r| {
                     r.status = RunStatus::Running;
-                    r.detail = format!("{} is ready", cli_label(&run.cli));
+                    r.detail = format!("{} is ready{grouping_note}", cli_label(&run.cli));
                     if !r.pin_session(identity) {
                         r.status = RunStatus::Unknown;
                         r.detail = "Agent conversation changed during launch".into();
@@ -7842,6 +8059,7 @@ pub async fn run_configured(
         client_versions: Mutex::default(),
         auto_close_graces: Mutex::default(),
         interactions: tokio::sync::Mutex::new(()),
+        workspace_lock: tokio::sync::Mutex::new(()),
         host_observations: Mutex::new(Weak::new()),
         host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
@@ -10648,6 +10866,7 @@ mod tests {
             client_versions: Mutex::default(),
             auto_close_graces: Mutex::default(),
             interactions: tokio::sync::Mutex::new(()),
+            workspace_lock: tokio::sync::Mutex::new(()),
             host_observations: Mutex::new(Weak::new()),
             host_snapshot: Mutex::new(None),
             github_observations: tokio::sync::Mutex::new(()),
@@ -16319,5 +16538,56 @@ esac
         store.data.runs.retain(|r| r.id != rig.run);
         store.save().unwrap();
         assert!(store.data.deliveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn placement_names_why_grouping_does_not_apply_without_calling_herdr() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let mut run = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            store.create_run(&w.id, "claude", "/tmp", "none").unwrap()
+        };
+        // The Herdr binary does not exist: any call to it would be an
+        // `unavailable` refusal, not the reasons asserted here.
+        let herdr = Herdr::Local(hub.herdr.clone());
+        run.workstream_id = "workstream_gone".into();
+        match hub.workspace_placement(&run, &herdr).await {
+            Placement::Ungrouped(reason) => assert_eq!(reason, "the run has no workstream"),
+            _ => panic!("a run with no workstream keeps today's placement"),
+        }
+        run.herdr_target = Some(crate::herdr::HerdrTarget {
+            backend: crate::herdr::HerdrBackend::Core,
+            session: "none".into(),
+            socket: None,
+            machine: None,
+        });
+        match hub.workspace_placement(&run, &herdr).await {
+            Placement::Refused(reason) => assert!(reason.contains("Herdr Core"), "{reason}"),
+            _ => panic!("Herdr Core stays disabled with a named reason"),
+        }
+    }
+
+    #[tokio::test]
+    async fn placement_refuses_an_unreachable_herdr_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let run = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            store.create_run(&w.id, "claude", "/tmp", "none").unwrap()
+        };
+        match hub
+            .workspace_placement(&run, &Herdr::Local(hub.herdr.clone()))
+            .await
+        {
+            Placement::Refused(reason) => {
+                assert!(reason.contains("Herdr unavailable"), "{reason}")
+            }
+            _ => panic!("an unusable Herdr must not fall back to another workspace"),
+        }
     }
 }

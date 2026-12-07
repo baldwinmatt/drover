@@ -236,6 +236,57 @@ impl HerdrClient {
         Ok(find_tab_pane(&out, label))
     }
 
+    /// Whether this Herdr can create labelled workspaces. A capability probe of
+    /// the CLI's own help, never a version comparison. It needs no running server.
+    pub async fn probe_workspace_support(&self) -> Result<(), HerdrError> {
+        let unsupported = |why: String| HerdrError::new(WORKSPACE_UNSUPPORTED, why);
+        let out = match self
+            .exec(&["workspace", "create", "--help"], self.timeout)
+            .await
+        {
+            Ok(out) => out,
+            Err(e) if e.kind == "unavailable" => {
+                return Err(unsupported(format!(
+                    "this Herdr has no `workspace create` command ({})",
+                    e.message
+                )))
+            }
+            Err(e) => return Err(e),
+        };
+        let help = String::from_utf8_lossy(&out);
+        for flag in ["--cwd", "--label", "--no-focus"] {
+            if !help.contains(flag) {
+                return Err(unsupported(format!(
+                    "`herdr workspace create` does not offer {flag}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every workspace in the session, with its label, from one snapshot.
+    pub async fn workspaces(&self) -> Result<Vec<Workspace>, HerdrError> {
+        let out = self.exec(&["api", "snapshot"], self.timeout).await?;
+        parse_workspaces(&out)
+    }
+
+    /// Create a background workspace labelled `label`. Its root tab is not ours
+    /// to use or close. As with [`Self::create_tab`], only the error `kind` says
+    /// whether the workspace may exist after a failure.
+    pub async fn create_workspace(&self, cwd: &str, label: &str) -> Result<Workspace, HerdrError> {
+        let args = [
+            "workspace",
+            "create",
+            "--cwd",
+            cwd,
+            "--label",
+            label,
+            "--no-focus",
+        ];
+        let out = self.exec(&args, WORKSPACE_CREATE_TIMEOUT).await?;
+        parse_new_workspace(&out)
+    }
+
     /// Start `kind` in an existing shell pane and wait for readiness. An
     /// error here is uncertain: the agent may already be running.
     pub async fn start_agent(
@@ -577,6 +628,88 @@ pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'st
     })
 }
 
+/// The error kind for a Herdr that cannot create or list labelled workspaces.
+pub const WORKSPACE_UNSUPPORTED: &str = "workspace_unsupported";
+const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub workspace_id: String,
+    pub label: String,
+}
+
+/// The marker Drover writes into a workspace label to prove it owns it.
+pub fn workspace_marker(token: &str) -> String {
+    format!("[drover:{token}]")
+}
+
+/// A recognisable label ending in the ownership marker. Names are display
+/// text only: brackets are dropped so a name can never forge a marker.
+pub fn workspace_label(project: &str, workstream: &str, token: &str) -> String {
+    let clean = |name: &str| {
+        name.chars()
+            .filter(|c| !c.is_control() && !matches!(c, '[' | ']'))
+            .take(40)
+            .collect::<String>()
+    };
+    format!(
+        "{} / {} {}",
+        clean(project).trim(),
+        clean(workstream).trim(),
+        workspace_marker(token)
+    )
+}
+
+pub fn label_has_marker(label: &str, token: &str) -> bool {
+    !token.is_empty() && label.contains(&workspace_marker(token))
+}
+
+fn parse_workspaces(bytes: &[u8]) -> Result<Vec<Workspace>, HerdrError> {
+    let v: Value = serde_json::from_slice(bytes)
+        .map_err(|e| HerdrError::new("bad_output", format!("snapshot is not JSON: {e}")))?;
+    let mut root = v.get("result").unwrap_or(&v);
+    if let Some(inner) = root.get("snapshot") {
+        root = inner;
+    }
+    let list = root
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            HerdrError::new(
+                WORKSPACE_UNSUPPORTED,
+                "the Herdr snapshot does not list workspaces",
+            )
+        })?;
+    list.iter()
+        .map(|w| {
+            Ok(Workspace {
+                workspace_id: s(w, "workspace_id").ok_or_else(|| {
+                    HerdrError::new("bad_output", "a snapshot workspace has no workspace_id")
+                })?,
+                label: s(w, "label").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn parse_new_workspace(bytes: &[u8]) -> Result<Workspace, HerdrError> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| {
+        HerdrError::new(
+            "bad_output",
+            format!("workspace create output is not JSON: {e}"),
+        )
+    })?;
+    let root = v.get("result").unwrap_or(&v);
+    let workspace = root
+        .get("workspace")
+        .ok_or_else(|| HerdrError::new("bad_output", "workspace create returned no workspace"))?;
+    Ok(Workspace {
+        workspace_id: s(workspace, "workspace_id")
+            .ok_or_else(|| HerdrError::new("bad_output", "workspace has no workspace_id"))?,
+        label: s(workspace, "label").unwrap_or_default(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewTab {
     pub pane_id: String,
@@ -827,6 +960,45 @@ exit 1
         let raw = r#"{"id":"cli:api:snapshot","error":{"code":"server_not_running","message":"no herdr server is running"}}"#;
         assert_eq!(error_message(raw), "no herdr server is running");
         assert_eq!(error_message("plain text"), "plain text");
+    }
+
+    #[test]
+    fn workspace_label_ends_with_the_marker_and_names_cannot_forge_one() {
+        let label = workspace_label("Alpha [drover:evil]", "Feature\nrun", "abc123");
+        assert_eq!(label, "Alpha drover:evil / Featurerun [drover:abc123]");
+        assert!(label_has_marker(&label, "abc123"));
+        assert!(!label_has_marker(&label, "evil"));
+        assert!(!label_has_marker("no marker", "abc123"));
+        assert!(!label_has_marker(&label, ""));
+        let long = workspace_label(&"p".repeat(200), &"w".repeat(200), "t");
+        assert!(
+            long.chars().count() < 100 && long.ends_with("[drover:t]"),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn parses_snapshot_workspaces_and_a_created_workspace() {
+        let snapshot = br#"{"result":{"snapshot":{"workspaces":[{"workspace_id":"w1","label":"A"},{"workspace_id":"w2"}]}}}"#;
+        assert_eq!(
+            parse_workspaces(snapshot).unwrap(),
+            vec![
+                Workspace {
+                    workspace_id: "w1".into(),
+                    label: "A".into()
+                },
+                Workspace {
+                    workspace_id: "w2".into(),
+                    label: String::new()
+                },
+            ]
+        );
+        let missing = parse_workspaces(br#"{"result":{"panes":[]}}"#).unwrap_err();
+        assert_eq!(missing.kind, WORKSPACE_UNSUPPORTED);
+        assert_eq!(parse_workspaces(b"nope").unwrap_err().kind, "bad_output");
+        let created = br#"{"result":{"type":"workspace_created","workspace":{"workspace_id":"w3","label":"L"},"root_pane":{"pane_id":"w3:p1"}}}"#;
+        assert_eq!(parse_new_workspace(created).unwrap().workspace_id, "w3");
+        assert_eq!(parse_new_workspace(b"{}").unwrap_err().kind, "bad_output");
     }
 
     #[test]

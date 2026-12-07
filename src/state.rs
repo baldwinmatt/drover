@@ -26,6 +26,39 @@ pub enum Priority {
     Parked,
 }
 
+/// What a Herdr workspace is bound to: identity, never display names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceKey {
+    pub project_id: String,
+    pub workstream_id: String,
+    pub host: String,
+    pub target: crate::herdr::HerdrTarget,
+}
+
+/// A workspace Drover created for a [`WorkspaceKey`]. The token is written into
+/// the workspace label and checked before every launch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceBinding {
+    #[serde(flatten)]
+    pub key: WorkspaceKey,
+    pub workspace_id: String,
+    pub token: String,
+    pub created_ms: u64,
+}
+
+/// The journal entry written before `workspace create`. After an unknown
+/// outcome it is how the workspace is found again, by its marker, not recreated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceIntent {
+    #[serde(flatten)]
+    pub key: WorkspaceKey,
+    pub request_id: String,
+    pub token: String,
+    pub started_ms: u64,
+    /// The create reply was lost or malformed, so the workspace may exist.
+    pub outcome_unknown: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     #[serde(default)]
@@ -657,6 +690,10 @@ pub struct StateData {
         std::collections::BTreeMap<String, std::collections::BTreeMap<AgentKind, u64>>,
     #[serde(default)]
     pub herdr_targets_migrated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub herdr_workspaces: Vec<WorkspaceBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub herdr_workspace_intents: Vec<WorkspaceIntent>,
     #[serde(default)]
     pub local_herdr_target: Option<crate::herdr::HerdrTarget>,
     #[serde(default)]
@@ -1738,6 +1775,78 @@ impl Store {
         run.terminal_id = pane.terminal_id.clone();
         run.agent_session = pane.agent_session.clone();
         self.insert_run(run)
+    }
+
+    pub fn workspace_binding(&self, key: &WorkspaceKey) -> Option<WorkspaceBinding> {
+        self.data
+            .herdr_workspaces
+            .iter()
+            .find(|b| &b.key == key)
+            .cloned()
+    }
+
+    pub fn workspace_intent(&self, key: &WorkspaceKey) -> Option<WorkspaceIntent> {
+        self.data
+            .herdr_workspace_intents
+            .iter()
+            .find(|i| &i.key == key)
+            .cloned()
+    }
+
+    /// Journal a create before Herdr is asked. Fails, creating nothing, if the
+    /// journal cannot be made durable.
+    pub fn journal_workspace_create(&mut self, intent: WorkspaceIntent) -> Result<()> {
+        self.data
+            .herdr_workspace_intents
+            .retain(|i| i.key != intent.key);
+        self.data.herdr_workspace_intents.push(intent);
+        self.save()
+    }
+
+    /// The create reply was lost: keep the entry so its marker can be matched.
+    pub fn mark_workspace_outcome_unknown(&mut self, key: &WorkspaceKey) -> Result<()> {
+        if let Some(i) = self
+            .data
+            .herdr_workspace_intents
+            .iter_mut()
+            .find(|i| &i.key == key)
+        {
+            i.outcome_unknown = true;
+        }
+        self.save()
+    }
+
+    /// Herdr confirmed nothing was created.
+    pub fn clear_workspace_intent(&mut self, key: &WorkspaceKey) -> Result<()> {
+        self.data.herdr_workspace_intents.retain(|i| &i.key != key);
+        self.save()
+    }
+
+    /// Bind (or rebind) the key to a workspace and settle its journal entry in
+    /// one durable write. A rebind of an existing key is a ledger event.
+    pub fn bind_workspace(
+        &mut self,
+        key: &WorkspaceKey,
+        workspace_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        self.data.herdr_workspace_intents.retain(|i| &i.key != key);
+        let binding = WorkspaceBinding {
+            key: key.clone(),
+            workspace_id: workspace_id.into(),
+            token: token.into(),
+            created_ms: now_ms(),
+        };
+        match self
+            .data
+            .herdr_workspaces
+            .iter_mut()
+            .find(|b| &b.key == key)
+        {
+            Some(existing) => *existing = binding,
+            None => self.data.herdr_workspaces.push(binding),
+        }
+        self.save()
     }
 
     /// Mutate a run and persist. The change is kept in memory even if the
