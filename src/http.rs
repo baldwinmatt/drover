@@ -1777,3 +1777,33 @@ async fn save_settings(State(app): State<Shared>, Json(b): Json<SaveSettingsBody
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn refusal(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_strict_body_refusal_is_a_400_with_the_error_text() {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Strict {
+            #[allow(dead_code)]
+            name: String,
+        }
+        let refused = strict_body::<Strict>(json!({"name": "a", "extra": 1})).unwrap_err();
+        let (status, body) = refusal(refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            r#"{"error":"unknown field `extra`, expected `name`","ok":false}"#
+        );
+    }
+}
