@@ -3789,7 +3789,9 @@ impl Hub {
                 Err(_) => InputOutcome::DeliveryUnknown,
             };
             if let Err(error) = self.store.lock().unwrap().set_wake_outcome(&q.id, outcome) {
-                eprintln!("could not save wake outcome: {error:#}");
+                eprintln!(
+                    "could not save wake outcome {outcome:?}; kept in memory, disk still holds sending until the next save: {error:#}"
+                );
             }
             snapshot = None;
         }

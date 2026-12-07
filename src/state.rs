@@ -2272,7 +2272,15 @@ impl Store {
     /// DeliveryUnknown all mean input may have reached the pane (a send that
     /// returned an error may still have typed), so each stamps the run's
     /// marker at the moment the outcome is recorded, after the send returned.
-    /// The marker is set only once the save landed.
+    ///
+    /// A failed save treats the two kinds differently. The `Sending` claim is
+    /// recorded before anything is typed, so it rolls back and the wake skips.
+    /// `Submitted` and `DeliveryUnknown` are recorded after the send returned:
+    /// the text is already in the pane, so rolling back to `Sending` would hold
+    /// the run until a restart. They stay in memory, stamp the marker and the
+    /// error is returned for the caller to log; disk still holds `Sending`,
+    /// which startup converts to `DeliveryUnknown`, and the next successful
+    /// save persists the outcome.
     pub fn set_wake_outcome_at(&mut self, id: &str, outcome: InputOutcome, at: u64) -> Result<()> {
         let index = self
             .data
@@ -2282,9 +2290,10 @@ impl Store {
             .context("unknown question")?;
         let previous = self.data.questions[index].wake_outcome;
         self.data.questions[index].wake_outcome = Some(outcome);
-        if let Err(e) = self.save() {
+        let saved = self.save();
+        if saved.is_err() && outcome == InputOutcome::Sending {
             self.data.questions[index].wake_outcome = previous;
-            return Err(e);
+            return saved;
         }
         if matches!(
             outcome,
@@ -2295,7 +2304,7 @@ impl Store {
         }
         self.wake_typed_ms
             .retain(|_, typed| at.saturating_sub(*typed) < DELIVERY_SETTLE_MS);
-        Ok(())
+        saved
     }
 
     pub fn question(&self, id: &str) -> Option<&Question> {
@@ -4270,8 +4279,15 @@ mod tests {
         assert_eq!(store.wake_marker(&run.id), Some(31_000));
     }
 
+    /// Make the next save fail by putting a directory where the temp file goes.
+    fn break_saves(path: &std::path::Path) -> std::path::PathBuf {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        tmp
+    }
+
     #[test]
-    fn a_wake_outcome_whose_save_failed_leaves_no_marker_and_keeps_the_previous_one() {
+    fn a_failed_save_of_the_sending_claim_rolls_back_and_stamps_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = state_path(dir.path());
         let mut store = Store::open(&path).unwrap();
@@ -4279,28 +4295,95 @@ mod tests {
         let ws = store.create_workstream(&project.id, "W").unwrap();
         let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
         let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
-        let tmp = path.with_extension("json.tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        let tmp = break_saves(&path);
         assert!(store
             .set_wake_outcome_at(&question.id, InputOutcome::Sending, 5_000)
             .is_err());
         assert_eq!(store.wake_marker(&run.id), None, "no marker without a save");
+        assert_eq!(store.question(&question.id).unwrap().wake_outcome, None);
+        assert!(!store.data.wake_sending(&run.id), "nothing was typed");
+        assert!(store.data.typing_hold(&run.id).is_none() && !store.input_settling(&run.id, 5_000));
+        // The claim is free to be made again once saving works.
         std::fs::remove_dir(&tmp).unwrap();
         store
             .set_wake_outcome_at(&question.id, InputOutcome::Sending, 6_000)
             .unwrap();
-        std::fs::create_dir(&tmp).unwrap();
+        assert_eq!(store.wake_marker(&run.id), Some(6_000));
+    }
+
+    #[test]
+    fn a_failed_save_after_the_send_keeps_the_outcome_so_the_run_is_not_held_until_restart() {
+        for outcome in [InputOutcome::Submitted, InputOutcome::DeliveryUnknown] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = state_path(dir.path());
+            let mut store = Store::open(&path).unwrap();
+            let project = store.create_project("P").unwrap();
+            let ws = store.create_workstream(&project.id, "W").unwrap();
+            let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+            let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+            store.enqueue_owner_prompt(&run.id, "req-1", "go").unwrap();
+            store
+                .set_wake_outcome_at(&question.id, InputOutcome::Sending, 6_000)
+                .unwrap();
+            let tmp = break_saves(&path);
+            assert!(
+                store
+                    .set_wake_outcome_at(&question.id, outcome, 9_000)
+                    .is_err(),
+                "{outcome:?}: the error still reaches the caller"
+            );
+            assert_eq!(
+                store.question(&question.id).unwrap().wake_outcome,
+                Some(outcome),
+                "{outcome:?}: kept in memory, not rolled back to Sending"
+            );
+            assert_eq!(store.wake_marker(&run.id), Some(9_000), "{outcome:?}");
+            // Typed and settling: Exit, auto-close and the next prompt wait out the window.
+            assert!(store.input_settling(&run.id, 9_000 + DELIVERY_SETTLE_MS - 1));
+            assert!(store
+                .next_deliverable(&run.id, 9_000 + DELIVERY_SETTLE_MS - 1)
+                .is_none());
+            // Interrupt is free at once, and everything is free after the window.
+            assert!(store.data.typing_hold(&run.id).is_none(), "{outcome:?}");
+            assert!(!store.data.wake_sending(&run.id), "{outcome:?}");
+            assert!(!store.input_settling(&run.id, 9_000 + DELIVERY_SETTLE_MS));
+            assert!(store
+                .next_deliverable(&run.id, 9_000 + DELIVERY_SETTLE_MS)
+                .is_some());
+            // The next successful save persists the kept outcome.
+            std::fs::remove_dir(&tmp).unwrap();
+            store.create_project("Q").unwrap();
+            let reopened = Store::open(&path).unwrap();
+            assert_eq!(
+                reopened.question(&question.id).unwrap().wake_outcome,
+                Some(outcome),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wake_outcome_whose_disk_copy_is_still_sending_restarts_as_delivery_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+        let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
+        store
+            .set_wake_outcome_at(&question.id, InputOutcome::Sending, 6_000)
+            .unwrap();
+        let tmp = break_saves(&path);
         assert!(store
             .set_wake_outcome_at(&question.id, InputOutcome::Submitted, 9_000)
             .is_err());
+        std::fs::remove_dir(&tmp).unwrap();
+        let reopened = Store::open(&path).unwrap();
         assert_eq!(
-            store.wake_marker(&run.id),
-            Some(6_000),
-            "previous value kept"
-        );
-        assert_eq!(
-            store.question(&question.id).unwrap().wake_outcome,
-            Some(InputOutcome::Sending)
+            reopened.question(&question.id).unwrap().wake_outcome,
+            Some(InputOutcome::DeliveryUnknown),
+            "disk held Sending; a restart is conservative"
         );
     }
 
