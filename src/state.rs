@@ -3079,10 +3079,6 @@ impl Store {
             run.archived_ms.is_none(),
             "Restore this archived run before sending it a prompt"
         );
-        anyhow::ensure!(
-            run.host == LOCAL_HOST,
-            "Owner prompts reach local runs only in this release"
-        );
         check_prompt_text(content)?;
         anyhow::ensure!(
             run.exited_ms.is_none(),

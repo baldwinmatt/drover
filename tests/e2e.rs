@@ -13111,6 +13111,64 @@ mod remote_owner_prompts {
     }
 
     impl Rig {
+        fn route_post(&self, id: &str, text: &str) -> (u16, serde_json::Value) {
+            post(
+                &self.r.hub,
+                &self.r.cookie,
+                &format!("/api/runs/{}/owner-prompts", self.run),
+                &serde_json::json!({"request_id":id,"content":text}).to_string(),
+            )
+        }
+    }
+
+    #[test]
+    fn the_owner_route_queues_for_a_remote_run_and_delivers_through_the_spoke_once() {
+        let rig = rig();
+        // Busy: accepted and queued, nothing typed.
+        let (st, v) = rig.route_post("req-1", "routed remote prompt");
+        assert_eq!(st, 200, "{v}");
+        rig.wait_states(&["req-1:queued"]);
+        let (st, _) = rig.route_post("req-2", "second");
+        assert_eq!(st, 200);
+        // A repeat of the same request ID returns the record and queues nothing.
+        let (st, v) = rig.route_post("req-1", "routed remote prompt");
+        assert_eq!(st, 200, "{v}");
+        rig.wait_states(&["req-1:queued", "req-2:queued"]);
+        rig.stays(&["req-1:queued", "req-2:queued"], 0);
+        rig.panes("term_new", "w1:p9", "idle");
+        rig.wait_states(&["req-1:submitted", "req-2:queued"]);
+        assert_eq!(rig.sends(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&rig.capture).unwrap(),
+            "routed remote prompt"
+        );
+        assert_eq!(rig.journal()["owner-prompt:req-1"]["reply"]["ok"], true);
+        let (st, _) = rig.route_post("req-1", "routed remote prompt");
+        assert_eq!(st, 200);
+        rig.stays(&["req-1:submitted", "req-2:queued"], 1);
+    }
+
+    #[test]
+    fn an_offline_remote_run_refuses_a_new_prompt_with_the_host_offline_reason() {
+        let rig = rig();
+        let (st, _) = rig.route_post("req-1", "queued while online");
+        assert_eq!(st, 200);
+        rig.link_down();
+        wait_host(&rig.r.hub, &rig.r.cookie, "the host to go offline", |h| {
+            h["state"] == "unreachable"
+        });
+        // Already queued stays held with the named reason.
+        wait_until("the named offline reason", || {
+            rig.detail(0).contains("Host offline")
+        });
+        // A new prompt is refused at the gate, naming the same reason.
+        let (st, v) = rig.route_post("req-2", "while offline");
+        assert_ne!(st, 200, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("Host offline"), "{v}");
+        rig.stays(&["req-1:queued"], 0);
+    }
+
+    impl Rig {
         /// Restart the hub without changing its queue.
         fn restart_keep(&mut self) {
             self.r.hub.child.kill().unwrap();
