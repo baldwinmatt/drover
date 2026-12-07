@@ -889,7 +889,16 @@ fn workspace_identity<'a>(run: &'a Run, id: &'a str) -> crate::host::RequestIden
 }
 
 /// How long an unknown workspace create is awaited before a new one is allowed.
+/// Outermost bound: herdr.rs's 10 s create < host.rs's 20 s spoke call < this
+/// 30 s, so a create that is still running is never retried while its own
+/// timeouts could still resolve it.
 const WORKSPACE_CREATE_SETTLE: Duration = Duration::from_secs(30);
+const _: () = assert!(
+    crate::herdr::WORKSPACE_CREATE_TIMEOUT.as_millis()
+        < crate::host::WORKSPACE_CREATE_TIMEOUT.as_millis()
+        && crate::host::WORKSPACE_CREATE_TIMEOUT.as_millis() < WORKSPACE_CREATE_SETTLE.as_millis(),
+    "workspace create timeouts must nest: Herdr call < spoke call < settle window"
+);
 
 struct Hub {
     authentication: crate::cli_auth::Cache,

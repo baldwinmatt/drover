@@ -26,8 +26,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The spoke's create_tab chains up to three 5 s Herdr steps (tab create, cwd
 /// probe, then tab close or terminal backfill), plus transport grace.
 const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
-/// Herdr's own 10 s create bound, plus the relay's grace.
-const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Herdr's own 10 s create bound, plus the relay's grace. Middle bound: herdr.rs's
+/// 10 s < this 20 s spoke call < the hub's 30 s settle window in daemon.rs. A
+/// build-time check in daemon.rs keeps that order.
+pub(crate) const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
 /// Opening a session waits for Markview to answer on the source host.
