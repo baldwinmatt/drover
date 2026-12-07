@@ -8,7 +8,7 @@ No. The three requests are new operations that an older spoke rejects as an unkn
 
 ## Handshake
 
-The hub now accepts a spoke that reports a protocol from `MIN_PROTOCOL` (5) through `PROTOCOL` (6), instead of requiring an exact match. A refusal still names both numbers, the range and both builds. Nothing a protocol 5 spoke already does changes: `PromptRun`, the Markview requests, `Authentication`, `Diagnostics` and the rest are the same on both. An older hub still requires exactly its own number, so a hub on 5 refuses a spoke on 6 and the owner upgrades the hub; this is the usual rule, not a new one.
+The hub now accepts a spoke that reports a protocol from `MIN_PROTOCOL` (5) through `PROTOCOL` (6), instead of requiring an exact match. A refusal still names both numbers, the range and both builds. Nothing a protocol 5 spoke already does changes on the wire (with two effects of newer hub checks on an older spoke: a Claude launch is refused by the hub's launch-line check, and an owner prompt's refusals settle as `unknown`; see [spoke](../spoke.md#herdr-workspaces-on-a-managed-host)): `PromptRun`, the Markview requests, `Authentication`, `Diagnostics` and the rest are the same on both. An older hub still requires exactly its own number, so a hub on 5 refuses a spoke on 6 and the owner upgrades the hub; this is the usual rule, not a new one.
 
 ## Older spoke after the bump
 
