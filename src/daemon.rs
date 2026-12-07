@@ -1201,6 +1201,12 @@ fn reconciled_session(run: &Run, tab: &NewTab, start: &Outcome, panes: &[Pane]) 
         .then(|| expected.clone())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam for `Hub::control_capability`; see there.
+    static ENABLE_UNPROVEN_CONTROLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Hub {
     /// Report why a remote host cannot be used before its Herdr target is
     /// consulted: a host that has never completed a Hello has no target, and
@@ -3943,6 +3949,30 @@ impl Hub {
         let _guard = self.interactions.lock().await;
         self.run_controls_locked(id).await
     }
+    fn control_capability(
+        run: &Run,
+        pane: Option<&Pane>,
+        proof: Option<&crate::run_controls::VersionProof>,
+        action: crate::run_controls::Action,
+    ) -> crate::run_controls::Capability {
+        let capability = crate::run_controls::capability(run, pane, proof, action);
+        // Native proof needs a live foreground CLI process, which no test has.
+        // Tests may enable a control only where the real check refused solely
+        // for want of that proof; every other real reason stays.
+        #[cfg(test)]
+        if !capability.enabled
+            && ENABLE_UNPROVEN_CONTROLS.get()
+            && pane.is_some()
+            && capability.reason.contains("could not be verified")
+        {
+            return crate::run_controls::Capability {
+                enabled: true,
+                method: Some("test control".into()),
+                reason: "test control".into(),
+            };
+        }
+        capability
+    }
     async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
         use crate::run_controls::{Action, Identity, View};
         let run = self.recorded_run(id)?;
@@ -3975,21 +4005,24 @@ impl Hub {
         };
         let gated = |action, hold: Option<crate::state::InputHold>| {
             if uncertain_prompt {
-                crate::run_controls::Capability {
+                return crate::run_controls::Capability {
                     enabled: false,
                     method: None,
                     reason: "Reconcile uncertain input before another control action".into(),
-                }
-            } else if let Some(hold) = hold {
+                };
+            }
+            let capability = Self::control_capability(&run, pane, proof.as_ref(), action);
+            match hold {
                 // No other input may be typed behind input that is still being
-                // delivered or settling.
-                crate::run_controls::Capability {
+                // delivered or settling. Only a control that would otherwise be
+                // available shows this reason; an exited, remote, unverified or
+                // paneless run keeps its real one.
+                Some(hold) if capability.enabled => crate::run_controls::Capability {
                     enabled: false,
                     method: None,
                     reason: hold.reason().into(),
-                }
-            } else {
-                crate::run_controls::capability(&run, pane, proof.as_ref(), action)
+                },
+                _ => capability,
             }
         };
         Ok(View {
@@ -16068,6 +16101,21 @@ esac
 
     /// A hub with one verified run whose pane status and prompt failures the
     /// test controls through files next to a fixture `herdr` script.
+    /// Enables the controls the real check refuses only for want of a native
+    /// process proof, for the life of the guard.
+    struct UnprovenControls;
+    impl UnprovenControls {
+        fn enabled() -> Self {
+            super::ENABLE_UNPROVEN_CONTROLS.set(true);
+            Self
+        }
+    }
+    impl Drop for UnprovenControls {
+        fn drop(&mut self) {
+            super::ENABLE_UNPROVEN_CONTROLS.set(false);
+        }
+    }
+
     struct PromptRig {
         hub: Arc<Hub>,
         dir: tempfile::TempDir,
@@ -16957,6 +17005,7 @@ esac
 
     #[tokio::test]
     async fn exit_waits_for_the_whole_delivery_window_and_interrupt_only_while_typing() {
+        let _controls = UnprovenControls::enabled();
         let rig = PromptRig::new("working");
         rig.send("req-1", "first").await.unwrap();
         rig.status("idle");
@@ -16970,7 +17019,7 @@ esac
             controls.exit.reason
         );
         assert!(
-            !controls.interrupt.reason.contains(held),
+            controls.interrupt.enabled,
             "Esc after Enter stops the turn just started: {}",
             controls.interrupt.reason
         );
@@ -16989,12 +17038,73 @@ esac
         }
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
         assert!(controls.exit.reason.contains(held));
-        assert!(!controls.interrupt.reason.contains(held));
+        assert!(controls.interrupt.enabled, "{}", controls.interrupt.reason);
         rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
             crate::state::now_ms() - crate::state::DELIVERY_SETTLE_MS - 1;
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
         assert!(
             !controls.exit.reason.contains(held),
+            "{}",
+            controls.exit.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delivery_hold_replaces_only_a_control_that_would_otherwise_be_enabled() {
+        let held = "owner prompt is being delivered";
+        let _controls = UnprovenControls::enabled();
+        let rig = PromptRig::new("idle");
+        // Nothing in flight: the control is the real (enabled) one.
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(controls.exit.enabled, "{}", controls.exit.reason);
+        rig.send("req-1", "first").await.unwrap();
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(!controls.exit.enabled);
+        assert!(
+            controls.exit.reason.contains(held),
+            "{}",
+            controls.exit.reason
+        );
+        // An exited run keeps its real reason during a delivery.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| r.exited_ms = Some(1))
+            .unwrap();
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        for capability in [&controls.exit, &controls.interrupt] {
+            assert!(
+                capability.reason.contains("Agent exited"),
+                "{}",
+                capability.reason
+            );
+        }
+        // So does an archived one, and a run on another host.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| {
+                r.exited_ms = None;
+                r.archived_ms = Some(1);
+            })
+            .unwrap();
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(controls.exit.reason.contains("Restore this archived run"));
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| {
+                r.archived_ms = None;
+                r.host = "elsewhere".into();
+            })
+            .unwrap();
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(
+            controls.exit.reason.contains("Remote CLI control"),
             "{}",
             controls.exit.reason
         );
