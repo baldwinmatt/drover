@@ -1603,21 +1603,19 @@ impl Store {
             .iter()
             .position(|r| r.id == id)
             .context("unknown run")?;
-        let old = self.data.clone();
-        if self.data.runs[i].agent_kind != kind {
-            let ws = self.data.runs[i].workstream_id.clone();
-            let n = self.allocate_kind_number(&ws, kind)?;
-            self.data.runs[i].agent_kind = kind;
-            self.data.runs[i].kind_number = n;
-        }
-        if requested_name.is_some() {
-            self.data.runs[i].custom_name = name;
-        }
-        if let Err(e) = self.save() {
-            self.data = old;
-            return Err(e);
-        }
-        Ok(self.data.runs[i].clone())
+        self.transaction(|this| {
+            if this.data.runs[i].agent_kind != kind {
+                let ws = this.data.runs[i].workstream_id.clone();
+                let n = this.allocate_kind_number(&ws, kind)?;
+                this.data.runs[i].agent_kind = kind;
+                this.data.runs[i].kind_number = n;
+            }
+            if requested_name.is_some() {
+                this.data.runs[i].custom_name = name;
+            }
+            this.save()?;
+            Ok(this.data.runs[i].clone())
+        })
     }
 
     pub fn observe_host(&mut self, session: &str, unreachable: bool) -> Result<Option<HostOutage>> {
@@ -1787,6 +1785,17 @@ impl Store {
 
     /// Run `change` on the workspace records and save. A failed save restores
     /// them, so memory never holds a binding or journal that disk does not.
+    /// Run `change`, which mutates the state and saves it. Any error, from the
+    /// change itself or from its save, puts the whole state back as it was.
+    fn transaction<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let previous = self.data.clone();
+        let result = change(self);
+        if result.is_err() {
+            self.data = previous;
+        }
+        result
+    }
+
     fn save_workspace_records(&mut self, change: impl FnOnce(&mut StateData)) -> Result<()> {
         let bindings = self.data.herdr_workspaces.clone();
         let intents = self.data.herdr_workspace_intents.clone();
@@ -1917,20 +1926,18 @@ impl Store {
             );
             anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || self.data.runs[i].proven_never_started() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
         }
-        let previous = self.data.clone();
-        self.data.runs[i].archived_ms = archived.then(now_ms);
-        self.data.runs[i].archive_cascade = None;
-        if archived {
-            match unverified {
-                Some(mark) => self.data.unverified_archives.insert(id.to_string(), mark),
-                None => self.data.unverified_archives.remove(id),
-            };
-        }
-        if let Err(error) = self.save() {
-            self.data = previous;
-            return Err(error);
-        }
-        Ok(self.data.runs[i].clone())
+        self.transaction(|this| {
+            this.data.runs[i].archived_ms = archived.then(now_ms);
+            this.data.runs[i].archive_cascade = None;
+            if archived {
+                match unverified {
+                    Some(mark) => this.data.unverified_archives.insert(id.to_string(), mark),
+                    None => this.data.unverified_archives.remove(id),
+                };
+            }
+            this.save()?;
+            Ok(this.data.runs[i].clone())
+        })
     }
 
     pub fn report_completion(&mut self, id: &str, message: &str, completed: bool) -> Result<Run> {
@@ -1944,14 +1951,11 @@ impl Store {
         outcome: Option<CompletionOutcome>,
     ) -> Result<Run> {
         let message = clean_text(message, "status", MAX_TEXT)?;
-        let previous = self.data.clone();
-        let result = self.update_run(id, |r| {
-            r.record_completion(message, completed, outcome, now_ms(), true)
-        });
-        if result.is_err() {
-            self.data = previous;
-        }
-        result
+        self.transaction(|this| {
+            this.update_run(id, |r| {
+                r.record_completion(message, completed, outcome, now_ms(), true)
+            })
+        })
     }
 
     /// Record the status an agent reported for `run_id`.
@@ -2057,14 +2061,12 @@ impl Store {
         );
         self.data.ensure_active_workstream(&run.workstream_id)?;
         let view = new_question_batch(run_id, request_id, input)?;
-        let previous = self.data.clone();
-        self.data.questions.extend(view.questions.clone());
-        self.data.question_batches.push(view.batch.clone());
-        if let Err(error) = self.save() {
-            self.data = previous;
-            return Err(error);
-        }
-        Ok(view)
+        self.transaction(|this| {
+            this.data.questions.extend(view.questions.clone());
+            this.data.question_batches.push(view.batch.clone());
+            this.save()?;
+            Ok(view)
+        })
     }
     /// Validate every answer against the version the owner reviewed, then save once.
     /// A receipt retry returns current state; altered retries and stale edits are refused.
@@ -2130,28 +2132,26 @@ impl Store {
             batch_text(note, "shared note", MAX_TEXT)?;
         }
         let run_id = batch.run_id.clone();
-        let previous = self.data.clone();
-        for answer in &submission.answers {
-            let q = self
-                .data
-                .questions
-                .iter_mut()
-                .find(|q| q.id == answer.question_id)
-                .unwrap();
-            q.status = QuestionStatus::AnswerSaved;
-            q.answer = Some(answer.answer.clone());
-            q.note = answer.note.clone();
-            q.shared_note = submission.shared_note.clone();
-            q.answered_ms = Some(now_ms());
-        }
-        self.data.question_batches[index].version += 1;
-        self.data.question_batches[index]
-            .submissions
-            .push(submission);
-        if let Err(error) = self.save() {
-            self.data = previous;
-            return Err(error);
-        }
+        self.transaction(|this| {
+            for answer in &submission.answers {
+                let q = this
+                    .data
+                    .questions
+                    .iter_mut()
+                    .find(|q| q.id == answer.question_id)
+                    .unwrap();
+                q.status = QuestionStatus::AnswerSaved;
+                q.answer = Some(answer.answer.clone());
+                q.note = answer.note.clone();
+                q.shared_note = submission.shared_note.clone();
+                q.answered_ms = Some(now_ms());
+            }
+            this.data.question_batches[index].version += 1;
+            this.data.question_batches[index]
+                .submissions
+                .push(submission);
+            this.save()
+        })?;
         self.question_batch(&run_id, batch_id)
     }
 
@@ -2319,18 +2319,16 @@ impl Store {
             );
             return self.question_batch(&run_id, batch_id);
         }
-        let previous = self.data.clone();
-        for question in &mut self.data.questions {
-            if open.contains(&question.id) {
-                question.status = QuestionStatus::Dismissed;
+        self.transaction(|this| {
+            for question in &mut this.data.questions {
+                if open.contains(&question.id) {
+                    question.status = QuestionStatus::Dismissed;
+                }
             }
-        }
-        // A reviewed draft for the old version must be reviewed again.
-        self.data.question_batches[index].version += 1;
-        if let Err(error) = self.save() {
-            self.data = previous;
-            return Err(error);
-        }
+            // A reviewed draft for the old version must be reviewed again.
+            this.data.question_batches[index].version += 1;
+            this.save()
+        })?;
         self.question_batch(&run_id, batch_id)
     }
 
@@ -2797,18 +2795,15 @@ impl Store {
         {
             return Ok(());
         }
-        let old = self.data.clone();
-        self.data
-            .remote_sync_cursors
-            .insert(binding.into(), next.unwrap_or(0));
-        self.data
-            .remote_answer_receipts
-            .extend(receipts.iter().map(|id| format!("{binding}:{id}")));
-        if let Err(e) = self.save() {
-            self.data = old;
-            return Err(e);
-        }
-        Ok(())
+        self.transaction(|this| {
+            this.data
+                .remote_sync_cursors
+                .insert(binding.into(), next.unwrap_or(0));
+            this.data
+                .remote_answer_receipts
+                .extend(receipts.iter().map(|id| format!("{binding}:{id}")));
+            this.save()
+        })
     }
     pub(crate) fn remote_event_seen(&self, spoke: &str, id: &str) -> bool {
         self.data
@@ -2852,254 +2847,255 @@ impl Store {
             return Ok(());
         }
         let index = self.validate_remote_run(host, spoke, session, &event.run_id)?;
-        let previous = self.data.clone();
-        let update = (|| -> Result<()> {
-            if let Some(instance) = &event.instance {
+        self.transaction(|this| this.apply_remote_event_unchecked(spoke, index, event))
+    }
+
+    /// The mutation of `apply_remote_event` once the event is known to be new
+    /// and to belong to the run at `index`.
+    fn apply_remote_event_unchecked(
+        &mut self,
+        spoke: &str,
+        index: usize,
+        event: &crate::remote_mcp::RemoteEvent,
+    ) -> Result<()> {
+        if let Some(instance) = &event.instance {
+            let run = &mut self.data.runs[index];
+            anyhow::ensure!(
+                run.pane_id.as_deref() == Some(instance.pane_id.as_str())
+                    && run.terminal_id.as_deref() == Some(instance.terminal_id.as_str()),
+                "remote event instance changed"
+            );
+            anyhow::ensure!(
+                run.pin_session(instance.agent_session.clone()),
+                "remote conversation changed"
+            );
+        }
+        use crate::remote_mcp::RemotePayload;
+        match &event.payload {
+            RemotePayload::Status {
+                message,
+                completed,
+                completion_outcome,
+            } => {
+                let text = clean_text(message, "status", MAX_TEXT)?;
                 let run = &mut self.data.runs[index];
-                anyhow::ensure!(
-                    run.pane_id.as_deref() == Some(instance.pane_id.as_str())
-                        && run.terminal_id.as_deref() == Some(instance.terminal_id.as_str()),
-                    "remote event instance changed"
-                );
-                anyhow::ensure!(
-                    run.pin_session(instance.agent_session.clone()),
-                    "remote conversation changed"
-                );
-            }
-            use crate::remote_mcp::RemotePayload;
-            match &event.payload {
-                RemotePayload::Status {
-                    message,
-                    completed,
-                    completion_outcome,
-                } => {
-                    let text = clean_text(message, "status", MAX_TEXT)?;
-                    let run = &mut self.data.runs[index];
-                    let verified = event
-                        .instance
-                        .as_ref()
-                        .is_some_and(|instance| instance.agent_session.is_some());
-                    // An unseen delayed status must not revive success after newer progress.
-                    if event.emitted_ms >= run.completion_phase_started_ms()
-                        && run.reported_ms.is_none_or(|at| event.emitted_ms >= at)
-                    {
-                        run.record_completion(
-                            text,
-                            *completed,
-                            *completion_outcome,
-                            event.emitted_ms,
-                            verified,
-                        );
-                    }
-                }
-                RemotePayload::Question { question: q } => {
-                    anyhow::ensure!(
-                        q.run_id == event.run_id
-                            && q.id.starts_with("q_")
-                            && q.id.len() <= 80
-                            && q.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                        "invalid remote question identity"
+                let verified = event
+                    .instance
+                    .as_ref()
+                    .is_some_and(|instance| instance.agent_session.is_some());
+                // An unseen delayed status must not revive success after newer progress.
+                if event.emitted_ms >= run.completion_phase_started_ms()
+                    && run.reported_ms.is_none_or(|at| event.emitted_ms >= at)
+                {
+                    run.record_completion(
+                        text,
+                        *completed,
+                        *completion_outcome,
+                        event.emitted_ms,
+                        verified,
                     );
+                }
+            }
+            RemotePayload::Question { question: q } => {
+                anyhow::ensure!(
+                    q.run_id == event.run_id
+                        && q.id.starts_with("q_")
+                        && q.id.len() <= 80
+                        && q.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    "invalid remote question identity"
+                );
+                anyhow::ensure!(
+                    q.batch_id.is_none()
+                        && q.recommendation.is_none()
+                        && q.note.is_none()
+                        && q.shared_note.is_none()
+                        && q.status == QuestionStatus::Waiting
+                        && q.answer.is_none()
+                        && q.choices.len() <= MAX_CHOICES,
+                    "invalid remote question state"
+                );
+                clean_text(&q.text, "question", MAX_TEXT)?;
+                for c in &q.choices {
+                    clean_text(c, "choice", MAX_NAME)?;
+                }
+                if let Some(old) = self.question(&q.id) {
                     anyhow::ensure!(
-                        q.batch_id.is_none()
-                            && q.recommendation.is_none()
-                            && q.note.is_none()
-                            && q.shared_note.is_none()
+                        old.run_id == q.run_id
+                            && old.text == q.text
+                            && old.choices == q.choices
+                            && old.asked_ms == q.asked_ms,
+                        "question ID was reused"
+                    );
+                } else {
+                    self.data.questions.push(q.clone());
+                }
+            }
+            RemotePayload::QuestionBatch { view } => {
+                let run = &self.data.runs[index];
+                anyhow::ensure!(
+                    run.archived_ms.is_none() && run.status != RunStatus::Failed,
+                    "run cannot ask questions"
+                );
+                self.data.ensure_active_workstream(&run.workstream_id)?;
+                let b = &view.batch;
+                request_identity(&b.request_id)?;
+                request_identity(&b.id)?;
+                validate_batch_input(&b.input)?;
+                anyhow::ensure!(
+                    b.run_id == event.run_id
+                        && b.id.starts_with("qb_")
+                        && b.version == 1
+                        && b.submissions.is_empty()
+                        && b.input.len() == view.questions.len()
+                        && b.question_ids
+                            == view
+                                .questions
+                                .iter()
+                                .map(|q| q.id.clone())
+                                .collect::<Vec<_>>(),
+                    "invalid remote batch"
+                );
+                let mut ids = std::collections::BTreeSet::new();
+                for (q, input) in view.questions.iter().zip(&b.input) {
+                    request_identity(&q.id)?;
+                    anyhow::ensure!(
+                        ids.insert(&q.id)
+                            && q.id.starts_with("q_")
+                            && q.run_id == event.run_id
+                            && q.batch_id.as_ref() == Some(&b.id)
+                            && q.text == input.text
+                            && q.choices == input.choices
+                            && q.recommendation == input.recommendation
                             && q.status == QuestionStatus::Waiting
                             && q.answer.is_none()
-                            && q.choices.len() <= MAX_CHOICES,
-                        "invalid remote question state"
+                            && q.note.is_none()
+                            && q.shared_note.is_none()
+                            && q.wake_outcome.is_none()
+                            && q.answered_ms.is_none(),
+                        "invalid remote batch question"
                     );
-                    clean_text(&q.text, "question", MAX_TEXT)?;
-                    for c in &q.choices {
-                        clean_text(c, "choice", MAX_NAME)?;
-                    }
-                    if let Some(old) = self.question(&q.id) {
-                        anyhow::ensure!(
-                            old.run_id == q.run_id
-                                && old.text == q.text
-                                && old.choices == q.choices
-                                && old.asked_ms == q.asked_ms,
-                            "question ID was reused"
-                        );
-                    } else {
-                        self.data.questions.push(q.clone());
-                    }
                 }
-                RemotePayload::QuestionBatch { view } => {
-                    let run = &self.data.runs[index];
+                if let Some(old) = self.data.question_batches.iter().find(|old| {
+                    old.id == b.id || (old.run_id == b.run_id && old.request_id == b.request_id)
+                }) {
                     anyhow::ensure!(
-                        run.archived_ms.is_none() && run.status != RunStatus::Failed,
-                        "run cannot ask questions"
+                        old.id == b.id
+                            && old.run_id == b.run_id
+                            && old.request_id == b.request_id
+                            && old.input == b.input
+                            && old.question_ids == b.question_ids,
+                        "batch identity reused"
                     );
-                    self.data.ensure_active_workstream(&run.workstream_id)?;
-                    let b = &view.batch;
-                    request_identity(&b.request_id)?;
-                    request_identity(&b.id)?;
-                    validate_batch_input(&b.input)?;
+                } else {
                     anyhow::ensure!(
-                        b.run_id == event.run_id
-                            && b.id.starts_with("qb_")
-                            && b.version == 1
-                            && b.submissions.is_empty()
-                            && b.input.len() == view.questions.len()
-                            && b.question_ids
-                                == view
-                                    .questions
-                                    .iter()
-                                    .map(|q| q.id.clone())
-                                    .collect::<Vec<_>>(),
-                        "invalid remote batch"
+                        view.questions
+                            .iter()
+                            .all(|q| self.question(&q.id).is_none()),
+                        "question identity reused"
                     );
-                    let mut ids = std::collections::BTreeSet::new();
-                    for (q, input) in view.questions.iter().zip(&b.input) {
-                        request_identity(&q.id)?;
-                        anyhow::ensure!(
-                            ids.insert(&q.id)
-                                && q.id.starts_with("q_")
-                                && q.run_id == event.run_id
-                                && q.batch_id.as_ref() == Some(&b.id)
-                                && q.text == input.text
-                                && q.choices == input.choices
-                                && q.recommendation == input.recommendation
-                                && q.status == QuestionStatus::Waiting
-                                && q.answer.is_none()
-                                && q.note.is_none()
-                                && q.shared_note.is_none()
-                                && q.wake_outcome.is_none()
-                                && q.answered_ms.is_none(),
-                            "invalid remote batch question"
-                        );
-                    }
-                    if let Some(old) = self.data.question_batches.iter().find(|old| {
-                        old.id == b.id || (old.run_id == b.run_id && old.request_id == b.request_id)
-                    }) {
-                        anyhow::ensure!(
-                            old.id == b.id
-                                && old.run_id == b.run_id
-                                && old.request_id == b.request_id
-                                && old.input == b.input
-                                && old.question_ids == b.question_ids,
-                            "batch identity reused"
-                        );
-                    } else {
-                        anyhow::ensure!(
-                            view.questions
-                                .iter()
-                                .all(|q| self.question(&q.id).is_none()),
-                            "question identity reused"
-                        );
-                        self.data.question_batches.push(b.clone());
-                        self.data.questions.extend(view.questions.clone());
-                    }
-                }
-                RemotePayload::Delivered { question_id } => {
-                    let q = self
-                        .data
-                        .questions
-                        .iter_mut()
-                        .find(|q| q.id == *question_id && q.run_id == event.run_id)
-                        .context("delivery refers to another question")?;
-                    anyhow::ensure!(q.answer.is_some(), "delivery has no saved answer");
-                    if q.status != QuestionStatus::Dismissed {
-                        q.status = QuestionStatus::Delivered;
-                    }
-                }
-                RemotePayload::Wake {
-                    question_id,
-                    outcome,
-                } => {
-                    anyhow::ensure!(
-                        matches!(
-                            outcome,
-                            InputOutcome::Submitted | InputOutcome::DeliveryUnknown
-                        ),
-                        "invalid wake outcome"
-                    );
-                    let q = self
-                        .data
-                        .questions
-                        .iter_mut()
-                        .find(|q| q.id == *question_id && q.run_id == event.run_id)
-                        .context("wake refers to another question")?;
-                    anyhow::ensure!(q.answer.is_some(), "wake has no saved answer");
-                    q.wake_outcome = Some(*outcome);
-                }
-                RemotePayload::Tool { request } => {
-                    let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
-                    // The report handler saves this transport receipt in the same state
-                    // commit as the report and its ledger outbox. Exact report IDs also
-                    // remain idempotent if a caller retries with a different event ID.
-                    self.data
-                        .remote_event_ids
-                        .insert(format!("{spoke}:{}", event.id));
-                    return match request {
-                        crate::daemon::Request::ReportArtifact {
-                            declared_type,
-                            type_detection,
-                            run_id,
-                            report_id,
-                            reference,
-                            group,
-                            title,
-                            handoff,
-                        } => {
-                            anyhow::ensure!(
-                                run_id == event.run_id,
-                                "outbox operation belongs to another run"
-                            );
-                            anyhow::ensure!(
-                                !matches!(
-                                    reference,
-                                    crate::artifacts::ArtifactReference::File { .. }
-                                ),
-                                "execution-host file report must be normalized on its host"
-                            );
-                            self.report_typed_artifact(
-                                &run_id,
-                                &report_id,
-                                reference,
-                                group,
-                                &title,
-                                handoff,
-                                declared_type,
-                                type_detection,
-                            )
-                            .map(|_| ())
-                        }
-                        crate::daemon::Request::ReportPush {
-                            run_id,
-                            report_id,
-                            repository,
-                            reference,
-                            sha,
-                        } => {
-                            anyhow::ensure!(
-                                run_id == event.run_id,
-                                "outbox operation belongs to another run"
-                            );
-                            self.report_push(
-                                &run_id,
-                                &report_id,
-                                &repository,
-                                &reference,
-                                sha.as_deref(),
-                            )
-                            .map(|_| ())
-                        }
-                        _ => anyhow::bail!("outbox operation is not an authorized run report"),
-                    };
+                    self.data.question_batches.push(b.clone());
+                    self.data.questions.extend(view.questions.clone());
                 }
             }
-            self.data
-                .remote_event_ids
-                .insert(format!("{spoke}:{}", event.id));
-            self.save()
-        })();
-        if update.is_err() {
-            self.data = previous;
+            RemotePayload::Delivered { question_id } => {
+                let q = self
+                    .data
+                    .questions
+                    .iter_mut()
+                    .find(|q| q.id == *question_id && q.run_id == event.run_id)
+                    .context("delivery refers to another question")?;
+                anyhow::ensure!(q.answer.is_some(), "delivery has no saved answer");
+                if q.status != QuestionStatus::Dismissed {
+                    q.status = QuestionStatus::Delivered;
+                }
+            }
+            RemotePayload::Wake {
+                question_id,
+                outcome,
+            } => {
+                anyhow::ensure!(
+                    matches!(
+                        outcome,
+                        InputOutcome::Submitted | InputOutcome::DeliveryUnknown
+                    ),
+                    "invalid wake outcome"
+                );
+                let q = self
+                    .data
+                    .questions
+                    .iter_mut()
+                    .find(|q| q.id == *question_id && q.run_id == event.run_id)
+                    .context("wake refers to another question")?;
+                anyhow::ensure!(q.answer.is_some(), "wake has no saved answer");
+                q.wake_outcome = Some(*outcome);
+            }
+            RemotePayload::Tool { request } => {
+                let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
+                // The report handler saves this transport receipt in the same state
+                // commit as the report and its ledger outbox. Exact report IDs also
+                // remain idempotent if a caller retries with a different event ID.
+                self.data
+                    .remote_event_ids
+                    .insert(format!("{spoke}:{}", event.id));
+                return match request {
+                    crate::daemon::Request::ReportArtifact {
+                        declared_type,
+                        type_detection,
+                        run_id,
+                        report_id,
+                        reference,
+                        group,
+                        title,
+                        handoff,
+                    } => {
+                        anyhow::ensure!(
+                            run_id == event.run_id,
+                            "outbox operation belongs to another run"
+                        );
+                        anyhow::ensure!(
+                            !matches!(reference, crate::artifacts::ArtifactReference::File { .. }),
+                            "execution-host file report must be normalized on its host"
+                        );
+                        self.report_typed_artifact(
+                            &run_id,
+                            &report_id,
+                            reference,
+                            group,
+                            &title,
+                            handoff,
+                            declared_type,
+                            type_detection,
+                        )
+                        .map(|_| ())
+                    }
+                    crate::daemon::Request::ReportPush {
+                        run_id,
+                        report_id,
+                        repository,
+                        reference,
+                        sha,
+                    } => {
+                        anyhow::ensure!(
+                            run_id == event.run_id,
+                            "outbox operation belongs to another run"
+                        );
+                        self.report_push(
+                            &run_id,
+                            &report_id,
+                            &repository,
+                            &reference,
+                            sha.as_deref(),
+                        )
+                        .map(|_| ())
+                    }
+                    _ => anyhow::bail!("outbox operation is not an authorized run report"),
+                };
+            }
         }
-        update
+        self.data
+            .remote_event_ids
+            .insert(format!("{spoke}:{}", event.id));
+        self.save()
     }
 }
 
