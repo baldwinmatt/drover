@@ -14340,8 +14340,18 @@ fn synthetic_remote_markview_without_a_declared_browser_shows_the_exact_ssh_comm
     assert!(r.sessions().as_array().unwrap().is_empty());
 }
 
+/// The remote-shares-loopback seam tells the stand-in remote Markview and the hub's forward
+/// apart by listing listener PIDs, which needs `lsof`; tests that rely on it skip without it.
+fn lsof_available() -> bool {
+    Command::new("lsof").arg("-v").output().is_ok()
+}
+
 #[test]
 fn synthetic_remote_markview_starts_a_hub_forward_only_when_the_browser_is_declared_on_the_hub() {
+    if !lsof_available() {
+        eprintln!("SKIPPED: lsof is not available");
+        return;
+    }
     let r = MarkviewRemote::new(
         &[],
         &[
@@ -14387,6 +14397,10 @@ fn synthetic_remote_markview_starts_a_hub_forward_only_when_the_browser_is_decla
 
 #[test]
 fn synthetic_remote_markview_forward_loss_is_rebuilt_and_a_foreign_process_is_never_signaled() {
+    if !lsof_available() {
+        eprintln!("SKIPPED: lsof is not available");
+        return;
+    }
     let r = MarkviewRemote::new(
         &[],
         &[
@@ -14627,6 +14641,10 @@ fn synthetic_remote_markview_reports_actionable_failures() {
 
 #[test]
 fn synthetic_remote_markview_reopen_without_the_declaration_stops_the_old_forward_it_owns() {
+    if !lsof_available() {
+        eprintln!("SKIPPED: lsof is not available");
+        return;
+    }
     let mut r = MarkviewRemote::new(
         &[],
         &[
@@ -14658,6 +14676,10 @@ fn synthetic_remote_markview_reopen_without_the_declaration_stops_the_old_forwar
 
 #[test]
 fn synthetic_remote_markview_a_forward_lost_after_open_is_shown_without_a_reopen() {
+    if !lsof_available() {
+        eprintln!("SKIPPED: lsof is not available");
+        return;
+    }
     let r = MarkviewRemote::new(
         &[],
         &[
