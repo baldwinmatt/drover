@@ -15125,6 +15125,24 @@ fn a_current_spokes_overlong_launch_keeps_the_shorten_the_path_message() {
 }
 
 #[test]
+fn a_spoke_bad_request_to_create_workspace_is_a_definite_refusal_with_its_message() {
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, false, true);
+    let run = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    let detail = run["detail"].as_str().unwrap();
+    assert!(detail.contains("label of at most 512 bytes"), "{detail}");
+    assert!(!detail.contains("unknown outcome"), "{detail}");
+    assert_eq!(count(&spoke_log, "tab create"), 0);
+    // Nothing was created, so no journal entry holds the next create back.
+    assert!(state_json(&dir.path().join("hub"))
+        .get("herdr_workspace_intents")
+        .is_none());
+    let again = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
+    let detail = again["detail"].as_str().unwrap();
+    assert!(!detail.contains("unknown outcome"), "{detail}");
+}
+
+#[test]
 fn the_spoke_offers_workspace_operations_under_protocol_6_and_a_capability() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");

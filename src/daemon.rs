@@ -2858,12 +2858,14 @@ impl Hub {
                 self.match_unknown_workspace(run, herdr, &key, &token, &request_id)
                     .await
             }
-            // Only Herdr's own parameter refusal, or a Herdr that could not
-            // even start, proves nothing was created.
+            // Only Herdr's own parameter refusal, a Herdr that could not even
+            // start, or the spoke's own `bad_request` (it checks the directory
+            // and label before it journals or calls Herdr) proves nothing was
+            // created.
             Err(e)
                 if matches!(
                     e.kind.as_str(),
-                    crate::herdr::WORKSPACE_REFUSED | "not_installed"
+                    crate::herdr::WORKSPACE_REFUSED | "not_installed" | "bad_request"
                 ) =>
             {
                 match self.store.lock().unwrap().clear_workspace_intent(&key) {
