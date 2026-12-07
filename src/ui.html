@@ -1280,38 +1280,48 @@ function batchRecords(mapId) {const out=[];try{for(let i=0;i<localStorage.length
 function persistBatch(rec) {if(rec.owner_tab===batchTabId)rec.heartbeat_ms=Date.now();try{localStorage.setItem(batchLaunchPrefix+rec.batch_id,JSON.stringify(rec));}catch{}}
 function batchTitle(map,n) {return map.snapshot?.tickets.find(t=>t.number===n)?.title??'';}
 // Every row ends in exactly one of seven states. The stored state keeps its finer internal name; batchEnd names what the owner sees.
-const batchEndStates={'started':'started','already started':'already started','claim refused':'claim refused','changed since preview':'changed since preview','not started':'not started','not eligible':'not started','failed':'failed before launch','unknown outcome':'outcome unknown'};
+const batchEndStates={'started':'started','already started':'already started','claim refused':'claim refused','changed since preview':'changed since preview','not started':'not started','not eligible':'not started','failed':'failed before launch','launch failed':'started','unknown outcome':'outcome unknown'};
 const batchEnd=r=>batchEndStates[r.state]??r.state;
+// These match the hub's own wording for a failed Source launch (src/daemon.rs, launch_source and fail_before_source_launch, ~9930-9970).
+// The suite reads a real refused claim from a running hub and checks claimRefused against it, so a rewording there fails the test here.
+const batchHubWording={claimRefused:/^Ticket claim refused/,claimUnknown:/^Ticket claim outcome unknown/,beforeHerdr:/^(Ticket claimed; no Herdr launch attempted|No Herdr attempt; nothing started|Source launch stopped before the Herdr attempt)/};
 function batchRunState(run) {
  const d=run.detail??'';
- if(run.status==='failed')return /^Ticket claim refused/.test(d)?['claim refused',d]:/^Ticket claim outcome unknown/.test(d)?['unknown outcome',d]:['failed',d];
+ if(run.status==='failed') {
+  if(batchHubWording.claimRefused.test(d))return ['claim refused',d];
+  if(batchHubWording.claimUnknown.test(d))return ['unknown outcome',d];
+  // A failed run the hub accepted keeps its run record. Only one whose claim was released or that never reached Herdr is a failure before launch.
+  return run.source_stage==='released'||batchHubWording.beforeHerdr.test(d)?['failed',d]:['launch failed','The run was accepted and then failed: '+d];
+ }
  if(run.status==='unknown')return ['unknown outcome',d||'The launch outcome is unknown'];
  return ['started',''];
 }
-// A Drover run already holds this ticket: the ticket is claimed and a live run of this map names it, or the map marks the claim as Drover's own.
+// A Drover run already holds this ticket only while the ticket carries Drover's own claim and a live (not failed, finished or archived) run of this map was launched with that exact claim token.
 function batchHeld(mapId,n) {
- const t=mapOf(mapId)?.snapshot?.tickets.find(x=>x.number===n);if(t?.status!=='claimed')return null;
- const run=D.runs.find(r=>{const s=r.source??r.source_preview?.source;return s?.kind==='map'&&s.map_id===mapId&&s.ticket===n&&r.status!=='failed';});
- return run?{run_id:run.id}:t.drover_claim?{run_id:null}:null;
+ const t=mapOf(mapId)?.snapshot?.tickets.find(x=>x.number===n);if(t?.status!=='claimed'||!t.drover_claim||!t.claim)return null;
+ const run=D.runs.find(r=>{const s=r.source??r.source_preview?.source;return s?.kind==='map'&&s.map_id===mapId&&s.ticket===n&&r.source_request_id===t.claim&&r.status!=='failed'&&!r.archived_ms&&!finishedRun(r);});
+ return run?{run_id:run.id}:null;
 }
-async function batchMarkHeld(mapId,row) {
- try{await refresh(true);}catch{}
+async function batchMarkHeld(mapId,row,fresh=true) {
+ if(fresh)try{await refresh(true);}catch{}
  const held=batchHeld(mapId,row.ticket);if(!held)return false;
  row.state='already started';row.detail='A Drover run already holds this ticket; nothing was launched by this batch';if(held.run_id)row.run_id=held.run_id;return true;
 }
 // Closing or reloading the tab ends the loop; rows it never attempted are recorded as not started at once.
-addEventListener('pagehide',e=>{if(e.persisted||!dispatchRun)return;let changed=false;for(const r of dispatchRun.rows)if(['pending','checking'].includes(r.state)){r.state='not started';r.detail='The tab closed before this row was attempted';changed=true;}if(changed)persistBatch(dispatchRun);});
-const batchOwnerNotice='<p data-batch-owner-decision><strong>Owner-decision ticket.</strong> It is unchecked until you pick it. The agent will discuss and propose an answer but cannot record it; you record the decision afterwards.</p>';
+addEventListener('pagehide',()=>{if(!dispatchRun)return;let changed=false;for(const r of dispatchRun.rows)if(['pending','checking'].includes(r.state)){r.state='not started';r.detail='The tab closed before this row was attempted';changed=true;}if(changed)persistBatch(dispatchRun);});
+// After a bfcache restore the loop may have been frozen past other tabs' reconciliation; show the stored record and let the panel reconcile it.
+addEventListener('pageshow',e=>{if(e.persisted){batchReconciled.clear();render();}});
+const batchOwnerNotice=picker=>'<p data-batch-owner-decision><strong>Owner-decision ticket.</strong> '+(picker?'It is unchecked until you pick it. ':'')+'The agent will discuss and propose an answer but cannot record it; you record the decision afterwards.</p>';
 function batchPanel(map,frontier,ws) {
  const picks=dispatchPicks.get(map.id)??new Set();for(const n of [...picks])if(!frontier.some(t=>t.number===n))picks.delete(n);
  const full=picks.size>=dispatchBatchMax,pv=dispatchPreview?.map_id===map.id?dispatchPreview:null,num=n=>String(n).padStart(2,'0');
  let body=`<p class="muted">Pick up to ${dispatchBatchMax} frontier tickets (${picks.size} picked). They launch one at a time, in ascending ticket number, each as its own ordinary run into one destination workstream. Closing this tab stops the batch.</p>`;
- for(const t of frontier) {const on=picks.has(t.number);body+=`<div data-batch-row="${t.number}"><label><input type="checkbox" data-batch-pick="${esc(map.id)}:${t.number}" ${on?'checked':''} ${!on&&full?'disabled':''}> ${num(t.number)} · ${esc(t.title)}</label>${t.owner_decision?batchOwnerNotice:''}${on?`<label>Appended prompt<textarea data-key="${esc(batchPromptKey(map.id,t.number))}" maxlength="16000" aria-label="Appended prompt for ticket ${t.number}" placeholder="Optional text appended to this ticket's generated task"></textarea></label>`:''}</div>`;}
+ for(const t of frontier) {const on=picks.has(t.number);body+=`<div data-batch-row="${t.number}"><label><input type="checkbox" data-batch-pick="${esc(map.id)}:${t.number}" ${on?'checked':''} ${!on&&full?'disabled':''}> ${num(t.number)} · ${esc(t.title)}</label>${t.owner_decision?batchOwnerNotice(true):''}${on?`<label>Appended prompt<textarea data-key="${esc(batchPromptKey(map.id,t.number))}" maxlength="16000" aria-label="Appended prompt for ticket ${t.number}" placeholder="Optional text appended to this ticket's generated task"></textarea></label>`:''}</div>`;}
  body+=`<label>Destination workstream<select data-key="${esc(batchWsKey(map.id))}" data-default="${esc(ws??'')}" aria-label="Batch destination workstream"><option value="">Choose a destination workstream</option>${wsOptions(map.project_id,ws)}</select></label><button class="b" data-batch-preview="${esc(map.id)}" ${picks.size&&!dispatchRun?'':'disabled'}>Preview batch</button>`;
  if(pv) {
   const ready=pv.rows.filter(r=>r.preview);
   body+=`<div class="card" data-batch-confirmation><h3>Confirm batch</h3><p data-batch-hosts>${Object.entries(pv.hosts).map(([h,l])=>`${esc(h)}: ${l.live} live · ${l.waiting} waiting for the owner`).join(' | ')||'No live runs'} (information only; there is no live-run limit)</p>`;
-  for(const r of pv.rows) body+=r.preview?`<div data-batch-preview-row="${r.ticket}" data-batch-ready><strong>${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))}</strong> · ready · ${esc(wsOf(r.preview.settings.workstream_id)?.name??r.preview.settings.workstream_id)} · ${esc(r.preview.settings.host)}${map.snapshot?.tickets.find(t=>t.number===r.ticket)?.owner_decision?batchOwnerNotice.replace('It is unchecked until you pick it. ',''):''}${r.preview.options.prompt?`<pre style="white-space:pre-wrap">${esc(r.preview.options.prompt)}</pre>`:''}</div>`:`<div data-batch-preview-row="${r.ticket}" data-batch-ineligible><strong>${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))}</strong> · will not launch: ${esc(r.error)}</div>`;
+  for(const r of pv.rows) body+=r.preview?`<div data-batch-preview-row="${r.ticket}" data-batch-ready><strong>${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))}</strong> · ready · ${esc(wsOf(r.preview.settings.workstream_id)?.name??r.preview.settings.workstream_id)} · ${esc(r.preview.settings.host)}${map.snapshot?.tickets.find(t=>t.number===r.ticket)?.owner_decision?batchOwnerNotice(false):''}${r.preview.options.prompt?`<pre style="white-space:pre-wrap">${esc(r.preview.options.prompt)}</pre>`:''}</div>`:`<div data-batch-preview-row="${r.ticket}" data-batch-ineligible><strong>${num(r.ticket)} · ${esc(batchTitle(map,r.ticket))}</strong> · will not launch: ${esc(r.error)}</div>`;
   body+=`<button class="b primary" data-batch-confirm ${ready.length&&!dispatchRun?'':'disabled'}>Claim and dispatch ${ready.length} ticket${ready.length===1?'':'s'}</button></div>`;
  }
  for(const rec of batchRecords(map.id).sort((a,b)=>a.batch_id<b.batch_id?-1:1)) {
@@ -1356,7 +1366,10 @@ async function runBatch() {
  const beat=setInterval(()=>persistBatch(rec),1000);
  try {
   // A row that was already not eligible at preview because a Drover run holds it ends as already started.
-  for(const row of rec.rows)if(row.state==='not eligible'&&await batchMarkHeld(pv.map_id,row)){persistBatch(rec);render();}
+  if(rec.rows.some(r=>r.state==='not eligible')) {
+   try{await refresh(true);}catch{}
+   for(const row of rec.rows)if(row.state==='not eligible'&&await batchMarkHeld(pv.map_id,row,false)){persistBatch(rec);render();}
+  }
   for(const row of rec.rows) {
    if(row.state!=='pending')continue;
    if(stop){row.state='not started';row.detail='The batch stopped before this row';persistBatch(rec);render();continue;}
@@ -1368,6 +1381,8 @@ async function runBatch() {
     else if(e.message==='not authenticated'){row.state='not started';row.detail='Authentication was lost; sign in again before starting another batch';stop=true;}
     else{row.state='not started';row.detail='The hub could not be reached: '+e.message;stop=true;}
     persistBatch(rec);render();continue;}
+   // The tab may have closed while the re-derive was in flight; pagehide already recorded this row as not started.
+   if(row.state!=='checking')continue;
    row.state='starting';row.detail='';persistBatch(rec);render();
    try {const result=await post('/source-launches',{request_id:row.request_id,expected:fresh});validateLaunchStatus(result);if(!result.run)throw Error('The launch response was incomplete');[row.state,row.detail]=batchRunState(result.run);row.run_id=result.run.id;if(row.state==='unknown outcome')stop=true;}
    catch(e) {if(e.definitive){row.state='failed';row.detail=e.message;}else if(e.message==='not authenticated'){row.state='failed';row.detail='Authentication was lost; nothing was launched for this row';stop=true;}else{row.state='unknown outcome';row.detail='Check this request before launching the ticket again';stop=true;}}

@@ -26,12 +26,12 @@ After the single confirmation the browser launches the batch one row at a time, 
 
 Every row ends in exactly one state:
 
-- **started**: the launch was accepted. A started run is never rolled back by a later row.
-- **already started**: a Drover run already holds the ticket (it was started elsewhere before this row's turn).
+- **started**: the launch was accepted. A started run is never rolled back by a later row. A run the hub accepted that then failed after its Herdr attempt also ends as started: it has a run record and an open-run link, and its row says "The run was accepted and then failed" with the reason. This keeps exactly seven states and never calls an accepted run a failure before launch.
+- **already started**: a live Drover run of this map holds the ticket with Drover's own claim, started elsewhere before this row's turn. A finished or archived earlier run, an external claim, or a claim with no matching run never counts; those rows stay "changed since preview" or "not started" with the reason.
 - **claim refused**: the ticket claim was refused; nothing launched.
 - **changed since preview**: the row's own ticket or effective settings changed after the preview. Changes to other tickets are tolerated.
 - **not started**: the row was not attempted: it was not eligible at preview, or the batch stopped, or the tab closed.
-- **failed before launch**: the row was refused or its admission was declined before anything launched.
+- **failed before launch**: the row was refused or its admission was declined before anything launched, or its run failed with the claim released or before any Herdr attempt.
 - **outcome unknown**: the launch reply was lost or the claim outcome is uncertain. The request is never resent; the read-only launch status settles it.
 
 A failed row never stops the batch. It stops, with every remaining row "not started", only on lost authentication, an unreachable hub, or an unknown outcome that leaves a shared resource uncertain. Closing or reloading the tab stops the batch: rows it had not attempted become "not started" and a reload reconciles the rest read-only. Owner-decision tickets are selectable but never checked by default, and each row shows a warning that the agent cannot record the decision.
