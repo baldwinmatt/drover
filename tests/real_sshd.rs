@@ -13,6 +13,11 @@
 //!
 //! Without `sshd` the tests skip, unless `DROVER_REQUIRE_REAL_SSHD=1` (set in
 //! CI), where a missing `sshd` is a failure.
+//!
+//! sshd runs the remote command through the current user's login shell, so a
+//! user whose shell is `nologin` or `false` (such as `nobody`) cannot be
+//! logged in as. The tests skip with a printed message for that user, unless
+//! `DROVER_REQUIRE_REAL_SSHD=1`, where they run and fail as before.
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -84,7 +89,33 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Returns None when sshd is absent and not required.
+/// Whether a passwd login shell is one that refuses every login.
+fn shell_refuses_login(shell: &str) -> bool {
+    matches!(
+        Path::new(shell).file_name().and_then(|n| n.to_str()),
+        Some("nologin" | "false")
+    )
+}
+
+/// The current user's login shell from the passwd database, if it has one.
+fn login_shell() -> Option<String> {
+    use std::ffi::CStr;
+    // SAFETY: getpwuid returns null or a pointer to a passwd record that stays
+    // valid until the next passwd call; the shell is copied out immediately.
+    unsafe {
+        let entry = libc::getpwuid(libc::getuid());
+        if entry.is_null() || (*entry).pw_shell.is_null() {
+            return None;
+        }
+        Some(
+            CStr::from_ptr((*entry).pw_shell)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+/// Returns None when sshd is absent, or the user cannot log in, and neither is required.
 fn start() -> Option<Env> {
     let Some(sshd) = find_sshd() else {
         assert!(
@@ -94,6 +125,15 @@ fn start() -> Option<Env> {
         eprintln!("skipping: no sshd on this machine");
         return None;
     };
+    if let Some(shell) = login_shell().filter(|s| shell_refuses_login(s)) {
+        if std::env::var("DROVER_REQUIRE_REAL_SSHD").as_deref() != Ok("1") {
+            eprintln!(
+                "skipping: this user's login shell is {shell}, so sshd cannot log in as it; \
+                 run as a user with a login shell, or set DROVER_REQUIRE_REAL_SSHD=1 to fail instead"
+            );
+            return None;
+        }
+    }
     // A short path keeps the Unix socket under the platform's length limit.
     let tmp = tempfile::Builder::new()
         .prefix("dsd")
@@ -308,4 +348,19 @@ fn real_sshd_refuses_an_unknown_host_key() {
         detail.contains("Host key verification failed"),
         "expected a host-key failure, got: {detail}"
     );
+}
+
+#[test]
+fn a_nologin_or_false_shell_is_not_a_login_user() {
+    for shell in [
+        "/usr/sbin/nologin",
+        "/sbin/nologin",
+        "/bin/false",
+        "/usr/bin/false",
+    ] {
+        assert!(shell_refuses_login(shell), "{shell}");
+    }
+    for shell in ["/bin/sh", "/bin/bash", "/bin/zsh", "", "/usr/bin/falsey"] {
+        assert!(!shell_refuses_login(shell), "{shell}");
+    }
 }
