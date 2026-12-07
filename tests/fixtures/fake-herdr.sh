@@ -10,9 +10,9 @@
 # trust dialog, which `agent read` shows.
 # Every call is appended to $FAKE_HERDR_LOG when set.
 # Workspaces live in the JSON file $FAKE_HERDR_WORKSPACES (snapshots list them, `workspace
-# create` adds one; a test edits the file to close one or change a label). Without it the
-# snapshot has no workspace list. FAKE_HERDR_NO_WORKSPACE_API=1 removes `workspace create`
-# from the CLI; FAKE_HERDR_WS_CREATE=fail refuses it, =lost creates the workspace but
+# create` adds one; a test edits the file to close one or change a label). Unset, a default
+# file is used (see below); set empty, the snapshot lists none. FAKE_HERDR_NO_WORKSPACE_API=1
+# removes `workspace create` from the CLI; FAKE_HERDR_WS_CREATE=fail refuses it, =lost creates the workspace but
 # answers with garbage, =signal creates it and dies; FAKE_HERDR_WS_CREATE_DELAY=<s> slows it.
 # Global diagnostics use no session selector.
 if [ "$1" = "--version" ]; then echo 'herdr 0.9.5'; exit 0; fi
@@ -30,6 +30,14 @@ if [ -n "$FAKE_HERDR_LOG" ]; then
   # Kernel-owned advisory locks survive cancellation without leaving a stale
   # directory that poisons every later snapshot in this fixture.
   python3 "$(dirname "$0")/append-herdr-log.py" "$FAKE_HERDR_LOG" "$session $*" || exit 1
+fi
+# A consumer that never sets FAKE_HERDR_WORKSPACES still gets a working workspace API: the
+# state file sits beside a file it does set, else in a per-user, per-session temp file. An
+# explicitly empty value turns workspace state off, so the snapshot lists none.
+if [ "${FAKE_HERDR_WORKSPACES+x}" != x ]; then
+  for base in "$FAKE_HERDR_PANES" "$FAKE_HERDR_LOG" "$FAKE_HERDR_OUTAGE"; do [ -n "$base" ] && break; done
+  FAKE_HERDR_WORKSPACES="${base:-${TMPDIR:-/tmp}/fake-herdr-$(id -u)-$session}.workspaces.json"
+  export FAKE_HERDR_WORKSPACES
 fi
 if [ "$session" != "demo" ] && [ "$session" != "$FAKE_HERDR_ALLOW_SESSION" ]; then
   echo "no running herdr server for session '$session'" >&2; exit 1
