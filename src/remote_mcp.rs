@@ -995,7 +995,21 @@ impl RemoteMcp {
         if !matches!(live.agent_status.as_deref(), Some("idle" | "done")) {
             return Err(refuse("not_idle", "run is not verified idle"));
         }
-        self.herdr.prompt(pane, prompt).await
+        // Herdr's own message can echo its argv, which holds the prompt, and the
+        // spoke journals this error. Keep the kind and drop the text.
+        self.herdr
+            .prompt(pane, prompt)
+            .await
+            .map_err(|e| HerdrError {
+                message: match e.kind.as_str() {
+                    "not_installed" => "Herdr is not installed on the host",
+                    "timeout" => "Herdr did not answer in time; the prompt may have been typed",
+                    "signal" => "Herdr was killed; the prompt may have been typed",
+                    _ => "Herdr did not confirm the prompt; it may have been typed",
+                }
+                .into(),
+                kind: e.kind,
+            })
     }
 
     async fn wake(&self) {

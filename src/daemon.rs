@@ -983,7 +983,10 @@ impl Drop for AnswerWait<'_> {
     }
 }
 
-const REMOTE_PROMPT_UNKNOWN: &str = "The send did not report a result; the prompt may have reached the pane and will not be sent again";
+/// A session name no run records, for an endpoint that cannot be resolved.
+const UNRESOLVED_SESSION: &str = "\u{0}unresolved-endpoint";
+
+const PROMPT_UNKNOWN: &str = "The send did not report a result; the prompt may have reached the pane and will not be sent again";
 
 /// A remote refusal that proves nothing was typed, as fixed text. Anything
 /// else (a lost reply, a timeout, an ambiguous journal entry) is uncertain.
@@ -994,7 +997,7 @@ fn nothing_sent(kind: &str) -> Option<String> {
         "not_idle" => "the run was no longer idle",
         "snapshot_failed" => "the host's panes could not be read",
         "spoke_unsupported" => "the spoke does not support prompts",
-        "not_installed" => "Herdr is not installed on the host",
+        "not_installed" => "Herdr is not installed",
         "agent_pane_busy" => "the agent pane was busy",
         "line_limit" => "Herdr refused the prompt",
         _ => return None,
@@ -3037,7 +3040,9 @@ impl Hub {
     fn run_session(&self, run: &Run) -> String {
         self.herdr_for(&run.host)
             .map(|endpoint| endpoint.session())
-            .unwrap_or_else(|_| self.herdr.session.clone())
+            // Never the local session: no run can match this, so a remote run
+            // without a verified endpoint cannot pass any session comparison.
+            .unwrap_or_else(|_| UNRESOLVED_SESSION.to_string())
     }
 
     /// A remote run whose host has no connected spoke. Owner prompts for it
@@ -3220,19 +3225,10 @@ impl Hub {
                     "Sent to the terminal; receipt is not confirmed".to_string(),
                 ),
                 // Fixed text per kind: Herdr's own message could echo the argv.
-                Err(e) if matches!(e.kind.as_str(), "not_installed" | "line_limit" | "agent_pane_busy") => (
-                    DeliveryState::Failed,
-                    match e.kind.as_str() {
-                        "not_installed" => "Nothing was sent: Herdr is not installed".to_string(),
-                        "agent_pane_busy" => "Nothing was sent: the agent pane was busy".to_string(),
-                        _ => "Nothing was sent: Herdr refused the prompt".to_string(),
-                    },
-                ),
-                Err(_) => (
-                    DeliveryState::Unknown,
-                    "The send did not report a result; the prompt may have reached the pane and will not be sent again"
-                        .to_string(),
-                ),
+                Err(e) => match nothing_sent(&e.kind) {
+                    Some(detail) => (DeliveryState::Failed, detail),
+                    None => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string()),
+                },
             },
             Herdr::Remote(link) => {
                 self.remote_prompt_outcome(&run, link, &claimed.request_id, &claimed.content)
@@ -3333,9 +3329,9 @@ impl Hub {
             ),
             Ok(Outcome::Done(Err(recorded))) => match nothing_sent(&recorded.kind) {
                 Some(detail) => (DeliveryState::Failed, detail),
-                None => (DeliveryState::Unknown, REMOTE_PROMPT_UNKNOWN.to_string()),
+                None => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string()),
             },
-            _ => (DeliveryState::Unknown, REMOTE_PROMPT_UNKNOWN.to_string()),
+            _ => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string()),
         }
     }
 
