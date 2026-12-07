@@ -3436,12 +3436,25 @@ impl Hub {
             }
             PaneObservation::Unobserved => {}
         }
-        let Some(head) = self
-            .store
-            .lock()
-            .unwrap()
-            .next_deliverable(run_id, crate::state::now_ms())
-        else {
+        let head = {
+            let mut store = self.store.lock().unwrap();
+            let now = crate::state::now_ms();
+            let head = store.next_deliverable(run_id, now);
+            if head.is_none()
+                && store.settling_hold(run_id, now) == Some(crate::state::InputHold::SavedAnswer)
+            {
+                // Say why the queued prompt waits; when it is delivered is unchanged.
+                if let Some(waiting) = store.waiting_head(run_id) {
+                    store.note_delivery_wait(
+                        run_id,
+                        &waiting.request_id,
+                        crate::state::InputHold::SavedAnswer.reason(),
+                    );
+                }
+            }
+            head
+        };
+        let Some(head) = head else {
             return;
         };
         if let Some(reason) = self.prompt_wait_reason(&run, &panes) {
@@ -3551,7 +3564,7 @@ impl Hub {
 
     fn hold_owner_prompt(&self, run_id: &str, reason: &str) {
         let mut store = self.store.lock().unwrap();
-        if let Some(head) = store.next_deliverable(run_id, u64::MAX) {
+        if let Some(head) = store.waiting_head(run_id) {
             store.note_delivery_wait(run_id, &head.request_id, reason);
         }
     }
@@ -16845,6 +16858,115 @@ esac
         assert!(!rig.hub.wake_eligible(&run), "inside the settle window");
         rig.settle();
         assert!(rig.hub.wake_eligible(&run), "after the settle window");
+    }
+
+    #[tokio::test]
+    async fn a_queued_prompt_behind_a_wake_records_why_it_waits() {
+        use crate::state::InputOutcome;
+        let rig = PromptRig::new("idle");
+        let question = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .ask_question(&rig.run, "Which?", &[])
+            .unwrap()
+            .id;
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_owner_prompt(&rig.run, "req-1", "go")
+            .unwrap();
+        let detail = || {
+            rig.hub
+                .store
+                .lock()
+                .unwrap()
+                .delivery("req-1")
+                .unwrap()
+                .detail
+        };
+        // A wake still being typed: nothing is delivered, and the note says why.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .set_wake_outcome(&question, InputOutcome::Sending)
+            .unwrap();
+        rig.hub.deliver_owner_prompt(&rig.run).await;
+        assert!(rig.sends().is_empty(), "the wake holds the prompt back");
+        assert_eq!(rig.states()[0].1, DeliveryState::Queued);
+        assert!(
+            detail().contains("saved answer is being delivered"),
+            "{}",
+            detail()
+        );
+        // A different wait (the pane is busy) is still noted while a wake is
+        // sending; and a typed wake inside its window notes the saved answer.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .set_wake_outcome(&question, InputOutcome::Submitted)
+            .unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .note_delivery_wait(&rig.run, "req-1", "stale");
+        rig.hub.deliver_owner_prompt(&rig.run).await;
+        assert!(rig.sends().is_empty());
+        assert!(
+            detail().contains("saved answer is being delivered"),
+            "{}",
+            detail()
+        );
+        // Once the window has passed the prompt is delivered as before.
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .backdate_wake_marker(&rig.run, crate::state::DELIVERY_SETTLE_MS);
+        rig.hub.deliver_owner_prompt(&rig.run).await;
+        assert_eq!(rig.sends().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_pane_wait_note_is_recorded_even_while_a_wake_is_sending() {
+        use crate::state::InputOutcome;
+        let rig = PromptRig::new("working");
+        let question = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .ask_question(&rig.run, "Which?", &[])
+            .unwrap()
+            .id;
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .enqueue_owner_prompt(&rig.run, "req-1", "go")
+            .unwrap();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .set_wake_outcome(&question, InputOutcome::Sending)
+            .unwrap();
+        rig.hub
+            .hold_owner_prompt(&rig.run, "Waiting for the run to be verified idle");
+        let detail = rig
+            .hub
+            .store
+            .lock()
+            .unwrap()
+            .delivery("req-1")
+            .unwrap()
+            .detail;
+        assert_eq!(detail, "Waiting for the run to be verified idle");
     }
 
     #[tokio::test]
