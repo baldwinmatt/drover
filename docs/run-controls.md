@@ -60,7 +60,7 @@ Verified native Exit stays available for live conversations. To remove the proce
 
 ## Owner prompts
 
-An **owner prompt** is a follow-up instruction the owner sends to an existing local run. It is one record in a per-run delivery queue: frozen content, a request ID, the recipient run, an origin and a state. `owner` is the only origin created. The enum also reserves `agent`, `event` and `handoff`, which carry no owner authority, and the owner endpoint takes no origin and can never create them.
+An **owner prompt** is a follow-up instruction the owner sends to an existing run, local or remote. It is one record in a per-run delivery queue: frozen content, a request ID, the recipient run, an origin and a state. `owner` is the only origin created. The enum also reserves `agent`, `event` and `handoff`, which carry no owner authority, and the owner endpoint takes no origin and can never create them.
 
 **States.** `queued`, `submitting`, `submitted` (sent to the terminal; receipt not confirmed), `delivered`, `failed`, `unknown`, `dropped`.
 
@@ -76,9 +76,11 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing lo
 
 **Idle and identity.** A prompt is sent only when the pane is verified idle from Herdr's `agent_status` (`idle` or `done`). Anything unverifiable counts as busy, so the prompt waits. Immediately before sending, under the same input gate as trust, wake and control input, the hub reads a fresh snapshot and reverifies the host, Herdr target, terminal and conversation identity, then saves `submitting` before any input. A prompt stays `queued`, with its reason on the record, while a native approval, trust or control prompt is pending; text is never sent into one.
 
-**Send control.** The send control is disabled, with its reason, when the run is archived, exited, not pinned and running, not local, has an unverified or mismatched target, is on a host in outage, has a native approval pending, or has uncertain input outstanding (an `unknown` prompt, an unsettled control, or an unacknowledged uncertain input). A busy run is not a reason: it queues. The browser keeps the draft per run (and across reloads); it is cleared only when a send is accepted, and survives refusals.
+**Send control.** The send control is disabled, with its reason, when the run is archived, exited, not pinned and running, has an unverified or mismatched target, is on a host in outage or, for a remote run, a host that is offline, has a native approval pending, or has uncertain input outstanding (an `unknown` prompt, an unsettled control, or an unacknowledged uncertain input). A busy run is not a reason: it queues. The browser keeps the draft per run (and across reloads); it is cleared only when a send is accepted, and survives refusals.
 
 **Restart.** `queued` resumes. A prompt `submitting` at restart becomes `unknown`. `submitted` and `delivered` stay. Attempted input is never sent again.
+
+**Remote runs.** A remote run uses the same queue, order, states and limits. The hub keeps the queue and sends one prompt at a time over the existing spoke `PromptRun` request, with the request ID as the spoke's idempotency key; the protocol is unchanged. A new prompt for an offline remote run is refused with the reason "Host offline". Prompts queued before the disconnect stay held, and after the host reconnects the head reverifies the host, target, terminal and conversation before it is sent. A `submitted` prompt whose host stays unreachable becomes `unknown` after the 10 minute cap. A lost acknowledgment is settled from the spoke's journal if it can be read, otherwise it is `unknown`, and is never sent again. The spoke side is described in [spoke](spoke.md).
 
 **Attention.** An `unknown` prompt counts as the existing uncertain-input condition: it appears in the attention filter, disables conversation controls and blocks archive until the owner dismisses it. `queued`, `submitted` and `delivered` create no attention; `failed` and `dropped` show only on run detail.
 
@@ -103,4 +105,4 @@ Local launches (direct, workflow, map and linked fresh run) go into a Herdr work
 - **Capability probe.** Herdr 0.9.5 or newer is required, tested by a probe (`workspace create --help` offers `--cwd`, `--label` and `--no-focus`, and the snapshot is a Herdr snapshot; an omitted workspace list means an empty session), not by parsing the version. A failed probe refuses the launch with the named reason. Herdr Core stays disabled, and an unreachable server refuses the launch with Herdr's error.
 - **Grouping skipped, with a reason shown in the run detail:** a run with no workstream, and any remote host (workspace operations arrive with the spoke protocol bump). They keep the session's first workspace.
 
-Not part of this release: remote runs, agent messaging, wakes, handoffs, discovery and watchers.
+Not part of this release: agent messaging, wakes, handoffs, discovery and watchers.
