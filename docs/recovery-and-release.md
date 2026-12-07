@@ -39,7 +39,7 @@ The state directory (`--state-dir`, default `./drover-data` for the hub, `~/.dro
 - **Browser sessions.** The session cookie is now `drover_session_<port>`; sign in once with the login token after upgrading. Sessions are in memory, so every hub restart also needs a new sign-in.
 - **State directory.** It must be user-owned and not group- or other-writable (`chmod go-w`).
 - **Sockets.** A hub or spoke refuses a socket without a lease (`Unleased socket at ...`). Stop the old daemon, remove that socket and retry.
-- **Spoke protocol.** The protocol is 5 (was 4). A hub and spoke that differ refuse each other with "the spoke speaks protocol N but this hub needs protocol M"; upgrade Drover on the older side so both match.
+- **Spoke protocol.** The protocol is 6 (5 in 0.1.0, 4 before that). A hub accepts a spoke on protocol 5 through 6; a spoke outside that range is refused with "the spoke speaks protocol N (build) but this hub needs protocol M through P (build)"; upgrade Drover on the older side. A protocol 5 spoke keeps working but cannot group runs into Herdr workspaces (see [spoke](spoke.md#herdr-workspaces-on-a-managed-host)).
 - **API.** `GET /api/runs` is retired; use the versioned summary routes in [run-api](run-api.md).
 
 ## Hub socket connections
