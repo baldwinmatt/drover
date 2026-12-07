@@ -2,7 +2,7 @@
 //! rename, parent-directory sync. The caller chooses the landing policy, that
 //! is, what to do when the rename landed but the directory sync failed.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -81,7 +81,8 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], temp: Temp<'_>) -> Result<Repla
 
 /// `replace`, but a failed directory sync puts `previous` back (or removes the
 /// file when there was none) and returns the sync error, so disk and memory
-/// agree. A failure to restore is reported with `restore_context`.
+/// agree. A failure to restore is reported with `restore_context` and the restore
+/// error, with the original sync error kept as the cause.
 pub(crate) fn replace_restoring(
     path: &Path,
     bytes: &[u8],
@@ -92,16 +93,18 @@ pub(crate) fn replace_restoring(
     let Some(error) = replace(path, bytes, Temp::Exclusive(temp))?.sync_error() else {
         return Ok(());
     };
-    match previous {
+    let restored = match previous {
         Some(previous) => {
-            if let Some(failed) = replace(path, previous, Temp::Exclusive(temp))?.sync_error() {
-                return Err(failed.context(restore_context));
-            }
+            replace(path, previous, Temp::Exclusive(temp)).and_then(|r| r.require_synced())
         }
-        None => {
-            std::fs::remove_file(path)?;
-            crate::sync_parent(path).context(restore_context)?;
-        }
+        None => std::fs::remove_file(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| crate::sync_parent(path)),
+    };
+    if let Err(failed) = restored {
+        // The new record landed and could not be undone: say so, and keep the
+        // sync error that started the restore as the cause.
+        return Err(error.context(format!("{restore_context}: {failed:#}")));
     }
     Err(error)
 }
@@ -204,5 +207,31 @@ mod tests {
         assert!(!message.contains("restore"), "{message}");
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_original_error_and_adds_the_restore_context() {
+        for previous in [Some(&b"old"[..]), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("record");
+            let temp = dir.path().join("record.tmp");
+            if previous.is_some() {
+                std::fs::write(&path, b"old").unwrap();
+            }
+            // The one-shot fault fails the first sync; the standing fault then fails the restore's.
+            let error = {
+                let _once = crate::DirectorySyncFault::inject_first(libc::EIO);
+                let _always = crate::DirectorySyncFault::inject(libc::ENOSPC);
+                replace_restoring(&path, b"new", previous, &temp, "restore").unwrap_err()
+            };
+            let message = format!("{error:#}");
+            assert!(message.starts_with("restore: "), "{message}");
+            assert!(message.contains("No space left"), "{message}");
+            assert!(message.contains("Input/output error"), "{message}");
+            assert_eq!(
+                error.root_cause().to_string(),
+                "Input/output error (os error 5)"
+            );
+        }
     }
 }
