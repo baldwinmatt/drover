@@ -117,6 +117,37 @@ try {
  await page.waitForSelector('[data-owner-prompt][data-owner-prompt-state="delivered"]',{timeout:20000});
  await pause(4500);
 
+ // An open editor never freezes the list, and never loses its text, focus or caret.
+ snapshot('working');
+ const apiPost=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api/runs/run-a/owner-prompts'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return {ok:r.ok,body:await r.text()};},path,body);
+ const card=(id,st)=>`[data-owner-prompt="${id}"]${st?`[data-owner-prompt-state="${st}"]`:''}`;
+ for(const id of ['ed-a','ed-b'])assert.equal((await apiPost('',{request_id:id,content:'body '+id})).ok,true);
+ await page.waitForSelector(card('ed-a','queued'));await page.waitForSelector(card('ed-b','queued'));
+ const openEditor=async id=>{await page.click(`[data-edit-prompt][data-request="${id}"]`);await page.waitForSelector(`${card(id)} textarea`);await page.evaluate(sel=>{const t=document.querySelector(sel);t.focus();t.value='typing in '+t.closest('[data-owner-prompt]').dataset.ownerPrompt;t.dispatchEvent(new Event('input',{bubbles:true}));t.setSelectionRange(4,4);},`${card(id)} textarea`);};
+ const editorState=id=>page.evaluate(sel=>{const t=document.querySelector(sel);return t&&{value:t.value,focused:document.activeElement===t,caret:t.selectionStart};},`${card(id)} textarea`);
+ // (a) Another prompt changes state while an editor is open: the list updates around it.
+ await openEditor('ed-a');
+ assert.equal((await apiPost('/ed-b/drop',{})).ok,true);
+ await page.waitForSelector(card('ed-b','dropped'),{timeout:15000});
+ assert.deepEqual(await editorState('ed-a'),{value:'typing in ed-a',focused:true,caret:4},'the open editor keeps text, focus and caret while the list refreshes');
+ // (b) Drop with the editor open clears it and the list keeps refreshing.
+ await page.click('[data-drop-prompt][data-request="ed-a"]');
+ await page.waitForSelector(card('ed-a','dropped'));
+ assert.equal(await page.evaluate(()=>promptEditing.size),0,'dropping clears the open edit');
+ assert.equal((await apiPost('',{request_id:'ed-c',content:'body ed-c'})).ok,true);
+ await page.waitForSelector(card('ed-c','queued'),{timeout:15000});
+ // (c) The dispatcher claims the head while its editor is open: real state and a note, text kept.
+ await openEditor('ed-c');
+ snapshot('idle');
+ await page.waitForSelector(card('ed-c','submitted'),{timeout:20000});
+ await page.waitForSelector(`${card('ed-c')} [data-edit-lost]`);
+ assert.match(await text(`${card('ed-c')} [data-edit-lost]`),/already sent; your edit was not applied/i);
+ assert.equal(await page.$eval(`${card('ed-c')} textarea`,e=>e.value),'typing in ed-c','the draft text stays visible');
+ assert.equal(await page.$(`${card('ed-c')} [data-save-prompt-edit]`),null,'no live Save on a prompt that is no longer queued');
+ snapshot('working');
+ await page.waitForSelector(card('ed-c','delivered'),{timeout:20000});
+ await pause(4500);
+
  // Text typed while a send is in flight is a new draft and survives the send.
  await readyToSend();
  const typedDuring=await page.evaluate(async()=>{const box=()=>document.querySelector('[data-owner-prompts] textarea');box().value='sent text';box().dispatchEvent(new Event('input',{bubbles:true}));const pending=sendOwnerPrompt('run-a','sent text');box().value='typed meanwhile';box().dispatchEvent(new Event('input',{bubbles:true}));await pending;await new Promise(r=>setTimeout(r,300));return {box:box().value,stored:localStorage.getItem('drover.draft:run-a')};});
