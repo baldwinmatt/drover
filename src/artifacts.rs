@@ -4285,7 +4285,22 @@ mod tests {
         }
         assert!(port_conflict(port, Some(std::process::id() + 1)).is_some());
         drop(held);
-        assert!(port_conflict(port, None).is_none());
+        // A released ephemeral port is free only until some other socket takes it.
+        // This once failed on Linux at the check below while passing alone and on
+        // rerun. The cause was not reproduced; the likely one is a parallel test in
+        // this binary (many bind or connect on ephemeral ports) being given the
+        // number just released. A genuinely free port must read as free on one of a
+        // few fresh ports; a check that always reports a conflict still fails.
+        let mut ports = vec![port];
+        let mut seen_free = port_conflict(port, None).is_none();
+        while !seen_free && ports.len() < 10 {
+            let next = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = next.local_addr().unwrap().port();
+            drop(next);
+            ports.push(port);
+            seen_free = port_conflict(port, None).is_none();
+        }
+        assert!(seen_free, "no released port read as free: {ports:?}");
     }
 
     #[test]
