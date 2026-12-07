@@ -40,6 +40,18 @@ pub struct PlanningData {
     #[serde(default)]
     pub detached: BTreeMap<String, DetachedMap>,
 }
+impl PlanningData {
+    /// The registered map with this ID, or "unknown map".
+    pub(crate) fn map(&self, id: &str) -> Result<&TrackedMap> {
+        self.maps.iter().find(|m| m.id == id).context("unknown map")
+    }
+    pub(crate) fn map_mut(&mut self, id: &str) -> Result<&mut TrackedMap> {
+        self.maps
+            .iter_mut()
+            .find(|m| m.id == id)
+            .context("unknown map")
+    }
+}
 const MAX_DETACHED_MAPS: usize = 1024;
 const MAX_DETACHED_TITLE: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -453,12 +465,7 @@ pub fn ticket_digest(data: &StateData, request: &SourceRequest) -> Result<String
     let SourceRequest::Map { map_id, ticket } = request else {
         bail!("batch rows are map tickets");
     };
-    let map = data
-        .planning
-        .maps
-        .iter()
-        .find(|m| &m.id == map_id)
-        .context("unknown map")?;
+    let map = data.planning.map(map_id)?;
     Ok(map
         .snapshot
         .as_ref()
@@ -1897,12 +1904,7 @@ impl StateData {
         id: &str,
         action: MapAction,
     ) -> Result<MapLifecyclePreview> {
-        let map = self
-            .planning
-            .maps
-            .iter()
-            .find(|m| m.id == id)
-            .context("unknown map")?;
+        let map = self.planning.map(id)?;
         match action {
             MapAction::Archive => ensure!(map.archive.is_none(), "map is already archived"),
             MapAction::Restore => ensure!(map.archive.is_some(), "map is not archived"),
@@ -2044,12 +2046,7 @@ impl Store {
     ) -> Result<DecisionRecord> {
         valid_id(request_id)?;
         self.planning_edit(|data| {
-            let map = data
-                .planning
-                .maps
-                .iter()
-                .find(|map| map.id == record.map_id)
-                .context("unknown map")?;
+            let map = data.planning.map(&record.map_id)?;
             ensure!(map.archive.is_none(), "map is archived; Restore it first");
             data.ensure_active_project(&map.project_id)?;
             record.authority.validate(map)?;
@@ -2084,12 +2081,7 @@ impl Store {
     pub fn admit_decision(&mut self, request_id: &str, mut record: DecisionRecord) -> Result<bool> {
         valid_id(request_id)?;
         self.planning_edit(|data| {
-            let map = data
-                .planning
-                .maps
-                .iter()
-                .find(|map| map.id == record.map_id)
-                .context("unknown map")?;
+            let map = data.planning.map(&record.map_id)?;
             ensure!(map.archive.is_none(), "map is archived; Restore it first");
             data.ensure_active_project(&map.project_id)?;
             record.authority.validate(map)?;
@@ -2178,12 +2170,7 @@ impl Store {
             }) {
                 record.phase = DecisionPhase::Refused;
             }
-            let map = data
-                .planning
-                .maps
-                .iter_mut()
-                .find(|m| m.id == id)
-                .context("unknown map")?;
+            let map = data.planning.map_mut(id)?;
             ensure!(
                 map.registration_revision == registration_revision,
                 "map registration changed; review the retired ticket again"
@@ -2489,12 +2476,7 @@ pub(crate) fn preview_settings(
 ) -> Result<SourcePreview> {
     let (project, ws, host, source, prompt, label) = match request {
         SourceRequest::Map { map_id, ticket } => {
-            let m = data
-                .planning
-                .maps
-                .iter()
-                .find(|m| &m.id == map_id)
-                .context("unknown map")?;
+            let m = data.planning.map(map_id)?;
             ensure!(
                 m.archive.is_none(),
                 "map is archived; Restore it before dispatching"
@@ -2751,6 +2733,22 @@ mod tests {
         assert!(normalize_batch(vec![t(1), t(1)]).is_err());
         assert!(normalize_batch((1..=8).map(t).collect()).is_ok());
         assert!(normalize_batch((1..=9).map(t).collect()).is_err());
+    }
+    #[test]
+    fn an_unregistered_map_id_is_reported_as_unknown_map() {
+        let data = StateData::default();
+        let error = data
+            .map_lifecycle_preview("missing", MapAction::Archive)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unknown map");
+        let request = SourceRequest::Map {
+            map_id: "missing".into(),
+            ticket: 1,
+        };
+        assert_eq!(
+            ticket_digest(&data, &request).unwrap_err().to_string(),
+            "unknown map"
+        );
     }
     fn fixture() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();

@@ -9991,44 +9991,22 @@ impl Hub {
             .lock()
             .unwrap()
             .apply_map_lifecycle(id, action, registration_revision)?;
-        let find = || {
-            self.store
-                .lock()
-                .unwrap()
-                .data
-                .planning
-                .maps
-                .iter()
-                .find(|m| m.id == id)
-                .cloned()
-        };
+        let find = || self.store.lock().unwrap().data.planning.map(id).cloned();
         match action {
             crate::planning::MapAction::Detach => Ok(None),
-            crate::planning::MapAction::Archive => find().map(Some).context("unknown map"),
+            crate::planning::MapAction::Archive => find().map(Some),
             // Re-read the source to recompute the frontier. A failed read is
             // recorded on the map; it must not undo the restore.
             crate::planning::MapAction::Restore => self
                 .refresh_map_locked(id)
                 .await
-                .ok()
-                .or_else(find)
-                .map(Some)
-                .context("unknown map"),
+                .or_else(|_| find())
+                .map(Some),
         }
     }
     fn require_map(&self, id: &str) -> Result<()> {
         crate::planning::valid_id(id)?;
-        anyhow::ensure!(
-            self.store
-                .lock()
-                .unwrap()
-                .data
-                .planning
-                .maps
-                .iter()
-                .any(|m| m.id == id),
-            "unknown map"
-        );
+        self.store.lock().unwrap().data.planning.map(id)?;
         Ok(())
     }
     async fn refresh_map(&self, id: &str) -> Result<crate::planning::TrackedMap> {
@@ -10058,14 +10036,7 @@ impl Hub {
     async fn refresh_map_locked(&self, id: &str) -> Result<crate::planning::TrackedMap> {
         let (map, current_checkout) = {
             let s = self.store.lock().unwrap();
-            let map = s
-                .data
-                .planning
-                .maps
-                .iter()
-                .find(|m| m.id == id)
-                .context("unknown map")?
-                .clone();
+            let map = s.data.planning.map(id)?.clone();
             anyhow::ensure!(
                 map.archive.is_none(),
                 "map is archived; Restore it to refresh"
@@ -10187,14 +10158,7 @@ impl Hub {
         };
         let (map, record, active) = {
             let store = self.store.lock().unwrap();
-            let map = store
-                .data
-                .planning
-                .maps
-                .iter()
-                .find(|map| map.id == id)
-                .context("unknown map")?
-                .clone();
+            let map = store.data.planning.map(id)?.clone();
             let active = store.data.ensure_active_project(&map.project_id).is_ok();
             (
                 map,
