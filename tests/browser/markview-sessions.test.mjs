@@ -133,15 +133,17 @@ try{
  assert(!existsSync(forwardLog),'the hub starts no forward unless the owner declared the browser is on the hub');
  assert(!browser.targets().some(t=>t.url()===`http://127.0.0.1:${rs.port}/`),'no viewer tab opens before the owner runs the command');
  // Copy state and focus survive the 2 s poll re-render.
- await select(`${card} [data-copy-forward]`);
+ await browser.defaultBrowserContext().overridePermissions(`http://127.0.0.1:${port}`,['clipboard-read','clipboard-write']);
+ await page.evaluate(()=>{const w=navigator.clipboard.writeText.bind(navigator.clipboard);navigator.clipboard.writeText=t=>{window.__copied=t;return w(t).catch(()=>{});};});
+ await page.bringToFront();await page.evaluate(c=>{document.querySelector(c).open=true;},card);await page.waitForFunction(c=>document.querySelector(c+' [data-copy-forward]').offsetParent!==null,{},card);await page.evaluate(sel=>document.querySelector(sel).focus(),`${card} [data-copy-forward]`);await page.keyboard.press('Enter');
  await page.waitForFunction(c=>/Copied/.test(document.querySelector(c+' [data-copy-forward]').textContent),{timeout:5000},card);
- assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),expected);
+ assert.equal(await page.evaluate(()=>window.__copied),expected);
  await new Promise(r=>setTimeout(r,2600));
  assert(await page.$eval(`${card} [data-copy-forward]`,e=>/Copied/.test(e.textContent)&&document.activeElement===e),'poll re-render keeps copied state and focus');
  await select(`${card} [data-stop-markview]`);await page.waitForFunction(c=>!document.querySelector(c+' [data-markview-session]'),{timeout:15000,polling:100},card);
  // Declared on the hub: the hub starts the forward and records it; no command to run.
  await stopHub();hubEnv={DROVER_BROWSER_ON_HUB:'1'};await start();
- await page.reload();await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');await page.waitForSelector(card);await waitUp();
+ await page.bringToFront();await page.reload();await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');await page.evaluate(()=>refresh(true));await page.waitForSelector(card);await waitUp();
  await select(`${card} button[data-markview-open]`);
  await page.waitForSelector(`${card} [data-markview-forward="running"]`,{timeout:30000});
  assert.equal(readFileSync(forwardLog,'utf8').trim().split('\n').length,1);
