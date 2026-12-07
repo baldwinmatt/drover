@@ -5,18 +5,16 @@ installSyntheticAuthentication();
 // installed `markview` binary instead. The result line says which one ran.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {freePort,tempDir,writeExecutable} from './fixture.mjs';
 import {spawn,execFileSync} from 'node:child_process';
-import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,rmSync,chmodSync,realpathSync,unlinkSync,symlinkSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {mkdirSync,readFileSync,writeFileSync,existsSync,rmSync,unlinkSync,symlinkSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import net from 'node:net';
 import assert from 'node:assert/strict';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=mkdtempSync(join(realpathSync(tmpdir()),'d23-mv-'));
+const dir=tempDir('d23-mv-');
 const real=process.env.DROVER_MARKVIEW_REAL==='1';
-const freePort=()=>new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const FAKE=`#!/usr/bin/env python3
 import os, socket, subprocess, sys, time
 args = sys.argv[1:]
@@ -46,14 +44,14 @@ while time.time() < stop:
 const tools=join(dir,'tools');mkdirSync(tools);
 let markview=process.env.DROVER_MARKVIEW_BIN;
 if(real){try{markview=execFileSync('sh',['-c','command -v markview']).toString().trim();}catch{console.log('SKIPPED real Markview browser proof: markview is not on PATH');rmSync(dir,{recursive:true,force:true});process.exit(0);}}
-else{markview=join(tools,'markview');writeFileSync(markview,FAKE);chmodSync(markview,0o755);}
-const work=mkdtempSync(join(realpathSync(tmpdir()),'d23-mvw-'));const home=join(work,'home');mkdirSync(home);const docs=join(work,'docs');mkdirSync(join(docs,'sub'),{recursive:true});writeFileSync(join(docs,'design.md'),'# Design\n');writeFileSync(join(docs,'sub','more.md'),'# More\n');
+else{markview=join(tools,'markview');writeExecutable(markview,FAKE);}
+const work=tempDir('d23-mvw-');const home=join(work,'home');mkdirSync(home);const docs=join(work,'docs');mkdirSync(join(docs,'sub'),{recursive:true});writeFileSync(join(docs,'design.md'),'# Design\n');writeFileSync(join(docs,'sub','more.md'),'# More\n');
 // SYNTHETIC remote host: a real `drover spoke` on this machine behind the fake ssh relay, and a
 // wrapper `ssh` that records every `-L` forward and sleeps instead of tunnelling. No real ssh forward
 // and no real host is ever used; both "ends" share this machine's loopback.
 const bin=join(root,'target/debug/drover'),spokeDir=join(dir,'spoke'),sshDir=join(dir,'ssh');mkdirSync(spokeDir);mkdirSync(sshDir);
 const wrapper=join(sshDir,'ssh'),forwardLog=join(sshDir,'forward.log');
-writeFileSync(wrapper,`#!/usr/bin/env python3
+writeExecutable(wrapper,`#!/usr/bin/env python3
 import os, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
@@ -66,7 +64,7 @@ if '-L' in args:
         time.sleep(0.2)
     sys.exit(0)
 os.execv(sys.argv[0] + '.relay', [sys.argv[0] + '.relay'] + args)
-`);chmodSync(wrapper,0o755);symlinkSync(join(root,'tests/fixtures/fake-ssh.sh'),wrapper+'.relay');
+`);symlinkSync(join(root,'tests/fixtures/fake-ssh.sh'),wrapper+'.relay');
 const remoteDocs=join(work,'remote-docs');mkdirSync(remoteDocs);writeFileSync(join(remoteDocs,'r.md'),'# Remote\n');
 const spoke=spawn(bin,['spoke','--state-dir',spokeDir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh')],{stdio:'ignore',env:{...process.env,HOME:home,DROVER_MARKVIEW_BIN:markview}});
 let hubEnv={};

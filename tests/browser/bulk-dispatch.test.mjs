@@ -5,23 +5,16 @@ import assert from 'node:assert/strict';
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import {startSyntheticHub} from './synthetic-hub.mjs';
-import {existsSync,mkdtempSync,realpathSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {freePort,tempDir,writeExecutable,FAKE_CLAUDE} from './fixture.mjs';
+import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {tmpdir} from 'node:os';
-import net from 'node:net';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover'));
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-bulk-dispatch-')),state=join(dir,'state'),checkout=join(dir,'checkout');
+const dir=tempDir('drover-bulk-dispatch-'),state=join(dir,'state'),checkout=join(dir,'checkout');
 mkdirSync(state);mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
-const tools=join(dir,'tools');mkdirSync(tools);writeFileSync(join(tools,'claude'),`#!/bin/sh
-if [ "$#" = 1 ] && [ "$1" = --version ]; then printf '2.1.336\\n'; exit 0; fi
-if [ "$#" = 1 ] && [ "$1" = --help ]; then printf 'Commands:\\n  auth  Owned interface\\n'; exit 0; fi
-if [ "$#" = 2 ] && [ "$1 $2" = 'auth --help' ]; then printf 'Commands:\\n  status  Owned status\\n'; exit 0; fi
-if [ "$#" = 2 ] && [ "$1 $2" = 'auth status' ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
-exit 93
-`,{mode:0o700});
+const tools=join(dir,'tools');mkdirSync(tools);writeExecutable(join(tools,'claude'),FAKE_CLAUDE,0o700);
 writeFileSync(join(checkout,'map.md'),'# Synthetic bulk map\n\n## Decisions so far\n');
 const file=n=>join(checkout,`issues/${String(n).padStart(2,'0')}-work.md`);
 const ticket=(n,status='open',extra='',title=`Work ${n}`,type='build')=>writeFileSync(file(n),`# ${title}\nType: ${type}\nStatus: ${status}\n${extra}\n## Demo\nSynthetic work only.\n`);
@@ -30,7 +23,7 @@ const panes=join(dir,'panes.json'),calls=join(dir,'calls');
 writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p9',terminal_id:'term_new',workspace_id:'w1',agent:'claude',agent_session:'bulk-fixture',agent_status:'idle'}]}));
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('HERDR_')&&!k.startsWith('FAKE_')&&!k.startsWith('DROVER_')));
 env.PATH=tools+':/usr/bin:/bin';
-const port=await new Promise(resolve=>{const server=net.createServer().listen(0,'127.0.0.1',()=>{const p=server.address().port;server.close(()=>resolve(p));});});
+const port=await freePort();
 let lifecycle,browser,page,complete=false;const errors=[],checks=[];
 try{
  lifecycle=await startSyntheticHub({binary,stateDir:state,fixtureRoot:dir,listen:`127.0.0.1:${port}`,env:{...env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:calls}});

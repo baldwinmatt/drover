@@ -3,21 +3,20 @@ installSyntheticAuthentication();
 // Actual Chrome and hub; synthetic Markdown and the fake Herdr fixture. No agent CLI starts.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {freePort,tempDir} from './fixture.mjs';
 import {spawn} from 'node:child_process';
-import {existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync,realpathSync} from 'node:fs';
+import {existsSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync} from 'node:fs';
 import {resolve,dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import net from 'node:net';
-import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
-const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')),dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-maplife-')),checkout=join(dir,'checkout'),session='drover-maplife-'+randomUUID().replaceAll('-','').slice(0,12);
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')),dir=tempDir('drover-maplife-'),checkout=join(dir,'checkout'),session='drover-maplife-'+randomUUID().replaceAll('-','').slice(0,12);
 const childEnv=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('HERDR_')&&!key.startsWith('FAKE_')));
 const herdrBin=join(root,'tests/fixtures/fake-herdr.sh');
 mkdirSync(join(checkout,'issues'),{recursive:true});
 const mapText='# Lifecycle demo\n\n## Decisions so far\n',ticketText='# Work 1\nType: task\nStatus: open\n\n## Demo\nOriginal synthetic fixture.\n';
 writeFileSync(join(checkout,'map.md'),mapText);writeFileSync(join(checkout,'issues/01-work.md'),ticketText);
-const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const port=await freePort();
 let hub,browser;
 const stop=async p=>{if(!p||p.exitCode!==null||p.signalCode!==null)return;const done=new Promise(r=>p.once('exit',r));p.kill();await done;};
 try {

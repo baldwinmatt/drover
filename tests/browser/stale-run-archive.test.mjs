@@ -7,16 +7,16 @@ installSyntheticAuthentication();
 import puppeteer from 'puppeteer-core';
 import {activate} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
+import {freePort,tempDir,writeExecutable} from './fixture.mjs';
 import {spawn} from 'node:child_process';
-import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,chmodSync,realpathSync} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
-import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
-const dir=mkdtempSync(join(realpathSync(tmpdir()),'r12-')),state=join(dir,'state'),log=join(dir,'calls'),bin=join(dir,'herdr');mkdirSync(state);
-writeFileSync(bin,`#!/bin/sh
+const dir=tempDir('r12-'),state=join(dir,'state'),log=join(dir,'calls'),bin=join(dir,'herdr');mkdirSync(state);
+writeExecutable(bin,`#!/bin/sh
 echo "$@" >> '${log}'
 if [ "$1" = "--version" ]; then echo 'herdr 0.9.5'; exit 0; fi
 case "$2" in
@@ -24,9 +24,9 @@ case "$2" in
  default) echo '{"panes":[{"pane_id":"w1:p1","terminal_id":"t-demo","agent":"claude","agent_session":"sess-replacement"}]}' ;;
  *) echo '{"panes":[]}' ;;
 esac
-`);chmodSync(bin,0o755);writeFileSync(log,'');
+`);writeFileSync(log,'');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const target=session=>({backend:'tui',session});
 const run=(id,ws,session)=>({id,workstream_id:ws,cli:'claude',cwd:'/tmp',status:'running',detail:'Fixture',herdr_session:session,herdr_target:target(session),pane_id:'w1:p1',terminal_id:'t-demo',created_ms:1});
