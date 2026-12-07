@@ -16659,6 +16659,23 @@ esac
             drop(Server(child));
             panic!("the named Herdr server did not start");
         };
+        // Deletes the named session on every path, including a failed assertion.
+        struct Teardown(String);
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                for args in [
+                    vec!["--session", &self.0, "server", "stop"],
+                    vec!["session", "delete", &self.0],
+                ] {
+                    let _ = Command::new("herdr")
+                        .args(args)
+                        .env_remove("HERDR_SESSION")
+                        .env_remove("HERDR_SOCKET_PATH")
+                        .output();
+                }
+            }
+        }
+        let _teardown = Teardown(session.clone());
         let mut server = start_server();
         let dir = tempfile::tempdir().unwrap();
         let open_hub = || {

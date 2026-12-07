@@ -274,14 +274,15 @@ impl HerdrClient {
     /// to use or close. As with [`Self::create_tab`], only the error `kind` says
     /// whether the workspace may exist after a failure.
     pub async fn create_workspace(&self, cwd: &str, label: &str) -> Result<Workspace, HerdrError> {
-        // `--label=<value>` cannot be parsed as a flag, whatever the names say.
-        let label_arg = format!("--label={label}");
+        // Real Herdr 0.9.5 takes `--label <value>` even when the value starts
+        // with `-` (checked in an isolated session), but rejects `--label=<value>`.
         let args = [
             "workspace",
             "create",
             "--cwd",
             cwd,
-            label_arg.as_str(),
+            "--label",
+            label,
             "--no-focus",
         ];
         let out = self.exec(&args, WORKSPACE_CREATE_TIMEOUT).await?;

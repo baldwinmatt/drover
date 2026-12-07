@@ -81,19 +81,15 @@ JSON
   esac
   [ -n "$FAKE_HERDR_WORKSPACES" ] || { echo '{"error":{"code":"invalid_params","message":"fixture has no workspace state"}}' >&2; exit 1; }
   find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'fake-herdr-*.workspaces.json*' -mmin +240 -delete 2>/dev/null
-  # Like Herdr's parser, a label given as a separate argument may not start with `-`.
+  # Like real Herdr 0.9.5: `--label <value>` takes any value, even one starting with `-`.
   label=$(python3 - "$@" <<'PYLABEL'
 import json, sys
 args = sys.argv[1:]
 for i, arg in enumerate(args):
     if arg.startswith("--label="):
-        print(arg[len("--label="):]); sys.exit(0)
+        print("unknown option: " + arg, file=sys.stderr); sys.exit(2)
     if arg == "--label":
-        value = args[i + 1]
-        if value.startswith("-"):
-            print(json.dumps({"error": {"code": "invalid_params", "message": "unexpected argument '%s' found" % value}}), file=sys.stderr)
-            sys.exit(2)
-        print(value); sys.exit(0)
+        print(args[i + 1]); sys.exit(0)
 sys.exit(2)
 PYLABEL
   ) || exit $?
