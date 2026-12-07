@@ -1,6 +1,6 @@
 # Additive changes do not bump the spoke protocol
 
-`PROTOCOL` (in `src/spoke.rs`, 5 today) is compared by number at the hub/spoke handshake and refuses a mismatch. It changes only for a real incompatibility. Everything else is additive and leaves it alone:
+`PROTOCOL` (in `src/spoke.rs`; 6 after [ADR 0003](0003-protocol-6-workspace-operations.md), an owner-directed bump that does not meet this test) is compared by number at the hub/spoke handshake and refuses a mismatch. It changes only for a real incompatibility. Everything else is additive and leaves it alone:
 
 - A new optional field on an existing request, reply or Hello (`#[serde(default)]`; peers ignore fields they do not know). `build` and `capabilities` in Hello are examples.
 - A new operation, offered under a capability name in Hello's `capabilities` list.
@@ -13,7 +13,7 @@ An older spoke that receives an operation it cannot deserialize answers `{"ok":f
 
 ## Compatibility floor
 
-No floor binds today: nothing is public and no spokes run, so the protocol may change freely. The floor starts binding once a fully usable 0.1.1 is public. It is then the protocol that release ships (5 at the time of writing), and hubs accept that protocol through the current one. Raising it needs its own ADR. Cargo stays at 0.1.0; the build label identifies differing builds.
+No floor binds today: nothing is public and no spokes run, so the protocol may change freely. The floor starts binding once a fully usable 0.1.1 is public. It is then the protocol that release ships (5 at the time of writing; the hub now accepts 5 through the current protocol), and hubs accept that protocol through the current one. Raising it needs its own ADR. Cargo stays at 0.1.0; the build label identifies differing builds.
 
 ## Consequences
 

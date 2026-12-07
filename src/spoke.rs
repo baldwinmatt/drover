@@ -17,11 +17,25 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
+/// The oldest protocol a hub still talks to. A spoke below `PROTOCOL` keeps
+/// every operation it had; the hub disables only what it lacks, by name.
+pub const MIN_PROTOCOL: u32 = 5;
+/// Whether a hub in this build can work with a spoke that reports `protocol`.
+pub fn accepts_protocol(protocol: Option<u64>) -> bool {
+    protocol.is_some_and(|p| (MIN_PROTOCOL as u64..=PROTOCOL as u64).contains(&p))
+}
+/// The longest workspace label the spoke will pass to Herdr.
+const MAX_WORKSPACE_LABEL: usize = 512;
 /// Source identity recorded by the build script; Cargo stays at its version.
 pub const BUILD_LABEL: &str = env!("DROVER_BUILD_LABEL");
 /// Additive features this spoke offers. Peers ignore names they do not know.
-pub const CAPABILITIES: &[&str] = &["hello-build", "hello-capabilities", "markview-sessions"];
+pub const CAPABILITIES: &[&str] = &[
+    "hello-build",
+    "hello-capabilities",
+    "markview-sessions",
+    "herdr-workspaces",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -72,6 +86,16 @@ pub enum SpokeRequest {
         label: String,
     },
     FindTabPane {
+        label: String,
+    },
+    /// Whether this spoke's Herdr can create labelled workspaces (PROTOCOL 6).
+    WorkspaceProbe,
+    /// Every workspace in this spoke's Herdr session, with its label (PROTOCOL 6).
+    Workspaces,
+    /// Create one background workspace, at most once per `request_id` (PROTOCOL 6).
+    CreateWorkspace {
+        request_id: String,
+        cwd: String,
         label: String,
     },
     StartAgent {
@@ -442,6 +466,32 @@ impl Spoke {
                 })
                 .await
             }
+            SpokeRequest::WorkspaceProbe => {
+                SpokeReply::from(self.herdr.probe_workspace_support().await)
+            }
+            SpokeRequest::Workspaces => SpokeReply::from(self.herdr.workspaces().await),
+            SpokeRequest::CreateWorkspace {
+                request_id,
+                cwd,
+                label,
+            } => {
+                if cwd.len() > crate::MAX_PATH_BYTES
+                    || !Path::new(&cwd).is_absolute()
+                    || label.len() > MAX_WORKSPACE_LABEL
+                    || label.is_empty()
+                {
+                    return SpokeReply::err(HerdrError {
+                        kind: "bad_request".into(),
+                        message: "workspace create needs an absolute directory and a label of \
+                                  at most 512 bytes; nothing was sent to Herdr"
+                            .into(),
+                    });
+                }
+                self.once(&request_id, || async {
+                    SpokeReply::from(self.herdr.create_workspace(&cwd, &label).await)
+                })
+                .await
+            }
             SpokeRequest::FindTabPane { label } => {
                 SpokeReply::from(self.herdr.find_tab_pane(&label).await)
             }
@@ -747,7 +797,12 @@ mod tests {
         assert_eq!(data["data"]["build"], env!("DROVER_BUILD_LABEL"));
         assert_eq!(
             data["data"]["capabilities"],
-            serde_json::json!(["hello-build", "hello-capabilities", "markview-sessions"])
+            serde_json::json!([
+                "hello-build",
+                "hello-capabilities",
+                "markview-sessions",
+                "herdr-workspaces"
+            ])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);
     }

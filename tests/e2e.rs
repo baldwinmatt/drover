@@ -4737,7 +4737,7 @@ fn a_remote_host_is_verified_and_a_run_launches_on_it() {
             .contains("workspace grouping skipped"),
         "{run}"
     );
-    assert_eq!(count(&r.spoke_log, "workspace create"), 1);
+    assert_eq!(count(&r.spoke_log, "workspace create --cwd"), 1);
     assert_eq!(
         count(&r._dir.path().join("hub-herdr.log"), "workspace create"),
         0
@@ -14964,7 +14964,7 @@ fn an_older_spoke_gets_a_named_disabled_reason_and_the_run_still_launches() {
     assert_eq!(run["status"], "running", "{run}");
     let detail = run["detail"].as_str().unwrap();
     assert!(detail.contains("workspace grouping skipped"), "{detail}");
-    assert!(detail.contains("protocol 6"), "{detail}");
+    assert!(detail.contains("PROTOCOL 6"), "{detail}");
     // Today's placement: the session's first workspace; nothing reached its Herdr.
     assert_eq!(count(&spoke_log, "workspace create"), 0);
     assert_eq!(count(&spoke_log, "tab create --workspace w1 "), 1);

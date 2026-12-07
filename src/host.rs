@@ -26,6 +26,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The spoke's create_tab chains up to three 5 s Herdr steps (tab create, cwd
 /// probe, then tab close or terminal backfill), plus transport grace.
 const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
+/// Herdr's own 10 s create bound, plus the relay's grace.
+const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
 /// Opening a session waits for Markview to answer on the source host.
@@ -345,8 +347,9 @@ impl Link {
             .map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             hello.ok
-                && hello.data.get("protocol").and_then(Value::as_u64)
-                    == Some(crate::spoke::PROTOCOL as u64)
+                && crate::spoke::accepts_protocol(
+                    hello.data.get("protocol").and_then(Value::as_u64)
+                )
                 && hello.data.get("spoke_id").and_then(Value::as_str) == Some(expected_spoke),
             "a different spoke answered; refresh before rebinding"
         );
@@ -627,12 +630,13 @@ impl Link {
             Err(e) => return Err(CallErr::NotSent(e)),
         };
         let spoke_protocol = hello.data.get("protocol").and_then(Value::as_u64);
-        if hello.ok && spoke_protocol != Some(crate::spoke::PROTOCOL as u64) {
+        if hello.ok && !crate::spoke::accepts_protocol(spoke_protocol) {
             return Err(CallErr::NotSent(format!(
-                "the spoke speaks protocol {} ({}) but this hub needs protocol {} ({}); \
+                "the spoke speaks protocol {} ({}) but this hub needs protocol {} through {} ({}); \
                  upgrade Drover on the older of the hub and the spoke so both run the same version",
                 spoke_protocol.map_or("unknown".to_string(), |v| v.to_string()),
                 peer_build(&hello.data),
+                crate::spoke::MIN_PROTOCOL,
                 crate::spoke::PROTOCOL,
                 crate::spoke::BUILD_LABEL
             )));
@@ -728,8 +732,9 @@ impl Link {
                 match Self::roundtrip(&mut c, &SpokeRequest::Hello, HELLO_TIMEOUT).await {
                     Ok(hello)
                         if hello.ok
-                            && hello.data.get("protocol").and_then(Value::as_u64)
-                                == Some(crate::spoke::PROTOCOL as u64)
+                            && crate::spoke::accepts_protocol(
+                                hello.data.get("protocol").and_then(Value::as_u64),
+                            )
                             && hello.data.get("spoke_id").and_then(Value::as_str)
                                 == self.pinned().as_deref()
                             && hello.data.get("herdr_session").and_then(Value::as_str)
@@ -881,6 +886,17 @@ impl Link {
         expected: &RequestIdentity<'_>,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
+        self.bound_call_as(req, expected, timeout, true).await
+    }
+
+    /// As [`Self::bound_call`]; `mutating` is false for a read that changes nothing.
+    async fn bound_call_as(
+        &self,
+        req: SpokeRequest,
+        expected: &RequestIdentity<'_>,
+        timeout: Duration,
+        mutating: bool,
+    ) -> Result<Value, HerdrError> {
         let _guard = self.controls.read().await;
         if expected.spoke.is_none() || self.pinned().as_deref() != expected.spoke {
             return Err(HerdrError {
@@ -888,8 +904,14 @@ impl Link {
                 message: "the run no longer belongs to this spoke".into(),
             });
         }
-        self.call_for(req, true, timeout, Some(expected.session), expected.target)
-            .await
+        self.call_for(
+            req,
+            mutating,
+            timeout,
+            Some(expected.session),
+            expected.target,
+        )
+        .await
     }
 
     pub async fn authentication(
@@ -1214,6 +1236,66 @@ impl Herdr {
                     )
                     .await?;
                 tab_from(&v).ok_or_else(|| bad("tab", &v))
+            }
+        }
+    }
+
+    /// Whether this execution host's Herdr can create labelled workspaces.
+    /// A remote spoke answers for its own Herdr; one older than PROTOCOL 6
+    /// answers `spoke_unsupported`, which names its build.
+    pub async fn probe_workspace_support(
+        &self,
+        identity: &RequestIdentity<'_>,
+    ) -> Result<(), HerdrError> {
+        match self {
+            Herdr::Local(c) => c.probe_workspace_support().await,
+            Herdr::Remote(l) => l
+                .bound_call_as(SpokeRequest::WorkspaceProbe, identity, CALL_TIMEOUT, false)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// Every workspace in the execution host's Herdr session, with its label.
+    pub async fn workspaces(
+        &self,
+        identity: &RequestIdentity<'_>,
+    ) -> Result<Vec<crate::herdr::Workspace>, HerdrError> {
+        match self {
+            Herdr::Local(c) => c.workspaces().await,
+            Herdr::Remote(l) => {
+                let v = l
+                    .bound_call_as(SpokeRequest::Workspaces, identity, CALL_TIMEOUT, false)
+                    .await?;
+                serde_json::from_value(v).map_err(|e| bad("workspace list", e))
+            }
+        }
+    }
+
+    /// Create one background workspace. The identity's ID is the spoke's
+    /// idempotency key, so a repeat can never create a second one. An error
+    /// other than an explicit refusal says nothing about whether it exists.
+    pub async fn create_workspace(
+        &self,
+        identity: &RequestIdentity<'_>,
+        cwd: &str,
+        label: &str,
+    ) -> Result<crate::herdr::Workspace, HerdrError> {
+        match self {
+            Herdr::Local(c) => c.create_workspace(cwd, label).await,
+            Herdr::Remote(l) => {
+                let v = l
+                    .bound_call(
+                        SpokeRequest::CreateWorkspace {
+                            request_id: identity.id.into(),
+                            cwd: cwd.into(),
+                            label: label.into(),
+                        },
+                        identity,
+                        WORKSPACE_CREATE_TIMEOUT,
+                    )
+                    .await?;
+                serde_json::from_value(v).map_err(|e| bad("workspace", e))
             }
         }
     }
@@ -2049,10 +2131,11 @@ done
     #[tokio::test]
     async fn a_spoke_of_another_protocol_version_is_refused_with_an_upgrade_message() {
         // F2b #5: the handshake gate must name both versions and the remedy.
-        assert_eq!(crate::spoke::PROTOCOL, 5);
+        assert_eq!(crate::spoke::PROTOCOL, 6);
+        assert_eq!(crate::spoke::MIN_PROTOCOL, 5);
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("ssh");
-        for old in [4u32, 6] {
+        for old in [4u32, 7] {
             write_script(
                 &script,
                 &format!(
@@ -2075,6 +2158,16 @@ done
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn the_hub_accepts_protocol_5_and_6_and_nothing_else() {
+        use crate::spoke::accepts_protocol;
+        assert!(!accepts_protocol(None));
+        assert!(!accepts_protocol(Some(4)));
+        assert!(accepts_protocol(Some(5)));
+        assert!(accepts_protocol(Some(6)));
+        assert!(!accepts_protocol(Some(7)));
     }
 
     #[tokio::test]

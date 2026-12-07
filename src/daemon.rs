@@ -879,6 +879,15 @@ enum Placement {
     Refused(String),
 }
 
+fn workspace_identity<'a>(run: &'a Run, id: &'a str) -> crate::host::RequestIdentity<'a> {
+    crate::host::RequestIdentity {
+        id,
+        spoke: run.spoke_id.as_deref(),
+        session: &run.herdr_session,
+        target: run.herdr_target.as_ref(),
+    }
+}
+
 /// How long an unknown workspace create is awaited before a new one is allowed.
 const WORKSPACE_CREATE_SETTLE: Duration = Duration::from_secs(30);
 
@@ -2702,11 +2711,6 @@ impl Hub {
     /// its label marker and never adopted or substituted. Everything else either
     /// keeps today's placement with a stated reason or is refused with one.
     async fn workspace_placement(&self, run: &Run, herdr: &Herdr) -> Placement {
-        let Herdr::Local(client) = herdr else {
-            return Placement::Ungrouped(
-                "remote hosts group runs once the spoke supports workspace operations".into(),
-            );
-        };
         let Some(target) = run.herdr_target.clone() else {
             return Placement::Refused("run target is uncertain; no fallback was attempted".into());
         };
@@ -2737,8 +2741,18 @@ impl Hub {
             target,
         };
         let _lock = self.workspace_lock.lock().await;
+        // The same identity binds every remote call to the run's spoke, Herdr
+        // session and target; a local Herdr ignores it.
+        let probe_id = format!("{}:workspace", run.id);
+        let identity = |id| workspace_identity(run, id);
         let unavailable = |e: HerdrError| {
-            if e.kind == crate::herdr::WORKSPACE_UNSUPPORTED {
+            if e.kind == "spoke_unsupported" {
+                // An older spoke: today's placement, with the named reason.
+                Placement::Ungrouped(format!(
+                    "the spoke on host {} predates Herdr workspace operations (spoke PROTOCOL 6): {}",
+                    run.host, e.message
+                ))
+            } else if e.kind == crate::herdr::WORKSPACE_UNSUPPORTED {
                 Placement::Refused(format!(
                     "Workspace grouping is unavailable (Herdr 0.9.5 or newer is required): {}",
                     e.message
@@ -2747,10 +2761,10 @@ impl Hub {
                 Placement::Refused(format!("Herdr unavailable: {}", e.message))
             }
         };
-        if let Err(e) = client.probe_workspace_support().await {
+        if let Err(e) = herdr.probe_workspace_support(&identity(&probe_id)).await {
             return unavailable(e);
         }
-        let workspaces = match client.workspaces().await {
+        let workspaces = match herdr.workspaces(&identity(&probe_id)).await {
             Ok(list) => list,
             Err(e) => return unavailable(e),
         };
@@ -2817,12 +2831,15 @@ impl Hub {
                 "could not journal the workspace create; nothing was sent to Herdr: {e:#}"
             ));
         }
-        match client.create_workspace(&run.cwd, &label).await {
+        match herdr
+            .create_workspace(&identity(&request_id), &run.cwd, &label)
+            .await
+        {
             Ok(created) if crate::herdr::label_has_marker(&created.label, &token) => {
                 self.settle_workspace(&key, &created.workspace_id, &token)
             }
             Ok(_) => {
-                self.match_unknown_workspace(client, &key, &token, &request_id)
+                self.match_unknown_workspace(run, herdr, &key, &token, &request_id)
                     .await
             }
             // Only Herdr's own parameter refusal, or a Herdr that could not
@@ -2847,7 +2864,7 @@ impl Hub {
             }
             // Every other error says nothing about whether it was created.
             Err(_) => {
-                self.match_unknown_workspace(client, &key, &token, &request_id)
+                self.match_unknown_workspace(run, herdr, &key, &token, &request_id)
                     .await
             }
         }
@@ -2876,7 +2893,8 @@ impl Hub {
     /// marker. Never create again here.
     async fn match_unknown_workspace(
         &self,
-        client: &HerdrClient,
+        run: &Run,
+        herdr: &Herdr,
         key: &crate::state::WorkspaceKey,
         token: &str,
         request_id: &str,
@@ -2892,7 +2910,7 @@ impl Hub {
                  could not record that in its workspace journal: {e:#}"
             ));
         }
-        if let Ok(list) = client.workspaces().await {
+        if let Ok(list) = herdr.workspaces(&workspace_identity(run, request_id)).await {
             if let Some(found) = list
                 .iter()
                 .find(|w| crate::herdr::label_has_marker(&w.label, token))
