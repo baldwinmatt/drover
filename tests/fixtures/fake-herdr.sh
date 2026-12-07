@@ -31,12 +31,13 @@ if [ -n "$FAKE_HERDR_LOG" ]; then
   # directory that poisons every later snapshot in this fixture.
   python3 "$(dirname "$0")/append-herdr-log.py" "$FAKE_HERDR_LOG" "$session $*" || exit 1
 fi
-# A consumer that never sets FAKE_HERDR_WORKSPACES still gets a working workspace API: the
-# state file sits beside a file it does set, else in a per-user, per-session temp file. An
-# explicitly empty value turns workspace state off, so the snapshot lists none.
+# A consumer that never sets FAKE_HERDR_WORKSPACES still gets a working workspace API. The
+# state file sits beside a file it does set (panes, log or outage), else it is a temp file
+# keyed by the calling process, so each hub keeps its own workspaces. An explicitly empty
+# value turns workspace state off, so the snapshot lists none.
 if [ "${FAKE_HERDR_WORKSPACES+x}" != x ]; then
   for base in "$FAKE_HERDR_PANES" "$FAKE_HERDR_LOG" "$FAKE_HERDR_OUTAGE"; do [ -n "$base" ] && break; done
-  FAKE_HERDR_WORKSPACES="${base:-${TMPDIR:-/tmp}/fake-herdr-$(id -u)-$session}.workspaces.json"
+  FAKE_HERDR_WORKSPACES="${base:-${TMPDIR:-/tmp}/fake-herdr-$(id -u)-$session-$PPID}.workspaces.json"
   export FAKE_HERDR_WORKSPACES
 fi
 if [ "$session" != "demo" ] && [ "$session" != "$FAKE_HERDR_ALLOW_SESSION" ]; then
@@ -57,7 +58,10 @@ case "$1 $2" in
 "api snapshot")
 # $FAKE_HERDR_PANES, when set to a file, replaces the default snapshot.
 snapshot() {
-  if [ -n "$FAKE_HERDR_WORKSPACES" ]; then python3 "$(dirname "$0")/fake-herdr-workspaces.py" inject; else cat; fi
+  if [ -n "$FAKE_HERDR_WORKSPACES" ]; then
+    WS=$(cat "$FAKE_HERDR_WORKSPACES" 2>/dev/null); [ -n "$WS" ] || WS='[]'
+    WS=$WS awk '!done && (i = index($0, "\"panes\"")) { $0 = substr($0, 1, i - 1) "\"workspaces\":" ENVIRON["WS"] "," substr($0, i); done = 1 } { print }'
+  else cat; fi
 }
 if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then snapshot < "$FAKE_HERDR_PANES"; exit 0; fi
 snapshot <<'JSON'
@@ -74,6 +78,7 @@ JSON
     exit 0;;
   esac
   [ -n "$FAKE_HERDR_WORKSPACES" ] || { echo '{"error":{"code":"invalid_params","message":"fixture has no workspace state"}}' >&2; exit 1; }
+  find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'fake-herdr-*.workspaces.json*' -mmin +240 -delete 2>/dev/null
   label=$(python3 -c 'import sys; a=sys.argv[1:]; print(a[a.index("--label")+1])' "$@")
   case "$FAKE_HERDR_WS_CREATE" in
     fail) echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;

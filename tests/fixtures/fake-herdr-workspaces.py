@@ -2,7 +2,6 @@
 """Synthetic workspace state for fake-herdr.sh, kept in the file $FAKE_HERDR_WORKSPACES.
 
   create <label>   add a workspace under an exclusive lock and print its Herdr-shaped reply
-  inject           read a snapshot on stdin and add the stored workspaces to it
 
 A test edits the JSON file to delete a workspace or change a label.
 """
@@ -51,9 +50,3 @@ if sys.argv[1] == "create":
         "type": "workspace_created", "workspace": workspace,
         "root_pane": {"pane_id": workspace["workspace_id"] + ":p1",
                       "workspace_id": workspace["workspace_id"]}}}))
-else:
-    snapshot = json.load(sys.stdin)
-    root = snapshot.get("result", snapshot)
-    root = root.get("snapshot", root)
-    root.setdefault("workspaces", locked(lambda state: state))
-    print(json.dumps(snapshot))
