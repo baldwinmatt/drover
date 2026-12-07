@@ -106,6 +106,9 @@ struct Data {
 struct Durable {
     path: PathBuf,
     data: Data,
+    /// In memory only: set while the last save landed but its directory sync
+    /// failed. Cleared by the next save whose sync is confirmed.
+    durability_warning: Option<String>,
 }
 impl Durable {
     fn open(path: PathBuf) -> Result<Self> {
@@ -122,7 +125,11 @@ impl Durable {
             }
             data.next_sequence = data.next_sequence.max(e.sequence);
         }
-        let mut s = Self { path, data };
+        let mut s = Self {
+            path,
+            data,
+            durability_warning: None,
+        };
         if !s.data.herdr_targets_migrated {
             s.edit(|data| {
                 for channel in data.channels.values_mut() {
@@ -167,14 +174,27 @@ impl Durable {
         }
         Ok(s)
     }
-    fn save(&self) -> Result<()> {
+    /// Writes the file. `Err` means nothing landed (open, write, fsync or
+    /// rename failed); a returned `Replaced` may still carry a failed
+    /// directory sync, in which case the new bytes are on disk.
+    fn write(&self) -> Result<crate::durable::Replaced> {
         for event in &self.data.outbox {
             ensure!(
                 serde_json::to_vec(event)?.len() <= SYNC_BYTES / 2,
                 "remote event exceeds replay page limit"
             );
         }
-        private_json(&self.path, &self.data)
+        private_replace(&self.path, &self.data)
+    }
+    fn record_sync(&mut self, replaced: crate::durable::Replaced) {
+        self.durability_warning = replaced.sync_error().map(|error| {
+            let message = format!(
+                "Durability not confirmed: execution-host state {} was written but its directory sync failed ({error:#}); recent changes may not survive a power loss",
+                self.path.display()
+            );
+            eprintln!("{message}");
+            message
+        });
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
         let old = self.data.clone();
@@ -205,8 +225,13 @@ impl Durable {
         });
         match result {
             Ok(v) if self.data == old => Ok(v),
-            Ok(v) => match self.save() {
-                Ok(()) => Ok(v),
+            // The rename landing means disk holds the new state: keep it in
+            // memory too and warn. Only a failure before the rename rolls back.
+            Ok(v) => match self.write() {
+                Ok(replaced) => {
+                    self.record_sync(replaced);
+                    Ok(v)
+                }
                 Err(e) => {
                     self.data = old;
                     Err(e)
@@ -219,13 +244,16 @@ impl Durable {
         }
     }
 }
-fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn private_replace(path: &Path, value: &impl Serialize) -> Result<crate::durable::Replaced> {
     crate::durable::replace(
         path,
         &serde_json::to_vec_pretty(value)?,
         crate::durable::Temp::Fixed("json.tmp"),
-    )?
-    .require_synced()
+    )
+}
+#[cfg(test)]
+fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    private_replace(path, value)?.require_synced()
 }
 const ANSWER_CONFLICTS_FILE: &str = "answer-conflicts.jsonl";
 const MAX_ANSWER_CONFLICTS: usize = 100;
@@ -372,6 +400,11 @@ impl RemoteMcp {
             waits: Mutex::default(),
             input: tokio::sync::Mutex::new(()),
         })
+    }
+    /// The unconfirmed-durability warning, if the last state save landed but
+    /// its directory sync failed. Not persisted.
+    pub fn durability_warning(&self) -> Option<String> {
+        self.store.lock().unwrap().durability_warning.clone()
     }
     pub fn prepare(&self, run: Run) -> Result<Vec<String>> {
         ensure!(
@@ -1439,6 +1472,98 @@ mod tests {
         let d = &mcp.store.lock().unwrap().data;
         assert_eq!(d.questions[0].answer, None);
         assert_eq!(d.questions[1].answer.as_deref(), Some("fresh"));
+    }
+
+    fn landed_fixture(dir: &Path) -> (RemoteMcp, Run, String) {
+        let (run, _) = runs(dir);
+        let mcp = RemoteMcp::open(
+            dir,
+            &dir.join("spoke.sock"),
+            HerdrClient::new("missing", "demo"),
+        )
+        .unwrap();
+        mcp.prepare(run.clone()).unwrap();
+        let token = mcp.store.lock().unwrap().data.channels[&run.id]
+            .token
+            .clone();
+        (mcp, run, token)
+    }
+
+    fn ask(run: &Run, text: &str) -> Request {
+        Request::AskQuestion {
+            run_id: run.id.clone(),
+            text: text.into(),
+            choices: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_whose_save_landed_unsynced_is_answered_once_and_not_duplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, run, token) = landed_fixture(dir.path());
+        let asked = {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            mcp.agent(&token, ask(&run, "Which?")).await
+        };
+        let asked = asked.expect("the question is durable, so the agent is told so");
+        let id = asked["question"]["id"].as_str().unwrap().to_string();
+        assert!(mcp.durability_warning().is_some());
+        // The agent has no reason to ask again; memory and disk agree on one question.
+        let reopened = Durable::open(dir.path().join("agent-state.json")).unwrap();
+        assert_eq!(reopened.data.questions.len(), 1);
+        assert_eq!(reopened.data.questions[0].id, id);
+        assert_eq!(mcp.store.lock().unwrap().data.questions.len(), 1);
+        // A later clean save clears the warning.
+        mcp.agent(&token, ask(&run, "Next?")).await.unwrap();
+        assert!(mcp.durability_warning().is_none());
+        assert_eq!(mcp.store.lock().unwrap().data.questions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retiring_a_run_whose_save_landed_unsynced_revokes_it_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, run, token) = landed_fixture(dir.path());
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            mcp.retire(std::slice::from_ref(&run.id)).await.unwrap();
+        }
+        assert!(mcp.durability_warning().is_some());
+        assert!(mcp
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .retired_runs
+            .contains(&run.id));
+        assert!(mcp.agent(&token, ask(&run, "late")).await.is_err());
+        assert!(mcp.prepare(run.clone()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_wake_outcome_stays_submitted_when_its_save_landed_unsynced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, run, token) = landed_fixture(dir.path());
+        let asked = mcp.agent(&token, ask(&run, "Which?")).await.unwrap();
+        let id = asked["question"]["id"].as_str().unwrap().to_string();
+        let set = |outcome| {
+            mcp.store.lock().unwrap().edit(|d| {
+                d.questions
+                    .iter_mut()
+                    .find(|q| q.id == id)
+                    .unwrap()
+                    .wake_outcome = Some(outcome);
+                Ok(())
+            })
+        };
+        set(InputOutcome::Sending).unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            set(InputOutcome::Submitted).unwrap();
+        }
+        let in_memory = mcp.store.lock().unwrap().data.questions[0].wake_outcome;
+        assert_eq!(in_memory, Some(InputOutcome::Submitted));
+        let on_disk = Durable::open(dir.path().join("agent-state.json")).unwrap();
+        assert_eq!(on_disk.data.questions[0].wake_outcome, in_memory);
     }
 
     #[tokio::test]
@@ -3000,29 +3125,57 @@ mod durability_tests {
     }
 
     #[test]
-    fn an_edit_restores_memory_even_though_the_landed_file_keeps_the_change() {
-        // Pinned surprising behavior (owner: do not change here): a directory
-        // sync error after the rename makes edit() restore memory, so disk
-        // holds the new data and memory the old.
+    fn an_edit_keeps_a_landed_change_and_warns_when_only_the_directory_sync_failed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent-state.json");
         let mut durable = Durable::open(path.clone()).unwrap();
         let before = durable.data.next_sequence;
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-            assert!(durable
+            let value = durable
                 .edit(|data| {
                     data.next_sequence += 10;
-                    Ok(())
+                    Ok("caller sees success")
                 })
-                .is_err());
+                .unwrap();
+            assert_eq!(value, "caller sees success");
         }
-        assert_eq!(durable.data.next_sequence, before, "memory restored");
+        assert_eq!(durable.data.next_sequence, before + 10, "memory kept");
         assert_eq!(
-            Durable::open(path).unwrap().data.next_sequence,
+            Durable::open(path.clone()).unwrap().data.next_sequence,
             before + 10,
-            "disk kept the landed change"
+            "disk holds the same change"
         );
+        let warning = durable.durability_warning.clone().unwrap();
+        assert!(warning.contains("Durability not confirmed"), "{warning}");
+        // The next fully confirmed save clears the warning.
+        durable
+            .edit(|data| {
+                data.next_sequence += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(durable.durability_warning.is_none());
+        assert_eq!(Durable::open(path).unwrap().data.next_sequence, before + 11);
+    }
+
+    #[test]
+    fn an_edit_that_fails_before_the_rename_still_rolls_memory_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-state.json");
+        let mut durable = Durable::open(path.clone()).unwrap();
+        let before = durable.data.next_sequence;
+        // A directory in the way makes the rename fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(durable
+            .edit(|data| {
+                data.next_sequence += 10;
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(durable.data.next_sequence, before, "memory restored");
+        assert!(durable.durability_warning.is_none());
     }
 
     fn conflict(question: &str) -> AnswerConflict {
