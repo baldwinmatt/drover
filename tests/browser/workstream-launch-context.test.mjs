@@ -72,6 +72,19 @@ try {
  await page.reload();await page.waitForSelector('#top:not([hidden])');await open('w2');
  assert.equal(await page.$eval(field('w2','cwd'),e=>e.value),'');assert.equal(await page.evaluate(()=>localStorage.getItem('drover.cwd')),null);
  assert((await page.$eval(field('w2','cwd'),e=>e.placeholder)).includes(dirOwner),'reload shows the current project checkout');
+ // 8. An accepted launch consumes its checkout override; a refused one keeps it for correction.
+ await open('w1');await setValue(page,field('w1','cwd'),dirOwner);
+ const alpha=await submit('w1');assert.equal(alpha.body.cwd,dirOwner);
+ const alphaAccepted=await settle(alpha.result);assert.equal(alphaAccepted.ok,true,JSON.stringify(alphaAccepted));assert.equal(alphaAccepted.run.cwd,dirOwner);
+ await open('w2');await open('w1');
+ assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),'','the same workstream and host open with an empty override after an accepted launch');
+ assert((await page.$eval(field('w1','cwd'),e=>e.placeholder)).includes(dirA),'the placeholder shows the project checkout again');
+ await open('w2');assert.equal(await page.$eval(field('w2','cwd'),e=>e.value),'','project B stays empty');
+ await open('w1');await setValue(page,field('w1','cwd'),'relative/not-absolute');
+ const refused=await submit('w1');assert.equal(refused.result.ok,false,JSON.stringify(refused.result));
+ assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),'relative/not-absolute','a refused launch keeps the typed override for correction');
+ await open('w2');await open('w1');assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),'relative/not-absolute','the refused override survives reopening');
+ await open('w2');assert.equal(await page.$eval(field('w2','cwd'),e=>e.value),'','project B is still empty');
  if(evidence)writeFileSync(join(evidence,'workstream-launch-context.json'),JSON.stringify({scope:'synthetic',identity,launchPosts},null,2)+'\n');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed',scope:'synthetic',identity,browser:await browser.version()}));
