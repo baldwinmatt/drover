@@ -1774,6 +1774,82 @@ fn remote_tab_reconciliation_uses_the_recorded_label_after_the_run_is_renamed() 
 }
 
 #[test]
+fn remote_tab_reconciliation_of_a_resume_uses_the_recorded_resume_label() {
+    let mut r = remote(&[("FAKE_HERDR_TAB_RESULT", "bad_output")]);
+    wait_host(&r.hub, &r.cookie, "remote host connected", |host| {
+        host["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, response) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let id = response["run"]["id"].as_str().unwrap();
+    wait_until("ambiguous tab recorded", || {
+        run_view(&r.hub, &r.cookie, id)["status"] == "unknown"
+    });
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+
+    // The latest create was a resume: its tab carries the resume label, not the
+    // launch label, and only that one is in Herdr.
+    let hub_dir = r._dir.path().join("hub");
+    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let before = store
+        .data
+        .runs
+        .iter()
+        .find(|run| run.id == id)
+        .unwrap()
+        .clone();
+    let launch_label = before
+        .tab_label
+        .clone()
+        .expect("the launch recorded its label");
+    let resume_label = format!("{launch_label} resume req-resume");
+    let attempt: drover::continuation::Attempt = serde_json::from_value(serde_json::json!({
+        "request_id": "req-resume",
+        "preview": {
+            "action": "resume",
+            "run_id": id,
+            "settings": before.launch.clone().unwrap(),
+            "target": before.herdr_target.clone().unwrap(),
+            "spoke_id": null,
+            "exited_ms": null,
+            "native_session": null,
+            "method": ""
+        },
+        "result_run_id": id,
+        "at_ms": 1,
+        "previous_pane": null,
+        "previous_terminal": null,
+        "previous_completed_ms": null,
+        "previous_reported_status": null,
+        "previous_reported_ms": null
+    }))
+    .unwrap();
+    store
+        .update_run(id, |run| {
+            run.continuations.push(attempt);
+            run.resume_tab_label = Some(resume_label.clone());
+            run.pane_id = None;
+            run.terminal_id = None;
+            run.detail = "Awaiting reconciler".into();
+        })
+        .unwrap();
+    drop(store);
+    let mut panes = json(&std::fs::read_to_string(&r.panes).unwrap());
+    panes["tabs"][0]["label"] = serde_json::json!(resume_label);
+    write_pane_snapshot(&r.panes, panes.to_string()).unwrap();
+
+    r.hub = start_remote_hub(&hub_dir, &r.spoke, &[]);
+    r.cookie = login(&r.hub);
+    wait_until("tab outcome reconciled after restart", || {
+        run_view(&r.hub, &r.cookie, id)["detail"] != "Awaiting reconciler"
+    });
+    let run = run_view(&r.hub, &r.cookie, id);
+    assert_eq!(run["pane_id"], "w1:p9", "{run}");
+    assert_eq!(count(&r.spoke_log, "agent start"), 0);
+}
+
+#[test]
 fn confirmed_failure_and_unknown_outcome_are_distinct() {
     let dir = tempfile::tempdir().unwrap();
     let no_tab = dir.path().join("no-tab");

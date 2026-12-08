@@ -8030,7 +8030,7 @@ impl Hub {
                 return; // the link dropped again; try next time
             };
             let herdr = Herdr::Remote(link.clone());
-            let label = recorded_launch_tab_label(&run);
+            let label = recorded_continuation_label(&run);
             let cli = cli_label(&run.cli);
             let update = |status: RunStatus, detail: String, tab: Option<NewTab>| {
                 let same_pane = tab
