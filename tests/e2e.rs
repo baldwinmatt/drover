@@ -10911,7 +10911,7 @@ fn spoke_rpc(spoke: &Spoke, request: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
-fn a_real_directory_sync_failure_refuses_the_spoke_request_and_a_retry_answers_ambiguous() {
+fn a_real_directory_sync_failure_refuses_the_spoke_request_and_a_retry_gets_the_same_answer() {
     let dir = tempfile::tempdir().unwrap();
     let shim = filesystem_fault_shim(dir.path());
     let armed = dir.path().join("armed");
@@ -10941,13 +10941,14 @@ fn a_real_directory_sync_failure_refuses_the_spoke_request_and_a_retry_answers_a
             .contains("the request was not run"),
         "{refused}"
     );
-    // The in-flight entry landed on disk, so the spoke keeps it: the retry
-    // is ambiguous, never a second run, and says the same every time.
+    // The operation did not run, so the entry is settled in memory as that
+    // reply: every retry gets the same answer and is never run.
     for _ in 0..2 {
         let reply = spoke_rpc(&spoke, request.clone());
-        assert_eq!(reply["ok"], false, "{reply}");
-        assert_eq!(reply["error"]["kind"], "ambiguous", "{reply}");
+        assert_eq!(reply, refused, "{reply}");
     }
+    // Disk still holds the in-flight entry until the next save, so a restart
+    // before then would answer ambiguous.
     let disk = json(&std::fs::read_to_string(dir.path().join("spoke/journal.json")).unwrap());
     assert!(disk["committed"]["reply"].is_null(), "{disk}");
 }
