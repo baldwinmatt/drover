@@ -486,6 +486,28 @@ fn control_bind_refuses_unrelated_stale_sockets_and_files() {
     );
 }
 
+/// `bind_control` after the previous listener was dropped. Another test's child
+/// can sit between fork and exec holding a copy of the dropped listener's fd
+/// (every fd we open is CLOEXEC, so this ends at exec), which makes a stale
+/// socket look live. Retry only that transient refusal, bounded.
+fn bind_control_settled(
+    dir: &std::path::Path,
+    socket: &std::path::Path,
+) -> anyhow::Result<drover::daemon::BoundSocket> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match drover::browser_login::bind_control(dir, socket) {
+            Err(error)
+                if error.to_string().contains("already listening")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[tokio::test]
 async fn owned_stale_control_can_restart_but_replaced_or_live_socket_is_refused() {
     use std::os::unix::net::UnixListener;
@@ -499,7 +521,7 @@ async fn owned_stale_control_can_restart_but_replaced_or_live_socket_is_refused(
     drover::browser_login::publish_locator(&dir, &socket).unwrap();
     assert!(drover::browser_login::bind_control(&dir, &socket).is_err());
     drop(first);
-    let second = drover::browser_login::bind_control(&dir, &socket).unwrap();
+    let second = bind_control_settled(&dir, &socket).unwrap();
     drover::browser_login::publish_locator(&dir, &socket).unwrap();
     drop(second);
     // Keep the old inode alive under a different name to prevent inode reuse.

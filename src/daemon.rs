@@ -11858,6 +11858,23 @@ mod tests {
         }
     }
 
+    /// `bind_with` for a socket whose previous listener was dropped, retrying the
+    /// same transient refusal as [`bind_settled`].
+    fn rebind_with_identity(socket: &Path, previous: &str) -> Result<tokio::net::UnixListener> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match super::bind_with(socket, "hub daemon", previous, |_| Ok(()), || {}) {
+                Err(error)
+                    if error.to_string().contains("already listening")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn binding_refuses_live_and_stale_unleased_sockets_with_recovery_steps() {
         use std::os::unix::fs::MetadataExt;
@@ -11895,7 +11912,10 @@ mod tests {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660)).unwrap();
         std::fs::hard_link(&socket, dir.path().join("extra")).unwrap();
         std::fs::remove_file(dir.path().join("extra")).unwrap();
-        drop(bind(&socket).expect("our own stale socket must be replaced after a metadata change"));
+        drop(
+            bind_settled(&socket)
+                .expect("our own stale socket must be replaced after a metadata change"),
+        );
         // A kill after publication but before the lease write leaves the lease
         // naming the identity recorded before publication.
         std::fs::remove_file(&socket).unwrap();
@@ -11913,7 +11933,7 @@ mod tests {
         .unwrap();
         drop(listener);
         drop(
-            super::bind_with(&socket, "hub daemon", &recorded, |_| Ok(()), || {})
+            rebind_with_identity(&socket, &recorded)
                 .expect("socket published before the lease write must still be recognised"),
         );
     }
@@ -11933,9 +11953,9 @@ mod tests {
         );
         // A lease written by the earlier build carried a (now different) device.
         std::fs::write(&lease, format!("987654321:{recorded}")).unwrap();
-        drop(bind(&socket).expect("a legacy four-field lease must still be recognised"));
+        drop(bind_settled(&socket).expect("a legacy four-field lease must still be recognised"));
         // And a modern lease survives whatever the device number does.
-        drop(bind(&socket).expect("a three-field lease is recognised"));
+        drop(bind_settled(&socket).expect("a three-field lease is recognised"));
     }
 
     #[tokio::test]
@@ -12892,12 +12912,14 @@ mod tests {
         let running = {
             let h = h.clone();
             tokio::spawn(async move {
-                h.diagnostics_with_timeout(LOCAL_HOST, Duration::from_secs(2))
+                // The probe must start before this runs out, so it is generous;
+                // the probe itself sleeps far longer.
+                h.diagnostics_with_timeout(LOCAL_HOST, Duration::from_secs(4))
                     .await
                     .unwrap()
             })
         };
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !marker.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
