@@ -709,6 +709,14 @@ impl Link {
                     "{} now answers as {spoke_id}, not the {p} it was bound to. Rebind to trust the new spoke.",
                     self.cfg.target
                 );
+                // Ordering: the status is marked IdentityMismatch here; the Err
+                // then returns to `connect`, which clears `accepted_protocol` (this
+                // Hello, heard at `heard`, is newer than the recorded one and was
+                // not accepted). Between the two a reader can still see the
+                // previous accepted protocol, but `spoke_protocol` only uses it to
+                // word a refusal and never to admit or send anything, so the brief
+                // window is harmless; the clear is not done here because `connect`
+                // owns it for every non-accept outcome.
                 self.mark_down_as_serial(HostState::IdentityMismatch, &msg, Some(&spoke_id));
                 return Err(CallErr::NotSent(msg));
             }
