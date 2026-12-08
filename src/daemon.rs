@@ -8256,17 +8256,35 @@ fn continuation_label(run: &Run) -> String {
 /// The label the latest create for this run was made with, for finding a tab
 /// whose creation outcome is unknown.
 fn recorded_continuation_label(run: &Run) -> String {
-    match resume_request(run) {
-        // The recorded label belongs to the latest request only when it ends
-        // with it: a hub that died after appending this resume but before
-        // recording its label still holds the previous resume's.
-        Some(request) => run
-            .resume_tab_label
-            .as_ref()
-            .filter(|label| label.ends_with(&format!(" resume {request}")))
-            .cloned()
-            .unwrap_or_else(|| format!("{} {} resume {request}", run.cli, run.id)),
-        None => recorded_launch_tab_label(run),
+    let Some(request) = resume_request(run) else {
+        return recorded_launch_tab_label(run);
+    };
+    let legacy = || format!("{} {} resume {request}", run.cli, run.id);
+    let Some(recorded) = &run.resume_tab_label else {
+        return legacy();
+    };
+    // Unchanged since the request: exactly the label this request would use.
+    if *recorded == continuation_label(run) {
+        return recorded.clone();
+    }
+    // The name can change before the create is looked up, so a recorded label
+    // is also accepted when it ends with this request. A hub that died after
+    // appending this resume but before recording its label still holds the
+    // previous resume's, and one request id can end with another's, so the
+    // recorded label must not belong to an earlier request.
+    let earlier = |before: &str, other: &str| before.ends_with(&format!(" resume {other}"));
+    let ours = recorded
+        .strip_suffix(&format!(" resume {request}"))
+        .is_some_and(|before| {
+            !before.is_empty()
+                && !run.continuations[..run.continuations.len() - 1]
+                    .iter()
+                    .any(|a| earlier(before, &a.request_id) || earlier(recorded, &a.request_id))
+        });
+    if ours {
+        recorded.clone()
+    } else {
+        legacy()
     }
 }
 
@@ -11423,6 +11441,61 @@ mod tests {
         assert_eq!(
             super::recorded_continuation_label(&run),
             format!("codex {} resume req-2", run.id)
+        );
+    }
+    #[test]
+    fn a_resume_label_is_never_taken_from_an_earlier_request_whose_id_ends_alike() {
+        let with_earlier = |earlier: &str, current: &str| {
+            let mut run = run_resuming(current);
+            let mut attempt = run.continuations[0].clone();
+            attempt.request_id = earlier.into();
+            run.continuations.insert(0, attempt);
+            run
+        };
+        let legacy =
+            |run: &crate::state::Run, current: &str| format!("codex {} resume {current}", run.id);
+        // The earlier request id contains the current one: its label also ends
+        // with " resume 1", but it belongs to the earlier request.
+        let mut run = with_earlier("a resume 1", "1");
+        let stale = format!("{} resume a resume 1", super::launch_tab_label(&run));
+        assert!(stale.ends_with(" resume 1"));
+        run.resume_tab_label = Some(stale);
+        assert_eq!(super::recorded_continuation_label(&run), legacy(&run, "1"));
+        // The part before the request ends with an earlier request's marker.
+        let mut run = with_earlier("7", "1");
+        run.resume_tab_label = Some(format!(
+            "{} resume 7 resume 1",
+            super::launch_tab_label(&run)
+        ));
+        assert_eq!(super::recorded_continuation_label(&run), legacy(&run, "1"));
+        // An id that is only a suffix of the earlier one does not match it.
+        let mut run = with_earlier("req-1", "1");
+        run.resume_tab_label = Some(format!("{} resume req-1", super::launch_tab_label(&run)));
+        assert_eq!(super::recorded_continuation_label(&run), legacy(&run, "1"));
+        // Nothing before the request is not a label this launch made.
+        let mut run = with_earlier("req-1", "req-2");
+        run.resume_tab_label = Some(" resume req-2".into());
+        assert_eq!(
+            super::recorded_continuation_label(&run),
+            legacy(&run, "req-2")
+        );
+        // The exact label wins even when this request's id ends with an earlier one.
+        let mut run = with_earlier("x", "y resume x");
+        let exact = super::continuation_label(&run);
+        run.resume_tab_label = Some(exact.clone());
+        assert_eq!(super::recorded_continuation_label(&run), exact);
+        // The exact label of this request is used, and so is a renamed one.
+        let mut run = with_earlier("req-1", "req-2");
+        let exact = super::continuation_label(&run);
+        run.resume_tab_label = Some(exact.clone());
+        assert_eq!(super::recorded_continuation_label(&run), exact);
+        run.custom_name = Some("Renamed".into());
+        assert_eq!(super::recorded_continuation_label(&run), exact);
+        // Recorded for this request, then renamed: the old name still binds it.
+        run.resume_tab_label = Some(format!("Old name [{}] resume req-2", run.id));
+        assert_eq!(
+            super::recorded_continuation_label(&run),
+            format!("Old name [{}] resume req-2", run.id)
         );
     }
     #[tokio::test]
