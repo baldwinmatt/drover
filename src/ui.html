@@ -762,12 +762,12 @@ function rankOf(kind, item) {
 function rankCells(kind, item) {
   const r = rankOf(kind, item);
   if (!r) return { num: '', ctl: '', attrs: '' };
-  const noun = kind === 'proj' ? 'project' : 'workstream', btn = (dir, glyph, key, disabled) => `<button type="button" tabindex="-1" data-rank-move="${dir}" aria-label="Move ${esc(item.name)} ${dir} in ${esc(item.priority)} (${key})" title="Move ${dir} (${key})" ${disabled ? 'disabled' : ''}><span aria-hidden="true">${glyph}</span><kbd aria-hidden="true">${key}</kbd></button>`;
-  return { num: `<span class="rank" title="Rank ${r.n} of ${r.of} in ${esc(item.priority)}" aria-label="Rank ${r.n} of ${r.of} ${noun}s in ${esc(item.priority)}">${r.n}</span>`, ctl: `<span class="rank-ctl" role="group" aria-label="Rank">${btn('up', '▲', '[', r.n === 1)}${btn('down', '▼', ']', r.n === r.of)}</span>`, attrs: ` data-rank-kind="${kind}"` };
+  const btn = (dir, glyph, key, disabled) => `<button type="button" tabindex="-1" data-rank-move="${dir}" aria-label="Move ${esc(item.name)} ${dir}, rank ${r.n} of ${r.of} in ${esc(item.priority)} (${key})" title="Move ${dir} (${key})" ${disabled ? 'disabled' : ''}><span aria-hidden="true">${glyph}</span><kbd aria-hidden="true">${key}</kbd></button>`;
+  return { num: `<span class="rank" aria-hidden="true" title="Rank ${r.n} of ${r.of} in ${esc(item.priority)}">${r.n}</span>`, ctl: `<span class="rank-ctl" role="group" aria-label="Rank">${btn('up', '▲', '[', r.n === 1)}${btn('down', '▼', ']', r.n === r.of)}</span>`, attrs: ` data-rank-kind="${kind}" aria-keyshortcuts="[ ]" aria-description="Rank ${r.n} of ${r.of} in ${esc(item.priority)}"` };
 }
 let rankBusy = false;
 async function moveRank(kind, id, dir, viaButton) {
-  const item = kind === 'proj' ? proj(id) : wsOf(id), r = item && rankOf(kind, item);
+  const read = () => kind === 'proj' ? proj(id) : wsOf(id), item = read(), r = item && rankOf(kind, item);
   if (!r || rankBusy || (dir === 'up' ? r.n === 1 : r.n === r.of)) return;
   rankBusy = true;
   const rowSel = `#rail .desktop-tree [data-sel="${kind}:${CSS.escape(id)}"]`;
@@ -777,8 +777,9 @@ async function moveRank(kind, id, dir, viaButton) {
   const row = document.querySelector(rowSel), target = (viaButton && row?.querySelector(`[data-rank-move="${dir}"]:not(:disabled)`)) || row;
   if (target && (viaButton || document.activeElement === document.body)) target.focus({ preventScroll: true });
   row?.scrollIntoView({ block: 'nearest' });
-  const now = ok && item && rankOf(kind, item);
-  if (now) showQueueToast(`${item.name} moved ${dir} · rank ${now.n} of ${now.of} in ${item.priority}`);
+  // Read the item again: the refresh may have changed its rank, or removed it. Say "moved" only if the rank changed.
+  const fresh = ok && read(), now = fresh && rankOf(kind, fresh);
+  if (now && now.n !== r.n) showQueueToast(`${fresh.name} moved ${dir} · rank ${now.n} of ${now.of} in ${fresh.priority}`);
 }
 function rail() {
   const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0, wsTone = id => worstTone(N.filter(n => (n.run?.workstream_id ?? n.workstream_id) === id));

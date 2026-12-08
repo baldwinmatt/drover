@@ -39,8 +39,9 @@ try {
  const wsOrder=()=>page.$$eval('#rail .desktop-tree .row.ws',els=>els.map(e=>e.dataset.sel.slice(3)));
  const rankText=sel=>page.$eval(`#rail .desktop-tree [data-sel="${sel}"] .rank`,e=>e.textContent.trim());
  const ctl=(sel,dir)=>`#rail .desktop-tree [data-sel="${sel}"] [data-rank-move="${dir}"]`;
+ // A "detached" error means the click never dispatched (a refresh rebuilt the rail between lookup and click), so retrying cannot double-send; movesAfter asserts exact POST counts.
  const press=async selector=>{for(let i=0;;i++){try{return await page.click(selector);}catch(e){if(i>4||!/detached/.test(String(e)))throw e;await pause(100);}}};
- const settle=async()=>{await page.waitForFunction(()=>refreshing===0&&!document.querySelector('#rail .desktop-tree [data-rank-move][aria-busy="true"]'));};
+ const settle=async()=>{await page.waitForFunction(()=>refreshing===0&&!rankBusy);};
  const movesAfter=async(n)=>{for(let i=0;i<100&&moves.length<n;i++)await pause(50);assert.equal(moves.length,n,'move request count: '+JSON.stringify(moves));await settle();};
 
  // Rank numbers: per priority bucket for projects, archived projects take no rank.
@@ -125,6 +126,49 @@ try {
  await page.evaluate(()=>go('ws:w2'));await page.evaluate(()=>document.activeElement.blur());await page.keyboard.press('j');
  assert.equal(await page.evaluate(()=>sel),'ws:w3','j still moves the selection');
 
+ // Accessibility: the digit is hidden from assistive tech; the row and buttons carry the rank and the keys.
+ const a11y=await page.$eval('#rail .desktop-tree [data-sel="ws:w3"]',e=>({keys:e.getAttribute('aria-keyshortcuts'),desc:e.getAttribute('aria-description'),hidden:e.querySelector('.rank').getAttribute('aria-hidden'),label:e.querySelector('[data-rank-move="up"]').getAttribute('aria-label')}));
+ assert.equal(a11y.keys,'[ ]');assert.equal(a11y.desc,'Rank 2 of 3 in now');assert.equal(a11y.hidden,'true');assert.match(a11y.label,/Three.*up.*rank 2 of 3 in now.*\[/i);
+
+ // Success toast names the move and the new rank (read after the refresh).
+ const orderIs=ids=>page.waitForFunction(ids=>[...document.querySelectorAll('#rail .desktop-tree .row.ws')].map(e=>e.dataset.sel.slice(3)).join().startsWith(ids),{},ids);
+ await page.focus('#rail [data-sel="ws:w3"]');await page.keyboard.press('[');await movesAfter(6);await orderIs('w3,w2,w1');
+ await page.waitForFunction(()=>/Three moved up · rank 1 of 3 in now/.test(document.querySelector('#queue-toast').textContent));
+ await page.keyboard.press(']');await movesAfter(7);await orderIs('w2,w3,w1');
+
+ // SYNTHETIC: a move the server accepts but does not apply (rank unchanged after the refresh) gets no "moved" toast.
+ await page.evaluate(()=>{clearQueueToast();window.__act=act;act=async()=>true;});
+ await page.keyboard.press(']');await pause(400);
+ await page.evaluate(()=>{act=window.__act;});
+ assert.equal(await page.$eval('#queue-toast',e=>e.textContent),'','no "moved" toast when the rank did not change');
+ assert.equal(moves.length,7,'the stubbed action never reached the server');
+
+ // Failed move (REAL 422 from an intercepted request): banner shows, the rail refreshes, selection stays, no success toast.
+ let failNext=true,held=null,intercepting=true;
+ await page.setRequestInterception(true);
+ page.on('request',r=>{if(!intercepting||r.isInterceptResolutionHandled())return;if(r.method()==='POST'&&/\/move$/.test(r.url())){if(failNext){failNext=false;return r.respond({status:422,contentType:'application/json',body:JSON.stringify({error:'disk full'})});}if(held==='hold'){held=r;return;}}r.continue();});
+ await page.evaluate(()=>go('ws:w3'));await page.focus('#rail [data-sel="ws:w3"]');
+ const before=await wsOrder();
+ await page.keyboard.press(']');await movesAfter(8);
+ await page.waitForFunction(()=>/Move refused/.test(document.querySelector('#banner').textContent));
+ assert.match(await page.$eval('#banner',e=>e.textContent),/disk full/);
+ assert.deepEqual(await wsOrder(),before,'a failed move leaves the order unchanged');
+ assert.equal(await page.evaluate(()=>sel),'ws:w3','selection is kept after a failed move');
+ assert.equal(await page.$eval('#queue-toast',e=>e.textContent),'','no success toast after a failed move');
+ assert.equal(await page.evaluate(()=>rankBusy),false,'the busy flag is released after a failure');
+
+ // Double press while a move is in flight: exactly one POST; the second press is ignored, not queued or duplicated.
+ held='hold';
+ await page.keyboard.press('[');for(let i=0;i<100&&held==='hold';i++)await pause(20);
+ assert.notEqual(held,'hold','the first press reached the network');
+ await page.keyboard.press('[');await pause(300);
+ assert.equal(moves.length,9,'a second press while busy sends no second POST');
+ const heldRequest=held;held=null;await heldRequest.continue();await settle();
+ assert.equal(moves.length,9,'still exactly one POST after the held move completes');
+ await orderIs('w3,w2,w1');
+ intercepting=false;await page.setRequestInterception(false);
+ await page.keyboard.press(']');await movesAfter(10);await orderIs('w2,w3,w1');
+
  // Phone layout: same order, no controls and no rank numbers.
  await page.setViewport({width:390,height:844});await page.evaluate(()=>{m='list';render();});
  const phone=await page.evaluate(()=>({ws:[...document.querySelectorAll('#rail .phone-workstreams .row.ws')].map(e=>e.dataset.sel.slice(3)),proj:[...document.querySelectorAll('#rail .phone-workstreams .row.proj')].map(e=>e.dataset.sel.slice(5)),
@@ -133,7 +177,7 @@ try {
  assert.deepEqual(phone.proj,['pn','pn3','pn2','pl'],'phone projects keep the same order');
  assert.equal(phone.ctl,0,'no move controls on the phone');assert.equal(phone.rank,0,'no rank numbers on the phone');
  await page.keyboard.press('Escape');await page.focus('#rail .phone-workstreams [data-sel="ws:w3"]');await page.keyboard.press('[');await pause(300);
- assert.equal(moves.length,5,'"[" does nothing on a phone row');
+ assert.equal(moves.length,10,'"[" does nothing on a phone row');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed',proof:'real hub and Chrome: real move POSTs, reload and phone viewport'}));
 } finally {await browser?.close();if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}rmSync(dir,{recursive:true,force:true});}
