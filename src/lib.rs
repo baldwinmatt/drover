@@ -127,7 +127,8 @@ impl Drop for DirectorySyncFault {
 /// Rule: the landing policy belongs to the caller of `durable::replace`.
 /// state.json and remote MCP state: rename landed, keep and warn. Settings and
 /// the service record restore the old file so disk and memory agree. The spoke
-/// journal returns the error with the new file on disk. The browser login
+/// journal returns the error with the new file on disk and keeps the in-flight
+/// entry in memory, so a replay answers `ambiguous`. The browser login
 /// locator reports `ChangeLanded`.
 pub(crate) fn sync_parent(path: &std::path::Path) -> anyhow::Result<()> {
     let directory = path

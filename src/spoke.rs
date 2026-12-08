@@ -171,10 +171,38 @@ impl SpokeReply {
 
 /// One journaled operation. `reply` is absent while it is in flight, and
 /// stays absent if the spoke died mid-operation: that outcome is ambiguous.
+///
+/// `settled_ms` is when the reply was recorded, and what retention counts
+/// from. It is additive: an older journal without it still loads (the spoke
+/// stamps its settled entries when it opens the file), and an older spoke
+/// reading a newer journal ignores it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub reply: Option<SpokeReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_ms: Option<u64>,
 }
+
+impl JournalEntry {
+    fn in_flight() -> Self {
+        Self {
+            reply: None,
+            settled_ms: None,
+        }
+    }
+    fn settled(reply: SpokeReply, now: u64) -> Self {
+        Self {
+            reply: Some(reply),
+            settled_ms: Some(now),
+        }
+    }
+}
+
+/// A settled entry is kept at least this long; one that is older and also
+/// beyond the newest `JOURNAL_KEEP_SETTLED` settled entries is pruned. A
+/// request id pruned this way and replayed re-executes.
+const JOURNAL_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const JOURNAL_KEEP_SETTLED: usize = 1000;
 
 struct Journal {
     path: PathBuf,
@@ -183,24 +211,67 @@ struct Journal {
 
 impl Journal {
     fn open(path: PathBuf) -> Result<Self> {
-        let entries = match std::fs::read(&path) {
+        let mut entries: BTreeMap<String, JournalEntry> = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b)
                 .with_context(|| format!("{} is not a valid journal", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path, entries })
+        // An entry settled before this field existed has no time: it starts
+        // aging now, so a first open never prunes history it cannot date.
+        let now = crate::state::now_ms();
+        for entry in entries.values_mut() {
+            if entry.reply.is_some() && entry.settled_ms.is_none() {
+                entry.settled_ms = Some(now);
+            }
+        }
+        let mut journal = Self { path, entries };
+        journal.prune(now);
+        Ok(journal)
+    }
+
+    /// Drop settled entries older than the retention window that are also
+    /// beyond the newest `JOURNAL_KEEP_SETTLED` settled ones. An in-flight
+    /// entry is never dropped. Newest is by `settled_ms`, ties by request id.
+    fn prune(&mut self, now: u64) {
+        let mut settled: Vec<(u64, &String)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.reply.is_some())
+            .map(|(id, entry)| (entry.settled_ms.unwrap_or(now), id))
+            .collect();
+        if settled.len() <= JOURNAL_KEEP_SETTLED {
+            return;
+        }
+        settled.sort_by(|a, b| b.cmp(a));
+        let drop: Vec<String> = settled[JOURNAL_KEEP_SETTLED..]
+            .iter()
+            .filter(|(at, _)| now.saturating_sub(*at) > JOURNAL_RETENTION_MS)
+            .map(|(_, id)| (*id).clone())
+            .collect();
+        for id in drop {
+            self.entries.remove(&id);
+        }
     }
 
     fn save(&self) -> Result<()> {
+        match self.try_save()? {
+            None => Ok(()),
+            Some(error) => Err(error),
+        }
+    }
+
+    /// `Err`: the rename did not happen and the old file is intact. `Ok(Some)`:
+    /// the new journal is on disk but its directory sync failed.
+    fn try_save(&self) -> Result<Option<anyhow::Error>> {
         // The journal names working directories, panes and agent sessions;
         // like every other spoke state file it is private to the owner.
-        crate::durable::replace(
+        Ok(crate::durable::replace(
             &self.path,
             &serde_json::to_vec_pretty(&self.entries)?,
             crate::durable::Temp::Fixed("json.tmp"),
         )?
-        .require_synced()
+        .sync_error())
     }
 }
 
@@ -310,23 +381,40 @@ impl Spoke {
                 };
             }
             j.entries
-                .insert(request_id.to_string(), JournalEntry { reply: None });
-            if let Err(e) = j.save() {
-                j.entries.remove(request_id);
-                return SpokeReply::err(HerdrError {
-                    kind: "unavailable".into(),
-                    message: format!("could not journal the request, so it was not run: {e:#}"),
-                });
+                .insert(request_id.to_string(), JournalEntry::in_flight());
+            match j.try_save() {
+                Ok(None) => {}
+                Err(e) => {
+                    // Nothing reached disk: the request was never recorded.
+                    j.entries.remove(request_id);
+                    return SpokeReply::err(HerdrError {
+                        kind: "unavailable".into(),
+                        message: format!("could not journal the request, so it was not run: {e:#}"),
+                    });
+                }
+                Ok(Some(e)) => {
+                    // The in-flight entry landed on disk and only its
+                    // directory sync failed. Memory keeps it, as disk does, so
+                    // a replay answers `ambiguous` now and after a restart
+                    // alike, and never runs the operation behind a record it
+                    // cannot account for.
+                    return SpokeReply::err(HerdrError {
+                        kind: "unavailable".into(),
+                        message: format!(
+                            "could not confirm the journal entry reached disk, so the request was not run; the entry is kept and a retry of this request answers ambiguous: {e:#}"
+                        ),
+                    });
+                }
             }
         }
         let reply = f().await;
         let mut j = self.journal.lock().unwrap();
+        let now = crate::state::now_ms();
         j.entries.insert(
             request_id.to_string(),
-            JournalEntry {
-                reply: Some(reply.clone()),
-            },
+            JournalEntry::settled(reply.clone(), now),
         );
+        j.prune(now);
         if let Err(e) = j.save() {
             eprintln!("spoke: could not journal the outcome of {request_id}: {e:#}");
         }
@@ -841,7 +929,7 @@ mod tests {
         let mut journal = Journal::open(path.clone()).unwrap();
         journal
             .entries
-            .insert("run:start".into(), JournalEntry { reply: None });
+            .insert("run:start".into(), JournalEntry::in_flight());
         // A stale, world-readable temp file from an older build must not leak.
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, "old").unwrap();
@@ -1016,7 +1104,7 @@ mod tests {
             let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
             // Simulate a crash between the start record and the outcome.
             let mut j = spoke.journal.lock().unwrap();
-            j.entries.insert("r2".into(), JournalEntry { reply: None });
+            j.entries.insert("r2".into(), JournalEntry::in_flight());
             j.save().unwrap();
         }
         let spoke = reopen(dir.path()).unwrap();
@@ -1049,7 +1137,7 @@ mod tests {
         let mut journal = Journal::open(path.clone()).unwrap();
         journal
             .entries
-            .insert("run:start".into(), JournalEntry { reply: None });
+            .insert("run:start".into(), JournalEntry::in_flight());
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
             let error = journal.save().unwrap_err();
@@ -1064,6 +1152,232 @@ mod tests {
             .contains_key("run:start"));
         let _fault = crate::DirectorySyncFault::inject(libc::EOPNOTSUPP);
         journal.save().unwrap();
+    }
+
+    fn settled_ok() -> SpokeReply {
+        SpokeReply::ok(Value::Null)
+    }
+
+    fn journal_with(
+        dir: &Path,
+        settled: impl IntoIterator<Item = (String, u64)>,
+        in_flight: impl IntoIterator<Item = &'static str>,
+    ) -> Journal {
+        let mut journal = Journal::open(dir.join("journal.json")).unwrap();
+        for (id, at) in settled {
+            journal
+                .entries
+                .insert(id, JournalEntry::settled(settled_ok(), at));
+        }
+        for id in in_flight {
+            journal.entries.insert(id.into(), JournalEntry::in_flight());
+        }
+        journal
+    }
+
+    #[tokio::test]
+    async fn a_save_that_landed_but_failed_to_sync_keeps_the_in_flight_entry_and_replays_ambiguous()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let run = || async {
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            settled_ok()
+        };
+        {
+            let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
+            let first = {
+                let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+                spoke.once("r1", run).await
+            };
+            assert_eq!(first.error.as_ref().unwrap().kind, "unavailable");
+            assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0, "not run");
+            // Memory agrees with disk: the entry is still there, in flight.
+            assert!(spoke.journal.lock().unwrap().entries["r1"].reply.is_none());
+            let replay = spoke.once("r1", run).await;
+            assert_eq!(replay.error.unwrap().kind, "ambiguous");
+            assert_eq!(
+                ran.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "never run"
+            );
+            let out = spoke
+                .handle(SpokeRequest::Outcome {
+                    request_id: "r1".into(),
+                })
+                .await;
+            assert_eq!(parse_outcome(&out.data), Outcome::Started);
+        }
+        // After a restart the same request still answers the same way.
+        let spoke = reopen(dir.path()).unwrap();
+        let replay = spoke.once("r1", run).await;
+        assert_eq!(replay.error.unwrap().kind, "ambiguous");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_save_that_fails_before_the_rename_forgets_the_entry_and_a_retry_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
+        let path = dir.path().join("journal.json");
+        // A directory where the journal belongs: the rename cannot land.
+        std::fs::create_dir(&path).unwrap();
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let run = || async {
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            settled_ok()
+        };
+        let first = spoke.once("r1", run).await;
+        let error = first.error.unwrap();
+        assert_eq!(error.kind, "unavailable");
+        assert!(
+            error.message.contains("so it was not run"),
+            "{}",
+            error.message
+        );
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!spoke.journal.lock().unwrap().entries.contains_key("r1"));
+        std::fs::remove_dir(&path).unwrap();
+        let retry = spoke.once("r1", run).await;
+        assert!(retry.ok, "{retry:?}");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pruning_drops_only_old_settled_entries_beyond_the_newest_thousand() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 10 * JOURNAL_RETENTION_MS;
+        let old = now - JOURNAL_RETENTION_MS - 1;
+        let recent = now - JOURNAL_RETENTION_MS + 1;
+        // 1200 settled entries, all older than the window; ids sort by age.
+        let mut settled: Vec<(String, u64)> = (0..1200)
+            .map(|n| (format!("old-{n:04}"), old - (1199 - n)))
+            .collect();
+        // Two recent entries that rank below the newest 1000 once the old
+        // ones are counted by time, but are inside the window.
+        settled.push(("recent-a".into(), recent));
+        settled.push(("recent-b".into(), recent));
+        let mut journal = journal_with(dir.path(), settled, ["in-flight-ancient"]);
+        journal.prune(now);
+        // The newest 1000 settled are kept: the two recent plus the newest 998 old.
+        assert!(journal.entries.contains_key("recent-a"));
+        assert!(journal.entries.contains_key("recent-b"));
+        assert!(journal.entries.contains_key("in-flight-ancient"));
+        let kept_old = journal
+            .entries
+            .keys()
+            .filter(|id| id.starts_with("old-"))
+            .count();
+        assert_eq!(kept_old, 998);
+        assert!(journal.entries.contains_key("old-1199"), "newest old kept");
+        assert!(!journal.entries.contains_key("old-0000"), "oldest dropped");
+        assert_eq!(journal.entries.len(), 998 + 2 + 1);
+    }
+
+    #[test]
+    fn pruning_keeps_entries_inside_the_window_even_beyond_the_newest_thousand() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 10 * JOURNAL_RETENTION_MS;
+        let inside = now - JOURNAL_RETENTION_MS + 1;
+        let settled: Vec<_> = (0..1100)
+            .map(|n| (format!("fresh-{n:04}"), inside + n))
+            .collect();
+        let mut journal = journal_with(dir.path(), settled, []);
+        journal.prune(now);
+        assert_eq!(
+            journal.entries.len(),
+            1100,
+            "nothing inside the window goes"
+        );
+        // Exactly at the window edge is still kept; one millisecond past goes.
+        let mut journal = journal_with(
+            dir.path(),
+            (0..1001).map(|n| {
+                (
+                    format!("edge-{n:04}"),
+                    now - JOURNAL_RETENTION_MS + 1000 + n,
+                )
+            }),
+            [],
+        );
+        journal.entries.insert(
+            "at-edge".into(),
+            JournalEntry::settled(settled_ok(), now - JOURNAL_RETENTION_MS),
+        );
+        journal.entries.insert(
+            "past-edge".into(),
+            JournalEntry::settled(settled_ok(), now - JOURNAL_RETENTION_MS - 1),
+        );
+        journal.prune(now);
+        assert!(journal.entries.contains_key("at-edge"));
+        assert!(!journal.entries.contains_key("past-edge"));
+    }
+
+    #[test]
+    fn pruning_never_drops_an_in_flight_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 100 * JOURNAL_RETENTION_MS;
+        let settled: Vec<_> = (0..1500).map(|n| (format!("s-{n:04}"), 1 + n)).collect();
+        let mut journal = journal_with(dir.path(), settled, ["a", "b"]);
+        journal.prune(now);
+        assert_eq!(journal.entries.len(), 1002);
+        assert!(journal.entries["a"].reply.is_none() && journal.entries["b"].reply.is_none());
+    }
+
+    #[test]
+    fn an_older_journal_without_settled_times_loads_and_ages_from_the_first_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        // The format before `settled_ms`: reply only, one entry in flight.
+        let mut old = serde_json::Map::new();
+        for n in 0..1100 {
+            old.insert(
+                format!("r-{n:04}"),
+                json!({"reply": {"ok": true, "error": null, "data": null}}),
+            );
+        }
+        old.insert("started".into(), json!({"reply": null}));
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let before = crate::state::now_ms();
+        let mut journal = Journal::open(path.clone()).unwrap();
+        // Undated history is not pruned by being opened.
+        assert_eq!(journal.entries.len(), 1101);
+        let stamped = journal.entries["r-0000"].settled_ms.expect("stamped");
+        assert!(stamped >= before);
+        assert!(journal.entries["started"].settled_ms.is_none());
+        // It ages from that stamp: past the window the surplus goes, and the
+        // in-flight entry stays.
+        journal.prune(stamped + JOURNAL_RETENTION_MS - 1);
+        assert_eq!(journal.entries.len(), 1101);
+        journal.prune(stamped + JOURNAL_RETENTION_MS + 1);
+        assert_eq!(journal.entries.len(), 1001);
+        assert!(journal.entries.contains_key("started"));
+    }
+
+    #[test]
+    fn the_settled_time_is_additive_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        let journal = journal_with(dir.path(), [("done".to_string(), 42)], ["open"]);
+        journal.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["done"]["settled_ms"], 42);
+        assert!(value["open"].get("settled_ms").is_none(), "{text}");
+        // What an older spoke reads: the entry with only the fields it knows.
+        #[derive(Deserialize)]
+        struct Before {
+            reply: Option<SpokeReply>,
+        }
+        let before: BTreeMap<String, Before> = serde_json::from_str(&text).unwrap();
+        assert!(before["done"].reply.is_some() && before["open"].reply.is_none());
+        // And this spoke reads an entry carrying fields it does not know.
+        std::fs::write(
+            &path,
+            br#"{"x":{"reply":null,"settled_ms":null,"future_field":1}}"#,
+        )
+        .unwrap();
+        assert!(Journal::open(path).unwrap().entries.contains_key("x"));
     }
 
     #[test]
