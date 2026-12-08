@@ -849,13 +849,58 @@ struct AuthenticationConfirmation {
     result: Option<serde_json::Value>,
 }
 
+/// Admissions waiting to be taken by a dispatch, per exact launch. Identical
+/// launches confirmed at the same moment each hold their own admission, so one
+/// cannot overwrite or consume another's.
+#[derive(Default)]
+struct AuthenticationAdmissions {
+    waiting: HashMap<String, Vec<(u64, crate::cli_auth::Observation)>>,
+    next_token: u64,
+}
+impl AuthenticationAdmissions {
+    fn grant(&mut self, key: &str, observation: crate::cli_auth::Observation) -> u64 {
+        let token = self.next_token;
+        self.next_token += 1;
+        self.waiting
+            .entry(key.to_string())
+            .or_default()
+            .push((token, observation));
+        token
+    }
+    fn take(&mut self, key: &str) -> Option<crate::cli_auth::Observation> {
+        let waiting = self.waiting.get_mut(key)?;
+        let (_, observation) = waiting.remove(0);
+        if waiting.is_empty() {
+            self.waiting.remove(key);
+        }
+        Some(observation)
+    }
+    /// Drop the admission granted under `token` if nothing took it.
+    fn release(&mut self, key: &str, token: u64) {
+        if let Some(waiting) = self.waiting.get_mut(key) {
+            waiting.retain(|(granted, _)| *granted != token);
+            if waiting.is_empty() {
+                self.waiting.remove(key);
+            }
+        }
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+}
+
 struct AuthenticationAdmissionGuard<'a> {
-    admissions: &'a Mutex<HashMap<String, crate::cli_auth::Observation>>,
+    admissions: &'a Mutex<AuthenticationAdmissions>,
     key: String,
+    token: u64,
 }
 impl Drop for AuthenticationAdmissionGuard<'_> {
     fn drop(&mut self) {
-        self.admissions.lock().unwrap().remove(&self.key);
+        self.admissions
+            .lock()
+            .unwrap()
+            .release(&self.key, self.token);
     }
 }
 
@@ -902,7 +947,7 @@ const _: () = assert!(
 
 struct Hub {
     authentication: crate::cli_auth::Cache,
-    authentication_admissions: Mutex<HashMap<String, crate::cli_auth::Observation>>,
+    authentication_admissions: Mutex<AuthenticationAdmissions>,
     authentication_confirmations: Mutex<HashMap<String, AuthenticationConfirmation>>,
     store: Arc<Mutex<Store>>,
     client_versions: Mutex<crate::run_controls::VersionRegistry>,
@@ -1284,7 +1329,7 @@ impl Hub {
             .authentication_admissions
             .lock()
             .unwrap()
-            .remove(&key)
+            .take(&key)
             .context(
                 "Authentication confirmation is required for this exact launch; preview it first",
             )?;
@@ -1739,13 +1784,15 @@ impl Hub {
                 );
             };
             let key = Self::authentication_key(&scope, &settings);
-            self.authentication_admissions
+            let token = self
+                .authentication_admissions
                 .lock()
                 .unwrap()
-                .insert(key.clone(), observed);
+                .grant(&key, observed);
             let _admission = AuthenticationAdmissionGuard {
                 admissions: &self.authentication_admissions,
                 key,
+                token,
             };
             let result = Box::pin(self.dispatch(original, Some(pending.2))).await;
             return self.finish_authentication(&confirmation_id, result);
@@ -12101,6 +12148,41 @@ mod tests {
                 .is_err(),
             "internal alternate entry point has no permit"
         );
+    }
+    #[test]
+    fn identical_launches_confirmed_together_each_keep_their_own_admission() {
+        let observation = |id: &str| crate::cli_auth::Observation {
+            status: crate::cli_auth::Status::SignedIn,
+            cli: "claude".into(),
+            host: "local".into(),
+            target: HerdrTarget::tui("t"),
+            context: "c".into(),
+            context_id: id.into(),
+            executable: Some("/bin/claude".into()),
+            observed_ms: 1,
+            method: "m".into(),
+            reason: "r".into(),
+            login_command: "l".into(),
+            alternative: false,
+        };
+        let mut admissions = AuthenticationAdmissions::default();
+        let a = admissions.grant("direct:w:1", observation("a"));
+        let b = admissions.grant("direct:w:1", observation("b"));
+        admissions.grant("direct:w:2", observation("other"));
+        assert_ne!(a, b);
+        assert!(admissions.take("direct:w:1").is_some());
+        assert!(admissions.take("direct:w:1").is_some(), "the second launch");
+        assert!(admissions.take("direct:w:1").is_none(), "one use each");
+        // A finished dispatch releases only what it was granted, and only if
+        // nothing took it.
+        let c = admissions.grant("direct:w:1", observation("c"));
+        let d = admissions.grant("direct:w:1", observation("d"));
+        admissions.release("direct:w:1", c);
+        assert_eq!(admissions.take("direct:w:1").unwrap().context_id, "d");
+        admissions.release("direct:w:1", d);
+        assert!(admissions.take("direct:w:1").is_none());
+        assert!(admissions.take("direct:w:2").is_some());
+        assert!(admissions.is_empty());
     }
     #[tokio::test]
     async fn authentication_confirmation_is_one_use_and_checks_changed_preview() {
