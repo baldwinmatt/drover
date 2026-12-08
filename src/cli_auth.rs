@@ -1387,30 +1387,27 @@ mod tests {
         };
         let cache = Arc::new(Cache::default());
         let target = HerdrTarget::tui("owned-recheck-race");
+        // The default five-second budget could run out on a loaded machine
+        // while the leader waits for the Re-check and then looks again.
+        let budget = Duration::from_secs(30);
         let old = tokio::spawn({
             let cache = cache.clone();
             let selection = b_selection.clone();
             let target = target.clone();
             async move {
                 cache
-                    .observe(&selection, "local", &target, Some("/bin"), false)
+                    .observe_with_budget(&selection, "local", &target, Some("/bin"), false, budget)
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        until_exists(&started).await;
         std::fs::write(&mode, "signed-in").unwrap();
         let a_selection = Selection {
             cwd: a.to_string_lossy().into(),
             ..b_selection.clone()
         };
         let checked = cache
-            .observe(&a_selection, "local", &target, Some("/bin"), true)
+            .observe_with_budget(&a_selection, "local", &target, Some("/bin"), true, budget)
             .await;
         // Release before assertions so even a failed check drains the old CLI.
         std::fs::write(&release, "release").unwrap();
@@ -2394,7 +2391,10 @@ mod tests {
                         &target,
                         Some("/bin"),
                         false,
-                        Duration::from_millis(500),
+                        // The metadata and compatibility work must finish inside this
+                        // budget for the status probe to start, and the probe's own
+                        // four-second bound must not fire first.
+                        Duration::from_secs(3),
                     )
                     .await
             })
@@ -2421,11 +2421,40 @@ mod tests {
             "confirmation uses the same unknown snapshot without another status attempt"
         );
     }
+    /// The PID a script recorded for its `/bin/sleep` child and that process's
+    /// identity. The parent writes `$!` after fork, before the child necessarily
+    /// finishes exec, so the identity is bound only once the expected image is
+    /// mapped; a loaded machine can take a long time to get there.
+    async fn owned_sleep_identity(
+        marker: &Path,
+    ) -> (u32, crate::process_identity::ProcessIdentity) {
+        let expected = std::fs::canonicalize("/bin/sleep").unwrap();
+        let mut last_observation = String::from("PID marker not ready");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(marker)
+                    .unwrap_or_default()
+                    .parse::<u32>()
+                {
+                    match crate::process_identity::ProcessIdentity::read(pid) {
+                        Ok(identity) if std::path::Path::new(&identity.executable) == expected => {
+                            break (pid, identity);
+                        }
+                        Ok(identity) => last_observation = identity.executable,
+                        Err(error) => last_observation = error.to_string(),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("owned sleep image not ready: {last_observation}"))
+    }
     async fn assert_owned_descendant_absent(
         pid: u32,
         born: &crate::process_identity::ProcessIdentity,
     ) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match crate::process_identity::ProcessIdentity::read(pid) {
                     Ok(current) if current.started != born.started => break,
@@ -2494,11 +2523,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let pid = std::fs::read_to_string(marker)
-            .unwrap()
-            .parse::<u32>()
-            .unwrap();
-        let born = crate::process_identity::ProcessIdentity::read(pid).unwrap();
+        let (pid, born) = owned_sleep_identity(&marker).await;
         #[cfg(target_os = "macos")]
         assert!(
             !crate::process_identity::private_group_contains_only_leader(group.pid).unwrap(),
@@ -2537,33 +2562,13 @@ mod tests {
                     &HerdrTarget::tui("owned"),
                     Some("/bin"),
                     false,
-                    Duration::from_secs(2),
+                    // Inside the probe's own four-second bound, and long enough
+                    // that a loaded machine still starts the status script.
+                    Duration::from_secs(3),
                 )
                 .await
         });
-        // The parent writes $! after fork, before the child necessarily finishes
-        // exec. Bind its mapped identity only once the expected image is ready.
-        let expected = std::fs::canonicalize("/bin/sleep").unwrap();
-        let mut last_observation = String::from("PID marker not ready");
-        let (pid, born) = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if let Ok(pid) = std::fs::read_to_string(&marker)
-                    .unwrap_or_default()
-                    .parse::<u32>()
-                {
-                    match crate::process_identity::ProcessIdentity::read(pid) {
-                        Ok(identity) if std::path::Path::new(&identity.executable) == expected => {
-                            break (pid, identity);
-                        }
-                        Ok(identity) => last_observation = identity.executable,
-                        Err(error) => last_observation = error.to_string(),
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("owned sleep image not ready: {last_observation}"));
+        let (pid, born) = owned_sleep_identity(&marker).await;
         let result = pending.await.unwrap();
         assert_eq!(result.status, Status::UnableToDetermine);
         assert_owned_descendant_absent(pid, &born).await;
