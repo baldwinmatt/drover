@@ -960,8 +960,17 @@ fn carried_claim(text: &str) -> Option<String> {
     metadata(text, "Drover claim:")
         .ok()
         .flatten()
-        .filter(|token| token.len() <= 100)
+        .filter(|token| claim_token_fits(token))
         .map(str::to_owned)
+}
+/// The longest claim token the claim format writes, in bytes.
+const MAX_CLAIM_TOKEN: usize = 100;
+/// Whether a claim token is one the claim format allows: not empty, at most
+/// [`MAX_CLAIM_TOKEN`] bytes. `header_claim` does not apply it: a grown ticket
+/// that shows any held claim in its first 8 KiB stays under Claimed (documented),
+/// so a hand-edited longer token keeps that behavior there.
+fn claim_token_fits(token: &str) -> bool {
+    !token.is_empty() && token.len() <= MAX_CLAIM_TOKEN
 }
 fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
     let map_path = source_path(checkout, raw)?;
@@ -4404,6 +4413,21 @@ mod tests {
             ),
             None,
             "a line after the first heading is prose, not the header"
+        );
+        assert_eq!(
+            claim_of("# Bad\n\nType: build\nStatus: bogus\nDrover claim:\n"),
+            None,
+            "an empty token is no claim"
+        );
+        assert_eq!(
+            claim_of("# Bad\n\nType: build\nStatus: bogus\nDrover claim:   \n"),
+            None,
+            "a blank token is no claim"
+        );
+        assert_eq!(
+            claim_of("# Bad\n\nType: build\nStatus: bogus\nDrover claim: one\nDrover claim: two\n"),
+            None,
+            "a duplicated claim field is dropped, not guessed"
         );
     }
     #[test]
