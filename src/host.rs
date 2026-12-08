@@ -623,8 +623,19 @@ impl Link {
         Ok(reply)
     }
 
-    /// Open a connection and check the spoke's identity.
+    /// Open a connection and check the spoke's identity. Once a Hello was
+    /// answered, any outcome that is not an accept forgets the recorded
+    /// protocol: it described a Hello that this handshake has superseded.
     async fn connect(&self) -> Result<Conn, CallErr> {
+        let mut heard = false;
+        let result = self.connect_checked(&mut heard).await;
+        if heard && result.is_err() {
+            *self.accepted_protocol.lock().unwrap() = None;
+        }
+        result
+    }
+
+    async fn connect_checked(&self, heard: &mut bool) -> Result<Conn, CallErr> {
         if self.retired.load(Ordering::SeqCst) {
             return Err(CallErr::Obsolete(
                 "host configuration changed; no input sent".into(),
@@ -636,9 +647,9 @@ impl Link {
             Ok(r) => r,
             Err(e) => return Err(CallErr::NotSent(e)),
         };
+        *heard = true;
         let spoke_protocol = hello.data.get("protocol").and_then(Value::as_u64);
         if hello.ok && !crate::spoke::accepts_protocol(spoke_protocol) {
-            *self.accepted_protocol.lock().unwrap() = None;
             return Err(CallErr::NotSent(format!(
                 "the spoke speaks protocol {} ({}) but this hub needs protocol {} through {} ({}); \
                  upgrade Drover on the older of the hub and the spoke so both run the same version",
@@ -656,7 +667,6 @@ impl Link {
                 .and_then(Value::as_str)
                 .is_none_or(|s| s.is_empty())
         {
-            *self.accepted_protocol.lock().unwrap() = None;
             return Err(CallErr::NotSent(
                 "the spoke handshake is incompatible or incomplete".into(),
             ));
@@ -2336,6 +2346,98 @@ done
         assert!(!link.ping().await);
         assert_eq!(link.status().state, HostState::IdentityMismatch);
         assert_eq!(link.spoke_protocol(), None);
+    }
+
+    /// A relay script whose first spawn answers a good Hello as spoke `s` and
+    /// every later one with `later` as the reply body.
+    fn then_script(dir: &std::path::Path, later: &str) -> String {
+        let script = dir.join("ssh");
+        let count = dir.join("count");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+n=$(cat {count:?} 2>/dev/null || echo 0)
+echo $((n + 1)) > {count:?}
+if [ "$n" -eq 0 ]; then body='{{"protocol":5,"spoke_id":"s","herdr_session":"demo"}}'; else body='{later}'; fi
+while IFS= read -r line; do
+ printf '%s\n' '{{"ok":true,"data":'"$body"'}}'
+done
+"#
+            ),
+        );
+        script.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_hello_without_a_spoke_id_forgets_the_recorded_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.ssh_bin = then_script(dir.path(), r#"{"protocol":5,"herdr_session":"demo"}"#);
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        assert!(link.ping().await);
+        assert_eq!(link.spoke_protocol(), Some(5));
+        link.idle.lock().unwrap().take();
+        assert!(!link.ping().await);
+        assert_eq!(link.spoke_protocol(), None);
+    }
+
+    #[tokio::test]
+    async fn a_hello_whose_pin_could_not_be_saved_forgets_the_recorded_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.ssh_bin = then_script(
+            dir.path(),
+            r#"{"protocol":5,"spoke_id":"s","herdr_session":"demo"}"#,
+        );
+        let refuse = Arc::new(AtomicBool::new(false));
+        let save = {
+            let refuse = refuse.clone();
+            Box::new(move |_: Option<&str>| {
+                if refuse.load(Ordering::SeqCst) {
+                    anyhow::bail!("disk full")
+                }
+                Ok(())
+            })
+        };
+        let link = Link::new(cfg, None, None, save, Box::new(|_| Ok(())));
+        assert!(link.ping().await);
+        assert_eq!(link.spoke_protocol(), Some(5));
+        // The owner binding is gone and the next pin cannot be written.
+        link.pinned.lock().unwrap().spoke = None;
+        refuse.store(true, Ordering::SeqCst);
+        link.idle.lock().unwrap().take();
+        assert!(!link.ping().await);
+        // spoke_protocol also needs a pin, which this test removed; read the record.
+        assert_eq!(*link.accepted_protocol.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_hello_reply_leaves_the_recorded_protocol_alone() {
+        // No Hello was answered, so nothing says the recorded one is wrong.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        let count = dir.path().join("count");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+n=$(cat {count:?} 2>/dev/null || echo 0)
+echo $((n + 1)) > {count:?}
+[ "$n" -eq 0 ] || exit 1
+while IFS= read -r line; do
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":5,"spoke_id":"s","herdr_session":"demo"}}}}'
+done
+"#
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        assert!(link.ping().await);
+        link.idle.lock().unwrap().take();
+        assert!(!link.ping().await);
+        assert_eq!(link.spoke_protocol(), Some(5));
     }
 
     #[tokio::test]
