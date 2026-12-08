@@ -2134,20 +2134,34 @@ mod tests {
                 "sleep 30 & echo $! > {}; wait",
                 shell_quote(pidfile.to_str().unwrap())
             );
-            let reply = SystemRunner
-                .run("sh", &["-c".into(), script], Duration::from_millis(500))
-                .await;
+            // The fix's timeout is long enough that it cannot fire before the
+            // grandchild has written its pid; we wait for the pidfile first.
+            let runner = tokio::spawn(async move {
+                SystemRunner
+                    .run("sh", &["-c".into(), script], Duration::from_secs(3))
+                    .await
+            });
+            let mut text = String::new();
+            for _ in 0..100 {
+                text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+                if text.trim().parse::<i32>().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let pid: i32 = text.trim().parse().expect("fix never wrote its pidfile");
+            let reply = runner.await.unwrap();
             assert!(matches!(reply, RunResult::TimedOut));
-            let pid: i32 = std::fs::read_to_string(&pidfile)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
             let mut gone = false;
-            for _ in 0..50 {
-                // kill(pid, 0) fails with ESRCH once the process is gone (a
-                // reaped or zombie-less orphan); a live one returns 0.
-                if unsafe { libc::kill(pid, 0) } != 0 {
+            for _ in 0..100 {
+                // Gone means no such process or a zombie awaiting reaping
+                // (kill(pid, 0) still succeeds on a zombie).
+                let stat = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid.to_string()])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                if stat.is_empty() || stat.starts_with('Z') {
                     gone = true;
                     break;
                 }

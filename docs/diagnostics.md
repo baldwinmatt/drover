@@ -47,7 +47,7 @@ The browser fixture uses an owned hub and synthetic dependencies by default. It 
 
 `--fix` observes, runs the fixes its hard-coded table has for the failing checks, then re-checks. `--yes` also allows confirm-class fixes; without it they are printed as "skipped, needs --yes" and doctor never prompts. `--dry-run` prints each command as "would run" and runs nothing. `--yes` and `--dry-run` require `--fix`. The table is keyed on check name and outcome and never executes a `remedy` or `guidance` value.
 
-Implemented fix: `herdr integration install <cli>` for a failed `<cli> session integration` check, only when the Herdr version check passed on the same host; it needs no `--yes`. Each command is printed before it runs, each fix has its own timeout (60 s), and a failed or timed-out fix does not stop later ones. Vendor installers and the service PATH refresh are later slices and are not yet implemented.
+Implemented fix: `herdr integration install <cli>` for a failed `<cli> session integration` check, only when the Herdr version check passed on the same host; it needs no `--yes`. Each command is printed before it runs, each fix has its own timeout (60 s), and a failed or timed-out fix does not stop later ones. A fix runs in its own process group and a timeout kills the whole group; its captured output is capped at 8 KiB per stream. Vendor installers and the service PATH refresh are later slices and are not yet implemented.
 
 stdout is the JSON array of the re-check, with no new fields (without any fix having run, it is the first observation). Progress, commands, results and a Before/After totals summary go to stderr. Exit status is nonzero if and only if the final result still has a Fail or Unable to determine check; Warn and Pass exit zero.
 
