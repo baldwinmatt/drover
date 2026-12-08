@@ -9193,6 +9193,27 @@ fn doctor_fix_vendor_installer_is_gated_probes_install_locations_and_never_runs_
     let stderr = String::from_utf8_lossy(&dry.stderr);
     assert!(stderr.contains("would run: 'bash' '-c'"), "{stderr}");
     assert!(std::fs::read_dir(&home).unwrap().next().is_none());
+    // An unusable HOME never installs blind, even with --yes.
+    for bad in ["", "relative/home"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["doctor", "--cli", "claude", "--fix", "--yes", "--herdr-bin"])
+            .arg(&herdr)
+            .env("PATH", &bin)
+            .env("HOME", bad)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr
+                .contains("skipped, cannot probe install locations: HOME is not an absolute path"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("  ok") && !stderr.contains("failed ("),
+            "{stderr}"
+        );
+    }
     // probe-found: an executable at a fixed install location is reported, not installed.
     let installed = home.join(".local/bin/claude");
     std::fs::create_dir_all(installed.parent().unwrap()).unwrap();

@@ -94,8 +94,8 @@ impl Observation {
             .then(|| crate::doctor::installer(&self.cli))
             .flatten();
         let (remedy, guidance) = match installer {
-            Some(command) => (Some(command.to_string()), "The CLI is not installed or not executable on this host. Check the execution PATH first (it may be installed but not on PATH), then install it with the vendor installer, which requires curl and the indicated shell, and Re-check. Login is a separate step you run yourself; CLI status describes this named process/checkout context and successful model access is not established."),
-            None => ((!self.login_command.is_empty()).then(||self.login_command.clone()), "Run the login command explicitly on this host if needed, then Re-check. CLI status describes this named process/checkout context; native pane environment parity and successful model access are not established."),
+            Some(command) => (Some(command.to_string()), format!("The CLI is not installed or not executable on this host. Check the execution PATH first (it may be installed but not on PATH), then install it with the vendor installer, which requires curl and the indicated shell, and Re-check.{} Login is a separate step you run yourself; CLI status describes this named process/checkout context and successful model access is not established.", if self.cli == "opencode" { " This installer selects OpenCode v2." } else { "" })),
+            None => ((!self.login_command.is_empty()).then(||self.login_command.clone()), String::from("Run the login command explicitly on this host if needed, then Re-check. CLI status describes this named process/checkout context; native pane environment parity and successful model access are not established.")),
         };
         crate::doctor::Check {
             check: format!("{} authentication", self.cli),
@@ -103,7 +103,7 @@ impl Observation {
             ok: outcome == crate::doctor::Outcome::Pass,
             detail: self.reason.clone(),
             remedy,
-            guidance: Some(guidance.into()),
+            guidance: Some(guidance),
             host: self.host.clone(),
             target: Some(self.target.clone()),
             context: self.context.clone(),
@@ -1174,6 +1174,14 @@ mod tests {
             assert_eq!(check.remedy.as_deref(), Some(command));
             assert!(!check.guidance.as_deref().unwrap().contains("login command"));
             assert!(check.guidance.as_deref().unwrap().contains("not installed"));
+            assert_eq!(
+                check
+                    .guidance
+                    .as_deref()
+                    .unwrap()
+                    .contains("selects OpenCode v2"),
+                cli == "opencode"
+            );
             o.status = Status::SignedOut;
             let check = o.diagnostic_check();
             assert_eq!(check.remedy.as_deref(), Some(login(cli, None).as_str()));

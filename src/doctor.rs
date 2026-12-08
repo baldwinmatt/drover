@@ -1026,6 +1026,9 @@ pub struct Fix {
     /// Set when a vendor CLI already sits at one of its install locations: the
     /// installer is then reported as "installed but not on PATH", never run.
     pub installed_at: Option<PathBuf>,
+    /// Why this fix must not run (HOME unusable, so the install-location probe
+    /// cannot be trusted). Reported as a skip even with `--yes`.
+    pub blocked: Option<&'static str>,
 }
 impl Fix {
     /// The command exactly as it will run (or, for a remote host, be shown).
@@ -1079,6 +1082,9 @@ fn installed_at(home: &Path, cli: &str) -> Option<PathBuf> {
 /// ssh for display; the remote Herdr executable is the spoke default `herdr`.
 pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> {
     let mut fixes = Vec::new();
+    // Unset, empty or relative HOME would probe the wrong tree (or none): an
+    // unusable HOME blocks the local installers instead of installing blind.
+    let usable_home = home.filter(|h| !h.as_os_str().is_empty() && h.is_absolute());
     for check in checks {
         if let Some(cli) = check.check.strip_suffix(" version") {
             if check.outcome == Outcome::Fail {
@@ -1095,8 +1101,11 @@ pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> 
                         installed_at: if remote {
                             None
                         } else {
-                            home.and_then(|h| installed_at(h, cli))
+                            usable_home.and_then(|h| installed_at(h, cli))
                         },
+                        blocked: (!remote && usable_home.is_none()).then_some(
+                            "cannot probe install locations: HOME is not an absolute path",
+                        ),
                     });
                 }
             }
@@ -1123,6 +1132,7 @@ pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> 
             host: remote.then(|| check.host.clone()),
             timeout: HERDR_INTEGRATION_TIMEOUT,
             installed_at: None,
+            blocked: None,
         });
     }
     order(&mut fixes);
@@ -1230,6 +1240,10 @@ pub async fn execute<R: FixRunner>(
         let command = fix.display();
         if fix.host.is_some() {
             let _ = writeln!(err, "would run on remote host: {command}");
+            continue;
+        }
+        if let Some(reason) = fix.blocked {
+            let _ = writeln!(err, "$ {command}\n  skipped, {reason}");
             continue;
         }
         if let Some(found) = &fix.installed_at {
@@ -2038,6 +2052,7 @@ mod tests {
                 host: None,
                 timeout: Duration::from_secs(1),
                 installed_at: None,
+                blocked: None,
             };
             let mut fixes = vec![
                 f(Stage::PathRefresh, "refresh"),
@@ -2290,6 +2305,47 @@ mod tests {
             );
         }
         #[test]
+        fn an_unset_empty_or_relative_home_blocks_local_installer_rows() {
+            for home in [None, Some(Path::new("")), Some(Path::new("relative/dir"))] {
+                let fixes = plan(&missing(&["claude"]), "herdr", home);
+                assert_eq!(fixes.len(), 1, "{home:?}");
+                assert_eq!(fixes[0].installed_at, None);
+                assert!(fixes[0].blocked.is_some(), "{home:?}");
+            }
+            let home = fake_home_with(&[]);
+            assert!(plan(&missing(&["claude"]), "herdr", Some(home.path()))[0]
+                .blocked
+                .is_none());
+            // Remote rows never use this machine's HOME.
+            let mut remote = missing(&["claude"]);
+            for c in &mut remote {
+                c.host = "dev@box".into();
+            }
+            assert!(plan(&remote, "herdr", None)[0].blocked.is_none());
+        }
+        #[tokio::test]
+        async fn a_blocked_installer_is_skipped_even_with_yes_and_never_run() {
+            let runner = Fake::new(vec![]);
+            for home in [None, Some(Path::new("")), Some(Path::new("relative"))] {
+                for (yes, dry) in [(false, false), (true, false), (true, true)] {
+                    let o = options(true, yes, dry, None);
+                    let (checks, err) = go_in(&o, vec![missing(&["claude"])], &runner, home).await;
+                    assert!(runner.calls().is_empty(), "{err}");
+                    assert!(
+                        err.contains(
+                            "skipped, cannot probe install locations: HOME is not an absolute path"
+                        ),
+                        "{err}"
+                    );
+                    assert!(
+                        !err.contains("needs --yes") && !err.contains("would run"),
+                        "{err}"
+                    );
+                    assert_eq!(checks[1].outcome, Outcome::Fail);
+                }
+            }
+        }
+        #[test]
         fn installer_timeout_is_bounded_and_longer_than_a_herdr_fix() {
             let fixes = plan(&missing(&["claude"]), "herdr", None);
             assert_eq!(fixes[0].timeout, Duration::from_secs(300));
@@ -2366,6 +2422,7 @@ mod tests {
                 host: None,
                 timeout: Duration::from_secs(1),
                 installed_at: None,
+                blocked: None,
             };
             let runner = Fake::new(vec![]);
             let mut err = Vec::new();
