@@ -1625,6 +1625,89 @@ fn a_failed_label_save_refuses_the_launch_before_any_tab_create() {
     assert!(recorded.get("tab_label").is_none(), "{recorded}");
 }
 
+#[test]
+fn a_local_unknown_continuation_is_reconciled_by_its_recorded_label_after_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    let panes = dir.path().join("panes.json");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    let ws = store.create_workstream(&project.id, "W").unwrap();
+    let settings = drover::workflow::EffectiveLaunch {
+        agent_kind: Default::default(),
+        workstream_id: ws.id.clone(),
+        workflow_id: String::new(),
+        workflow_revision: 0,
+        workflow_name: "Direct".into(),
+        host: "local".into(),
+        cwd: dir.path().to_str().unwrap().into(),
+        cli: "claude".into(),
+        model: None,
+        instructions: String::new(),
+        prompt: String::new(),
+        final_prompt: String::new(),
+    };
+    let old = store
+        .create_run_with_launch(
+            &ws.id,
+            "claude",
+            dir.path().to_str().unwrap(),
+            "demo",
+            Some(settings),
+        )
+        .unwrap();
+    let old = store
+        .update_run(&old.id, |r| {
+            r.status = drover::state::RunStatus::Failed;
+            r.no_herdr_launch_attempt = true;
+        })
+        .unwrap();
+    let expected =
+        drover::continuation::preview(&store.data, &old, drover::continuation::Action::LaunchAgain)
+            .unwrap();
+    let (new, _) = store.begin_continuation("req-again", &expected).unwrap();
+    let recorded = format!("Original name [{}]", new.id);
+    store
+        .update_run(&new.id, |r| {
+            r.status = drover::state::RunStatus::Unknown;
+            r.agent_session = Some("sess-again".into());
+            r.pane_id = None;
+            r.terminal_id = None;
+            // The tab was created under the name the run had then; the owner
+            // renamed the run afterwards, and an earlier resume's label is stale.
+            r.tab_label = Some(recorded.clone());
+            r.custom_name = Some("Renamed after the create".into());
+            r.resume_tab_label = Some(format!("Earlier [{}] resume req-old", r.id));
+        })
+        .unwrap();
+    drop(store);
+    write_pane_snapshot(
+        &panes,
+        serde_json::json!({"result":{
+            "tabs":[
+                {"tab_id":"w1:t8","label":format!("Earlier [{}] resume req-old", new.id)},
+                {"tab_id":"w1:t9","label":recorded},
+            ],
+            "panes":[
+                {"pane_id":"w1:p8","terminal_id":"term_old","workspace_id":"w1","tab_id":"w1:t8","agent":"claude","agent_session":{"value":"sess-old"}},
+                {"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent":"claude","agent_status":"idle","agent_session":{"value":"sess-again"}},
+            ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let h = start_with(
+        &hub_dir,
+        "demo",
+        &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let status = get(&h, &cookie, "/api/continuation-requests/req-again");
+    assert_eq!(status["run"]["status"], "running", "{status}");
+    assert_eq!(status["run"]["pane_id"], "w1:p9", "{status}");
+    assert_eq!(status["run"]["terminal_id"], "term_new", "{status}");
+}
+
 /// Native resume is measured for Claude on macOS only.
 #[cfg(target_os = "macos")]
 #[test]
