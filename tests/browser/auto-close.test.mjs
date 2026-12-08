@@ -146,6 +146,6 @@ try {
  }
  await browser?.close();
  await stop();
- // The hub's own children (Herdr stand-ins, the native fixtures) can still be writing into the directory when the hub exits; on a loaded machine that outlasts a few 50 ms retries.
- rmSync(dir,{recursive:true,force:true,maxRetries:100,retryDelay:100});
+ // The hub's own children (Herdr stand-ins, the native fixtures) can still be writing into the directory when the hub exits; on a loaded machine that outlasts a few 50 ms retries. Node retries with a linear backoff (the delay grows with the attempt: 100, 200, 300 ms ...), so 20 retries wait about 21 s for a path that keeps failing, and a persistent failure still ends the `finally` rather than blocking it for minutes.
+ rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100});
 }
