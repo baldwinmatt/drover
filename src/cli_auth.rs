@@ -118,8 +118,27 @@ struct CacheState {
     flights: HashMap<u64, Arc<tokio::sync::Mutex<()>>>,
 }
 struct ObservationAttempt {
-    generation: u64,
+    /// The cache generation this attempt may write under. A leader that a
+    /// Re-check superseded takes the new generation once, to look again.
+    generation: std::sync::atomic::AtomicU64,
     resolved: Mutex<Option<(u64, Observation)>>,
+}
+impl ObservationAttempt {
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn adopt_current(&self, cache: &Cache) {
+        let current = cache.state.lock().unwrap().generation;
+        self.generation
+            .store(current, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+/// What `Cache::remember` did with a result.
+enum Remembered {
+    Stored,
+    /// A Re-check superseded the work: nothing was cached; carries the fresh
+    /// entry already cached for the key, if any.
+    Superseded(Option<Observation>),
 }
 struct CacheEntry {
     value: Observation,
@@ -154,7 +173,9 @@ impl Cache {
         let fallback=unavailable(selection,host,target,"Authentication refresh exceeded its five-second overall bound, including context resolution; no usable executable or authentication was established");
         let deadline = tokio::time::Instant::now() + budget;
         let attempt = ObservationAttempt {
-            generation: self.begin_observation(selection, host, target, force),
+            generation: self
+                .begin_observation(selection, host, target, force)
+                .into(),
             resolved: Mutex::new(None),
         };
         match tokio::time::timeout_at(
@@ -171,9 +192,12 @@ impl Cache {
                         value.status = Status::UnableToDetermine;
                         value.observed_ms = crate::state::now_ms();
                         value.reason="Authentication compatibility/status work exceeded the overall refresh bound after executable/context resolution; authentication remains unable to determine".into();
-                        // A superseded timed-out leader keeps its own unable result.
-                        let _ = self.remember(key, value.clone(), attempt.generation);
-                        value
+                        // A superseded timed-out leader returns the newer cached
+                        // entry when there is one, like a finished leader.
+                        match self.remember(key, value.clone(), attempt.generation()) {
+                            Remembered::Superseded(Some(newer)) => newer,
+                            _ => value,
+                        }
                     }
                     None => fallback,
                 }
@@ -256,75 +280,89 @@ impl Cache {
                 return value;
             }
         }
-        let mut result = Observation {
-            status: Status::UnableToDetermine,
-            cli: selection.cli.clone(),
-            host: host.into(),
-            target: target.clone(),
-            context: bounded_context(
-                "CLI-owned status in selected checkout ",
-                &selection.cwd,
-                if alternative {
-                    "; invoking process environment; verified executable outside captured PATH"
-                } else {
-                    "; invoking process environment"
-                },
-            ),
-            context_id: crate::random_hex(16),
-            executable: executable
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            observed_ms: now,
-            method: method(&selection.cli).into(),
-            reason: String::new(),
-            login_command: login(&selection.cli, None),
-            alternative,
-        };
-        *attempt.resolved.lock().unwrap() = Some((key, result.clone()));
-        if !crate::workflow::is_supported_cli(&selection.cli)
-            || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
-        {
-            result.status = Status::Unsupported;
-            result.reason = "Not supported on this host".into();
-        } else if let Some(executable) = executable {
-            match probe(&executable, selection, &path).await {
-                Ok((code, stdout, stderr)) => {
-                    let (mut status, mut reason) = classify(&selection.cli, code, &stdout, &stderr);
-                    if selection.cli == "codex"
-                        && ["OPENAI_API_KEY", "CODEX_API_KEY"]
-                            .iter()
-                            .any(|k| std::env::var_os(k).is_some())
-                    {
-                        status = Status::UnableToDetermine;
-                        reason="Codex status does not establish the environment-key authentication path selected for this launch";
+        let mut reobserved = false;
+        loop {
+            let mut result = Observation {
+                status: Status::UnableToDetermine,
+                cli: selection.cli.clone(),
+                host: host.into(),
+                target: target.clone(),
+                context: bounded_context(
+                    "CLI-owned status in selected checkout ",
+                    &selection.cwd,
+                    if alternative {
+                        "; invoking process environment; verified executable outside captured PATH"
+                    } else {
+                        "; invoking process environment"
+                    },
+                ),
+                context_id: crate::random_hex(16),
+                executable: executable
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                observed_ms: now,
+                method: method(&selection.cli).into(),
+                reason: String::new(),
+                login_command: login(&selection.cli, None),
+                alternative,
+            };
+            *attempt.resolved.lock().unwrap() = Some((key, result.clone()));
+            if !crate::workflow::is_supported_cli(&selection.cli)
+                || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
+            {
+                result.status = Status::Unsupported;
+                result.reason = "Not supported on this host".into();
+            } else if let Some(executable) = &executable {
+                match probe(&executable, selection, &path).await {
+                    Ok((code, stdout, stderr)) => {
+                        let (mut status, mut reason) =
+                            classify(&selection.cli, code, &stdout, &stderr);
+                        if selection.cli == "codex"
+                            && ["OPENAI_API_KEY", "CODEX_API_KEY"]
+                                .iter()
+                                .any(|k| std::env::var_os(k).is_some())
+                        {
+                            status = Status::UnableToDetermine;
+                            reason="Codex status does not establish the environment-key authentication path selected for this launch";
+                        }
+                        if !selection.arguments.is_empty()
+                            || selection.model.is_some()
+                            || !profile_scope
+                        {
+                            status = Status::UnableToDetermine;
+                            reason="CLI-owned status does not establish authentication with the selected launch/resume/model/profile arguments or incomplete configuration metadata scope";
+                        }
+                        result.status = status;
+                        result.reason = reason.into();
                     }
-                    if !selection.arguments.is_empty()
-                        || selection.model.is_some()
-                        || !profile_scope
-                    {
-                        status = Status::UnableToDetermine;
-                        reason="CLI-owned status does not establish authentication with the selected launch/resume/model/profile arguments or incomplete configuration metadata scope";
+                    Err((status, reason)) => {
+                        result.status = status;
+                        result.reason = reason.into();
                     }
-                    result.status = status;
-                    result.reason = reason.into();
                 }
-                Err((status, reason)) => {
-                    result.status = status;
-                    result.reason = reason.into();
-                }
+            } else {
+                result.status = Status::Missing;
+                result.reason="No usable executable was found in the selected execution PATH or verified standard alternative. Launch is blocked.".into();
             }
-        } else {
-            result.status = Status::Missing;
-            result.reason="No usable executable was found in the selected execution PATH or verified standard alternative. Launch is blocked.".into();
+            result.observed_ms = crate::state::now_ms();
+            // A leader that a Re-check superseded cannot cache its own result; it
+            // returns the newer cached entry when there is one, so the caller never
+            // holds a context id that no later observation can match.
+            match self.remember(key, result.clone(), attempt.generation()) {
+                Remembered::Stored => return result,
+                Remembered::Superseded(Some(newer)) => return newer,
+                // A Re-check in another checkout wiped this key's entry and cached
+                // nothing for it: look again once under the new generation, so the
+                // id handed out is the one the cache now holds. The caller's
+                // overall budget still bounds this second pass.
+                Remembered::Superseded(None) if !reobserved => {
+                    reobserved = true;
+                    attempt.adopt_current(self);
+                    continue;
+                }
+                Remembered::Superseded(None) => return result,
+            }
         }
-        result.observed_ms = crate::state::now_ms();
-        // A leader that a Re-check superseded cannot cache its own result; it
-        // returns the newer cached entry when there is one, so the caller never
-        // holds a context id that no later observation can match.
-        if let Some(newer) = self.remember(key, result.clone(), attempt.generation) {
-            return newer;
-        }
-        result
     }
     fn flight(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
         let mut state = self.state.lock().unwrap();
@@ -353,21 +391,20 @@ impl Cache {
         }
         state.generation
     }
-    /// Cache `value`. `Some` means it was not cached because a Re-check
-    /// superseded the work, and carries the fresh entry already cached for the
-    /// key, if any.
-    fn remember(&self, key: u64, value: Observation, generation: u64) -> Option<Observation> {
+    fn remember(&self, key: u64, value: Observation, generation: u64) -> Remembered {
         let mut state = self.state.lock().unwrap();
         // Work started before Re-check cannot put a stale negative back after
         // invalidation. Dropping other-scope in-flight writes is conservative;
         // their existing entries remain valid and future probes stay bounded.
         if state.generation != generation {
             let now = crate::state::now_ms();
-            return state
-                .entries
-                .get(&key)
-                .filter(|entry| entry.fresh(now))
-                .map(|entry| entry.value.clone());
+            return Remembered::Superseded(
+                state
+                    .entries
+                    .get(&key)
+                    .filter(|entry| entry.fresh(now))
+                    .map(|entry| entry.value.clone()),
+            );
         }
         let entries = &mut state.entries;
         entries.retain(|_, v| v.fresh(value.observed_ms));
@@ -381,7 +418,7 @@ impl Cache {
                 created: tokio::time::Instant::now(),
             },
         );
-        None
+        Remembered::Stored
     }
 }
 
@@ -1343,7 +1380,9 @@ mod tests {
         // Release before assertions so even a failed check drains the old CLI.
         std::fs::write(&release, "release").unwrap();
         let old = old.await.unwrap();
-        assert_eq!(old.status, Status::SignedOut);
+        // The superseded leader looked again under the new generation, so it
+        // never hands out the stale block, and its id is the cached one.
+        assert_eq!(old.status, Status::SignedIn);
         assert_eq!(checked.status, Status::SignedIn);
         let current = cache
             .observe(&b_selection, "local", &target, Some("/bin"), false)
@@ -1353,7 +1392,7 @@ mod tests {
             Status::SignedIn,
             "an older in-flight probe must not restore the block after Re-check"
         );
-        assert_ne!(current.context_id, old.context_id);
+        assert_eq!(current.context_id, old.context_id);
     }
     #[tokio::test]
     async fn explicit_recheck_refreshes_signed_out_sibling_checkout_without_image_changes() {
@@ -1466,15 +1505,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("claude");
         let body = format!(
-            "kind=$(/bin/cat {mode})\nif [ \"$kind\" = block ]; then : > {dir}/started-$(/usr/bin/basename \"$PWD\"); while [ ! -e {release} ]; do /bin/sleep 0.01; done; fi\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
+            "kind=$(/bin/cat {mode})\nif [ \"$kind\" = block ]; then : > {dir}/started-\"${{PWD##*/}}\"; while [ ! -e {release} ]; do /bin/sleep 0.01; done; fi\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
             mode = quote(dir.join("mode").to_str().unwrap()),
-            dir = dir.to_str().unwrap(),
+            dir = quote(dir.to_str().unwrap()),
             release = quote(dir.join("release").to_str().unwrap()),
         );
         std::fs::write(&exe, owned_claude_status_script(&body)).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("mode"), "block").unwrap();
         exe.to_string_lossy().into_owned()
+    }
+
+    /// Writes `release` when dropped, so a test that fails part-way still lets
+    /// the fake CLI's blocked probe finish.
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "x");
+        }
     }
 
     fn gated_selection(exe: &str, cwd: &Path) -> Selection {
@@ -1526,8 +1574,12 @@ mod tests {
                     .await
             })
         };
-        // The leader's probe blocks; its small budget runs out under it.
-        let leader = observe(cache.clone(), Duration::from_millis(600), false);
+        // Whatever happens, never leave the probe's shell loop running.
+        let _drain = ReleaseOnDrop(root.join("release"));
+        // The leader's probe blocks; its budget is generous enough that the
+        // probe has started well before it runs out, so the timeout always
+        // fires with the probe blocked inside the CLI.
+        let leader = observe(cache.clone(), Duration::from_secs(3), false);
         until_exists(&root.join("started-work")).await;
         // A waiter queues on the leader's flight with a generous budget.
         let waiter = observe(cache.clone(), Duration::from_secs(20), false);
@@ -1686,6 +1738,95 @@ mod tests {
             .observe(&selection, "local", &target, Some("/bin"), false)
             .await;
         assert_eq!(later.context_id, checked.context_id);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_leader_superseded_by_a_recheck_returns_the_newer_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let _drain = ReleaseOnDrop(root.join("release"));
+        let exe = gated_claude(&root);
+        let selection = gated_selection(&exe, &work);
+        let target = HerdrTarget::tui("owned-timeout-superseded");
+        let cache = Arc::new(Cache::default());
+        let leader = tokio::spawn({
+            let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
+            async move {
+                cache
+                    .observe_with_budget(
+                        &selection,
+                        "local",
+                        &target,
+                        Some("/bin"),
+                        false,
+                        Duration::from_secs(3),
+                    )
+                    .await
+            }
+        });
+        until_exists(&root.join("started-work")).await;
+        std::fs::write(root.join("mode"), "answer").unwrap();
+        let checked = cache
+            .observe(&selection, "local", &target, Some("/bin"), true)
+            .await;
+        assert_eq!(checked.status, Status::SignedIn);
+        // The leader's budget now runs out with its probe still blocked.
+        let leader = leader.await.unwrap();
+        assert_eq!(
+            leader.context_id, checked.context_id,
+            "the timed-out, superseded leader returns the cached newer entry"
+        );
+        assert_eq!(leader.status, Status::SignedIn);
+    }
+
+    #[tokio::test]
+    async fn a_leader_superseded_by_a_recheck_in_another_checkout_reobserves_and_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (work, diagnostics) = (root.join("work"), root.join("diagnostics"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&diagnostics).unwrap();
+        let _drain = ReleaseOnDrop(root.join("release"));
+        let exe = gated_claude(&root);
+        let selection = gated_selection(&exe, &work);
+        let target = HerdrTarget::tui("owned-superseded-elsewhere");
+        let cache = Arc::new(Cache::default());
+        let leader = tokio::spawn({
+            let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
+            async move {
+                cache
+                    .observe(&selection, "local", &target, Some("/bin"), false)
+                    .await
+            }
+        });
+        until_exists(&root.join("started-work")).await;
+        // A Re-check in a different checkout wipes this checkout's entry and
+        // caches nothing for the leader's key.
+        std::fs::write(root.join("mode"), "answer").unwrap();
+        let checked = cache
+            .observe(
+                &gated_selection(&exe, &diagnostics),
+                "local",
+                &target,
+                Some("/bin"),
+                true,
+            )
+            .await;
+        assert_eq!(checked.status, Status::SignedIn);
+        std::fs::write(root.join("release"), "x").unwrap();
+        let leader = leader.await.unwrap();
+        // The leader looked again under the new generation: its answer is
+        // cached, so the next observation (and a confirm) matches it.
+        let later = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(
+            later.context_id, leader.context_id,
+            "the superseded leader's id must be the cached one"
+        );
+        assert_ne!(leader.context_id, checked.context_id);
     }
 
     #[test]
