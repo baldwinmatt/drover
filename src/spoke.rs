@@ -421,15 +421,15 @@ impl Spoke {
                     // directory sync failed. The operation does not run behind
                     // a record the spoke cannot account for, and it did not
                     // run, so the entry is settled in memory as the reply
-                    // returned here: a retry gets the same answer, the hub
-                    // reads a definite failure rather than Started, and the
-                    // entry can be pruned. Disk may still hold the in-flight
+                    // returned here: a retry gets the same answer until the
+                    // spoke restarts, the launch tab reconcile reads a definite
+                    // failure rather than Started, and the entry can be pruned. Disk may still hold the in-flight
                     // entry until the next save; a restart before then
                     // answers `ambiguous`, the safe direction.
                     let reply = SpokeReply::err(HerdrError {
                         kind: "unavailable".into(),
                         message: format!(
-                            "could not confirm the journal entry reached disk, so the request was not run; a retry of this request gets this same answer: {e:#}"
+                            "could not confirm the journal entry reached disk, so the request was not run; a retry gets this same answer until the spoke restarts: {e:#}"
                         ),
                     });
                     j.entries.insert(
@@ -1242,7 +1242,10 @@ mod tests {
                 0,
                 "never run"
             );
-            // The hub's Outcome read is a definite failure, not Started.
+            // The Outcome read is a recorded failure, not Started. Only the
+            // launch tab reconcile treats `unavailable` as a definite failure;
+            // the owner-prompt reconcile and the launch start reconcile settle
+            // it as Unknown.
             let out = spoke
                 .handle(SpokeRequest::Outcome {
                     request_id: "r1".into(),
@@ -1451,11 +1454,19 @@ mod tests {
         );
         assert!(on_disk["started"].get("settled_ms").is_none());
         // A second open keeps the same stamps rather than starting over.
-        std::thread::sleep(Duration::from_millis(5));
-        let second = Journal::open(path).unwrap();
+        let second = Journal::open(path.clone()).unwrap();
         for (id, entry) in &first.entries {
             assert_eq!(entry.settled_ms, second.entries[id].settled_ms, "{id}");
         }
+        // A known older stamp on disk survives a reopen.
+        // One hour before the stamped ones: older than the rest, inside the
+        // retention window, so the reopen keeps it.
+        let known = first.entries["r-0050"].settled_ms.unwrap() - 3_600_000;
+        let mut edited = on_disk;
+        edited["r-0050"]["settled_ms"] = json!(known);
+        std::fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let third = Journal::open(path).unwrap();
+        assert_eq!(third.entries["r-0050"].settled_ms, Some(known));
     }
 
     #[test]
