@@ -1625,6 +1625,151 @@ fn a_failed_label_save_refuses_the_launch_before_any_tab_create() {
     assert!(recorded.get("tab_label").is_none(), "{recorded}");
 }
 
+/// Native resume is measured for Claude on macOS only.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_resume_label_save_leaves_the_stopped_run_as_one_that_started() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    let log = dir.path().join("calls");
+    let armed = dir.path().join("armed");
+    let panes = dir.path().join("panes.json");
+    write_pane_snapshot(&panes, r#"{"result":{"panes":[]}}"#).unwrap();
+    // A stopped Claude run whose native process is gone and whose executable
+    // is intact, as the resume preview requires.
+    let executable = dir.path().join("claude");
+    std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let meta = std::fs::metadata(&executable).unwrap();
+    let mut dead = Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    let mut process = drover::process_identity::ProcessIdentity::current().unwrap();
+    process.pid = dead_pid;
+    process.executable = executable.to_str().unwrap().into();
+    process.image = drover::process_identity::ImageIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        address: 0,
+        modified: [meta.mtime(), meta.mtime_nsec()],
+        changed: [meta.ctime(), meta.ctime_nsec()],
+        size: meta.len(),
+    };
+    let session = "123e4567-e89b-12d3-a456-426614174000";
+    let id = {
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let settings = drover::workflow::EffectiveLaunch {
+            agent_kind: Default::default(),
+            workstream_id: ws.id.clone(),
+            workflow_id: String::new(),
+            workflow_revision: 0,
+            workflow_name: "Direct".into(),
+            host: "local".into(),
+            cwd: dir.path().to_str().unwrap().into(),
+            cli: "claude".into(),
+            model: None,
+            instructions: String::new(),
+            prompt: String::new(),
+            final_prompt: String::new(),
+        };
+        let run = store
+            .create_run_with_launch(
+                &ws.id,
+                "claude",
+                dir.path().to_str().unwrap(),
+                "demo",
+                Some(settings),
+            )
+            .unwrap();
+        let identity = drover::run_controls::Identity {
+            host: run.host.clone(),
+            spoke_id: run.spoke_id.clone(),
+            target: run.herdr_target.clone(),
+            pane_id: Some("w1:p1".into()),
+            terminal_id: Some("term_a".into()),
+            conversation: Some(session.into()),
+            cli: "claude".into(),
+            cli_version: "2.1.336 (Claude Code)".into(),
+            process: Some(process),
+        };
+        store
+            .update_run(&run.id, |r| {
+                r.status = drover::state::RunStatus::Running;
+                r.pane_id = Some("w1:p1".into());
+                r.terminal_id = Some("term_a".into());
+                r.agent_session = Some(session.into());
+                r.exited_ms = Some(1);
+                r.native_session = Some(drover::continuation::NativeSession { identity });
+                r.tab_label = Some(format!("Launch tab [{}]", r.id));
+                r.resume_tab_label = Some(format!("Launch tab [{}] resume req-old", r.id));
+            })
+            .unwrap();
+        run.id
+    };
+    let shim = filesystem_fault_shim(dir.path());
+    let h = start_with(
+        &hub_dir,
+        "demo",
+        &[
+            ("DYLD_INSERT_LIBRARIES", shim.to_str().unwrap()),
+            ("TEST_FAIL_TAB_LABEL_SAVE", armed.to_str().unwrap()),
+            ("TEST_FAIL_TAB_LABEL_NEEDLE", " resume req-new\""),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let (st, preview) = post(
+        &h,
+        &cookie,
+        &format!("/api/runs/{id}/continuations/preview"),
+        r#"{"action":"resume"}"#,
+    );
+    assert_eq!(st, 200, "{preview}");
+    let preview = preview["continuation_preview"].clone();
+    assert_eq!(preview["action"], "resume", "{preview}");
+    std::fs::write(&armed, "fail the resume label write").unwrap();
+    let (st, v) = post(
+        &h,
+        &cookie,
+        "/api/continuation-requests",
+        &serde_json::json!({"request_id":"req-new","expected":preview}).to_string(),
+    );
+    assert_eq!(st, 200, "{v}");
+    // A refused resume is recorded Failed, then the stopped run is restored.
+    wait_until("the refused resume to settle", || {
+        let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+        !armed.exists()
+            && state["runs"][0]["status"] == "running"
+            && state["runs"][0]["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("could not be saved"))
+    });
+    let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+    let run = &state["runs"][0];
+    let stored: drover::state::Run = serde_json::from_value(run.clone()).unwrap();
+    // The refused resume does not prove the agent never started: its earlier
+    // conversation did run, so the run must not carry the never-started proof,
+    // not even for a later failure.
+    assert!(!stored.no_herdr_launch_attempt, "{run}");
+    let mut failed = stored.clone();
+    failed.status = drover::state::RunStatus::Failed;
+    assert!(!failed.proven_never_started(), "{run}");
+    assert_eq!(run["tab_label"], format!("Launch tab [{id}]"), "{run}");
+    assert_eq!(
+        run["resume_tab_label"],
+        format!("Launch tab [{id}] resume req-old"),
+        "{run}"
+    );
+    assert_eq!(count(&log, "tab create"), 0);
+    assert_eq!(count(&log, "agent start"), 0);
+    assert_eq!(count(&log, "agent resume"), 0);
+}
+
 #[test]
 fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
     let r = remote(&[]);

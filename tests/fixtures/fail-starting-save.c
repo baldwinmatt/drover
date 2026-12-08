@@ -29,15 +29,20 @@ static int faulty_rename(const char *from, const char *to) {
         return -1;
     }
     // TEST_FAIL_TAB_LABEL_SAVE: fail the one state write that records a launch
-    // or resume tab label (`"tab_label": "..."`), then disarm.
+    // tab label (`"tab_label": "..."`), then disarm. A resume's save cannot be
+    // told from the launch label already in the state, so TEST_FAIL_TAB_LABEL_NEEDLE
+    // names the exact text of the one write to fail instead (for example
+    // ` resume req-1"`, the end of the new `resume_tab_label` value).
     const char *label_fault = getenv("TEST_FAIL_TAB_LABEL_SAVE");
+    const char *label_needle = getenv("TEST_FAIL_TAB_LABEL_NEEDLE");
+    if (!label_needle) label_needle = "\"tab_label\": \"";
     if (label_fault && access(label_fault, F_OK) == 0 && strstr(from, "state.json.tmp")) {
         FILE *f = fopen(from, "r");
         if (f) {
             char line[4096];
             int matched = 0;
             while (fgets(line, sizeof(line), f)) {
-                if (strstr(line, "\"tab_label\": \"")) matched = 1;
+                if (strstr(line, label_needle)) matched = 1;
             }
             fclose(f);
             if (matched) { unlink(label_fault); errno = EIO; return -1; }

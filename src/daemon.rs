@@ -5872,7 +5872,8 @@ impl Hub {
         if let Err(e) = recorded {
             return fail(
                 format!("the run state could not be saved ({e:#}); nothing was sent to Herdr"),
-                true,
+                // A resume continues a run whose first agent did run.
+                !is_resume,
             );
         }
         let tab = match herdr
