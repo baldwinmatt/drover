@@ -244,14 +244,19 @@ async fn main() -> Result<()> {
             drover::cli_launch::present_response(&state::socket_path(&dir), &reply)
         }
         Cmd::Doctor(options) => {
-            let checks = drover::doctor::diagnose(options).await;
+            let checks = drover::doctor::run(
+                options,
+                &drover::doctor::SystemRunner,
+                &mut std::io::stderr(),
+            )
+            .await;
             let totals = drover::doctor::Totals::of(&checks);
             println!("{}", serde_json::to_string_pretty(&checks)?);
             eprintln!(
                 "Pass: {} · Fail: {} · Warn: {} · Unable to determine: {}",
                 totals.pass, totals.fail, totals.warn, totals.unable_to_determine
             );
-            if totals.fail > 0 || totals.unable_to_determine > 0 {
+            if drover::doctor::unresolved(&checks) {
                 bail!("diagnostic checks failed; see remedies above");
             }
             Ok(())

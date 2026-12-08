@@ -9070,6 +9070,74 @@ fn recover_cli_needs_only_surviving_ledger_and_never_creates_daemon_state() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+#[test]
+fn doctor_fix_runs_the_herdr_integration_fix_and_keeps_stdout_the_recheck_array() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("installed");
+    let herdr = dir.path().join("herdr");
+    std::fs::write(
+        &herdr,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n\"--version \") echo 'herdr 0.9.5';;\n\"integration status\") if [ -f '{m}' ]; then echo 'claude: current (synthetic)'; else echo 'claude: missing'; fi;;\n\"integration install\") test \"$3\" = claude && : > '{m}';;\n*) exit 1;;\nesac\n",
+            m = marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let authentication = synthetic_authentication();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["doctor", "--cli", "claude", "--herdr-bin"])
+            .arg(&herdr)
+            .args(extra)
+            .env(
+                "PATH",
+                synthetic_authentication_path(authentication.path(), &[]),
+            )
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let integration = |out: &std::process::Output| {
+        let checks: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "claude session integration")
+            .unwrap()
+            .clone()
+    };
+    let plain = run(&[]);
+    assert_eq!(integration(&plain)["outcome"], "fail");
+    assert!(!marker.exists(), "plain doctor is read-only");
+    let dry = run(&["--fix", "--dry-run"]);
+    assert!(!marker.exists(), "dry run changes nothing");
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("would run"));
+    assert_eq!(integration(&dry)["outcome"], "fail");
+    let fixed = run(&["--fix"]);
+    let stderr = String::from_utf8_lossy(&fixed.stderr);
+    assert!(marker.exists(), "{stderr}");
+    assert!(
+        stderr.contains("integration' 'install' 'claude'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Before") && stderr.contains("After"),
+        "{stderr}"
+    );
+    let after = integration(&fixed);
+    assert_eq!(after["outcome"], "pass");
+    let before = integration(&plain);
+    let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&before), keys(&after), "no new stdout fields");
+    assert!(
+        run(&["--yes"]).status.code() == Some(2),
+        "--yes requires --fix"
+    );
+}
+
 fn doctor_output(args: &[&str]) -> serde_json::Value {
     let authentication = synthetic_authentication();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))

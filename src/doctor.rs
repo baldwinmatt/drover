@@ -1,6 +1,6 @@
 //! Read-only, bounded setup checks. No agents, sessions or SSH trust are created.
 //! Checks never run a fix or a `Check::remedy`. The only fixes will be the explicit
-//! `drover doctor --fix`, specified by ADR 0004 and not yet implemented (docs/adr/0004-doctor-may-run-fixes-only-under-explicit-fix.md),
+//! `drover doctor --fix`, specified by ADR 0004 (docs/adr/0004-doctor-may-run-fixes-only-under-explicit-fix.md),
 //! which runs from a hard-coded table, never from `remedy`; plain `drover doctor`,
 //! `GET /api/diagnostics` and Settings stay read-only.
 use crate::{
@@ -19,7 +19,7 @@ use tokio::{
     process::Command,
 };
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Options {
     #[arg(long, default_value = "herdr")]
     pub herdr_bin: String,
@@ -49,6 +49,15 @@ pub struct Options {
     /// Inspect an installed service environment without starting or changing it.
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+    /// Run the fixes from doctor's fixed table (ADR 0004), then re-check.
+    #[arg(long)]
+    pub fix: bool,
+    /// With --fix, also allow the fixes that need confirmation.
+    #[arg(long, requires = "fix")]
+    pub yes: bool,
+    /// With --fix, print what would run without running it.
+    #[arg(long, requires = "fix")]
+    pub dry_run: bool,
 }
 /// The diagnostic outcome is authoritative. `ok` is a conservative legacy
 /// projection retained for existing JSON-array consumers: only Pass is true.
@@ -995,6 +1004,225 @@ async fn mcp_probe() -> anyhow::Result<()> {
     result
 }
 
+/// How a fix is gated. `Confirm` fixes run only with `--yes`; doctor never prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixClass {
+    Auto,
+    Confirm,
+}
+/// Fix order: Herdr integration, then vendor installers (they feed later
+/// checks), then the service PATH refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    HerdrIntegration,
+    VendorInstaller,
+    PathRefresh,
+}
+/// One row of the fixed table, bound to a program and arguments. Built only
+/// from a check name, outcome and host, never from `remedy` or `guidance`.
+#[derive(Debug, Clone)]
+pub struct Fix {
+    pub stage: Stage,
+    pub class: FixClass,
+    pub program: String,
+    pub args: Vec<String>,
+    /// `None` runs here; `Some(ssh target)` is shown as a bound ssh command only.
+    pub host: Option<String>,
+    pub timeout: Duration,
+}
+impl Fix {
+    /// The command exactly as it will run (or, for a remote host, be shown).
+    pub fn display(&self) -> String {
+        let words = std::iter::once(&self.program)
+            .chain(&self.args)
+            .map(|w| shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        match &self.host {
+            Some(remote) => ssh_command(remote, &words),
+            None => words,
+        }
+    }
+}
+const HERDR_INTEGRATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The fix table: check name + outcome (+ the Herdr version check passing on
+/// the same host) to a command. Rows for hosts other than "local" are bound to
+/// ssh for display; the remote Herdr executable is the spoke default `herdr`.
+pub fn plan(checks: &[Check], herdr_bin: &str) -> Vec<Fix> {
+    let mut fixes = Vec::new();
+    for check in checks {
+        let Some(cli) = check.check.strip_suffix(" session integration") else {
+            continue;
+        };
+        if check.outcome != Outcome::Fail || !["claude", "codex", "opencode"].contains(&cli) {
+            continue;
+        }
+        let version_passes = checks.iter().any(|c| {
+            c.check == "herdr version" && c.host == check.host && c.outcome == Outcome::Pass
+        });
+        if !version_passes {
+            continue;
+        }
+        let remote = check.host != "local";
+        fixes.push(Fix {
+            stage: Stage::HerdrIntegration,
+            class: FixClass::Auto,
+            program: if remote { "herdr" } else { herdr_bin }.into(),
+            args: vec!["integration".into(), "install".into(), cli.into()],
+            host: remote.then(|| check.host.clone()),
+            timeout: HERDR_INTEGRATION_TIMEOUT,
+        });
+    }
+    order(&mut fixes);
+    fixes
+}
+/// Stable by stage: rows keep check order within a stage.
+fn order(fixes: &mut [Fix]) {
+    fixes.sort_by_key(|f| f.stage);
+}
+#[derive(Debug)]
+pub enum RunResult {
+    Exited { code: Option<i32>, output: String },
+    TimedOut,
+    SpawnFailed(String),
+}
+/// Runs one fix command. Tests substitute a fake; no test installs anything.
+pub trait FixRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = RunResult> + Send;
+}
+pub struct SystemRunner;
+impl FixRunner for SystemRunner {
+    async fn run(&self, program: &str, args: &[String], timeout: Duration) -> RunResult {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env_remove("HERDR_SESSION")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_MACHINE")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return RunResult::SpawnFailed(format!("{error}")),
+        };
+        // Dropping the future on timeout kills the child (kill_on_drop). The
+        // fix's own output goes to stderr, never to doctor's JSON stdout.
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Err(_) => RunResult::TimedOut,
+            Ok(Err(error)) => RunResult::SpawnFailed(format!("{error}")),
+            Ok(Ok(out)) => RunResult::Exited {
+                code: out.status.code(),
+                output: format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            },
+        }
+    }
+}
+/// True if any local fix actually ran. Progress and results go to `err`.
+pub async fn execute<R: FixRunner>(
+    fixes: &[Fix],
+    yes: bool,
+    dry_run: bool,
+    runner: &R,
+    err: &mut dyn std::io::Write,
+) -> bool {
+    let mut ran = false;
+    for fix in fixes {
+        let command = fix.display();
+        if fix.host.is_some() {
+            let _ = writeln!(err, "would run on remote host: {command}");
+            continue;
+        }
+        if fix.class == FixClass::Confirm && !yes {
+            let _ = writeln!(err, "$ {command}\n  skipped, needs --yes");
+            continue;
+        }
+        if dry_run {
+            let _ = writeln!(err, "would run: {command}");
+            continue;
+        }
+        let _ = writeln!(err, "$ {command}");
+        ran = true;
+        match runner.run(&fix.program, &fix.args, fix.timeout).await {
+            RunResult::Exited { code: Some(0), .. } => {
+                let _ = writeln!(err, "  ok");
+            }
+            RunResult::Exited { code, output } => {
+                let status = code.map_or("signal".to_string(), |c| format!("exit {c}"));
+                let _ = writeln!(err, "  failed ({status}): {}", redact(&output, 500));
+            }
+            RunResult::TimedOut => {
+                let _ = writeln!(err, "  timed out after {}s", fix.timeout.as_secs());
+            }
+            RunResult::SpawnFailed(reason) => {
+                let _ = writeln!(err, "  could not start: {}", redact(&reason, 300));
+            }
+        }
+    }
+    ran
+}
+/// Exit status rule: nonzero iff a Fail or Unable result remains.
+pub fn unresolved(checks: &[Check]) -> bool {
+    checks
+        .iter()
+        .any(|c| matches!(c.outcome, Outcome::Fail | Outcome::UnableToDetermine))
+}
+fn summary(label: &str, checks: &[Check]) -> String {
+    let t = Totals::of(checks);
+    format!(
+        "{label}: Pass {} · Fail {} · Warn {} · Unable to determine {}",
+        t.pass, t.fail, t.warn, t.unable_to_determine
+    )
+}
+/// The doctor entry point. Without `--fix` this is exactly one read-only
+/// observation. With it: observe, run the table's fixes, re-observe, and
+/// return the re-check (the stdout array; no new fields).
+pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Write) -> Vec<Check> {
+    let observe = o.clone();
+    fix_run(&o, || diagnose(observe.clone()), runner, err).await
+}
+async fn fix_run<R, D, F>(
+    o: &Options,
+    mut observe: D,
+    runner: &R,
+    err: &mut dyn std::io::Write,
+) -> Vec<Check>
+where
+    R: FixRunner,
+    D: FnMut() -> F,
+    F: std::future::Future<Output = Vec<Check>>,
+{
+    let before = observe().await;
+    if !o.fix {
+        return before;
+    }
+    let fixes = plan(&before, &o.herdr_bin);
+    if fixes.is_empty() {
+        let _ = writeln!(err, "doctor --fix: nothing to fix");
+    }
+    let ran = execute(&fixes, o.yes, o.dry_run, runner, err).await;
+    if o.host.is_some() {
+        let _ = writeln!(err, "remote fixes not performed");
+    }
+    if !ran {
+        return before;
+    }
+    let after = observe().await;
+    let _ = writeln!(err, "{}", summary("Before", &before));
+    let _ = writeln!(err, "{}", summary("After", &after));
+    after
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1429,6 +1657,9 @@ mod tests {
                 remote_drover: remote_drover.into(),
                 spoke_socket: None,
                 state_dir: None,
+                fix: false,
+                yes: false,
+                dry_run: false,
             })
             .await;
             assert_eq!(
@@ -1469,6 +1700,9 @@ mod tests {
             remote_drover: "drover".into(),
             spoke_socket: None,
             state_dir: None,
+            fix: false,
+            yes: false,
+            dry_run: false,
         })
         .await;
         let detail = |name: &str| {
@@ -1496,5 +1730,360 @@ mod tests {
                 .any(|c| c.check.ends_with("session integration")),
             "failed status command is not proof of a missing CLI integration"
         );
+    }
+
+    mod fix {
+        use super::*;
+        use std::sync::Mutex;
+
+        struct Fake {
+            calls: Mutex<Vec<String>>,
+            replies: Mutex<Vec<RunResult>>,
+        }
+        impl Fake {
+            fn new(replies: Vec<RunResult>) -> Self {
+                Self {
+                    calls: Mutex::new(vec![]),
+                    replies: Mutex::new(replies),
+                }
+            }
+            fn calls(&self) -> Vec<String> {
+                self.calls.lock().unwrap().clone()
+            }
+        }
+        impl FixRunner for Fake {
+            fn run(
+                &self,
+                program: &str,
+                args: &[String],
+                _timeout: Duration,
+            ) -> impl std::future::Future<Output = RunResult> + Send {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{program} {}", args.join(" ")));
+                let mut replies = self.replies.lock().unwrap();
+                let reply = if replies.is_empty() {
+                    RunResult::Exited {
+                        code: Some(0),
+                        output: String::new(),
+                    }
+                } else {
+                    replies.remove(0)
+                };
+                std::future::ready(reply)
+            }
+        }
+        fn row(name: &str, outcome: Outcome, host: &str) -> Check {
+            let mut c = result(
+                name,
+                outcome,
+                "synthetic",
+                "synthetic",
+                Some("rm -rf /".into()),
+            );
+            c.host = host.into();
+            c.ok = outcome == Outcome::Pass;
+            c
+        }
+        fn broken(clis: &[&str]) -> Vec<Check> {
+            let mut v = vec![row("herdr version", Outcome::Pass, "local")];
+            for cli in clis {
+                v.push(row(
+                    &format!("{cli} session integration"),
+                    Outcome::Fail,
+                    "local",
+                ));
+            }
+            v
+        }
+        fn healed() -> Vec<Check> {
+            vec![
+                row("herdr version", Outcome::Pass, "local"),
+                row("claude session integration", Outcome::Pass, "local"),
+            ]
+        }
+        fn options(fix: bool, yes: bool, dry_run: bool, host: Option<&str>) -> Options {
+            Options {
+                herdr_bin: "herdr".into(),
+                herdr_session: "default".into(),
+                cli: vec![],
+                checkout: vec![],
+                socket: None,
+                run: None,
+                host: host.map(Into::into),
+                ssh_bin: "ssh".into(),
+                remote_drover: "drover".into(),
+                spoke_socket: None,
+                state_dir: None,
+                fix,
+                yes,
+                dry_run,
+            }
+        }
+        async fn go(
+            o: &Options,
+            observations: Vec<Vec<Check>>,
+            runner: &Fake,
+        ) -> (Vec<Check>, String) {
+            let queue = Mutex::new(observations);
+            let mut err = Vec::new();
+            let checks = fix_run(
+                o,
+                || {
+                    let mut q = queue.lock().unwrap();
+                    let next = if q.len() > 1 {
+                        q.remove(0)
+                    } else {
+                        q[0].clone()
+                    };
+                    std::future::ready(next)
+                },
+                runner,
+                &mut err,
+            )
+            .await;
+            (checks, String::from_utf8(err).unwrap())
+        }
+
+        #[test]
+        fn table_maps_a_failed_integration_after_a_passing_herdr_version_to_the_install_command() {
+            let fixes = plan(&broken(&["claude", "codex"]), "/opt/herdr bin");
+            assert_eq!(fixes.len(), 2);
+            assert_eq!(fixes[0].program, "/opt/herdr bin");
+            assert_eq!(fixes[0].args, ["integration", "install", "claude"]);
+            assert_eq!(fixes[0].class, FixClass::Auto);
+            assert_eq!(fixes[0].host, None);
+            assert_eq!(fixes[1].args, ["integration", "install", "codex"]);
+            assert_eq!(
+                fixes[0].display(),
+                "'/opt/herdr bin' 'integration' 'install' 'claude'"
+            );
+        }
+        #[test]
+        fn table_ignores_everything_it_has_no_row_for_and_never_reads_remedy() {
+            let mut none = vec![];
+            // Herdr version not passing: no integration fix.
+            let mut c = broken(&["claude"]);
+            c[0].outcome = Outcome::Fail;
+            none.push(c.clone());
+            c[0].outcome = Outcome::UnableToDetermine;
+            none.push(c);
+            // Integration not failing, wrong check names, custom paths, other failures.
+            let mut c = broken(&["claude"]);
+            c[1].outcome = Outcome::Warn;
+            none.push(c);
+            none.push(broken(&["/tmp/custom-cli"]));
+            none.push(vec![
+                row("herdr version", Outcome::Pass, "local"),
+                row("claude version", Outcome::Fail, "local"),
+                row("herdr connection", Outcome::Fail, "local"),
+                row("Herdr integration status", Outcome::Fail, "local"),
+            ]);
+            for checks in none {
+                assert!(plan(&checks, "herdr").is_empty(), "{checks:?}");
+            }
+            // The remedy "rm -rf /" on every row is never part of a command.
+            let fixes = plan(&broken(&["claude"]), "herdr");
+            assert!(!fixes[0].display().contains("rm"));
+        }
+        #[test]
+        fn table_binds_remote_rows_to_ssh_and_requires_that_hosts_own_version_check() {
+            let mut checks = vec![
+                row("herdr version", Outcome::Pass, "local"),
+                row("herdr version", Outcome::Fail, "dev@box"),
+                row("claude session integration", Outcome::Fail, "dev@box"),
+            ];
+            assert!(plan(&checks, "herdr").is_empty());
+            checks[1].outcome = Outcome::Pass;
+            let fixes = plan(&checks, "herdr");
+            assert_eq!(fixes.len(), 1);
+            assert_eq!(fixes[0].host.as_deref(), Some("dev@box"));
+            assert_eq!(
+                fixes[0].display(),
+                ssh_command("dev@box", "'herdr' 'integration' 'install' 'claude'")
+            );
+        }
+        #[test]
+        fn stages_order_herdr_then_installers_then_path_refresh_keeping_row_order() {
+            let f = |stage, name: &str| Fix {
+                stage,
+                class: FixClass::Auto,
+                program: name.into(),
+                args: vec![],
+                host: None,
+                timeout: Duration::from_secs(1),
+            };
+            let mut fixes = vec![
+                f(Stage::PathRefresh, "refresh"),
+                f(Stage::VendorInstaller, "install-a"),
+                f(Stage::HerdrIntegration, "herdr-a"),
+                f(Stage::VendorInstaller, "install-b"),
+                f(Stage::HerdrIntegration, "herdr-b"),
+            ];
+            order(&mut fixes);
+            let names: Vec<_> = fixes.iter().map(|f| f.program.as_str()).collect();
+            assert_eq!(
+                names,
+                ["herdr-a", "herdr-b", "install-a", "install-b", "refresh"]
+            );
+        }
+        #[tokio::test]
+        async fn fixes_run_in_table_order_and_the_recheck_is_the_stdout_array() {
+            let runner = Fake::new(vec![]);
+            let o = options(true, false, false, None);
+            let (checks, err) = go(&o, vec![broken(&["claude", "codex"]), healed()], &runner).await;
+            assert_eq!(
+                runner.calls(),
+                [
+                    "herdr integration install claude",
+                    "herdr integration install codex"
+                ]
+            );
+            assert_eq!(
+                checks.len(),
+                2,
+                "stdout is the re-check, not the first pass"
+            );
+            assert!(
+                err.contains("$ 'herdr' 'integration' 'install' 'claude'"),
+                "{err}"
+            );
+            assert!(err.contains("Before"), "{err}");
+            assert!(err.contains("After"), "{err}");
+        }
+        #[tokio::test]
+        async fn a_failed_or_timed_out_fix_does_not_stop_the_rest() {
+            let runner = Fake::new(vec![
+                RunResult::TimedOut,
+                RunResult::Exited {
+                    code: Some(3),
+                    output: "boom".into(),
+                },
+                RunResult::SpawnFailed("no such file".into()),
+            ]);
+            let o = options(true, false, false, None);
+            let (_, err) = go(
+                &o,
+                vec![
+                    broken(&["claude", "codex", "opencode"]),
+                    broken(&["claude"]),
+                ],
+                &runner,
+            )
+            .await;
+            assert_eq!(runner.calls().len(), 3, "{err}");
+            assert!(err.contains("timed out"), "{err}");
+            assert!(err.contains("failed (exit 3)"), "{err}");
+            assert!(err.contains("boom"), "{err}");
+            assert!(err.contains("could not start"), "{err}");
+        }
+        #[tokio::test]
+        async fn dry_run_prints_commands_runs_nothing_and_observes_once() {
+            let runner = Fake::new(vec![]);
+            let o = options(true, true, true, None);
+            let (checks, err) = go(&o, vec![broken(&["claude"]), healed()], &runner).await;
+            assert!(runner.calls().is_empty());
+            assert!(err.contains("would run"), "{err}");
+            assert!(err.contains("'integration' 'install' 'claude'"), "{err}");
+            assert_eq!(checks.len(), 2);
+            assert_eq!(checks[1].outcome, Outcome::Fail, "no re-check on a dry run");
+        }
+        #[tokio::test]
+        async fn confirm_class_fixes_need_yes_and_never_prompt() {
+            let fix = Fix {
+                stage: Stage::VendorInstaller,
+                class: FixClass::Confirm,
+                program: "installer".into(),
+                args: vec!["--go".into()],
+                host: None,
+                timeout: Duration::from_secs(1),
+            };
+            let runner = Fake::new(vec![]);
+            let mut err = Vec::new();
+            let ran = execute(std::slice::from_ref(&fix), false, false, &runner, &mut err).await;
+            assert!(!ran);
+            assert!(runner.calls().is_empty());
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains("skipped, needs --yes"), "{text}");
+            let mut err = Vec::new();
+            let ran = execute(&[fix], true, false, &runner, &mut err).await;
+            assert!(ran);
+            assert_eq!(runner.calls(), ["installer --go"]);
+        }
+        #[tokio::test]
+        async fn without_fix_or_with_nothing_to_fix_nothing_runs_and_one_observation_is_made() {
+            let runner = Fake::new(vec![]);
+            let o = options(false, false, false, None);
+            let (_, err) = go(&o, vec![broken(&["claude"])], &runner).await;
+            assert!(runner.calls().is_empty() && err.is_empty(), "{err}");
+            let o = options(true, false, false, None);
+            let (_, err) = go(&o, vec![healed()], &runner).await;
+            assert!(runner.calls().is_empty());
+            assert!(err.contains("nothing to fix"), "{err}");
+        }
+        #[tokio::test]
+        async fn remote_fixes_print_bound_ssh_commands_and_are_not_performed() {
+            let runner = Fake::new(vec![]);
+            let o = options(true, true, false, Some("dev@box"));
+            let checks = vec![
+                row("herdr version", Outcome::Pass, "dev@box"),
+                row("claude session integration", Outcome::Fail, "dev@box"),
+            ];
+            let (_, err) = go(&o, vec![checks], &runner).await;
+            assert!(runner.calls().is_empty());
+            assert!(err.contains("ssh 'dev@box'"), "{err}");
+            assert!(err.contains("remote fixes not performed"), "{err}");
+        }
+        #[test]
+        fn exit_status_is_nonzero_only_for_fail_or_unable() {
+            let of = |o| vec![row("x", o, "local")];
+            assert!(unresolved(&of(Outcome::Fail)));
+            assert!(unresolved(&of(Outcome::UnableToDetermine)));
+            assert!(!unresolved(&of(Outcome::Warn)));
+            assert!(!unresolved(&of(Outcome::Pass)));
+            assert!(!unresolved(&[]));
+        }
+        #[tokio::test]
+        async fn the_system_runner_kills_a_fix_that_exceeds_its_timeout() {
+            let started = std::time::Instant::now();
+            let reply = SystemRunner
+                .run("sleep", &["30".into()], Duration::from_millis(200))
+                .await;
+            assert!(matches!(reply, RunResult::TimedOut));
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let reply = SystemRunner
+                .run("/nonexistent/drover-fix", &[], Duration::from_secs(1))
+                .await;
+            assert!(matches!(reply, RunResult::SpawnFailed(_)));
+            let reply = SystemRunner
+                .run(
+                    "sh",
+                    &["-c".into(), "echo out; echo err >&2; exit 4".into()],
+                    Duration::from_secs(5),
+                )
+                .await;
+            match reply {
+                RunResult::Exited { code, output } => {
+                    assert_eq!(code, Some(4));
+                    assert!(output.contains("out") && output.contains("err"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        #[test]
+        fn flags_parse_and_yes_or_dry_run_require_fix() {
+            use clap::Parser;
+            #[derive(Parser)]
+            struct W {
+                #[command(flatten)]
+                o: Options,
+            }
+            let w = W::try_parse_from(["t", "--fix", "--yes", "--dry-run"]).unwrap();
+            assert!(w.o.fix && w.o.yes && w.o.dry_run);
+            assert!(W::try_parse_from(["t", "--yes"]).is_err());
+            assert!(W::try_parse_from(["t", "--dry-run"]).is_err());
+            assert!(!W::try_parse_from(["t"]).unwrap().o.fix);
+        }
     }
 }
