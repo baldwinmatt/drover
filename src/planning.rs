@@ -892,13 +892,8 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         "unsupported ticket type"
     );
     let status = metadata(text, "Status:")?.context("ticket has no Status")?;
-    if !TICKET_STATUSES.contains(&status) {
-        return Err(InvalidStatus(format!(
-            "invalid ticket status {status:?}; supported statuses are {}",
-            TICKET_STATUSES.join(", ")
-        ))
-        .into());
-    }
+    // An unsupported status is reported last, so it never masks another
+    // malformed field (which still fails the whole map).
     let blockers = metadata(text, "Blocked by:")?
         .unwrap_or("")
         .split(',')
@@ -917,12 +912,27 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         matches!(review, "yes" | "no"),
         "Review before close must be yes or no"
     );
+    let title = title(text)?;
+    if !TICKET_STATUSES.contains(&status) {
+        // The value is the owner's file text: echo at most 64 characters.
+        let shown: String = status.chars().take(64).collect();
+        let more = if status.chars().count() > 64 {
+            "..."
+        } else {
+            ""
+        };
+        return Err(InvalidStatus(format!(
+            "invalid ticket status {shown:?}{more}; supported statuses are {}",
+            TICKET_STATUSES.join(", ")
+        ))
+        .into());
+    }
     Ok(MapTicket {
         has_answer: answer_present(text),
         review_before_close: review == "yes",
         content_hash: decision_digest(text.as_bytes()),
         number,
-        title: title(text)?,
+        title,
         path,
         kind: kind.into(),
         status: status.into(),
@@ -933,6 +943,12 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         decision_since_ms: None,
         drover_claim: false,
     })
+}
+/// The generic title an unreadable row gets when its file gave none.
+fn has_fallback_title(t: &MapTicket) -> bool {
+    let prefix = format!("Ticket {} (", t.number);
+    t.title.starts_with(&prefix)
+        && (t.title.ends_with(" is unreadable") || t.title.ends_with(" has an invalid status"))
 }
 fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
     let map_path = source_path(checkout, raw)?;
@@ -1039,7 +1055,14 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                     status: "unreadable".into(),
                     blockers: vec![],
                     owner_decision: false,
-                    claim: None,
+                    // Keep a Drover claim line the file still carries, as the
+                    // unsupported-source row does, so the row stays under
+                    // Claimed. (`header_claim` itself needs `Status: claimed`,
+                    // which an invalid status never is.)
+                    claim: metadata(&text, "Drover claim:")
+                        .ok()
+                        .flatten()
+                        .map(str::to_owned),
                     reason: Some(format!("unreadable: ticket {name}: {error:#}")),
                     decision_since_ms: None,
                     drover_claim: false,
@@ -2267,7 +2290,11 @@ impl Store {
                     // An unreadable row has no title of its own: carry the last one
                     // seen at the same path so retiring it keeps a real identity.
                     if let Some(old) = &m.snapshot {
-                        for t in next.tickets.iter_mut().filter(|t| t.is_unreadable()) {
+                        for t in next
+                            .tickets
+                            .iter_mut()
+                            .filter(|t| t.is_unreadable() && has_fallback_title(t))
+                        {
                             if let Some(o) = old
                                 .tickets
                                 .iter()
@@ -4295,6 +4322,61 @@ mod tests {
         std::fs::write(&file, &original).unwrap();
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         assert!(s.data.planning.reconciliations.is_empty());
+    }
+    #[test]
+    fn a_bad_status_never_masks_another_malformed_field() {
+        let d = fixture();
+        std::fs::write(
+            d.path().join("issues/06-bad.md"),
+            "# Bad\n\nType: build\nStatus: closed\nOwner decision: maybe\n",
+        )
+        .unwrap();
+        let error = snapshot_at(d.path().to_str().unwrap(), "map.md").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Owner decision must be yes or no"),
+            "{error:#}"
+        );
+    }
+    #[test]
+    fn the_isolated_row_keeps_its_claim_and_the_echoed_status_is_bounded() {
+        let d = fixture();
+        let long = "x".repeat(500);
+        std::fs::write(
+            d.path().join("issues/06-bad.md"),
+            format!("# Bad\n\nType: build\nStatus: {long}\nDrover claim: tok-6\n"),
+        )
+        .unwrap();
+        let snapshot = read(d.path());
+        let bad = snapshot.tickets.iter().find(|t| t.number == 6).unwrap();
+        assert!(bad.is_unreadable());
+        assert_eq!(bad.claim.as_deref(), Some("tok-6"));
+        let reason = bad.reason.as_deref().unwrap();
+        assert!(reason.contains(&"x".repeat(64)), "{reason}");
+        assert!(!reason.contains(&"x".repeat(65)), "{reason}");
+    }
+    #[test]
+    fn a_title_read_from_the_file_is_not_replaced_by_the_stale_snapshot_title() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        let file = d.path().join("issues/02-ticket.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, original.replace("Status: open", "Status: closed")).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let renamed = text.replacen("# Ticket 2", "# A new heading", 1);
+        assert_ne!(renamed, text);
+        std::fs::write(&file, renamed).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let map = s.data.planning.maps.iter().find(|m| m.id == "m").unwrap();
+        let row = map
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tickets
+            .iter()
+            .find(|t| t.number == 2)
+            .unwrap();
+        assert!(row.is_unreadable());
+        assert_eq!(row.title, "A new heading");
     }
     #[test]
     fn a_ticket_with_an_invalid_status_keeps_its_history_and_returns_cleanly() {
