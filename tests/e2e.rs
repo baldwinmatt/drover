@@ -9138,6 +9138,74 @@ fn doctor_fix_runs_the_herdr_integration_fix_and_keeps_stdout_the_recheck_array(
     );
 }
 
+#[test]
+fn doctor_fix_vendor_installer_is_gated_probes_install_locations_and_never_runs_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let herdr = bin.join("herdr");
+    std::fs::write(
+        &herdr,
+        "#!/bin/sh\ncase \"$1 $2\" in\n\"--version \") echo 'herdr 0.9.5';;\n\"integration status\") echo 'claude: current (synthetic)';;\n*) exit 1;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Fake HOME: nothing real is probed, installed or written. PATH holds only
+    // the fake Herdr, so claude is missing from PATH.
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["doctor", "--cli", "claude", "--herdr-bin"])
+            .arg(&herdr)
+            .args(extra)
+            .env("PATH", &bin)
+            .env("HOME", &home)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let claude_version = |out: &std::process::Output| {
+        let checks: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "claude version")
+            .unwrap()
+            .clone()
+    };
+    // probe-missing, no --yes: the exact installer is printed and skipped.
+    let plain = run(&[]);
+    assert_eq!(claude_version(&plain)["outcome"], "fail");
+    assert!(
+        !String::from_utf8_lossy(&plain.stderr).contains("$ "),
+        "plain doctor runs nothing"
+    );
+    let skipped = run(&["--fix"]);
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(stderr.contains("https://claude.ai/install.sh"), "{stderr}");
+    assert!(stderr.contains("skipped, needs --yes"), "{stderr}");
+    assert_eq!(claude_version(&skipped)["outcome"], "fail");
+    // --dry-run with --yes shows what would run and runs nothing.
+    let dry = run(&["--fix", "--yes", "--dry-run"]);
+    let stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(stderr.contains("would run: 'bash' '-c'"), "{stderr}");
+    assert!(std::fs::read_dir(&home).unwrap().next().is_none());
+    // probe-found: an executable at a fixed install location is reported, not installed.
+    let installed = home.join(".local/bin/claude");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::write(&installed, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = run(&["--fix", "--yes"]);
+    let stderr = String::from_utf8_lossy(&found.stderr);
+    assert!(stderr.contains("installed but not on PATH"), "{stderr}");
+    assert!(stderr.contains(installed.to_str().unwrap()), "{stderr}");
+    assert!(!stderr.contains("curl"), "{stderr}");
+    assert_eq!(claude_version(&found)["outcome"], "fail");
+}
+
 fn doctor_output(args: &[&str]) -> serde_json::Value {
     let authentication = synthetic_authentication();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))

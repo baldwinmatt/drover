@@ -424,13 +424,7 @@ fn dependency(name: &str, observed: anyhow::Result<String>, method: &str, progra
     if check.outcome != Outcome::Pass {
         // Official standalone installers for the Unix execution hosts supported
         // by Drover. These are displayed options, never diagnostic subprocesses.
-        let installer = match program {
-            "claude" => Some("curl -fsSL https://claude.ai/install.sh | bash"),
-            "codex" => Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-            "opencode" => Some("curl -fsSL https://opencode.ai/v2/install | bash"),
-            _ => None,
-        };
-        if let Some(command) = installer {
+        if let Some(command) = installer(program) {
             check.remedy = Some(command.into());
             check.guidance = Some(format!("Check the execution PATH and reported failure first. If {program} is missing, this optional vendor installer requires curl and the indicated shell on this host. Review the vendor's platform and version choices before installing. Installation does not update an already installed service's captured PATH or establish authentication.{}", if program == "opencode" { " This installer selects OpenCode v2." } else { "" }));
         } else {
@@ -1029,6 +1023,9 @@ pub struct Fix {
     /// `None` runs here; `Some(ssh target)` is shown as a bound ssh command only.
     pub host: Option<String>,
     pub timeout: Duration,
+    /// Set when a vendor CLI already sits at one of its install locations: the
+    /// installer is then reported as "installed but not on PATH", never run.
+    pub installed_at: Option<PathBuf>,
 }
 impl Fix {
     /// The command exactly as it will run (or, for a remote host, be shown).
@@ -1045,12 +1042,66 @@ impl Fix {
     }
 }
 const HERDR_INTEGRATION_TIMEOUT: Duration = Duration::from_secs(60);
+const INSTALLER_TIMEOUT: Duration = Duration::from_secs(300);
+/// The vendors' official standalone installers, shown as remedies and run by
+/// the fix table. One definition so the two can never drift apart.
+pub fn installer(program: &str) -> Option<&'static str> {
+    match program {
+        "claude" => Some("curl -fsSL https://claude.ai/install.sh | bash"),
+        "codex" => Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
+        "opencode" => Some("curl -fsSL https://opencode.ai/v2/install | bash"),
+        _ => None,
+    }
+}
+/// Where each vendor installer puts its executable, relative to HOME. A CLI
+/// found here but missing from PATH is reported, not reinstalled.
+fn install_locations(cli: &str) -> &'static [&'static str] {
+    match cli {
+        "claude" => &[".local/bin/claude", ".claude/local/claude"],
+        "codex" => &[".local/bin/codex", ".codex/bin/codex"],
+        "opencode" => &[".opencode/bin/opencode", ".local/bin/opencode"],
+        _ => &[],
+    }
+}
+fn installed_at(home: &Path, cli: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    install_locations(cli)
+        .iter()
+        .map(|r| home.join(r))
+        .find(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+}
 /// The fix table: check name + outcome (+ the Herdr version check passing on
 /// the same host) to a command. Rows for hosts other than "local" are bound to
 /// ssh for display; the remote Herdr executable is the spoke default `herdr`.
-pub fn plan(checks: &[Check], herdr_bin: &str) -> Vec<Fix> {
+pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> {
     let mut fixes = Vec::new();
     for check in checks {
+        if let Some(cli) = check.check.strip_suffix(" version") {
+            if check.outcome == Outcome::Fail {
+                if let Some(command) = installer(cli) {
+                    let remote = check.host != "local";
+                    fixes.push(Fix {
+                        stage: Stage::VendorInstaller,
+                        class: FixClass::Confirm,
+                        program: "bash".into(),
+                        // pipefail: a failed download must not look like success.
+                        args: vec!["-c".into(), format!("set -o pipefail; {command}")],
+                        host: remote.then(|| check.host.clone()),
+                        timeout: INSTALLER_TIMEOUT,
+                        installed_at: if remote {
+                            None
+                        } else {
+                            home.and_then(|h| installed_at(h, cli))
+                        },
+                    });
+                }
+            }
+            continue;
+        }
         let Some(cli) = check.check.strip_suffix(" session integration") else {
             continue;
         };
@@ -1071,6 +1122,7 @@ pub fn plan(checks: &[Check], herdr_bin: &str) -> Vec<Fix> {
             args: vec!["integration".into(), "install".into(), cli.into()],
             host: remote.then(|| check.host.clone()),
             timeout: HERDR_INTEGRATION_TIMEOUT,
+            installed_at: None,
         });
     }
     order(&mut fixes);
@@ -1180,6 +1232,14 @@ pub async fn execute<R: FixRunner>(
             let _ = writeln!(err, "would run on remote host: {command}");
             continue;
         }
+        if let Some(found) = &fix.installed_at {
+            let _ = writeln!(
+                err,
+                "installed but not on PATH: {} (installer not run; add its directory to PATH)",
+                found.display()
+            );
+            continue;
+        }
         if fix.class == FixClass::Confirm && !yes {
             let _ = writeln!(err, "$ {command}\n  skipped, needs --yes");
             continue;
@@ -1226,12 +1286,21 @@ fn summary(label: &str, checks: &[Check]) -> String {
 /// return the re-check (the stdout array; no new fields).
 pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Write) -> Vec<Check> {
     let observe = o.clone();
-    fix_run(&o, || diagnose(observe.clone()), runner, err).await
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    fix_run(
+        &o,
+        || diagnose(observe.clone()),
+        runner,
+        home.as_deref(),
+        err,
+    )
+    .await
 }
 async fn fix_run<R, D, F>(
     o: &Options,
     mut observe: D,
     runner: &R,
+    home: Option<&Path>,
     err: &mut dyn std::io::Write,
 ) -> Vec<Check>
 where
@@ -1252,7 +1321,7 @@ where
         );
         return before;
     }
-    let fixes = plan(&before, &o.herdr_bin);
+    let fixes = plan(&before, &o.herdr_bin, home);
     if fixes.is_empty() {
         let _ = writeln!(err, "doctor --fix: nothing to fix");
     }
@@ -1872,6 +1941,14 @@ mod tests {
             observations: Vec<Vec<Check>>,
             runner: &Fake,
         ) -> (Vec<Check>, String) {
+            go_in(o, observations, runner, None).await
+        }
+        async fn go_in(
+            o: &Options,
+            observations: Vec<Vec<Check>>,
+            runner: &Fake,
+            home: Option<&Path>,
+        ) -> (Vec<Check>, String) {
             let queue = Mutex::new(observations);
             let mut err = Vec::new();
             let checks = fix_run(
@@ -1886,6 +1963,7 @@ mod tests {
                     std::future::ready(next)
                 },
                 runner,
+                home,
                 &mut err,
             )
             .await;
@@ -1894,7 +1972,7 @@ mod tests {
 
         #[test]
         fn table_maps_a_failed_integration_after_a_passing_herdr_version_to_the_install_command() {
-            let fixes = plan(&broken(&["claude", "codex"]), "/opt/herdr bin");
+            let fixes = plan(&broken(&["claude", "codex"]), "/opt/herdr bin", None);
             assert_eq!(fixes.len(), 2);
             assert_eq!(fixes[0].program, "/opt/herdr bin");
             assert_eq!(fixes[0].args, ["integration", "install", "claude"]);
@@ -1922,15 +2000,15 @@ mod tests {
             none.push(broken(&["/tmp/custom-cli"]));
             none.push(vec![
                 row("herdr version", Outcome::Pass, "local"),
-                row("claude version", Outcome::Fail, "local"),
+                row("claude version", Outcome::Pass, "local"),
                 row("herdr connection", Outcome::Fail, "local"),
                 row("Herdr integration status", Outcome::Fail, "local"),
             ]);
             for checks in none {
-                assert!(plan(&checks, "herdr").is_empty(), "{checks:?}");
+                assert!(plan(&checks, "herdr", None).is_empty(), "{checks:?}");
             }
             // The remedy "rm -rf /" on every row is never part of a command.
-            let fixes = plan(&broken(&["claude"]), "herdr");
+            let fixes = plan(&broken(&["claude"]), "herdr", None);
             assert!(!fixes[0].display().contains("rm"));
         }
         #[test]
@@ -1940,9 +2018,9 @@ mod tests {
                 row("herdr version", Outcome::Fail, "dev@box"),
                 row("claude session integration", Outcome::Fail, "dev@box"),
             ];
-            assert!(plan(&checks, "herdr").is_empty());
+            assert!(plan(&checks, "herdr", None).is_empty());
             checks[1].outcome = Outcome::Pass;
-            let fixes = plan(&checks, "herdr");
+            let fixes = plan(&checks, "herdr", None);
             assert_eq!(fixes.len(), 1);
             assert_eq!(fixes[0].host.as_deref(), Some("dev@box"));
             assert_eq!(
@@ -1959,6 +2037,7 @@ mod tests {
                 args: vec![],
                 host: None,
                 timeout: Duration::from_secs(1),
+                installed_at: None,
             };
             let mut fixes = vec![
                 f(Stage::PathRefresh, "refresh"),
@@ -1997,6 +2076,248 @@ mod tests {
             );
             assert!(err.contains("Before"), "{err}");
             assert!(err.contains("After"), "{err}");
+        }
+        fn missing(clis: &[&str]) -> Vec<Check> {
+            let mut v = vec![row("herdr version", Outcome::Pass, "local")];
+            for cli in clis {
+                v.push(row(&format!("{cli} version"), Outcome::Fail, "local"));
+            }
+            v
+        }
+        fn fake_home_with(relative: &[&str]) -> tempfile::TempDir {
+            use std::os::unix::fs::PermissionsExt;
+            let home = tempfile::tempdir().unwrap();
+            for path in relative {
+                let full = home.path().join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(&full, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            home
+        }
+        #[test]
+        fn installer_rows_use_exactly_the_vendor_commands_and_need_yes() {
+            let home = fake_home_with(&[]);
+            let fixes = plan(
+                &missing(&["claude", "codex", "opencode"]),
+                "herdr",
+                Some(home.path()),
+            );
+            assert_eq!(fixes.len(), 3);
+            for (fix, vendor, command) in [
+                (
+                    &fixes[0],
+                    "claude",
+                    "curl -fsSL https://claude.ai/install.sh | bash",
+                ),
+                (
+                    &fixes[1],
+                    "codex",
+                    "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+                ),
+                (
+                    &fixes[2],
+                    "opencode",
+                    "curl -fsSL https://opencode.ai/v2/install | bash",
+                ),
+            ] {
+                assert_eq!(fix.stage, Stage::VendorInstaller, "{vendor}");
+                assert_eq!(fix.class, FixClass::Confirm, "{vendor}");
+                assert_eq!(fix.host, None);
+                assert_eq!(fix.installed_at, None);
+                assert_eq!(fix.program, "bash");
+                assert_eq!(fix.args, ["-c", &format!("set -o pipefail; {command}")]);
+                assert_eq!(installer(vendor), Some(command));
+            }
+        }
+        #[test]
+        fn probe_missing_still_plans_the_installer_and_probe_found_skips_it() {
+            let home = fake_home_with(&[".local/bin/claude", ".opencode/bin/opencode"]);
+            let fixes = plan(
+                &missing(&["claude", "codex", "opencode"]),
+                "herdr",
+                Some(home.path()),
+            );
+            assert_eq!(
+                fixes[0].installed_at,
+                Some(home.path().join(".local/bin/claude"))
+            );
+            assert_eq!(fixes[1].installed_at, None, "codex is not installed");
+            assert_eq!(
+                fixes[2].installed_at,
+                Some(home.path().join(".opencode/bin/opencode"))
+            );
+        }
+        #[test]
+        fn a_non_executable_file_or_a_directory_is_not_an_install() {
+            let home = fake_home_with(&[]);
+            std::fs::create_dir_all(home.path().join(".local/bin")).unwrap();
+            std::fs::write(home.path().join(".local/bin/claude"), "x").unwrap();
+            std::fs::create_dir_all(home.path().join(".opencode/bin/opencode")).unwrap();
+            let fixes = plan(
+                &missing(&["claude", "opencode"]),
+                "herdr",
+                Some(home.path()),
+            );
+            assert!(fixes.iter().all(|f| f.installed_at.is_none()));
+        }
+        #[test]
+        fn installers_only_for_failed_vendor_version_checks_never_for_herdr_custom_paths_or_unable()
+        {
+            let mut unable = missing(&["claude"]);
+            unable[1].outcome = Outcome::UnableToDetermine;
+            let mut passing = missing(&["claude"]);
+            passing[1].outcome = Outcome::Pass;
+            for checks in [
+                unable,
+                passing,
+                vec![row("herdr version", Outcome::Fail, "local")],
+                vec![row("/opt/custom/claude version", Outcome::Fail, "local")],
+                vec![row("claude authentication", Outcome::Fail, "local")],
+            ] {
+                assert!(plan(&checks, "herdr", None).is_empty(), "{checks:?}");
+            }
+            // The installer does not depend on Herdr passing: it feeds later checks.
+            let only = vec![row("claude version", Outcome::Fail, "local")];
+            assert_eq!(plan(&only, "herdr", None).len(), 1);
+        }
+        #[test]
+        fn remote_installer_rows_are_bound_to_ssh_and_never_probe_this_homes_locations() {
+            let home = fake_home_with(&[".local/bin/claude"]);
+            let mut checks = missing(&["claude"]);
+            for c in &mut checks {
+                c.host = "dev@box".into();
+            }
+            let fixes = plan(&checks, "herdr", Some(home.path()));
+            assert_eq!(fixes.len(), 1);
+            assert_eq!(fixes[0].host.as_deref(), Some("dev@box"));
+            assert_eq!(fixes[0].installed_at, None);
+            assert!(fixes[0].display().starts_with("ssh 'dev@box' "));
+        }
+        #[test]
+        fn installers_run_after_herdr_integration() {
+            let mut checks = missing(&["claude"]);
+            checks.extend(broken(&["codex"]).into_iter().skip(1));
+            let fixes = plan(&checks, "herdr", None);
+            assert_eq!(fixes[0].stage, Stage::HerdrIntegration);
+            assert_eq!(fixes[1].stage, Stage::VendorInstaller);
+        }
+        #[tokio::test]
+        async fn without_yes_an_installer_is_skipped_with_its_command_and_never_run() {
+            let runner = Fake::new(vec![]);
+            let home = fake_home_with(&[]);
+            let o = options(true, false, false, None);
+            let (checks, err) =
+                go_in(&o, vec![missing(&["claude"])], &runner, Some(home.path())).await;
+            assert!(runner.calls().is_empty());
+            assert!(err.contains("skipped, needs --yes"), "{err}");
+            assert!(err.contains("https://claude.ai/install.sh"), "{err}");
+            assert_eq!(
+                checks[1].outcome,
+                Outcome::Fail,
+                "no re-check when nothing ran"
+            );
+        }
+        #[tokio::test]
+        async fn with_yes_a_missing_cli_runs_the_installer_and_rechecks() {
+            let runner = Fake::new(vec![]);
+            let home = fake_home_with(&[]);
+            let o = options(true, true, false, None);
+            let mut after = missing(&["claude"]);
+            after[1].outcome = Outcome::Pass;
+            let (checks, err) = go_in(
+                &o,
+                vec![missing(&["claude"]), after],
+                &runner,
+                Some(home.path()),
+            )
+            .await;
+            assert_eq!(
+                runner.calls(),
+                ["bash -c set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"]
+            );
+            assert_eq!(checks[1].outcome, Outcome::Pass, "{err}");
+            assert!(err.contains("Before") && err.contains("After"), "{err}");
+        }
+        #[tokio::test]
+        async fn a_cli_found_at_an_install_location_reports_not_on_path_and_never_installs() {
+            let runner = Fake::new(vec![]);
+            let home = fake_home_with(&[".local/bin/claude"]);
+            for yes in [false, true] {
+                let o = options(true, yes, false, None);
+                let (checks, err) =
+                    go_in(&o, vec![missing(&["claude"])], &runner, Some(home.path())).await;
+                assert!(runner.calls().is_empty(), "{err}");
+                assert!(err.contains("installed but not on PATH"), "{err}");
+                assert!(
+                    err.contains(&home.path().join(".local/bin/claude").display().to_string()),
+                    "{err}"
+                );
+                assert!(!err.contains("skipped, needs --yes"), "{err}");
+                assert_eq!(checks[1].outcome, Outcome::Fail);
+            }
+            let o = options(true, true, true, None);
+            let (_, err) = go_in(&o, vec![missing(&["claude"])], &runner, Some(home.path())).await;
+            assert!(err.contains("installed but not on PATH"), "{err}");
+            assert!(!err.contains("would run"), "{err}");
+        }
+        #[tokio::test]
+        async fn a_failed_installer_is_reported_and_does_not_stop_later_fixes() {
+            let runner = Fake::new(vec![
+                RunResult::Exited {
+                    code: Some(22),
+                    output: "curl: (22) 404".into(),
+                },
+                RunResult::TimedOut,
+            ]);
+            let home = fake_home_with(&[]);
+            let o = options(true, true, false, None);
+            let (checks, err) = go_in(
+                &o,
+                vec![missing(&["claude", "codex", "opencode"])],
+                &runner,
+                Some(home.path()),
+            )
+            .await;
+            assert_eq!(runner.calls().len(), 3, "{err}");
+            assert!(err.contains("failed (exit 22)"), "{err}");
+            assert!(err.contains("curl: (22) 404"), "{err}");
+            assert!(err.contains("timed out after 300s"), "{err}");
+            assert_eq!(
+                checks[1].outcome,
+                Outcome::Fail,
+                "still failing on the re-check"
+            );
+        }
+        #[test]
+        fn installer_timeout_is_bounded_and_longer_than_a_herdr_fix() {
+            let fixes = plan(&missing(&["claude"]), "herdr", None);
+            assert_eq!(fixes[0].timeout, Duration::from_secs(300));
+        }
+        #[tokio::test]
+        async fn the_system_runner_times_out_a_hung_installer_pipeline_and_kills_its_group() {
+            let reply = SystemRunner
+                .run(
+                    "bash",
+                    &["-c".into(), "set -o pipefail; sleep 30 | cat".into()],
+                    Duration::from_millis(200),
+                )
+                .await;
+            assert!(matches!(reply, RunResult::TimedOut), "{reply:?}");
+        }
+        #[tokio::test]
+        async fn pipefail_makes_a_failed_download_a_failed_installer() {
+            let reply = SystemRunner
+                .run(
+                    "bash",
+                    &["-c".into(), "set -o pipefail; false | cat".into()],
+                    Duration::from_secs(10),
+                )
+                .await;
+            assert!(
+                matches!(reply, RunResult::Exited { code: Some(1), .. }),
+                "{reply:?}"
+            );
         }
         #[tokio::test]
         async fn a_failed_or_timed_out_fix_does_not_stop_the_rest() {
@@ -2044,6 +2365,7 @@ mod tests {
                 args: vec!["--go".into()],
                 host: None,
                 timeout: Duration::from_secs(1),
+                installed_at: None,
             };
             let runner = Fake::new(vec![]);
             let mut err = Vec::new();

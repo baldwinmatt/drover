@@ -89,7 +89,27 @@ impl Observation {
                 crate::doctor::Outcome::UnableToDetermine
             }
         };
-        crate::doctor::Check{check:format!("{} authentication",self.cli),outcome,ok:outcome==crate::doctor::Outcome::Pass,detail:self.reason.clone(),remedy:(!self.login_command.is_empty()).then(||self.login_command.clone()),guidance:Some("Run the login command explicitly on this host if needed, then Re-check. CLI status describes this named process/checkout context; native pane environment parity and successful model access are not established.".into()),host:self.host.clone(),target:Some(self.target.clone()),context:self.context.clone(),method:self.method.clone(),observed_ms:self.observed_ms}
+        // A CLI that is not installed cannot be logged in: point at its installer.
+        let installer = (self.status == Status::Missing)
+            .then(|| crate::doctor::installer(&self.cli))
+            .flatten();
+        let (remedy, guidance) = match installer {
+            Some(command) => (Some(command.to_string()), "The CLI is not installed or not executable on this host. Check the execution PATH first (it may be installed but not on PATH), then install it with the vendor installer, which requires curl and the indicated shell, and Re-check. Login is a separate step you run yourself; CLI status describes this named process/checkout context and successful model access is not established."),
+            None => ((!self.login_command.is_empty()).then(||self.login_command.clone()), "Run the login command explicitly on this host if needed, then Re-check. CLI status describes this named process/checkout context; native pane environment parity and successful model access are not established."),
+        };
+        crate::doctor::Check {
+            check: format!("{} authentication", self.cli),
+            outcome,
+            ok: outcome == crate::doctor::Outcome::Pass,
+            detail: self.reason.clone(),
+            remedy,
+            guidance: Some(guidance.into()),
+            host: self.host.clone(),
+            target: Some(self.target.clone()),
+            context: self.context.clone(),
+            method: self.method.clone(),
+            observed_ms: self.observed_ms,
+        }
     }
 }
 
@@ -1120,6 +1140,46 @@ mod tests {
             classify("claude", Some(0), b"invalid", b"").0,
             Status::UnableToDetermine
         );
+    }
+    #[test]
+    fn a_missing_cli_points_at_the_installer_and_every_other_status_keeps_the_login_command() {
+        let mut o = Observation {
+            status: Status::Missing,
+            cli: "claude".into(),
+            host: "local".into(),
+            target: HerdrTarget::tui("test"),
+            context: "test".into(),
+            context_id: "opaque".into(),
+            executable: None,
+            observed_ms: 10,
+            method: "test".into(),
+            reason: "missing".into(),
+            login_command: "claude auth login".into(),
+            alternative: false,
+        };
+        for (cli, command) in [
+            ("claude", "curl -fsSL https://claude.ai/install.sh | bash"),
+            (
+                "codex",
+                "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            ),
+            (
+                "opencode",
+                "curl -fsSL https://opencode.ai/v2/install | bash",
+            ),
+        ] {
+            o.cli = cli.into();
+            o.login_command = login(cli, None);
+            let check = o.diagnostic_check();
+            assert_eq!(check.remedy.as_deref(), Some(command));
+            assert!(!check.guidance.as_deref().unwrap().contains("login command"));
+            assert!(check.guidance.as_deref().unwrap().contains("not installed"));
+            o.status = Status::SignedOut;
+            let check = o.diagnostic_check();
+            assert_eq!(check.remedy.as_deref(), Some(login(cli, None).as_str()));
+            assert!(check.guidance.as_deref().unwrap().contains("login command"));
+            o.status = Status::Missing;
+        }
     }
     #[test]
     fn freshness_is_strict_and_clock_reversal_never_fresh() {
