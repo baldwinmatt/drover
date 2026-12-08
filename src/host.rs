@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -182,6 +182,8 @@ pub struct Link {
     status_writes: Mutex<()>,
     diagnostic_ssh: bool,
     retired: AtomicBool,
+    /// The protocol in the last Hello this hub accepted; 0 until one was.
+    accepted_protocol: AtomicU64,
     #[cfg(test)]
     checkpoint_reached: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
@@ -246,6 +248,7 @@ impl Link {
             status_writes: Mutex::new(()),
             diagnostic_ssh: false,
             retired: AtomicBool::new(false),
+            accepted_protocol: AtomicU64::new(0),
             #[cfg(test)]
             checkpoint_reached: Mutex::new(None),
         })
@@ -704,6 +707,9 @@ impl Link {
             epoch,
             alive: conn.alive.clone(),
         });
+        if let Some(protocol) = spoke_protocol {
+            self.accepted_protocol.store(protocol, Ordering::SeqCst);
+        }
         self.mark_ok_serial(&spoke_id, session.as_deref(), target.as_ref());
         Ok(conn)
     }
@@ -993,12 +999,15 @@ impl Link {
             .map(|data| peer_build(&data))
     }
 
-    /// The protocol number in the spoke's Hello; `None` if unreachable.
-    pub async fn spoke_protocol(&self) -> Option<u64> {
-        self.call(SpokeRequest::Hello, false, HELLO_TIMEOUT)
-            .await
-            .ok()
-            .and_then(|data| data.get("protocol").and_then(Value::as_u64))
+    /// The protocol in the last Hello this hub accepted from the spoke; `None`
+    /// if none was. It sends nothing: a call here must not change the host's
+    /// state (a dropped link would mark it unreachable), and it is only used to
+    /// word a refusal.
+    pub fn spoke_protocol(&self) -> Option<u64> {
+        match self.accepted_protocol.load(Ordering::SeqCst) {
+            0 => None,
+            protocol => Some(protocol),
+        }
     }
 
     /// Check the link; opens it if needed.
@@ -1311,10 +1320,10 @@ impl Herdr {
     }
 
     /// The spoke's protocol, when this is a remote host that answers.
-    pub async fn spoke_protocol(&self) -> Option<u64> {
+    pub fn spoke_protocol(&self) -> Option<u64> {
         match self {
             Self::Local(_) => None,
-            Self::Remote(link) => link.spoke_protocol().await,
+            Self::Remote(link) => link.spoke_protocol(),
         }
     }
     pub async fn prepare_run(&self, run: &crate::state::Run) -> Result<Vec<String>, HerdrError> {
@@ -2235,6 +2244,41 @@ done
                 "{error:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_recorded_spoke_protocol_is_read_without_a_call_that_could_change_host_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        let used = dir.path().join("used");
+        // One relay answers the handshake and one ping, then exits; every later
+        // relay is dead.
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+[ -e {used:?} ] && exit 1
+: > {used:?}
+for _ in 1 2; do
+ IFS= read -r line
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":5,"spoke_id":"s","herdr_session":"demo"}}}}'
+done
+"#
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        assert_eq!(link.spoke_protocol(), None, "unknown before any Hello");
+        assert!(link.ping().await);
+        assert_eq!(link.spoke_protocol(), Some(5));
+        // The link has since dropped. Formatting a refusal must not probe it
+        // (a failed probe would mark the host unreachable).
+        let before = link.status();
+        assert_eq!(before.state, HostState::Connected);
+        assert_eq!(link.spoke_protocol(), Some(5));
+        assert_eq!(link.status(), before);
+        assert!(link.status().state != HostState::Unreachable);
     }
 
     #[tokio::test]

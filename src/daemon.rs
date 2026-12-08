@@ -5659,7 +5659,6 @@ impl Hub {
             let older_spoke = if remote && run.cli == "claude" {
                 herdr
                     .spoke_protocol()
-                    .await
                     .filter(|protocol| *protocol < u64::from(crate::spoke::PROTOCOL))
             } else {
                 None
