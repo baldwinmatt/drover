@@ -623,7 +623,14 @@ fn authentication_fixture_peer(
             let deadline = Instant::now() + Duration::from_secs(3);
             let stream = loop {
                 match listener.accept() {
-                    Ok((stream, _)) => break stream,
+                    Ok((stream, _)) => {
+                        // An accepted socket inherits the listener's non-blocking
+                        // mode on macOS, which turns the read timeout below into an
+                        // immediate WouldBlock whenever the request has not yet
+                        // arrived (a loaded machine).
+                        stream.set_nonblocking(false).unwrap();
+                        break stream;
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         assert!(
                             Instant::now() < deadline,
