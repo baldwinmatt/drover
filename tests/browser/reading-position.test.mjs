@@ -73,7 +73,7 @@ try {
   const extent=await page.evaluate(()=>{const pane=document.querySelector('#detail');let scroller=pane;while(scroller!==document.body&&!/^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY))scroller=scroller.parentElement;if(scroller===document.body)scroller=document.scrollingElement;return {top:scroller.scrollTop,max:Math.max(0,scroller.scrollHeight-scroller.clientHeight)};});
   check(mode+' shorter content clamps',extent.top,extent.max);
   entries=original.slice();await update();await scrollTo();
-  // Exercise the actual interval-driven history poll, rather than invoking render.
+  // Exercise an interval-driven history poll rather than invoking render directly. This re-arms a COPY of the product's 2 s timer (same callback, same period), so it does not prove the product's own timer is the one armed; that wiring is deliberately not covered here.
   await page.evaluate(()=>{clearInterval(timer);timer=setInterval(()=>refresh(false),2000);});
   const pollBefore=await top('reading-20');entries=[{...original[0],id:'poll-'+mode,label:'Polling insertion'},...entries];
   await page.waitForSelector(`[data-history-entry="poll-${mode}"]`,{timeout:15000});

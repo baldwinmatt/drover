@@ -45,7 +45,7 @@ try {
  page.on('pageerror',error=>errors.push(String(error.stack??error)));
  await page.setRequestInterception(true);page.on('request',guardRequest(errors,async request=>{const url=request.url();if(!url.startsWith('data:')&&new URL(url).origin!==origin){errors.push('Unexpected external request');await request.abort();return;}await request.continue();}));
  await page.goto(origin+'/#ws:wa');await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('.workspace-grid');
- // The page's own two-second poll renders in between the steps below and, on a loaded machine, lands between a programmatic change and its check. Every refresh here is explicit, so stop the poll and drain the read in flight.
+ // The page's own two-second poll renders in between the steps below and, on a loaded machine, lands between a programmatic change and its check. Every refresh here is explicit, so stop the poll and drain the read in flight. Deliberately not covered: focus and open-state survival is checked across `refresh(true)`, not across a poll-driven render.
  await page.evaluate(()=>clearInterval(timer));await page.waitForFunction(()=>refreshing===0);
  const map=(await api('/projects/pa/maps',{host:'local',path:'map.md',workstream_id:'wa'})).map.id;
  await page.evaluate(()=>refresh(true));
