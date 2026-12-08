@@ -1028,9 +1028,23 @@ pub struct Fix {
     pub installed_at: Option<PathBuf>,
     /// Why this fix must not run (HOME unusable, so the install-location probe
     /// cannot be trusted). Reported as a skip even with `--yes`.
-    pub blocked: Option<&'static str>,
+    pub blocked: Option<String>,
+    /// A second command run with the same program only if this one succeeds
+    /// (the PATH refresh: uninstall, then install).
+    pub then: Option<Vec<String>>,
 }
 impl Fix {
+    /// Every command of this fix in run order, as displayed.
+    pub fn commands(&self) -> Vec<String> {
+        let mut commands = vec![self.display()];
+        if let Some(args) = &self.then {
+            let mut second = self.clone();
+            second.args = args.clone();
+            second.then = None;
+            commands.push(second.display());
+        }
+        commands
+    }
     /// The command exactly as it will run (or, for a remote host, be shown).
     pub fn display(&self) -> String {
         let words = std::iter::once(&self.program)
@@ -1046,6 +1060,7 @@ impl Fix {
 }
 const HERDR_INTEGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALLER_TIMEOUT: Duration = Duration::from_secs(300);
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The vendors' official standalone installers, shown as remedies and run by
 /// the fix table. One definition so the two can never drift apart.
 pub fn installer(program: &str) -> Option<&'static str> {
@@ -1081,6 +1096,24 @@ fn installed_at(home: &Path, cli: &str) -> Option<PathBuf> {
 /// the same host) to a command. Rows for hosts other than "local" are bound to
 /// ssh for display; the remote Herdr executable is the spoke default `herdr`.
 pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> {
+    plan_with(checks, herdr_bin, home, None)
+}
+/// What the service PATH refresh needs: the selected state directory, the
+/// drover executable to run, and why it must not run (computed by the caller).
+#[derive(Debug, Clone)]
+pub struct RefreshContext {
+    pub state_dir: PathBuf,
+    pub drover: String,
+    pub blocked: Option<String>,
+}
+/// The check detail that says the invoking PATH resolves the program.
+const PATH_RESOLVES: &str = "verified executable in this invoking process PATH";
+pub fn plan_with(
+    checks: &[Check],
+    herdr_bin: &str,
+    home: Option<&Path>,
+    refresh: Option<&RefreshContext>,
+) -> Vec<Fix> {
     let mut fixes = Vec::new();
     // Unset, empty or relative HOME would probe the wrong tree (or none): an
     // unusable HOME blocks the local installers instead of installing blind.
@@ -1103,9 +1136,10 @@ pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> 
                         } else {
                             usable_home.and_then(|h| installed_at(h, cli))
                         },
-                        blocked: (!remote && usable_home.is_none()).then_some(
-                            "cannot probe install locations: HOME is not an absolute path",
-                        ),
+                        blocked: (!remote && usable_home.is_none()).then(|| {
+                            "cannot probe install locations: HOME is not an absolute path".into()
+                        }),
+                        then: None,
                     });
                 }
             }
@@ -1133,7 +1167,37 @@ pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> 
             timeout: HERDR_INTEGRATION_TIMEOUT,
             installed_at: None,
             blocked: None,
+            then: None,
         });
+    }
+    if let Some(refresh) = refresh {
+        let applies = checks.iter().any(|c| {
+            c.check.starts_with("service PATH: ")
+                && c.outcome == Outcome::Warn
+                && c.host == "local"
+                && c.detail.contains(PATH_RESOLVES)
+        });
+        if applies {
+            let service = |action: &str| {
+                vec![
+                    "service".into(),
+                    action.into(),
+                    "--state-dir".into(),
+                    refresh.state_dir.to_string_lossy().into_owned(),
+                ]
+            };
+            fixes.push(Fix {
+                stage: Stage::PathRefresh,
+                class: FixClass::Confirm,
+                program: refresh.drover.clone(),
+                args: service("uninstall"),
+                host: None,
+                timeout: SERVICE_TIMEOUT,
+                installed_at: None,
+                blocked: refresh.blocked.clone(),
+                then: Some(service("install")),
+            });
+        }
     }
     order(&mut fixes);
     fixes
@@ -1227,23 +1291,50 @@ async fn capture<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, limit: usize)
     }
     kept
 }
-/// True if any local fix actually ran. Progress and results go to `err`.
+/// What `execute` did: whether any local fix ran, and the checks to add to the
+/// re-check for failures that must not be lost (a service left uninstalled).
+#[derive(Debug, Default)]
+pub struct Executed {
+    pub ran: bool,
+    pub failures: Vec<Check>,
+}
+fn report(err: &mut dyn std::io::Write, timeout: Duration, reply: &RunResult) -> bool {
+    match reply {
+        RunResult::Exited { code: Some(0), .. } => {
+            let _ = writeln!(err, "  ok");
+            return true;
+        }
+        RunResult::Exited { code, output } => {
+            let status = code.map_or("signal".to_string(), |c| format!("exit {c}"));
+            let _ = writeln!(err, "  failed ({status}): {}", redact(output, 500));
+        }
+        RunResult::TimedOut => {
+            let _ = writeln!(err, "  timed out after {}s", timeout.as_secs());
+        }
+        RunResult::SpawnFailed(reason) => {
+            let _ = writeln!(err, "  could not start: {}", redact(reason, 300));
+        }
+    }
+    false
+}
+/// Runs the fixes. Progress and results go to `err`.
 pub async fn execute<R: FixRunner>(
     fixes: &[Fix],
     yes: bool,
     dry_run: bool,
     runner: &R,
     err: &mut dyn std::io::Write,
-) -> bool {
-    let mut ran = false;
+) -> Executed {
+    let mut done = Executed::default();
     for fix in fixes {
-        let command = fix.display();
+        let commands = fix.commands();
+        let command = &commands[0];
         if fix.host.is_some() {
             let _ = writeln!(err, "would run on remote host: {command}");
             continue;
         }
-        if let Some(reason) = fix.blocked {
-            let _ = writeln!(err, "$ {command}\n  skipped, {reason}");
+        if let Some(reason) = &fix.blocked {
+            let _ = writeln!(err, "$ {}\n  skipped, {reason}", commands.join("\n$ "));
             continue;
         }
         if let Some(found) = &fix.installed_at {
@@ -1255,32 +1346,46 @@ pub async fn execute<R: FixRunner>(
             continue;
         }
         if fix.class == FixClass::Confirm && !yes {
-            let _ = writeln!(err, "$ {command}\n  skipped, needs --yes");
+            let _ = writeln!(err, "$ {}\n  skipped, needs --yes", commands.join("\n$ "));
             continue;
         }
         if dry_run {
-            let _ = writeln!(err, "would run: {command}");
+            for command in &commands {
+                let _ = writeln!(err, "would run: {command}");
+            }
             continue;
         }
-        let _ = writeln!(err, "$ {command}");
-        ran = true;
-        match runner.run(&fix.program, &fix.args, fix.timeout).await {
-            RunResult::Exited { code: Some(0), .. } => {
-                let _ = writeln!(err, "  ok");
+        // Every command is shown before the first one runs.
+        for command in &commands {
+            let _ = writeln!(err, "$ {command}");
+        }
+        done.ran = true;
+        let first = runner.run(&fix.program, &fix.args, fix.timeout).await;
+        if !report(err, fix.timeout, &first) {
+            if fix.then.is_some() {
+                let _ = writeln!(err, "  not run: the first command failed");
             }
-            RunResult::Exited { code, output } => {
-                let status = code.map_or("signal".to_string(), |c| format!("exit {c}"));
-                let _ = writeln!(err, "  failed ({status}): {}", redact(&output, 500));
-            }
-            RunResult::TimedOut => {
-                let _ = writeln!(err, "  timed out after {}s", fix.timeout.as_secs());
-            }
-            RunResult::SpawnFailed(reason) => {
-                let _ = writeln!(err, "  could not start: {}", redact(&reason, 300));
-            }
+            continue;
+        }
+        let Some(args) = &fix.then else { continue };
+        let _ = writeln!(err, "$ {}", commands[1]);
+        let second = runner.run(&fix.program, args, fix.timeout).await;
+        if !report(err, fix.timeout, &second) {
+            let _ = writeln!(
+                err,
+                "  FAILED: the service was uninstalled and the reinstall failed, so it is now NOT installed. Run: {}",
+                commands[1]
+            );
+            done.failures.push(result(
+                "service PATH refresh",
+                Outcome::Fail,
+                "The service was uninstalled but the reinstall failed; no service is installed for this state directory. Run the remedy to install it again",
+                "Fixed-table service PATH refresh",
+                Some(commands[1].clone()),
+            ));
         }
     }
-    ran
+    done
 }
 /// Exit status rule: nonzero iff a Fail or Unable result remains.
 pub fn unresolved(checks: &[Check]) -> bool {
@@ -1301,11 +1406,24 @@ fn summary(label: &str, checks: &[Check]) -> String {
 pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Write) -> Vec<Check> {
     let observe = o.clone();
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    // The refresh only exists for an explicit local --fix with a state directory.
+    let refresh = match (&o.state_dir, o.fix) {
+        (Some(dir), true) => Some(RefreshContext {
+            state_dir: dir.clone(),
+            drover: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_owned))
+                .unwrap_or_else(|| "drover".into()),
+            blocked: crate::service::path_refresh_blocker(dir).await,
+        }),
+        _ => None,
+    };
     fix_run(
         &o,
         || diagnose(observe.clone()),
         runner,
         home.as_deref(),
+        refresh.as_ref(),
         err,
     )
     .await
@@ -1315,6 +1433,7 @@ async fn fix_run<R, D, F>(
     mut observe: D,
     runner: &R,
     home: Option<&Path>,
+    refresh: Option<&RefreshContext>,
     err: &mut dyn std::io::Write,
 ) -> Vec<Check>
 where
@@ -1335,18 +1454,19 @@ where
         );
         return before;
     }
-    let fixes = plan(&before, &o.herdr_bin, home);
+    let fixes = plan_with(&before, &o.herdr_bin, home, refresh);
     if fixes.is_empty() {
         let _ = writeln!(err, "doctor --fix: nothing to fix");
     }
-    let ran = execute(&fixes, o.yes, o.dry_run, runner, err).await;
+    let executed = execute(&fixes, o.yes, o.dry_run, runner, err).await;
     if o.host.is_some() {
         let _ = writeln!(err, "remote fixes not performed");
     }
-    if !ran {
+    if !executed.ran {
         return before;
     }
-    let after = observe().await;
+    let mut after = observe().await;
+    after.extend(executed.failures);
     let _ = writeln!(err, "{}", summary("Before", &before));
     let _ = writeln!(err, "{}", summary("After", &after));
     after
@@ -1963,6 +2083,15 @@ mod tests {
             runner: &Fake,
             home: Option<&Path>,
         ) -> (Vec<Check>, String) {
+            go_full(o, observations, runner, home, None).await
+        }
+        async fn go_full(
+            o: &Options,
+            observations: Vec<Vec<Check>>,
+            runner: &Fake,
+            home: Option<&Path>,
+            refresh: Option<&RefreshContext>,
+        ) -> (Vec<Check>, String) {
             let queue = Mutex::new(observations);
             let mut err = Vec::new();
             let checks = fix_run(
@@ -1978,6 +2107,7 @@ mod tests {
                 },
                 runner,
                 home,
+                refresh,
                 &mut err,
             )
             .await;
@@ -2053,6 +2183,7 @@ mod tests {
                 timeout: Duration::from_secs(1),
                 installed_at: None,
                 blocked: None,
+                then: None,
             };
             let mut fixes = vec![
                 f(Stage::PathRefresh, "refresh"),
@@ -2345,6 +2476,190 @@ mod tests {
                 }
             }
         }
+        fn service_warn(program: &str, resolves: bool) -> Check {
+            let mut c = row(&format!("service PATH: {program}"), Outcome::Warn, "local");
+            c.detail = if resolves {
+                "Missing from captured service PATH; verified executable in this invoking process PATH: /x/claude. This does not prove the owner's interactive shell context".into()
+            } else {
+                "Missing from captured service PATH; no verified alternative in this invoking process. No shell profiles were read".into()
+            };
+            c
+        }
+        fn refresh_context(blocked: Option<&str>) -> RefreshContext {
+            RefreshContext {
+                state_dir: PathBuf::from("/state dir"),
+                drover: "/bin/drover".into(),
+                blocked: blocked.map(Into::into),
+            }
+        }
+        #[test]
+        fn path_refresh_row_exists_only_when_the_invoking_path_resolves_the_program() {
+            let context = refresh_context(None);
+            let plan_for = |checks: Vec<Check>| plan_with(&checks, "herdr", None, Some(&context));
+            // Resolves: one Confirm row, uninstall then install, as argv.
+            let fixes = plan_for(vec![
+                service_warn("claude", true),
+                service_warn("codex", true),
+            ]);
+            assert_eq!(fixes.len(), 1, "one refresh however many programs warn");
+            assert_eq!(fixes[0].stage, Stage::PathRefresh);
+            assert_eq!(fixes[0].class, FixClass::Confirm);
+            assert_eq!(fixes[0].program, "/bin/drover");
+            assert_eq!(
+                fixes[0].args,
+                ["service", "uninstall", "--state-dir", "/state dir"]
+            );
+            assert_eq!(
+                fixes[0].then.as_deref().unwrap(),
+                ["service", "install", "--state-dir", "/state dir"]
+            );
+            assert_eq!(
+                fixes[0].commands(),
+                [
+                    "'/bin/drover' 'service' 'uninstall' '--state-dir' '/state dir'",
+                    "'/bin/drover' 'service' 'install' '--state-dir' '/state dir'"
+                ]
+            );
+            // Does not resolve, passing, failing, remote, or no context: no row.
+            assert!(plan_for(vec![service_warn("claude", false)]).is_empty());
+            let mut pass = service_warn("claude", true);
+            pass.outcome = Outcome::Pass;
+            assert!(plan_for(vec![pass]).is_empty());
+            let mut fail = service_warn("claude", true);
+            fail.outcome = Outcome::Fail;
+            assert!(plan_for(vec![fail]).is_empty());
+            let mut remote = service_warn("claude", true);
+            remote.host = "dev@box".into();
+            assert!(plan_for(vec![remote]).is_empty());
+            assert!(plan(&[service_warn("claude", true)], "herdr", None).is_empty());
+            // It runs after the installers.
+            let mut checks = missing(&["claude"]);
+            checks.push(service_warn("claude", true));
+            let stages: Vec<_> = plan_with(&checks, "herdr", None, Some(&context))
+                .iter()
+                .map(|f| f.stage)
+                .collect();
+            assert_eq!(stages, [Stage::VendorInstaller, Stage::PathRefresh]);
+        }
+        #[tokio::test]
+        async fn path_refresh_needs_yes_prints_both_commands_first_and_runs_in_order() {
+            let context = refresh_context(None);
+            let observations = vec![vec![service_warn("claude", true)], vec![]];
+            let runner = Fake::new(vec![]);
+            // No --yes: both printed, nothing runs.
+            let o = options(true, false, false, None);
+            let (_, err) = go_full(&o, observations.clone(), &runner, None, Some(&context)).await;
+            assert!(runner.calls().is_empty(), "{err}");
+            assert!(err.contains("service' 'uninstall'") && err.contains("service' 'install'"));
+            assert!(err.contains("skipped, needs --yes"), "{err}");
+            // --dry-run: would run, both.
+            let o = options(true, true, true, None);
+            let (_, err) = go_full(&o, observations.clone(), &runner, None, Some(&context)).await;
+            assert!(runner.calls().is_empty(), "{err}");
+            assert_eq!(err.matches("would run: ").count(), 2, "{err}");
+            // --yes: uninstall then install, both shown before either result.
+            let o = options(true, true, false, None);
+            let (checks, err) = go_full(&o, observations, &runner, None, Some(&context)).await;
+            assert_eq!(
+                runner.calls(),
+                [
+                    "/bin/drover service uninstall --state-dir /state dir",
+                    "/bin/drover service install --state-dir /state dir"
+                ]
+            );
+            let first_result = err.find("  ok").unwrap();
+            assert!(err[..first_result].contains("'uninstall'"), "{err}");
+            assert!(err[..first_result].contains("'install'"), "{err}");
+            assert!(!unresolved(&checks), "{checks:?}");
+        }
+        #[tokio::test]
+        async fn path_refresh_skips_with_the_reason_and_runs_nothing_even_with_yes() {
+            let context = refresh_context(Some(
+                "selected state is held by a hub outside its installed service; stop it explicitly first",
+            ));
+            let runner = Fake::new(vec![]);
+            let o = options(true, true, false, None);
+            let (_, err) = go_full(
+                &o,
+                vec![vec![service_warn("claude", true)]],
+                &runner,
+                None,
+                Some(&context),
+            )
+            .await;
+            assert!(runner.calls().is_empty(), "{err}");
+            assert!(
+                err.contains("skipped, selected state is held by a hub outside"),
+                "{err}"
+            );
+            assert!(!err.contains("needs --yes"), "{err}");
+        }
+        #[tokio::test]
+        async fn a_failed_uninstall_stops_before_install() {
+            let context = refresh_context(None);
+            let runner = Fake::new(vec![RunResult::Exited {
+                code: Some(1),
+                output: "no service is installed".into(),
+            }]);
+            let o = options(true, true, false, None);
+            let (checks, err) = go_full(
+                &o,
+                vec![vec![service_warn("claude", true)], vec![]],
+                &runner,
+                None,
+                Some(&context),
+            )
+            .await;
+            assert_eq!(runner.calls().len(), 1, "{err}");
+            assert!(err.contains("failed (exit 1)"), "{err}");
+            assert!(err.contains("not run"), "{err}");
+            assert!(
+                !err.contains("FAILED"),
+                "the service is still installed: {err}"
+            );
+            assert!(checks.iter().all(|c| c.check != "service PATH refresh"));
+        }
+        #[tokio::test]
+        async fn a_failed_install_after_uninstall_is_loud_and_keeps_the_exit_nonzero() {
+            let context = refresh_context(None);
+            let runner = Fake::new(vec![
+                RunResult::Exited {
+                    code: Some(0),
+                    output: String::new(),
+                },
+                RunResult::Exited {
+                    code: Some(1),
+                    output: "unit exists".into(),
+                },
+            ]);
+            let o = options(true, true, false, None);
+            // Every later check passes (no service installed, so no warning).
+            let (checks, err) = go_full(
+                &o,
+                vec![
+                    vec![service_warn("claude", true)],
+                    vec![row("service environment", Outcome::Pass, "local")],
+                ],
+                &runner,
+                None,
+                Some(&context),
+            )
+            .await;
+            assert_eq!(runner.calls().len(), 2, "{err}");
+            assert!(err.contains("FAILED"), "{err}");
+            assert!(err.contains("NOT installed"), "{err}");
+            assert!(err.contains("unit exists"), "{err}");
+            let lost = checks
+                .iter()
+                .find(|c| c.check == "service PATH refresh")
+                .unwrap();
+            assert_eq!(lost.outcome, Outcome::Fail);
+            assert_eq!(
+                lost.remedy.as_deref(),
+                Some("'/bin/drover' 'service' 'install' '--state-dir' '/state dir'")
+            );
+            assert!(unresolved(&checks), "exit must be nonzero");
+        }
         #[test]
         fn installer_timeout_is_bounded_and_longer_than_a_herdr_fix() {
             let fixes = plan(&missing(&["claude"]), "herdr", None);
@@ -2423,16 +2738,19 @@ mod tests {
                 timeout: Duration::from_secs(1),
                 installed_at: None,
                 blocked: None,
+                then: None,
             };
             let runner = Fake::new(vec![]);
             let mut err = Vec::new();
-            let ran = execute(std::slice::from_ref(&fix), false, false, &runner, &mut err).await;
+            let ran = execute(std::slice::from_ref(&fix), false, false, &runner, &mut err)
+                .await
+                .ran;
             assert!(!ran);
             assert!(runner.calls().is_empty());
             let text = String::from_utf8(err).unwrap();
             assert!(text.contains("skipped, needs --yes"), "{text}");
             let mut err = Vec::new();
-            let ran = execute(&[fix], true, false, &runner, &mut err).await;
+            let ran = execute(&[fix], true, false, &runner, &mut err).await.ran;
             assert!(ran);
             assert_eq!(runner.calls(), ["installer --go"]);
         }

@@ -682,6 +682,35 @@ async fn refuse_foreign_hub(value: &Installation) -> Result<()> {
     authenticated.context("selected state is locked but its service ownership could not be authenticated; wait for startup or stop the unmanaged hub explicitly")?
 }
 
+/// Why `doctor --fix` must not refresh this state's service PATH (uninstall,
+/// then install), or `None` when it may. Read-only: it never changes the unit.
+pub async fn path_refresh_blocker(dir: &Path) -> Option<String> {
+    path_refresh_blocker_with(dir, |value| async move { refuse_foreign_hub(&value).await }).await
+}
+async fn path_refresh_blocker_with<F, Fut>(dir: &Path, owner: F) -> Option<String>
+where
+    F: FnOnce(Installation) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let dir = match crate::startup::directory(dir) {
+        Ok(dir) => dir,
+        Err(error) => return Some(format!("state directory unavailable: {error:#}")),
+    };
+    let value = match installation(&dir) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Some("no service is installed for this state directory".into()),
+        Err(error) => return Some(format!("installation could not be verified: {error:#}")),
+    };
+    // A free hub lock means no hub at all; a held one must be the service's own.
+    match crate::startup::lock_hub(&value.state_dir) {
+        Ok(lock) => {
+            drop(lock);
+            None
+        }
+        Err(_) => owner(value).await.err().map(|error| format!("{error:#}")),
+    }
+}
+
 /// Called while the selected-state open coordination lock is already held.
 /// Some means service ownership applies: never fall back to an unmanaged hub.
 pub async fn open_installed(dir: &Path) -> Result<Option<String>> {
@@ -982,6 +1011,33 @@ mod tests {
         )
         .unwrap();
         (dir, value)
+    }
+    #[tokio::test]
+    async fn path_refresh_blocker_covers_not_installed_free_lock_and_a_foreign_hub() {
+        // Not installed.
+        let empty = tempfile::tempdir().unwrap();
+        let reason = path_refresh_blocker(empty.path()).await.unwrap();
+        assert!(reason.contains("no service is installed"), "{reason}");
+        // Installed, no hub: may refresh. Owner is never consulted.
+        let (dir, _value) = fixture();
+        let never = |_| async { panic!("owner must not be asked when the lock is free") };
+        assert_eq!(path_refresh_blocker_with(dir.path(), never).await, None);
+        // An unmanaged hub holds the lock: skip with the owner's reason.
+        let _hub = crate::startup::lock_hub(dir.path()).unwrap();
+        let foreign = |_| async {
+            Err(anyhow::anyhow!(
+                "held by a hub outside its installed service"
+            ))
+        };
+        let reason = path_refresh_blocker_with(dir.path(), foreign)
+            .await
+            .unwrap();
+        assert!(reason.contains("outside its installed service"), "{reason}");
+        // The service's own hub holds it: may refresh.
+        assert_eq!(
+            path_refresh_blocker_with(dir.path(), |_| async { Ok(()) }).await,
+            None
+        );
     }
     fn tool(path: &Path) {
         std::fs::write(path, "#!/bin/sh\nprintf '%s' '{\"panes\":[]}'\n").unwrap();

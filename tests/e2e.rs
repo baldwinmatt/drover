@@ -9230,6 +9230,23 @@ fn doctor_fix_vendor_installer_is_gated_probes_install_locations_and_never_runs_
     assert_eq!(claude_version(&found)["outcome"], "fail");
 }
 
+#[test]
+fn doctor_fix_leaves_a_state_without_a_service_alone_even_with_yes() {
+    // No installation: no service PATH warning, so no PATH refresh is planned
+    // and nothing here reaches launchd or systemd.
+    let state = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args(["doctor", "--cli", "claude", "--fix", "--yes", "--state-dir"])
+        .arg(state.path())
+        .env("PATH", state.path())
+        .env("HOME", state.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("'service' 'uninstall'"), "{stderr}");
+    assert!(!stderr.contains("'service' 'install'"), "{stderr}");
+}
+
 fn doctor_output(args: &[&str]) -> serde_json::Value {
     let authentication = synthetic_authentication();
     let output = Command::new(env!("CARGO_BIN_EXE_drover"))
