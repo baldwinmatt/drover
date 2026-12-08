@@ -1107,8 +1107,44 @@ fn nothing_sent(kind: &str) -> Option<String> {
     Some(format!("Nothing was sent: {reason}"))
 }
 
+/// The most characters of a run's name shown in its Herdr tab label.
+const TAB_NAME_CHARS: usize = 48;
+
+/// The run's name as it is shown in the Drover UI, made safe for a tab label:
+/// control characters dropped, whitespace collapsed, at most [`TAB_NAME_CHARS`]
+/// characters (cut on a character boundary, marked with an ellipsis).
+fn tab_name(run: &Run) -> String {
+    let name = run.display_name();
+    let mut words = name
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if words.chars().count() > TAB_NAME_CHARS {
+        words = words.chars().take(TAB_NAME_CHARS - 1).collect::<String>() + "\u{2026}";
+    }
+    if words.is_empty() {
+        cli_label(&run.cli).to_string()
+    } else {
+        words
+    }
+}
+
+/// The label a new run's launch tab is created with: the friendly name the
+/// Drover UI shows, then the immutable run ID in brackets. The ID keeps the
+/// label unique (two runs may share a name) so an unconfirmed create can still
+/// be found by label; it is recorded in `Run::tab_label` because the name can
+/// change afterwards. Renaming a run does not rename a tab that exists.
 fn launch_tab_label(run: &Run) -> String {
-    format!("{} {}", run.cli, run.id)
+    format!("{} [{}]", tab_name(run), run.id)
+}
+
+/// The label an unconfirmed launch create is looked up by.
+fn recorded_launch_tab_label(run: &Run) -> String {
+    run.tab_label
+        .clone()
+        .unwrap_or_else(|| format!("{} {}", run.cli, run.id))
 }
 
 fn cli_label(cli: &str) -> &str {
@@ -2485,7 +2521,7 @@ impl Hub {
                 .map_err(|e| anyhow::anyhow!(e.message))?;
             if run.pane_id.is_none() {
                 if let Some(tab) = endpoint
-                    .find_tab_pane(&continuation_label(&run))
+                    .find_tab_pane(&recorded_continuation_label(&run))
                     .await
                     .map_err(|e| anyhow::anyhow!(e.message))?
                 {
@@ -5769,6 +5805,16 @@ impl Hub {
             return fail(detail, true);
         }
         let label = continuation_label(&run);
+        // Recorded before the request: the name can change before an
+        // unconfirmed create is looked up, and the lookup must use this label.
+        let is_resume = resume_request(&run).is_some();
+        self.set(&run.id, |r| {
+            if is_resume {
+                r.resume_tab_label = Some(label.clone());
+            } else {
+                r.tab_label = Some(label.clone());
+            }
+        });
         let tab = match herdr
             .create_tab(
                 crate::host::RequestIdentity {
@@ -7956,7 +8002,7 @@ impl Hub {
                 return; // the link dropped again; try next time
             };
             let herdr = Herdr::Remote(link.clone());
-            let label = launch_tab_label(&run);
+            let label = recorded_launch_tab_label(&run);
             let cli = cli_label(&run.cli);
             let update = |status: RunStatus, detail: String, tab: Option<NewTab>| {
                 let same_pane = tab
@@ -8064,14 +8110,31 @@ fn record_line_limit_refusal(run: &mut Run, resumed: bool, message: &str) {
     );
 }
 
-fn continuation_label(run: &Run) -> String {
-    match run
-        .continuations
+/// The request of the latest continuation when it is a resume.
+fn resume_request(run: &Run) -> Option<&str> {
+    run.continuations
         .last()
         .filter(|a| a.preview.action == crate::continuation::Action::Resume)
-    {
-        Some(a) => format!("{} {} resume {}", run.cli, run.id, a.request_id),
-        None => format!("{} {}", run.cli, run.id),
+        .map(|a| a.request_id.as_str())
+}
+
+/// The label the next create for this run uses: a resume tab adds the request.
+fn continuation_label(run: &Run) -> String {
+    match resume_request(run) {
+        Some(request) => format!("{} resume {request}", launch_tab_label(run)),
+        None => launch_tab_label(run),
+    }
+}
+
+/// The label the latest create for this run was made with, for finding a tab
+/// whose creation outcome is unknown.
+fn recorded_continuation_label(run: &Run) -> String {
+    match resume_request(run) {
+        Some(request) => run
+            .resume_tab_label
+            .clone()
+            .unwrap_or_else(|| format!("{} {} resume {request}", run.cli, run.id)),
+        None => recorded_launch_tab_label(run),
     }
 }
 
@@ -11052,6 +11115,56 @@ fn release_error_is_permanent(error: &HerdrError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tab_label_is_the_friendly_name_then_the_run_id_and_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+        // Generated when the owner gave none, as the UI shows it.
+        assert_eq!(
+            super::launch_tab_label(&run),
+            format!("{} [{}]", run.display_name(), run.id)
+        );
+        assert!(super::launch_tab_label(&run).starts_with("Agent 1 ["));
+        let named = |name: &str| {
+            let mut r = run.clone();
+            r.custom_name = Some(name.into());
+            r
+        };
+        // Control characters go, whitespace collapses, the ID is never cut.
+        let messy = named("Fix\u{1b}[31m  the\n\tbug");
+        assert_eq!(
+            super::launch_tab_label(&messy),
+            format!("Fix[31m the bug [{}]", run.id)
+        );
+        let long = named(&"\u{e9}".repeat(200));
+        let label = super::launch_tab_label(&long);
+        assert_eq!(label.chars().count(), 48 + 2 + run.id.chars().count() + 1);
+        assert!(
+            label.ends_with(&format!("\u{2026} [{}]", run.id)),
+            "{label}"
+        );
+        // A name of only control characters falls back to the CLI's name.
+        assert_eq!(
+            super::launch_tab_label(&named("\u{7}\u{7}")),
+            format!("Codex [{}]", run.id)
+        );
+        // Without a recorded label an older run is found by its old label; the
+        // recorded one wins after a rename.
+        assert_eq!(
+            super::recorded_launch_tab_label(&run),
+            format!("codex {}", run.id)
+        );
+        let mut recorded = run.clone();
+        recorded.tab_label = Some(super::launch_tab_label(&run));
+        recorded.custom_name = Some("Renamed".into());
+        assert_eq!(
+            super::recorded_launch_tab_label(&recorded),
+            format!("Agent 1 [{}]", run.id)
+        );
+    }
     #[tokio::test]
     async fn state_and_socket_locks_keep_their_own_failure_wording() {
         let dir = tempfile::tempdir().unwrap();

@@ -219,6 +219,15 @@ pub struct Run {
     /// host, missing checkout). The ticket stays claimed in its map.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_abandoned: bool,
+    /// The label this run's launch tab was created with, recorded before the
+    /// request so an unconfirmed create can be looked up by it later even after
+    /// the run is renamed. `None` for a run launched before this was recorded
+    /// (its label was `<cli> <run id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_label: Option<String>,
+    /// The same for the tab of the latest resume attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_tab_label: Option<String>,
     #[serde(default)]
     pub agent_kind: AgentKind,
     #[serde(default)]
@@ -1524,6 +1533,8 @@ impl Store {
             no_herdr_launch_attempt: false,
             start_refused_before_input: false,
             claim_abandoned: false,
+            tab_label: None,
+            resume_tab_label: None,
             agent_kind: launch.as_ref().map(|l| l.agent_kind).unwrap_or_default(),
             kind_number: 0,
             custom_name: None,

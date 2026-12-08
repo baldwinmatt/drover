@@ -1503,8 +1503,123 @@ fn created_tabs_with_malformed_or_signal_lost_replies_remain_inspectable_without
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The label of every `tab create` the fake Herdr logged, in order.
+fn created_tab_labels(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once("tab create").map(|(_, rest)| rest))
+        .filter_map(|rest| rest.split_once(" --label ").map(|(_, label)| label))
+        .filter_map(|label| {
+            label
+                .split_once(" --no-focus")
+                .map(|(label, _)| label.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn local_tabs_carry_the_friendly_run_name_and_two_same_cli_runs_stay_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let mut ids = Vec::new();
+    for (cli, kind) in [
+        ("claude", "review"),
+        ("claude", "design"),
+        ("codex", "review"),
+        ("opencode", "research"),
+    ] {
+        let (st, v) = post(
+            &h,
+            &cookie,
+            &format!("/api/workstreams/{ws}/runs"),
+            &serde_json::json!({"cwd":dir.path(),"cli":cli,"agent_kind":kind}).to_string(),
+        );
+        assert_eq!(st, 200, "{v}");
+        ids.push(v["run"]["id"].as_str().unwrap().to_string());
+        let wanted = ids.len();
+        wait_until("the tab to be created", || {
+            count(&log, "tab create") == wanted
+        });
+    }
+    let labels = created_tab_labels(&log);
+    let names = ["Review 1", "Design 1", "Review 2", "Research 1"];
+    assert_eq!(labels.len(), 4, "{labels:?}");
+    for ((label, id), name) in labels.iter().zip(&ids).zip(names) {
+        assert_eq!(label, &format!("{name} [{id}]"));
+    }
+    let unique: std::collections::BTreeSet<_> = labels.iter().collect();
+    assert_eq!(unique.len(), 4, "every tab label is distinct: {labels:?}");
+    // The hub recorded the label it used, for finding an unconfirmed create.
+    let state = json(&std::fs::read_to_string(dir.path().join("state.json")).unwrap());
+    let recorded = state["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == ids[0].as_str())
+        .unwrap();
+    assert_eq!(recorded["tab_label"], format!("Review 1 [{}]", ids[0]));
+}
+
+#[test]
+fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "connected", |h| {
+        h["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let mut ids = Vec::new();
+    for kind in ["review", "design"] {
+        let (st, v) = post(
+            &r.hub,
+            &r.cookie,
+            &format!("/api/workstreams/{ws}/runs"),
+            &serde_json::json!({"cwd":"/tmp","host":"linux","agent_kind":kind}).to_string(),
+        );
+        assert_eq!(st, 200, "{v}");
+        ids.push(v["run"]["id"].as_str().unwrap().to_string());
+        let wanted = ids.len();
+        wait_until("the remote tab to be created", || {
+            count(&r.spoke_log, "tab create") == wanted
+        });
+    }
+    let labels = created_tab_labels(&r.spoke_log);
+    assert_eq!(
+        labels,
+        vec![
+            format!("Review 1 [{}]", ids[0]),
+            format!("Design 1 [{}]", ids[1])
+        ]
+    );
+    // A later rename is a Drover-only edit: it sends nothing to Herdr, so no
+    // other tab (this run's own included) is touched.
+    let before = count(&r.spoke_log, "tab ");
+    let (st, _) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/runs/{}/name", ids[0]),
+        r#"{"agent_kind":"review","custom_name":"Security audit"}"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        run_view(&r.hub, &r.cookie, &ids[0])["custom_name"],
+        "Security audit"
+    );
+    assert_eq!(count(&r.spoke_log, "tab "), before);
+    assert_eq!(count(&r.spoke_log, "rename"), 0);
+}
+
 #[test]
 fn remote_tab_reconciliation_uses_the_recorded_run_cli_label() {
+    // A run launched before the label was recorded has none, and is looked up
+    // by its original `<cli> <run id>` label.
     let mut r = remote(&[("FAKE_HERDR_TAB_RESULT", "bad_output")]);
     wait_host(&r.hub, &r.cookie, "remote host connected", |host| {
         host["state"] == "connected"
@@ -1524,6 +1639,7 @@ fn remote_tab_reconciliation_uses_the_recorded_run_cli_label() {
     store
         .update_run(id, |run| {
             run.cli = "codex".into();
+            run.tab_label = None;
             run.pane_id = None;
             run.terminal_id = None;
             run.detail = "Awaiting reconciler".into();
@@ -1532,6 +1648,62 @@ fn remote_tab_reconciliation_uses_the_recorded_run_cli_label() {
     drop(store);
     let mut panes = json(&std::fs::read_to_string(&r.panes).unwrap());
     panes["tabs"][0]["label"] = serde_json::json!(format!("codex {id}"));
+    write_pane_snapshot(&r.panes, panes.to_string()).unwrap();
+
+    r.hub = start_remote_hub(&hub_dir, &r.spoke, &[]);
+    r.cookie = login(&r.hub);
+    wait_until("tab outcome reconciled after restart", || {
+        run_view(&r.hub, &r.cookie, id)["detail"] != "Awaiting reconciler"
+    });
+    let run = run_view(&r.hub, &r.cookie, id);
+    assert_eq!(run["pane_id"], "w1:p9", "{run}");
+    assert_eq!(count(&r.spoke_log, "agent start"), 0);
+}
+
+#[test]
+fn remote_tab_reconciliation_uses_the_recorded_label_after_the_run_is_renamed() {
+    let mut r = remote(&[("FAKE_HERDR_TAB_RESULT", "bad_output")]);
+    wait_host(&r.hub, &r.cookie, "remote host connected", |host| {
+        host["state"] == "connected"
+    });
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, response) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let id = response["run"]["id"].as_str().unwrap();
+    wait_until("ambiguous tab recorded", || {
+        run_view(&r.hub, &r.cookie, id)["status"] == "unknown"
+    });
+    let (st, _) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/runs/{id}/name"),
+        r#"{"agent_kind":"none","custom_name":"Renamed after launch"}"#,
+    );
+    assert_eq!(st, 200);
+    r.hub.child.kill().unwrap();
+    r.hub.child.wait().unwrap();
+
+    let hub_dir = r._dir.path().join("hub");
+    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let recorded = store
+        .data
+        .runs
+        .iter()
+        .find(|run| run.id == id)
+        .unwrap()
+        .tab_label
+        .clone()
+        .expect("the launch recorded its tab label");
+    assert!(recorded.starts_with("Agent 1 ["), "{recorded}");
+    store
+        .update_run(id, |run| {
+            run.pane_id = None;
+            run.terminal_id = None;
+            run.detail = "Awaiting reconciler".into();
+        })
+        .unwrap();
+    drop(store);
+    let mut panes = json(&std::fs::read_to_string(&r.panes).unwrap());
+    panes["tabs"][0]["label"] = serde_json::json!(recorded);
     write_pane_snapshot(&r.panes, panes.to_string()).unwrap();
 
     r.hub = start_remote_hub(&hub_dir, &r.spoke, &[]);
