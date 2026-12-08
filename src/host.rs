@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -182,8 +182,10 @@ pub struct Link {
     status_writes: Mutex<()>,
     diagnostic_ssh: bool,
     retired: AtomicBool,
-    /// The protocol in the last Hello this hub accepted; 0 until one was.
-    accepted_protocol: AtomicU64,
+    /// The spoke identity and protocol of the last Hello this hub accepted;
+    /// cleared when a Hello is refused, and read only while that identity is
+    /// still the pinned one.
+    accepted_protocol: Mutex<Option<(String, u64)>>,
     #[cfg(test)]
     checkpoint_reached: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
@@ -248,7 +250,7 @@ impl Link {
             status_writes: Mutex::new(()),
             diagnostic_ssh: false,
             retired: AtomicBool::new(false),
-            accepted_protocol: AtomicU64::new(0),
+            accepted_protocol: Mutex::new(None),
             #[cfg(test)]
             checkpoint_reached: Mutex::new(None),
         })
@@ -636,6 +638,7 @@ impl Link {
         };
         let spoke_protocol = hello.data.get("protocol").and_then(Value::as_u64);
         if hello.ok && !crate::spoke::accepts_protocol(spoke_protocol) {
+            *self.accepted_protocol.lock().unwrap() = None;
             return Err(CallErr::NotSent(format!(
                 "the spoke speaks protocol {} ({}) but this hub needs protocol {} through {} ({}); \
                  upgrade Drover on the older of the hub and the spoke so both run the same version",
@@ -653,6 +656,7 @@ impl Link {
                 .and_then(Value::as_str)
                 .is_none_or(|s| s.is_empty())
         {
+            *self.accepted_protocol.lock().unwrap() = None;
             return Err(CallErr::NotSent(
                 "the spoke handshake is incompatible or incomplete".into(),
             ));
@@ -686,6 +690,7 @@ impl Link {
                     "{} now answers as {spoke_id}, not the {p} it was bound to. Rebind to trust the new spoke.",
                     self.cfg.target
                 );
+                *self.accepted_protocol.lock().unwrap() = None;
                 self.mark_down_as_serial(HostState::IdentityMismatch, &msg, Some(&spoke_id));
                 return Err(CallErr::NotSent(msg));
             }
@@ -707,9 +712,8 @@ impl Link {
             epoch,
             alive: conn.alive.clone(),
         });
-        if let Some(protocol) = spoke_protocol {
-            self.accepted_protocol.store(protocol, Ordering::SeqCst);
-        }
+        *self.accepted_protocol.lock().unwrap() =
+            spoke_protocol.map(|protocol| (spoke_id.clone(), protocol));
         self.mark_ok_serial(&spoke_id, session.as_deref(), target.as_ref());
         Ok(conn)
     }
@@ -999,15 +1003,14 @@ impl Link {
             .map(|data| peer_build(&data))
     }
 
-    /// The protocol in the last Hello this hub accepted from the spoke; `None`
-    /// if none was. It sends nothing: a call here must not change the host's
+    /// The protocol in the last Hello this hub accepted from the spoke it is
+    /// bound to; `None` if none was, or if that spoke has since been replaced
+    /// or its Hello refused. It sends nothing: a call here must not change the host's
     /// state (a dropped link would mark it unreachable), and it is only used to
     /// word a refusal.
     pub fn spoke_protocol(&self) -> Option<u64> {
-        match self.accepted_protocol.load(Ordering::SeqCst) {
-            0 => None,
-            protocol => Some(protocol),
-        }
+        let accepted = self.accepted_protocol.lock().unwrap().clone()?;
+        (self.pinned().as_deref() == Some(accepted.0.as_str())).then_some(accepted.1)
     }
 
     /// Check the link; opens it if needed.
@@ -2251,34 +2254,106 @@ done
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("ssh");
         let used = dir.path().join("used");
+        let spawns = dir.path().join("spawns");
+        let requests = dir.path().join("requests");
         // One relay answers the handshake and one ping, then exits; every later
-        // relay is dead.
+        // relay is dead. The script counts every relay it starts and every
+        // request it reads, so a probe of the link shows up as a count.
         write_script(
             &script,
             &format!(
                 r#"#!/bin/sh
+echo spawn >> {spawns:?}
 [ -e {used:?} ] && exit 1
 : > {used:?}
 for _ in 1 2; do
  IFS= read -r line
+ echo request >> {requests:?}
  printf '%s\n' '{{"ok":true,"data":{{"protocol":5,"spoke_id":"s","herdr_session":"demo"}}}}'
 done
 "#
             ),
         );
+        let count = |path: &std::path::Path| {
+            std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+        };
         let mut cfg = config();
         cfg.ssh_bin = script.to_string_lossy().into_owned();
         let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
         assert_eq!(link.spoke_protocol(), None, "unknown before any Hello");
         assert!(link.ping().await);
         assert_eq!(link.spoke_protocol(), Some(5));
+        assert_eq!((count(&spawns), count(&requests)), (1, 2));
         // The link has since dropped. Formatting a refusal must not probe it
-        // (a failed probe would mark the host unreachable).
+        // (a failed probe would mark the host unreachable), so reading the
+        // protocol starts no relay and sends no request.
         let before = link.status();
         assert_eq!(before.state, HostState::Connected);
-        assert_eq!(link.spoke_protocol(), Some(5));
+        for _ in 0..3 {
+            assert_eq!(link.spoke_protocol(), Some(5));
+        }
+        assert_eq!(
+            (count(&spawns), count(&requests)),
+            (1, 2),
+            "spoke_protocol must not start a relay or send a request"
+        );
         assert_eq!(link.status(), before);
         assert!(link.status().state != HostState::Unreachable);
+    }
+
+    /// A relay script whose first spawn answers as spoke `s` and every later
+    /// one as spoke `t`, protocol 5 both times.
+    fn replaced_spoke_script(dir: &std::path::Path) -> String {
+        let script = dir.join("ssh");
+        let count = dir.join("count");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+n=$(cat {count:?} 2>/dev/null || echo 0)
+echo $((n + 1)) > {count:?}
+if [ "$n" -eq 0 ]; then id=s; else id=t; fi
+while IFS= read -r line; do
+ printf '%s\n' '{{"ok":true,"data":{{"protocol":5,"spoke_id":"'$id'","herdr_session":"demo"}}}}'
+done
+"#
+            ),
+        );
+        script.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_from_a_replaced_spoke_forgets_the_recorded_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.ssh_bin = replaced_spoke_script(dir.path());
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        assert!(link.ping().await);
+        assert_eq!(link.spoke_protocol(), Some(5));
+        // The next relay answers as another spoke: the Hello is refused, and
+        // the protocol of the spoke that went away is not reported for it.
+        link.idle.lock().unwrap().take();
+        assert!(!link.ping().await);
+        assert_eq!(link.status().state, HostState::IdentityMismatch);
+        assert_eq!(link.spoke_protocol(), None);
+    }
+
+    #[tokio::test]
+    async fn a_rebound_link_does_not_report_the_protocol_of_the_spoke_it_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.ssh_bin = replaced_spoke_script(dir.path());
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        assert!(link.ping().await);
+        assert_eq!(link.spoke_protocol(), Some(5));
+        link.mark_down_as(HostState::IdentityMismatch, "replaced", Some("t"));
+        link.rebind("t").await.unwrap();
+        assert_eq!(link.pinned().as_deref(), Some("t"));
+        assert_eq!(
+            link.spoke_protocol(),
+            None,
+            "the recorded protocol belongs to the old spoke"
+        );
     }
 
     #[tokio::test]

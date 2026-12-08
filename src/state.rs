@@ -888,11 +888,13 @@ impl StateData {
     /// so recently that the pane may still read idle. No other input source may
     /// type into the pane meanwhile.
     ///
-    /// A `Submitted` prompt holds only until `DELIVERY_OBSERVE_MS`, the bound
-    /// after which the delivery state machine already settles it as `unknown`
-    /// (`expire_submitted`). A turn that is never observed therefore cannot keep
-    /// Exit and auto-close held indefinitely; the delivery itself still resolves
-    /// as before. A clock earlier than the stamp reads as age 0 and holds.
+    /// A `Submitted` prompt holds only until `DELIVERY_OBSERVE_MS` of wall
+    /// clock, so a turn that is never observed cannot keep Exit and auto-close
+    /// held indefinitely. That is not when the record settles: it becomes
+    /// `unknown` at the first observed tick after that age (`expire_submitted`),
+    /// or at `DELIVERY_CAP_MS` if the pane is never observed (`cap_submitted`).
+    /// The delivery itself still resolves as before. A clock earlier than the
+    /// stamp reads as age 0 and holds.
     pub fn prompt_in_flight(&self, run_id: &str, now: u64) -> bool {
         self.deliveries.iter().any(|d| {
             d.run_id == run_id

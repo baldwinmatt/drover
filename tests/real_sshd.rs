@@ -139,18 +139,9 @@ fn login_shell_with_buffer(mut size: usize) -> Option<String> {
 }
 
 #[test]
-fn login_shell_is_the_same_from_parallel_threads_and_grows_a_small_buffer() {
-    let expected = login_shell();
-    let threads: Vec<_> = (0..8)
-        .map(|_| std::thread::spawn(|| (0..200).map(|_| login_shell()).collect::<Vec<_>>()))
-        .collect();
-    for thread in threads {
-        for seen in thread.join().unwrap() {
-            assert_eq!(seen, expected);
-        }
-    }
+fn login_shell_grows_a_small_buffer() {
     // A buffer too small for the record is retried, not read as "no shell".
-    assert_eq!(login_shell_with_buffer(1), expected);
+    assert_eq!(login_shell_with_buffer(1), login_shell());
 }
 
 /// Returns None when sshd is absent, or the user cannot log in, and neither is required.

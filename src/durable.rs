@@ -81,8 +81,9 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], temp: Temp<'_>) -> Result<Repla
 
 /// The restore after a failed directory sync could not be completed, so the new
 /// record stayed on disk. It is the context layer over the sync error that
-/// started the restore, and keeps the restore failure as its `source`, so a
-/// caller walking the chain finds both and not just the restore's text.
+/// started the restore. Its text is the context alone; the restore failure is
+/// its `source`, so a reporter that walks the chain prints it once and does not
+/// find it again inside this layer's own text.
 #[derive(Debug)]
 pub(crate) struct RestoreFailed {
     context: &'static str,
@@ -91,7 +92,7 @@ pub(crate) struct RestoreFailed {
 
 impl std::fmt::Display for RestoreFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {:#}", self.context, self.restore)
+        f.write_str(self.context)
     }
 }
 
@@ -251,9 +252,8 @@ mod tests {
                 replace_restoring(&path, b"new", previous, &temp, "restore").unwrap_err()
             };
             let message = format!("{error:#}");
-            assert!(message.starts_with("restore: "), "{message}");
-            assert!(message.contains("No space left"), "{message}");
-            assert!(message.contains("Input/output error"), "{message}");
+            assert_eq!(message, "restore: Input/output error (os error 5)");
+            assert!(!message.contains("No space left"), "{message}");
             assert_eq!(
                 error.root_cause().to_string(),
                 "Input/output error (os error 5)"
@@ -272,6 +272,11 @@ mod tests {
                 }
                 codes
             };
+            assert_eq!(
+                wrapper.to_string(),
+                "restore",
+                "Display is the context only"
+            );
             let restore_codes = io_codes(std::error::Error::source(wrapper).unwrap());
             assert_eq!(restore_codes, [libc::ENOSPC], "restore error is the source");
             let chain: Vec<i32> = error
