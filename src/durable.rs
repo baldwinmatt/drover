@@ -83,8 +83,8 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], temp: Temp<'_>) -> Result<Repla
 /// record stayed on disk. It is the context layer over the sync error that
 /// started the restore. anyhow's `{:#}` walks the inner error of a context, not
 /// the context's own `source()`, so the restore failure is part of this layer's
-/// `Display` and `source()` is `None`: ordinary reports show it once. Tests and
-/// callers read it back with [`RestoreFailed::restore`].
+/// `Display` and `source()` is `None`: ordinary reports show it once. Only tests
+/// read the restore error back, with the test-only `RestoreFailed::restore`.
 #[derive(Debug)]
 pub(crate) struct RestoreFailed {
     context: &'static str,
