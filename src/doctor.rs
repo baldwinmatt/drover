@@ -1044,19 +1044,19 @@ pub struct Fix {
 impl Fix {
     /// Every command of this fix in run order, as displayed.
     pub fn commands(&self) -> Vec<String> {
-        let mut commands = vec![self.display()];
+        let mut commands = vec![self.render(&self.args)];
         if let Some(args) = &self.then {
-            let mut second = self.clone();
-            second.args = args.clone();
-            second.then = None;
-            commands.push(second.display());
+            commands.push(self.render(args));
         }
         commands
     }
     /// The command exactly as it will run (or, for a remote host, be shown).
     pub fn display(&self) -> String {
+        self.render(&self.args)
+    }
+    fn render(&self, args: &[String]) -> String {
         let words = std::iter::once(&self.program)
-            .chain(&self.args)
+            .chain(args)
             .map(|w| shell_quote(w))
             .collect::<Vec<_>>()
             .join(" ");
@@ -1069,36 +1069,44 @@ impl Fix {
 const HERDR_INTEGRATION_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALLER_TIMEOUT: Duration = Duration::from_secs(300);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(60);
-/// The vendors' official standalone installers, shown as remedies and run by
-/// the fix table. One definition so the two can never drift apart.
-pub fn installer(program: &str) -> Option<&'static str> {
-    match program {
-        "claude" => Some("curl -fsSL https://claude.ai/install.sh | bash"),
-        "codex" => Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-        "opencode" => Some("curl -fsSL https://opencode.ai/v2/install | bash"),
-        _ => None,
-    }
+/// The vendor CLIs doctor can fix: the official standalone installer (shown as
+/// the remedy and run by the fix table, so the two cannot drift apart) and where
+/// that installer puts the executable, relative to HOME. A CLI found at a
+/// location but missing from PATH is reported, not reinstalled.
+const VENDORS: &[(&str, &str, &[&str])] = &[
+    (
+        "claude",
+        "curl -fsSL https://claude.ai/install.sh | bash",
+        &[".local/bin/claude", ".claude/local/claude"],
+    ),
+    (
+        "codex",
+        "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        &[".local/bin/codex", ".codex/bin/codex"],
+    ),
+    (
+        "opencode",
+        "curl -fsSL https://opencode.ai/v2/install | bash",
+        &[".opencode/bin/opencode", ".local/bin/opencode"],
+    ),
+];
+fn vendor(cli: &str) -> Option<&'static (&'static str, &'static str, &'static [&'static str])> {
+    VENDORS.iter().find(|v| v.0 == cli)
 }
-/// Where each vendor installer puts its executable, relative to HOME. A CLI
-/// found here but missing from PATH is reported, not reinstalled.
-fn install_locations(cli: &str) -> &'static [&'static str] {
-    match cli {
-        "claude" => &[".local/bin/claude", ".claude/local/claude"],
-        "codex" => &[".local/bin/codex", ".codex/bin/codex"],
-        "opencode" => &[".opencode/bin/opencode", ".local/bin/opencode"],
-        _ => &[],
-    }
+pub fn installer(program: &str) -> Option<&'static str> {
+    vendor(program).map(|v| v.1)
 }
 fn installed_at(home: &Path, cli: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    install_locations(cli)
-        .iter()
-        .map(|r| home.join(r))
-        .find(|p| {
-            std::fs::metadata(p)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        })
+    vendor(cli)?.2.iter().map(|r| home.join(r)).find(|p| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
+}
+/// The ssh target a check was observed on, or None for the local host.
+fn remote_host(check: &Check) -> Option<String> {
+    (check.host != "local").then(|| check.host.clone())
 }
 /// The fix table: check name + outcome (+ the Herdr version check passing on
 /// the same host) to a command. Rows for hosts other than "local" are bound to
@@ -1147,14 +1155,15 @@ pub fn plan_with(
         if let Some(cli) = check.check.strip_suffix(" version") {
             if check.outcome == Outcome::Fail {
                 if let Some(command) = installer(cli) {
-                    let remote = check.host != "local";
+                    let host = remote_host(check);
+                    let remote = host.is_some();
                     fixes.push(Fix {
                         stage: Stage::VendorInstaller,
                         class: FixClass::Confirm,
                         program: "bash".into(),
                         // pipefail: a failed download must not look like success.
                         args: vec!["-c".into(), format!("set -o pipefail; {command}")],
-                        host: remote.then(|| check.host.clone()),
+                        host,
                         timeout: INSTALLER_TIMEOUT,
                         installed_at: if remote {
                             None
@@ -1174,7 +1183,7 @@ pub fn plan_with(
         let Some(cli) = check.check.strip_suffix(" session integration") else {
             continue;
         };
-        if check.outcome != Outcome::Fail || !["claude", "codex", "opencode"].contains(&cli) {
+        if check.outcome != Outcome::Fail || vendor(cli).is_none() {
             continue;
         }
         let version_passes = checks.iter().any(|c| {
@@ -1183,13 +1192,13 @@ pub fn plan_with(
         if !version_passes {
             continue;
         }
-        let remote = check.host != "local";
+        let host = remote_host(check);
         fixes.push(Fix {
             stage: Stage::HerdrIntegration,
             class: FixClass::Auto,
-            program: if remote { "herdr" } else { herdr_bin }.into(),
+            program: if host.is_some() { "herdr" } else { herdr_bin }.into(),
             args: vec!["integration".into(), "install".into(), cli.into()],
-            host: remote.then(|| check.host.clone()),
+            host,
             timeout: HERDR_INTEGRATION_TIMEOUT,
             installed_at: None,
             blocked: None,

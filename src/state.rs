@@ -18,7 +18,10 @@ pub(crate) const MAX_REQUEST_ID_BYTES: usize = 120;
 pub(crate) const FIRST_PROMPT_TIMEOUT: &str = "Workflow prompt was not sent: readiness deadline elapsed. Make the verified pane ready and restart the hub for guarded submission; do not enter the task manually.";
 
 /// Owner-set rank, highest first. Older state defaults to `next`.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// The variants are declared in rank order, so the derived `Ord` is the order
+/// of buckets in a ranked list, highest first.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     Now,
@@ -26,18 +29,6 @@ pub enum Priority {
     Next,
     Later,
     Parked,
-}
-
-impl Priority {
-    /// Position of the bucket in a ranked list, highest first.
-    pub fn order(self) -> u8 {
-        match self {
-            Self::Now => 0,
-            Self::Next => 1,
-            Self::Later => 2,
-            Self::Parked => 3,
-        }
-    }
 }
 
 /// Which way a rank move goes: up is toward the front of the bucket.
@@ -2542,6 +2533,7 @@ impl Store {
             .position(|p| p.id == id)
             .with_context(|| format!("unknown project {id}"))?;
         let project = &self.data.projects[index];
+        let mut at = index;
         if project.archive.is_none() {
             let neighbour = neighbour_index(&self.data.projects, index, direction, |p| {
                 p.archive.is_none() && p.priority == project.priority
@@ -2552,15 +2544,10 @@ impl Store {
                     self.data.projects.swap(index, other);
                     return Err(e);
                 }
+                at = other;
             }
         }
-        Ok(self
-            .data
-            .projects
-            .iter()
-            .find(|p| p.id == id)
-            .unwrap()
-            .clone())
+        Ok(self.data.projects[at].clone())
     }
 
     /// As [`Store::move_project`], within one project's workstreams.
@@ -2572,6 +2559,7 @@ impl Store {
             .position(|w| w.id == id)
             .with_context(|| format!("unknown workstream {id}"))?;
         let workstream = &self.data.workstreams[index];
+        let mut at = index;
         if workstream.archive.is_none() {
             let neighbour = neighbour_index(&self.data.workstreams, index, direction, |w| {
                 w.archive.is_none()
@@ -2584,28 +2572,23 @@ impl Store {
                     self.data.workstreams.swap(index, other);
                     return Err(e);
                 }
+                at = other;
             }
         }
-        Ok(self
-            .data
-            .workstreams
-            .iter()
-            .find(|w| w.id == id)
-            .unwrap()
-            .clone())
+        Ok(self.data.workstreams[at].clone())
     }
 
     /// Projects by priority, then stored position: the rank order.
     pub fn ranked_projects(&self) -> Vec<Project> {
         let mut projects = self.data.projects.clone();
-        projects.sort_by_key(|p| p.priority.order());
+        projects.sort_by_key(|p| p.priority);
         projects
     }
 
     /// Workstreams by priority, then stored position: the rank order.
     pub fn ranked_workstreams(&self) -> Vec<Workstream> {
         let mut workstreams = self.data.workstreams.clone();
-        workstreams.sort_by_key(|w| w.priority.order());
+        workstreams.sort_by_key(|w| w.priority);
         workstreams
     }
 
