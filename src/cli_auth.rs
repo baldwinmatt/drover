@@ -122,7 +122,7 @@ struct CacheState {
 }
 struct ObservationAttempt {
     /// The cache generation this attempt may write under. A leader that a
-    /// Re-check superseded takes the new generation once, to look again.
+    /// Re-check superseded takes the new generation, to look again.
     generation: std::sync::atomic::AtomicU64,
     /// `CacheState::stored` when the attempt began; see `Cache::remember`.
     began: u64,
@@ -208,11 +208,16 @@ impl Cache {
                         // A superseded timed-out leader returns the newer cached
                         // entry when there is one, like a finished leader; and a
                         // timeout never replaces a fresh entry.
-                        match self.remember(key, value.clone(), &attempt) {
-                            Remembered::Superseded(Some(newer)) | Remembered::Existing(newer) => {
-                                *newer
+                        loop {
+                            match self.remember(key, value.clone(), &attempt) {
+                                Remembered::Superseded(Some(newer))
+                                | Remembered::Existing(newer) => break *newer,
+                                // Superseded with nothing cached for the key:
+                                // cache this result under the new generation, so
+                                // the id returned is the one the cache holds.
+                                Remembered::Superseded(None) => attempt.adopt_current(self),
+                                Remembered::Stored => break value,
                             }
-                            _ => value,
                         }
                     }
                     None => fallback,
@@ -296,7 +301,6 @@ impl Cache {
                 return value;
             }
         }
-        let mut reobserved = false;
         loop {
             let mut result = Observation {
                 status: Status::UnableToDetermine,
@@ -369,15 +373,14 @@ impl Cache {
                 Remembered::Existing(existing) => return *existing,
                 Remembered::Superseded(Some(newer)) => return *newer,
                 // A Re-check in another checkout wiped this key's entry and cached
-                // nothing for it: look again once under the new generation, so the
-                // id handed out is the one the cache now holds. The caller's
-                // overall budget still bounds this second pass.
-                Remembered::Superseded(None) if !reobserved => {
-                    reobserved = true;
+                // nothing for it: look again under the new generation, so the id
+                // handed out is the one the cache now holds. A second Re-check
+                // can supersede that look too, so this repeats; the caller's
+                // overall deadline is the only bound, and it adds no budget.
+                Remembered::Superseded(None) => {
                     attempt.adopt_current(self);
                     continue;
                 }
-                Remembered::Superseded(None) => return result,
             }
         }
     }
@@ -1859,6 +1862,155 @@ mod tests {
             "the superseded leader's id must be the cached one"
         );
         assert_ne!(leader.context_id, checked.context_id);
+    }
+
+    /// A fake `claude` whose probes are numbered in the order they start: probe
+    /// N touches `<dir>/started-N` and blocks until `<dir>/release-N` exists,
+    /// then answers signed in. A test orders any number of overlapping probes
+    /// exactly, with no sleeps.
+    fn numbered_claude(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("claude");
+        let dir_q = quote(dir.to_str().unwrap());
+        let body = format!(
+            "n=1; while ! /bin/mkdir {dir_q}/probe-$n 2>/dev/null; do n=$((n+1)); done\n: > {dir_q}/started-$n\nwhile [ ! -e {dir_q}/release-$n ]; do /bin/sleep 0.01; done\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
+        );
+        std::fs::write(&exe, owned_claude_status_script(&body)).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        exe.to_string_lossy().into_owned()
+    }
+
+    /// Four checkouts of one CLI and an ordered probe script, for the tests in
+    /// which Re-checks in other checkouts supersede a leader again and again.
+    struct Numbered {
+        root: PathBuf,
+        selection: Selection,
+        elsewhere: Selection,
+        another: Selection,
+        target: HerdrTarget,
+        cache: Arc<Cache>,
+        _drain: Vec<ReleaseOnDrop>,
+        _dir: tempfile::TempDir,
+    }
+    impl Numbered {
+        fn new(name: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for checkout in ["work", "elsewhere", "another"] {
+                std::fs::create_dir(root.join(checkout)).unwrap();
+            }
+            let exe = numbered_claude(&root);
+            let in_checkout = |name: &str| gated_selection(&exe, &root.join(name));
+            Self {
+                selection: in_checkout("work"),
+                elsewhere: in_checkout("elsewhere"),
+                another: in_checkout("another"),
+                target: HerdrTarget::tui(name),
+                cache: Arc::new(Cache::default()),
+                // Whatever happens, never leave a probe's shell loop running.
+                _drain: (1..=12)
+                    .map(|n| ReleaseOnDrop(root.join(format!("release-{n}"))))
+                    .collect(),
+                root,
+                _dir: dir,
+            }
+        }
+        fn observe(
+            &self,
+            selection: &Selection,
+            force: bool,
+            budget: Duration,
+        ) -> tokio::task::JoinHandle<Observation> {
+            let (cache, selection, target) =
+                (self.cache.clone(), selection.clone(), self.target.clone());
+            tokio::spawn(async move {
+                cache
+                    .observe_with_budget(&selection, "local", &target, Some("/bin"), force, budget)
+                    .await
+            })
+        }
+        async fn started(&self, probe: usize) {
+            until_exists(&self.root.join(format!("started-{probe}"))).await;
+        }
+        fn release(&self, probe: usize) {
+            std::fs::write(self.root.join(format!("release-{probe}")), "x").unwrap();
+        }
+        /// A Re-check in another checkout that finishes at once: it supersedes
+        /// every leader that began earlier, and caches nothing for their keys.
+        async fn recheck_elsewhere(&self, selection: &Selection, probe: usize) -> Observation {
+            let recheck = self.observe(selection, true, Duration::from_secs(20));
+            self.started(probe).await;
+            self.release(probe);
+            recheck.await.unwrap()
+        }
+        async fn cached_for_work(&self) -> Observation {
+            self.cache
+                .observe(&self.selection, "local", &self.target, Some("/bin"), false)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leader_superseded_again_while_it_reobserves_still_returns_the_cached_id() {
+        let t = Numbered::new("owned-superseded-twice");
+        let leader = t.observe(&t.selection, false, Duration::from_secs(20));
+        t.started(1).await;
+        // R1 wipes the leader's entry elsewhere; the leader's probe 1 finishes
+        // and it looks again (probe 3), which R2, in a third checkout, also
+        // supersedes. The last look (probe 5) is released in advance.
+        let r1 = t.recheck_elsewhere(&t.elsewhere, 2).await;
+        t.release(5);
+        t.release(1);
+        t.started(3).await;
+        let r2 = t.recheck_elsewhere(&t.another, 4).await;
+        t.release(3);
+        let leader = leader.await.unwrap();
+        assert_eq!(leader.status, Status::SignedIn, "{}", leader.reason);
+        let later = t.cached_for_work().await;
+        assert_eq!(
+            later.context_id, leader.context_id,
+            "the leader's id must be the one the cache holds"
+        );
+        assert_ne!(leader.context_id, r1.context_id);
+        assert_ne!(leader.context_id, r2.context_id);
+        assert!(
+            !t.root.join("probe-6").exists(),
+            "the later observation read the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leader_that_a_second_recheck_supersedes_returns_that_rechecks_entry_for_its_key() {
+        let t = Numbered::new("owned-superseded-then-stored");
+        let leader = t.observe(&t.selection, false, Duration::from_secs(20));
+        t.started(1).await;
+        t.recheck_elsewhere(&t.elsewhere, 2).await;
+        t.release(1);
+        t.started(3).await;
+        // R2 re-checks the leader's own checkout while it looks again, and
+        // stores an entry for the leader's key.
+        let r2 = t.recheck_elsewhere(&t.selection, 4).await;
+        t.release(3);
+        let leader = leader.await.unwrap();
+        assert_eq!(leader.context_id, r2.context_id);
+        assert_eq!(t.cached_for_work().await.context_id, r2.context_id);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_leader_that_a_recheck_elsewhere_superseded_returns_the_cached_id() {
+        let t = Numbered::new("owned-timeout-superseded-elsewhere");
+        let leader = t.observe(&t.selection, false, Duration::from_secs(3));
+        t.started(1).await;
+        t.recheck_elsewhere(&t.elsewhere, 2).await;
+        // The leader's budget runs out with probe 1 still blocked; nothing is
+        // cached for its key, so the timed-out result is cached and returned.
+        t.release(3);
+        let leader = leader.await.unwrap();
+        assert_eq!(leader.status, Status::UnableToDetermine);
+        assert!(leader.reason.contains("overall refresh bound"));
+        let later = t.cached_for_work().await;
+        assert_eq!(later.context_id, leader.context_id);
+        assert!(!t.root.join("probe-3").exists());
     }
 
     /// A fake `claude` with two gated probes: the first invocation blocks
