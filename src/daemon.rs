@@ -8158,9 +8158,14 @@ fn continuation_label(run: &Run) -> String {
 /// whose creation outcome is unknown.
 fn recorded_continuation_label(run: &Run) -> String {
     match resume_request(run) {
+        // The recorded label belongs to the latest request only when it ends
+        // with it: a hub that died after appending this resume but before
+        // recording its label still holds the previous resume's.
         Some(request) => run
             .resume_tab_label
-            .clone()
+            .as_ref()
+            .filter(|label| label.ends_with(&format!(" resume {request}")))
+            .cloned()
             .unwrap_or_else(|| format!("{} {} resume {request}", run.cli, run.id)),
         None => recorded_launch_tab_label(run),
     }
@@ -11191,6 +11196,60 @@ mod tests {
         assert_eq!(
             super::recorded_launch_tab_label(&recorded),
             format!("Agent 1 [{}]", run.id)
+        );
+    }
+    /// A run whose latest continuation is a resume with this request id.
+    fn run_resuming(request: &str) -> crate::state::Run {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let mut run = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+        run.continuations.push(
+            serde_json::from_value(serde_json::json!({
+                "request_id": request,
+                "preview": {
+                    "action": "resume",
+                    "run_id": run.id,
+                    "settings": {
+                        "workflow_id": "", "workflow_revision": 0, "workflow_name": "",
+                        "host": "local", "cwd": "/tmp", "cli": "codex", "model": null,
+                        "instructions": "", "prompt": "", "final_prompt": ""
+                    },
+                    "target": {"backend": "tui", "session": "demo", "socket": null, "machine": null},
+                    "spoke_id": null, "exited_ms": null, "native_session": null, "method": ""
+                },
+                "result_run_id": run.id,
+                "at_ms": 1,
+                "previous_pane": null, "previous_terminal": null,
+                "previous_completed_ms": null,
+                "previous_reported_status": null, "previous_reported_ms": null
+            }))
+            .unwrap(),
+        );
+        run
+    }
+    #[test]
+    fn a_resume_is_looked_up_by_its_own_recorded_label_never_a_stale_one() {
+        let mut run = run_resuming("req-2");
+        let current = super::continuation_label(&run);
+        assert!(current.ends_with(" resume req-2"), "{current}");
+        // Recorded for this request: used as is, even after a rename.
+        run.resume_tab_label = Some(current.clone());
+        run.custom_name = Some("Renamed".into());
+        assert_eq!(super::recorded_continuation_label(&run), current);
+        // No recorded label (a resume from before labels were recorded): legacy.
+        run.resume_tab_label = None;
+        assert_eq!(
+            super::recorded_continuation_label(&run),
+            format!("codex {} resume req-2", run.id)
+        );
+        // The hub died after appending this resume but before recording its
+        // label: the earlier resume's label must not bind the earlier tab.
+        run.resume_tab_label = Some(format!("Agent 1 [{}] resume req-1", run.id));
+        assert_eq!(
+            super::recorded_continuation_label(&run),
+            format!("codex {} resume req-2", run.id)
         );
     }
     #[tokio::test]
