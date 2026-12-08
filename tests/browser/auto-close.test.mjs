@@ -146,5 +146,6 @@ try {
  }
  await browser?.close();
  await stop();
- rmSync(dir,{recursive:true,force:true,maxRetries:3,retryDelay:50});
+ // The hub's own children (Herdr stand-ins, the native fixtures) can still be writing into the directory when the hub exits; on a loaded machine that outlasts a few 50 ms retries.
+ rmSync(dir,{recursive:true,force:true,maxRetries:100,retryDelay:100});
 }

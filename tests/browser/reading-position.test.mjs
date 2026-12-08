@@ -48,6 +48,8 @@ try {
  const probe=async(mode)=>{
   await page.setViewport(mode==='desktop'?{width:1280,height:800}:{width:390,height:844});
   if(mode==='phone-document')await page.addStyleTag({content:'html,body{height:auto;min-height:100%}.body{display:block}#detail,#rail{overflow:visible}'});
+  // The page's own two-second poll can fetch the previous entries and render them after a later update, which grows a clamped page again. Stop it, drain the read in flight, and run it again only for the polling check.
+  await page.evaluate(()=>clearInterval(timer));await page.waitForFunction(()=>refreshing===0);
   entries=original.slice();await update();await scrollTo();
   const scroller=await page.evaluate(()=>{const d=document.querySelector('#detail');return {detail:d.scrollTop,document:document.scrollingElement.scrollTop};});
   if(mode==='phone-document')assert(scroller.document>0&&scroller.detail===0,'fixture must scroll document');
@@ -72,6 +74,7 @@ try {
   check(mode+' shorter content clamps',extent.top,extent.max);
   entries=original.slice();await update();await scrollTo();
   // Exercise the actual interval-driven history poll, rather than invoking render.
+  await page.evaluate(()=>{clearInterval(timer);timer=setInterval(()=>refresh(false),2000);});
   const pollBefore=await top('reading-20');entries=[{...original[0],id:'poll-'+mode,label:'Polling insertion'},...entries];
   await page.waitForSelector(`[data-history-entry="poll-${mode}"]`,{timeout:15000});
   check(mode+' polling',await top('reading-20'),pollBefore);
