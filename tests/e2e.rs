@@ -3285,6 +3285,108 @@ fn overview_lists_projects_by_priority_then_stored_position() {
 }
 
 #[test]
+fn move_endpoints_reorder_within_a_bucket_validate_and_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("state.json"),
+        r#"{"projects":[{"id":"p_a","name":"A"},{"id":"p_b","name":"B"}],"workstreams":[{"id":"w_1","project_id":"p_a","name":"w1"},{"id":"w_2","project_id":"p_a","name":"w2"}]}"#,
+    )
+    .unwrap();
+    let mut h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let host = format!("127.0.0.1:{}", h.port);
+    let order = |h: &Hub, cookie: &str, list: &str| -> Vec<String> {
+        let o = json(&req(h.port, "GET", "/api/overview", &host, Some(cookie), None).2);
+        o[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (status, _, body) = req(
+        h.port,
+        "POST",
+        "/api/projects/p_b/move",
+        &host,
+        Some(&cookie),
+        Some(r#"{"direction":"up"}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["project"]["id"], "p_b");
+    let (status, value) = post(
+        &h,
+        &cookie,
+        "/api/workstreams/w_2/move",
+        r#"{"direction":"up"}"#,
+    );
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["workstream"]["id"], "w_2");
+    assert_eq!(order(&h, &cookie, "projects"), ["p_b", "p_a"]);
+    assert_eq!(order(&h, &cookie, "workstreams"), ["w_2", "w_1"]);
+    // The edge is a successful no-op.
+    let (status, _) = post(
+        &h,
+        &cookie,
+        "/api/projects/p_b/move",
+        r#"{"direction":"up"}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(order(&h, &cookie, "projects"), ["p_b", "p_a"]);
+    // Owner authentication, unknown ids and bad directions.
+    assert_eq!(
+        req(
+            h.port,
+            "POST",
+            "/api/projects/p_a/move",
+            &host,
+            None,
+            Some(r#"{"direction":"up"}"#)
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/projects/missing/move",
+            r#"{"direction":"up"}"#
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/workstreams/missing/move",
+            r#"{"direction":"down"}"#
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        req(
+            h.port,
+            "POST",
+            "/api/projects/p_a/move",
+            &host,
+            Some(&cookie),
+            Some(r#"{"direction":"left"}"#)
+        )
+        .0,
+        422
+    );
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    assert_eq!(order(&h, &cookie, "projects"), ["p_b", "p_a"]);
+    assert_eq!(order(&h, &cookie, "workstreams"), ["w_2", "w_1"]);
+}
+
+#[test]
 fn priorities_default_validate_and_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     // State written before priority existed must still load.

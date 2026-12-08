@@ -139,6 +139,8 @@ fn build_router(
         .route("/workflow-launches/:id", get(workflow_launch_status))
         .route("/projects/:id/priority", post(set_project_priority))
         .route("/workstreams/:id/priority", post(set_workstream_priority))
+        .route("/projects/:id/move", post(move_project))
+        .route("/workstreams/:id/move", post(move_workstream))
         .route("/projects/:id/workstreams", post(create_workstream))
         .route("/panes", get(panes))
         .route("/host-warning/dismiss", post(dismiss_host_warning))
@@ -1068,6 +1070,41 @@ async fn set_workstream_priority(
         Request::SetWorkstreamPriority {
             workstream_id: id,
             priority: b.priority,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct MoveBody {
+    direction: crate::state::Direction,
+}
+
+async fn move_project(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<MoveBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::MoveProject {
+            project_id: id,
+            direction: b.direction,
+        },
+    )
+    .await
+}
+
+async fn move_workstream(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<MoveBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::MoveWorkstream {
+            workstream_id: id,
+            direction: b.direction,
         },
     )
     .await
