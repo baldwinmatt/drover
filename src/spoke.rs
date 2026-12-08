@@ -218,15 +218,26 @@ impl Journal {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         // An entry settled before this field existed has no time: it starts
-        // aging now, so a first open never prunes history it cannot date.
+        // aging now, so a first open never prunes history it cannot date. The
+        // stamps differ (`now - n` for the n-th entry in id order, the only
+        // order the file has) so the order is stable and does not depend on
+        // tie-breaking at prune time. The stamps are saved once, so the age
+        // survives a restart.
         let now = crate::state::now_ms();
+        let mut stamped = 0u64;
         for entry in entries.values_mut() {
             if entry.reply.is_some() && entry.settled_ms.is_none() {
-                entry.settled_ms = Some(now);
+                entry.settled_ms = Some(now.saturating_sub(stamped));
+                stamped += 1;
             }
         }
         let mut journal = Self { path, entries };
         journal.prune(now);
+        if stamped > 0 {
+            if let Err(e) = journal.save() {
+                eprintln!("spoke: could not save the journal after dating older entries: {e:#}");
+            }
+        }
         Ok(journal)
     }
 
@@ -234,15 +245,15 @@ impl Journal {
     /// beyond the newest `JOURNAL_KEEP_SETTLED` settled ones. An in-flight
     /// entry is never dropped. Newest is by `settled_ms`, ties by request id.
     fn prune(&mut self, now: u64) {
+        if !self.prunable(now) {
+            return;
+        }
         let mut settled: Vec<(u64, &String)> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.reply.is_some())
             .map(|(id, entry)| (entry.settled_ms.unwrap_or(now), id))
             .collect();
-        if settled.len() <= JOURNAL_KEEP_SETTLED {
-            return;
-        }
         settled.sort_by(|a, b| b.cmp(a));
         let drop: Vec<String> = settled[JOURNAL_KEEP_SETTLED..]
             .iter()
@@ -252,6 +263,19 @@ impl Journal {
         for id in drop {
             self.entries.remove(&id);
         }
+    }
+
+    /// Whether `prune` can drop anything: more than `JOURNAL_KEEP_SETTLED`
+    /// settled entries and the oldest of them beyond the window. One pass, no
+    /// sort, so the common case is cheap.
+    fn prunable(&self, now: u64) -> bool {
+        let mut count = 0usize;
+        let mut oldest = u64::MAX;
+        for entry in self.entries.values().filter(|e| e.reply.is_some()) {
+            count += 1;
+            oldest = oldest.min(entry.settled_ms.unwrap_or(now));
+        }
+        count > JOURNAL_KEEP_SETTLED && now.saturating_sub(oldest) > JOURNAL_RETENTION_MS
     }
 
     fn save(&self) -> Result<()> {
@@ -1371,10 +1395,7 @@ mod tests {
         assert!(journal.entries["a"].reply.is_none() && journal.entries["b"].reply.is_none());
     }
 
-    #[test]
-    fn an_older_journal_without_settled_times_loads_and_ages_from_the_first_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.json");
+    fn legacy_journal(path: &Path) {
         // The format before `settled_ms`: reply only, one entry in flight.
         let mut old = serde_json::Map::new();
         for n in 0..1100 {
@@ -1384,21 +1405,85 @@ mod tests {
             );
         }
         old.insert("started".into(), json!({"reply": null}));
-        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_older_journal_without_settled_times_loads_and_ages_from_the_first_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        legacy_journal(&path);
         let before = crate::state::now_ms();
         let mut journal = Journal::open(path.clone()).unwrap();
         // Undated history is not pruned by being opened.
         assert_eq!(journal.entries.len(), 1101);
-        let stamped = journal.entries["r-0000"].settled_ms.expect("stamped");
-        assert!(stamped >= before);
+        let newest = journal.entries["r-0000"].settled_ms.expect("stamped");
+        assert!(newest >= before);
         assert!(journal.entries["started"].settled_ms.is_none());
-        // It ages from that stamp: past the window the surplus goes, and the
-        // in-flight entry stays.
-        journal.prune(stamped + JOURNAL_RETENTION_MS - 1);
+        // Stamps are distinct and ordered by id, stable and deterministic.
+        assert_eq!(
+            journal.entries["r-1099"].settled_ms,
+            Some(newest - 1099),
+            "the n-th entry is stamped n milliseconds older"
+        );
+        // It ages from those stamps: just inside the window nothing goes, past
+        // it the surplus does (the oldest stamps first), and the in-flight
+        // entry stays.
+        journal.prune(newest + JOURNAL_RETENTION_MS - 1099);
         assert_eq!(journal.entries.len(), 1101);
-        journal.prune(stamped + JOURNAL_RETENTION_MS + 1);
+        journal.prune(newest + JOURNAL_RETENTION_MS + 1);
         assert_eq!(journal.entries.len(), 1001);
         assert!(journal.entries.contains_key("started"));
+        assert!(journal.entries.contains_key("r-0000"));
+        assert!(!journal.entries.contains_key("r-1099"));
+    }
+
+    #[test]
+    fn dating_an_older_journal_is_saved_so_the_age_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        legacy_journal(&path);
+        let first = Journal::open(path.clone()).unwrap();
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["r-0007"]["settled_ms"],
+            json!(first.entries["r-0007"].settled_ms.unwrap())
+        );
+        assert!(on_disk["started"].get("settled_ms").is_none());
+        // A second open keeps the same stamps rather than starting over.
+        std::thread::sleep(Duration::from_millis(5));
+        let second = Journal::open(path).unwrap();
+        for (id, entry) in &first.entries {
+            assert_eq!(entry.settled_ms, second.entries[id].settled_ms, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_journal_with_no_undated_entries_is_not_rewritten_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        assert!(!path.exists());
+        Journal::open(path.clone()).unwrap();
+        assert!(!path.exists(), "nothing to stamp, nothing saved");
+    }
+
+    #[test]
+    fn prune_has_nothing_to_do_unless_over_the_count_and_past_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 10 * JOURNAL_RETENTION_MS;
+        let old = now - JOURNAL_RETENTION_MS - 1;
+        let inside = now - JOURNAL_RETENTION_MS;
+        let ids = |n: usize, at: u64| -> Vec<(String, u64)> {
+            (0..n).map(|i| (format!("s-{i:04}"), at)).collect()
+        };
+        // At the count: never prunable, however old.
+        assert!(!journal_with(dir.path(), ids(1000, old), []).prunable(now));
+        // Over the count but the oldest is inside the window.
+        assert!(!journal_with(dir.path(), ids(1001, inside), []).prunable(now));
+        // Over the count and the oldest is past the window.
+        assert!(journal_with(dir.path(), ids(1001, old), []).prunable(now));
+        // In-flight entries do not count toward the settled total.
+        assert!(!journal_with(dir.path(), ids(1000, old), ["a", "b"]).prunable(now));
     }
 
     #[test]
