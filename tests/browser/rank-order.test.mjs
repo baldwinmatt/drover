@@ -39,8 +39,8 @@ try {
  const wsOrder=()=>page.$$eval('#rail .desktop-tree .row.ws',els=>els.map(e=>e.dataset.sel.slice(3)));
  const rankText=sel=>page.$eval(`#rail .desktop-tree [data-sel="${sel}"] .rank`,e=>e.textContent.trim());
  const ctl=(sel,dir)=>`#rail .desktop-tree [data-sel="${sel}"] [data-rank-move="${dir}"]`;
- // A "detached" error means the click never dispatched (a refresh rebuilt the rail between lookup and click), so retrying cannot double-send; movesAfter asserts exact POST counts.
- const press=async selector=>{for(let i=0;;i++){try{return await page.click(selector);}catch(e){if(i>4||!/detached/.test(String(e)))throw e;await pause(100);}}};
+ // "detached" and "not clickable / not an Element" both mean the lookup or the click failed before any input was dispatched (a refresh rebuilt the rail between lookup and click), so retrying cannot double-send; movesAfter asserts exact POST counts. The controls are hover-revealed, so each retry re-hovers the row first.
+ const press=async selector=>{const row=selector.split(' [data-rank-move')[0];for(let i=0;;i++){try{return await page.click(selector);}catch(e){if(i>4||!/detached|not clickable|not an Element/.test(String(e)))throw e;await pause(100);await page.hover(row).catch(()=>{});}}};
  const settle=async()=>{await page.waitForFunction(()=>refreshing===0&&!rankBusy);};
  const movesAfter=async(n)=>{for(let i=0;i<100&&moves.length<n;i++)await pause(50);assert.equal(moves.length,n,'move request count: '+JSON.stringify(moves));await settle();};
 
