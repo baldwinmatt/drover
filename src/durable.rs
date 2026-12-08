@@ -81,31 +81,36 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], temp: Temp<'_>) -> Result<Repla
 
 /// The restore after a failed directory sync could not be completed, so the new
 /// record stayed on disk. It is the context layer over the sync error that
-/// started the restore. Its text is the context alone; the restore failure is
-/// its `source`, so a reporter that walks the chain prints it once and does not
-/// find it again inside this layer's own text.
+/// started the restore. anyhow's `{:#}` walks the inner error of a context, not
+/// the context's own `source()`, so the restore failure is part of this layer's
+/// `Display` and `source()` is `None`: ordinary reports show it once. Tests and
+/// callers read it back with [`RestoreFailed::restore`].
 #[derive(Debug)]
 pub(crate) struct RestoreFailed {
     context: &'static str,
     restore: anyhow::Error,
 }
 
-impl std::fmt::Display for RestoreFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.context)
+impl RestoreFailed {
+    /// The error that stopped the previous record from being put back.
+    #[cfg(test)]
+    pub(crate) fn restore(&self) -> &anyhow::Error {
+        &self.restore
     }
 }
 
-impl std::error::Error for RestoreFailed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.restore.as_ref())
+impl std::fmt::Display for RestoreFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {:#}", self.context, self.restore)
     }
 }
+
+impl std::error::Error for RestoreFailed {}
 
 /// `replace`, but a failed directory sync puts `previous` back (or removes the
 /// file when there was none) and returns the sync error, so disk and memory
 /// agree. A failure to restore is reported as a `RestoreFailed` carrying
-/// `restore_context` and the restore error as its source, over the original sync
+/// `restore_context` and the restore error, over the original sync
 /// error, which stays the root cause.
 pub(crate) fn replace_restoring(
     path: &Path,
@@ -252,33 +257,26 @@ mod tests {
                 replace_restoring(&path, b"new", previous, &temp, "restore").unwrap_err()
             };
             let message = format!("{error:#}");
-            assert_eq!(message, "restore: Input/output error (os error 5)");
-            assert!(!message.contains("No space left"), "{message}");
+            assert_eq!(
+                message,
+                "restore: No space left on device (os error 28): Input/output error (os error 5)"
+            );
             assert_eq!(
                 error.root_cause().to_string(),
                 "Input/output error (os error 5)"
             );
-            // The restore failure is a typed source, not only text: both io
-            // errors are found by walking the chain.
+            // The restore error is also typed: callers can read it back.
             let wrapper = error.downcast_ref::<RestoreFailed>().expect("typed");
-            let io_codes = |start: &(dyn std::error::Error + 'static)| {
-                let mut codes = Vec::new();
-                let mut next = Some(start);
-                while let Some(current) = next {
-                    if let Some(io) = current.downcast_ref::<std::io::Error>() {
-                        codes.extend(io.raw_os_error());
-                    }
-                    next = current.source();
-                }
-                codes
-            };
             assert_eq!(
                 wrapper.to_string(),
-                "restore",
-                "Display is the context only"
+                "restore: No space left on device (os error 28)"
             );
-            let restore_codes = io_codes(std::error::Error::source(wrapper).unwrap());
-            assert_eq!(restore_codes, [libc::ENOSPC], "restore error is the source");
+            assert!(std::error::Error::source(wrapper).is_none());
+            let restore_io = wrapper
+                .restore()
+                .downcast_ref::<std::io::Error>()
+                .expect("io error");
+            assert_eq!(restore_io.raw_os_error(), Some(libc::ENOSPC));
             let chain: Vec<i32> = error
                 .chain()
                 .filter_map(|e| e.downcast_ref::<std::io::Error>())
