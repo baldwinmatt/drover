@@ -138,7 +138,7 @@ enum Remembered {
     Stored,
     /// A Re-check superseded the work: nothing was cached; carries the fresh
     /// entry already cached for the key, if any.
-    Superseded(Option<Observation>),
+    Superseded(Option<Box<Observation>>),
 }
 struct CacheEntry {
     value: Observation,
@@ -195,7 +195,7 @@ impl Cache {
                         // A superseded timed-out leader returns the newer cached
                         // entry when there is one, like a finished leader.
                         match self.remember(key, value.clone(), attempt.generation()) {
-                            Remembered::Superseded(Some(newer)) => newer,
+                            Remembered::Superseded(Some(newer)) => *newer,
                             _ => value,
                         }
                     }
@@ -313,7 +313,7 @@ impl Cache {
                 result.status = Status::Unsupported;
                 result.reason = "Not supported on this host".into();
             } else if let Some(executable) = &executable {
-                match probe(&executable, selection, &path).await {
+                match probe(executable, selection, &path).await {
                     Ok((code, stdout, stderr)) => {
                         let (mut status, mut reason) =
                             classify(&selection.cli, code, &stdout, &stderr);
@@ -350,7 +350,7 @@ impl Cache {
             // holds a context id that no later observation can match.
             match self.remember(key, result.clone(), attempt.generation()) {
                 Remembered::Stored => return result,
-                Remembered::Superseded(Some(newer)) => return newer,
+                Remembered::Superseded(Some(newer)) => return *newer,
                 // A Re-check in another checkout wiped this key's entry and cached
                 // nothing for it: look again once under the new generation, so the
                 // id handed out is the one the cache now holds. The caller's
@@ -403,7 +403,7 @@ impl Cache {
                     .entries
                     .get(&key)
                     .filter(|entry| entry.fresh(now))
-                    .map(|entry| entry.value.clone()),
+                    .map(|entry| Box::new(entry.value.clone())),
             );
         }
         let entries = &mut state.entries;
