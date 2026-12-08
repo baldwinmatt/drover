@@ -47,7 +47,8 @@
   #authentication-confirmation .auth-verdict[data-tone="info"] { background: var(--info-bg); color: var(--info); border-color: var(--info); }
   #authentication-confirmation .auth-login { display: flex; gap: 8px; align-items: flex-start; }
   #authentication-confirmation .auth-login pre { flex: 1; min-width: 0; margin: 0; }
-  #authentication-confirmation summary { cursor: pointer; margin-top: 10px; }
+  #authentication-confirmation summary { cursor: pointer; margin-top: 6px; padding: 8px 0; }
+  #authentication-confirmation [data-authentication-copy-status]:empty, #authentication-confirmation [data-authentication-error]:empty { margin: 0; }
   .body { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; }
   #rail { background: var(--rail); border-right: 1px solid var(--line); overflow: auto; padding-bottom: 20px; scroll-padding-top: var(--rail-filter-h); }
   #detail { overflow: auto; padding: 22px clamp(16px, 3vw, 40px) 40px; }
@@ -1738,12 +1739,18 @@ function reviewAuthentication(value){
   const verdictTone=o.status==='signed_in'?'info':'bad',verdictMarker={signed_in:'✓',signed_out:'✕',missing:'✕'}[o.status]??'⚠';
   const promptText=value.operation?.startsWith('Resume ')?'No initial task is resent on Resume':p.final_prompt||'Idle conversation; no initial task';
   dialog.innerHTML=`<h2>Review authentication before launch</h2><p>${esc(value.operation??'Launch')}</p><p class="auth-verdict" data-authentication-verdict data-tone="${verdictTone}"><span aria-hidden="true" data-authentication-marker>${verdictMarker}</span> <strong>${esc(authenticationLabel(o.status))}</strong></p><p>${esc(value.error)}</p><p>Run this in a terminal, then launch (not run automatically):</p><div class="auth-login"><pre data-authentication-login style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(o.login_command)}</pre><button class="b" type="button" data-authentication-copy>Copy</button></div><p class="muted" data-authentication-copy-status role="status"></p><p data-authentication-error role="status"></p><div class="actions">${value.confirmation_id?`<button class="b${verdictTone==='info'?' primary':''}" data-authentication-anyway>Launch anyway</button>`:''}<button class="b" data-authentication-read hidden>Check outcome</button><button class="b" data-authentication-cancel>Cancel</button></div><details data-authentication-details><summary>Details</summary><dl class="kv"><dt>Host / target</dt><dd>${esc(o.host)} · ${esc(targetLabel(o.target))}</dd><dt>CLI / model</dt><dd>${esc(p.cli)} / ${esc(p.model??'CLI default')}</dd><dt>Checkout</dt><dd>${esc(p.cwd)}</dd><dt>Method / age</dt><dd>${esc(o.method)} · ${observationTime(o.observed_ms)}</dd><dt>Probe context</dt><dd>${esc(o.context)}</dd></dl><pre data-authentication-prompt style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(promptText)}</pre></details>`;
-  const opener=document.activeElement;
-  $('shell').append(dialog);dialog.showModal();dialog.querySelector('[data-authentication-copy]').focus();
-  const close=()=>{invalidated=true;if(cancelAuthenticationPreview===invalidate)cancelAuthenticationPreview=null;dialog.close();dialog.remove();if(opener?.isConnected&&opener.focus)opener.focus();};
+  const opener=document.activeElement,launchId=opener?.closest?.('[data-launch]')?.dataset.launch;
+  $('shell').append(dialog);dialog.showModal();const copyButton=dialog.querySelector('[data-authentication-copy]');copyButton.focus();
+  // The opener may be re-rendered away while the dialog is open: fall back to that workstream's launch control, then the detail pane.
+  const restoreFocus=()=>{let target=opener?.isConnected?opener:null;if(!target&&launchId)target=[...document.querySelectorAll('[data-launch]')].find(e=>e.dataset.launch===launchId)?.querySelector('button')??null;if(!target){target=$('detail');target?.setAttribute('tabindex','-1');}target?.focus?.();};
+  const close=()=>{invalidated=true;if(cancelAuthenticationPreview===invalidate)cancelAuthenticationPreview=null;dialog.close();dialog.remove();restoreFocus();for(const delay of [0,250,1000])setTimeout(()=>{if(!document.activeElement||document.activeElement===document.body)restoreFocus();},delay);};
   const copyStatus=dialog.querySelector('[data-authentication-copy-status]');
-  dialog.querySelector('[data-authentication-copy]').onclick=async()=>{let ok=false;copyStatus.textContent='';
-   try{await navigator.clipboard.writeText(o.login_command);ok=true;}catch{try{const t=document.createElement('textarea');t.value=o.login_command;dialog.append(t);t.select();ok=document.execCommand('copy');t.remove();}catch{}}
+  copyButton.onclick=async()=>{let ok=false;copyStatus.textContent='';
+   try{await navigator.clipboard.writeText(o.login_command);ok=true;}catch{
+    const t=document.createElement('textarea');t.value=o.login_command;t.setAttribute('aria-hidden','true');t.tabIndex=-1;t.style.cssText='position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+    try{dialog.append(t);t.select();ok=document.execCommand('copy');}catch{}finally{t.remove();}
+   }
+   copyButton.focus();
    copyStatus.textContent=ok?'Copied the login command.':'Copy failed. Select the command above and copy it yourself.';};
   const fail=message=>{close();const e=new Error(message);e.definitive=true;reject(e);};
   const invalidate=()=>{if(!admitted)fail('Launch draft changed; review a new source preview before confirming. Nothing launched');};
