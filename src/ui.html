@@ -35,6 +35,13 @@
   #connection[data-scope="browser"], #connection[data-scope="hub"] {background:var(--warn-bg);}
   #stale-since {margin:0;padding:7px 14px;color:var(--warn);}
   #banner { margin: 0; padding: 7px 14px; background: var(--bad-bg); color: var(--bad); border-bottom: 1px solid var(--bad); }
+  #banner[data-tone="warn"] { background: var(--warn-bg); color: var(--warn); border-bottom-color: var(--warn); }
+  #banner[data-tone="info"] { background: var(--info-bg); color: var(--info); border-bottom-color: var(--info); }
+  #banner-more { display: flex; gap: 12px; align-items: center; padding: 5px 14px; background: var(--bad-bg); color: var(--bad); border-bottom: 1px solid var(--bad); }
+  #banner-more[hidden], #banner-hint[hidden], #banner-dismiss[hidden] { display: none; }
+  #banner-hint { flex: 1; min-width: 0; font-size: 12px; }
+  #banner-more[data-tone="warn"] { background: var(--warn-bg); color: var(--warn); border-bottom-color: var(--warn); }
+  #banner-more[data-tone="info"] { background: var(--info-bg); color: var(--info); border-bottom-color: var(--info); }
   .body { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; }
   #rail { background: var(--rail); border-right: 1px solid var(--line); overflow: auto; padding-bottom: 20px; }
   #detail { overflow: auto; padding: 22px clamp(16px, 3vw, 40px) 40px; }
@@ -54,10 +61,13 @@
   .row .meta { color: var(--muted); font-size: 11.5px; }
   .row.proj { font-weight: 650; margin-top: 4px; } .row.ws { padding-left: 26px; } .row.run { padding-left: 46px; color: var(--muted); }
   .caret { width: 10px; color: var(--muted); font-size: 9px; flex: none; }
+  .need[data-tone="warn"] { background: var(--warn); } .need[data-tone="info"] { background: var(--info); } .need[data-tone="muted"] { background: var(--muted); }
   .need { background: var(--bad); color: #fff; border-radius: 99px; font-size: 10.5px; padding: 0 6px; font-weight: 650; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.running { background: var(--ok); } .dot.launching { background: var(--info); } .dot.failed, .dot.unknown { background: var(--warn); } .dot.waiting { background: var(--bad); }
   .qrow { padding: 6px 12px; border-left: 3px solid transparent; cursor: pointer; }
+  .qrow .clears { color: var(--muted); font-size: 11px; margin-top: 1px; }
+  .qrow[data-tone="warn"][aria-selected="true"] { border-left-color: var(--warn); } .qrow[data-tone="info"][aria-selected="true"] { border-left-color: var(--info); }
   .qrow:hover { background: color-mix(in srgb, var(--sel) 45%, transparent); } .qrow[aria-selected="true"] { background: var(--sel); border-left-color: var(--bad); }
   .qrow .l1 { display: flex; gap: 6px; align-items: center; } .qrow .l1 .tx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qrow .l2 { color: var(--muted); font-size: 11.5px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -69,6 +79,7 @@
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; margin-bottom: 10px; }
   .card.urgent { border-left: 4px solid var(--bad); } .card.warn { border-left: 4px solid var(--warn); } .card.info { border-left: 4px solid var(--info); }
   .chip { font-size: 10.5px; font-weight: 650; padding: 2px 8px; border-radius: 99px; background: var(--info-bg); color: var(--info); white-space: nowrap; }
+  .chip.info { background: var(--info-bg); color: var(--info); }
   .chip.bad { background: var(--bad-bg); color: var(--bad); } .chip.warn { background: var(--warn-bg); color: var(--warn); } .chip.ok { background: var(--ok-bg); color: var(--ok); }
   #queue-toast:not(:empty) { padding:7px 14px; background:var(--ok-bg); }
   label { display:grid; gap:4px; margin:8px 0; } textarea { font:inherit; width:100%; background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:8px; }
@@ -151,6 +162,7 @@
   #workspace-attention { height: 132px; flex: none; overflow: auto; padding: 8px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .attention-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 5px; }
   .attention-heading strong { color: var(--bad); font-size: 12px; }
+  .attention-heading strong[data-tone="warn"] { color: var(--warn); } .attention-heading strong[data-tone="info"] { color: var(--info); } .attention-heading strong[data-tone="muted"] { color: var(--muted); }
   .attention-heading small { margin-right: auto; color: var(--muted); font-size: 10px; }
   #workspace-attention .qrow { padding: 5px 0; border: 0; font-size: 12px; }
   #workspace-attention .qrow .l2 { font-size: 10px; }
@@ -205,6 +217,7 @@
 <div id="reconnect-notice" hidden role="status"></div>
 <div id="queue-toast" role="status" aria-live="polite"></div>
 <div id="banner" hidden role="alert"></div>
+<div id="banner-more" hidden><span id="banner-hint" hidden></span><button class="b" id="banner-dismiss" type="button" hidden>Dismiss</button></div>
 <div id="ledger-warning" class="perr" hidden role="status"></div>
 <section id="workspace-attention" hidden aria-label="Needs you"></section>
 <div class="body" id="shell" hidden data-m="list"><div id="rail" role="tree" aria-label="Work"></div><div id="detail"></div></div>
@@ -541,7 +554,27 @@ const STATUS = (r) => r.exited_ms ? 'Exited' : r.awaiting_owner && r.status === 
 const dotOf = (r) => r.awaiting_owner && r.status === 'launching' ? 'waiting' : r.status;
 const QLABEL = { waiting: 'Waiting for owner', answer_saved: 'Answer saved', delivered: 'Delivered', dismissed: 'Dismissed' };
 
-function banner(msg) { delete $('banner').dataset.connectionBlocked; $('banner').textContent = msg; $('banner').hidden = !msg; }
+// Tone defaults from the message prefix (first match wins); unlisted messages stay red, as before.
+// Red means broken and persists until settled; amber and blue are dismissible. The hint lives in
+// a sibling element so `#banner` text stays exactly the message the tests and owner already see.
+const BANNER_TONES = [
+  ['Launch refused: Launch canceled', 'info', 'You canceled the review. Nothing launched. Start again from the workstream when ready.'],
+  ['Launch canceled', 'info', 'You canceled the review. Nothing launched. Start again from the workstream when ready.'],
+  ['Batch changed', 'info'], ['Nothing launched', 'info'],
+  ['Launch outcome unknown', 'bad'], ['Control outcome needs checking', 'bad'], ['Continuation outcome needs checking', 'bad'], ['Cannot check', 'bad'], ['Read unavailable', 'bad'], ['Outcome unknown', 'bad'],
+  ['Launch refused', 'warn'], ['Create refused', 'warn'], ['Adopt refused', 'warn'], ['Source launch refused', 'warn']
+];
+function banner(msg, tone, hint) {
+  const el = $('banner'), entry = msg ? BANNER_TONES.find(e => msg.startsWith(e[0])) : null;
+  delete el.dataset.connectionBlocked; el.textContent = msg; el.hidden = !msg;
+  const t = msg ? (tone ?? entry?.[1] ?? 'bad') : '', h = msg ? (hint ?? entry?.[2] ?? '') : '';
+  const set = (node, value) => { if (value) node.dataset.tone = value; else delete node.dataset.tone; };
+  set(el, t); set($('banner-more'), t); set($('banner-hint'), t);
+  $('banner-hint').textContent = h; $('banner-hint').hidden = !h;
+  $('banner-dismiss').hidden = !msg || t === 'bad';
+  $('banner-more').hidden = !h && $('banner-dismiss').hidden;
+}
+$('banner-dismiss').addEventListener('click', () => banner(''));
 
 const PRIORITIES = ['now', 'next', 'later', 'parked'];
 const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
@@ -651,21 +684,28 @@ const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needP
 function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run || n.workstream_id) {const id=n.run?.workstream_id ?? n.workstream_id;c[id]=(c[id]||0)+1;} return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
-const KIND = { reported:['Reported outcome','bad'], control:['Agent control','warn'], question: ['Question', 'bad'], saved: ['Answer saved', ''], trust: ['Trust dialog', 'bad'], native: ['Native request', 'bad'], uncertain: ['Delivery unknown', 'bad'], host: ['Host warning', 'warn'], artifact:['PR attention','bad'], map:['Map','bad'] };
+const KIND = { reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map' };
+// Red = broken, amber = a choice is waiting, blue = FYI.
+const NEED_TONE = { reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', saved:'info' };
+const needTone = n => n.kind === 'map' ? (n.map.unavailable ? 'bad' : 'info') : n.kind === 'host' ? (!n.host || n.host.state === 'unreachable' || n.host.state === 'identity_mismatch' ? 'bad' : 'warn') : NEED_TONE[n.kind] ?? 'warn';
+const worstTone = items => items.some(n => needTone(n) === 'bad') ? 'bad' : items.some(n => needTone(n) === 'warn') ? 'warn' : items.length ? 'info' : 'muted';
+// `reported` clears when `completion_needs_attention` turns false: a new verified success report,
+// a resume (which resets the outcome) or archiving the run; there is no separate acknowledgement.
+const CLEARS = { reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;
 
 // ---- rail ---------------------------------------------------------------------
 function attentionRow(n,presentation) {
-    const [label, chip] = n.kind==='map' && n.map.unavailable ? ['Map source problem','warn'] : KIND[n.kind];
-    return `<div class="qrow" role="${presentation==='attention'?'treeitem':'button'}" tabindex="0" data-reading-key="${esc(presentation)}:${esc(n.id)}" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${n.run ? esc(runName(n.run)) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${plural(n.affected,'run')} affected` : n.kind==='map' ? `${n.map.snapshot?.title ?? n.map.source.path} · ${n.map.unavailable ? 'Source unavailable · frontier unverified' : plural(n.count,'frontier ticket')}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind==='reported' ? (n.run.completion_outcome==='failed'?'Agent reports failure':n.run.completion_outcome==='blocked'?'Agent reports a blocker':'Completion outcome needs verification') : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${n.run ? kindTag(n.run) + ' · ' + esc(n.run.cli) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div></div>`;
+    const label = n.kind==='map' && n.map.unavailable ? 'Map source problem' : KIND[n.kind], chip = needTone(n), clears = n.kind==='map' && n.map.unavailable ? 'the source problem is fixed' : CLEARS[n.kind];
+    return `<div class="qrow" data-tone="${chip}" role="${presentation==='attention'?'treeitem':'button'}" tabindex="0" data-reading-key="${esc(presentation)}:${esc(n.id)}" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${n.run ? esc(runName(n.run)) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${plural(n.affected,'run')} affected` : n.kind==='map' ? `${n.map.snapshot?.title ?? n.map.source.path} · ${n.map.unavailable ? 'Source unavailable · frontier unverified' : plural(n.count,'frontier ticket')}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind==='reported' ? (n.run.completion_outcome==='failed'?'Agent reports failure':n.run.completion_outcome==='blocked'?'Agent reports a blocker':'Completion outcome needs verification') : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${n.run ? kindTag(n.run) + ' · ' + esc(n.run.cli) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div><div class="clears">Clears when ${esc(clears)}</div></div>`;
 }
 function workspaceAttention() {
  const N=needs();
- $('workspace-attention').innerHTML=`<div class="attention-heading"><strong>◉ Needs you · ${N.length}</strong><small>Priority, then oldest first</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?N.slice(0,2).map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}`;
+ $('workspace-attention').innerHTML=`<div class="attention-heading"><strong data-tone="${worstTone(N)}">◉ Needs you · ${N.length}</strong><small>Priority, then oldest first</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?N.slice(0,2).map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}`;
 }
-function attentionPanel() {const A=allNeeds(),N=needs(A);return `<h2>Needs you</h2><p class="muted">${N.length} items · ${A.length-N.length} hidden below next</p>${N.map(n=>attentionRow(n,'detail-attention')).join('')||'<p class="muted">Nothing needs your attention.</p>'}`;}
+function attentionPanel() {const A=allNeeds(),N=needs(A);return `<h2 data-tone="${worstTone(N)}">Needs you</h2><p class="muted">${N.length} items · ${A.length-N.length} hidden below next</p>${N.map(n=>attentionRow(n,'detail-attention')).join('')||'<p class="muted">Nothing needs your attention.</p>'}`;}
 
 const panelGroupPreferences = new Map();
 function panelGroupOpen(key, fallback=true) {
@@ -690,11 +730,11 @@ function mapRows(maps,presentation) {return maps.map(map=>`<div class="row map" 
 function workstreamMaps(w) {return D.planning.maps.filter(map=>!map.archive&&map.project_id===w.project_id&&map.default_workstream_id===w.id);}
 
 function rail() {
-  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0;
+  const f = (drafts.filter || '').toLowerCase(), hit = (s) => !f || s.toLowerCase().includes(f), A = allNeeds(), N = needs(A), NC = needCounts(N), HC = needCounts(A.filter(n => !admitted(n))), wsNeeds = (w) => NC[w] || 0, wsTone = id => worstTone(N.filter(n => (n.run?.workstream_id ?? n.workstream_id) === id));
   const matchesWorkstream = w => (!scopeIsArchived(w.id)||drafts.includeArchived) && (hit(w.name) || hit(w.slug ?? '') || hit(proj(w.project_id)?.name ?? '') || hit(proj(w.project_id)?.slug ?? '') || runsOf(w.id).some(r => (!r.archived_ms || drafts.includeArchived) && (hit(runName(r)) || hit(r.id))));
   let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"><label><input type="checkbox" data-include-archived ${drafts.includeArchived?'checked':''}> Include archived (${D.runs.filter(r=>r.archived_ms).length+D.projects.filter(p=>p.archive).length+D.workstreams.filter(w=>w.archive).length})</label></div>`;
   h += `<div class="row" role="treeitem" tabindex="0" data-reading-key="navigation:runs" data-sel="runs:"><span class="t">All agent runs</span>${runPage?.scope===''?`<span class="meta">${runPage.unfiltered_total}</span>`:''}</div>`;
-  h += `<div class="sec"><span>Needs you</span><span>${N.length}</span></div>`;
+  h += `<div class="sec"><span>Needs you</span><span data-tone="${worstTone(N)}">${N.length}</span></div>`;
   if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
   for (const n of N) h += attentionRow(n,'attention');
   h += `<div class="row muted" id="hidden-needs">${A.length - N.length} items hidden below next</div>`;
@@ -707,20 +747,20 @@ function rail() {
     const maps = D.planning.maps.filter(x=>x.project_id===p.id && (!x.archive||drafts.includeArchived) && (hit(x.snapshot?.title ?? x.source.path) || hit(p.name) || hit(p.slug ?? '')));
     if (f && !hit(p.name) && !hit(p.slug ?? '') && !wss.length && !maps.length) continue;
     const isOpen = open.has(p.id) || !!f, nn = wss.reduce((a, w) => a + wsNeeds(w.id), 0) + N.filter(n=>n.project_id===p.id && !n.workstream_id && !n.run).length;
-    h += `<div class="row proj" role="treeitem" tabindex="0" data-reading-key="desktop:project:${esc(p.id)}" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}${p.archive?' · Archived':''}</span><span class="meta">${esc(p.priority)}</span>${nn ? `<span class="need">${nn}</span>` : ''}</div>`;
+    h += `<div class="row proj" role="treeitem" tabindex="0" data-reading-key="desktop:project:${esc(p.id)}" data-sel="proj:${esc(p.id)}" aria-expanded="${isOpen}" aria-selected="${sel === 'proj:' + p.id}"><span class="caret" aria-hidden="true" data-tog="${esc(p.id)}">${isOpen ? '▼' : '▶'}</span><span class="t">${esc(p.name)}${p.archive?' · Archived':''}</span><span class="meta">${esc(p.priority)}</span>${nn ? `<span class="need" data-tone="${worstTone(N.filter(n=>n.project_id===p.id||wss.some(w=>(n.run?.workstream_id??n.workstream_id)===w.id)))}">${nn}</span>` : ''}</div>`;
     if (!isOpen) continue;
     const projectMaps=maps.filter(map=>!wss.some(w=>w.id===map.default_workstream_id));
     if(projectMaps.length)h+=panelGroup('map-tree:project:'+p.id,'Project maps',projectMaps.length,'<small class="muted">Unassigned or workstream not shown</small>'+mapRows(projectMaps,'desktop'),true,'map-tree');
     for (const w of wss) {
       const rs = runsOf(w.id), nw = wsNeeds(w.id), wo = open.has(w.id) || !!f;
-      h += `<div class="row ws" role="treeitem" tabindex="0" data-reading-key="desktop:workstream:${esc(w.id)}" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}${w.archive?' · Archived':''}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
+      h += `<div class="row ws" role="treeitem" tabindex="0" data-reading-key="desktop:workstream:${esc(w.id)}" data-sel="ws:${esc(w.id)}" aria-expanded="${wo}" aria-selected="${sel === 'ws:' + w.id}"><span class="caret" aria-hidden="true" data-tog="${esc(w.id)}">${rs.length ? (wo ? '▼' : '▶') : ''}</span><span class="t">${esc(w.name)}${w.archive?' · Archived':''}</span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${nw ? `<span class="need" data-tone="${wsTone(w.id)}">${nw}</span>` : ''}<span class="meta">${rs.length ? rs.length + (rs.length === 1 ? ' run' : ' runs') : ''}</span></div>`;
       const boundMaps=maps.filter(map=>map.default_workstream_id===w.id);
       if(boundMaps.length)h+=panelGroup('map-tree:workstream:'+w.id,'Maps',boundMaps.length,mapRows(boundMaps,'desktop'),true,'map-tree');
       if (wo) h += runGroups(rs,'rail:'+w.id,r=>`<div class="row run" role="treeitem" tabindex="0" data-reading-key="desktop:run:${esc(r.id)}" data-sel="run:${esc(r.id)}" aria-selected="${sel==='run:'+r.id}"><span class="dot ${dotOf(r)}"></span><span class="t">${esc(runName(r))}${r.archived_ms?' · Archived':''}</span>${kindTag(r)}<span class="meta">${esc(r.cli)} · ${esc(STATUS(r))}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}" ${scopeIsArchived(r.workstream_id)?'disabled title="Restore the parent project/workstream first"':''}>Restore</button>`:''}</div>`,!!drafts.includeArchived);
     }
   }
   h += '</div>';
-  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(matchesWorkstream).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-reading-key="phone:workstream:${esc(w.id)}" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}${w.archive?' · Archived':''}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.filter(p=>(!p.archive||drafts.includeArchived)&&(hit(p.name)||hit(p.slug ?? '')||D.workstreams.some(w=>w.project_id===p.id&&matchesWorkstream(w)))).map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-reading-key="phone:project:${esc(p.id)}" data-sel="proj:${esc(p.id)}">${esc(p.name)}${p.archive?' · Archived':''}</div>`).join('')}</div>`;
+  h += `<div class="phone-workstreams"><div class="sec">Workstreams · priority order</div>${[...D.workstreams].filter(matchesWorkstream).sort(byPriority).map(w=>`<div class="row ws phone-workstream" role="treeitem" tabindex="0" data-reading-key="phone:workstream:${esc(w.id)}" data-sel="ws:${esc(w.id)}" aria-selected="${sel==='ws:'+w.id}"><span class="t">${esc(w.name)}${w.archive?' · Archived':''}<small class="muted"> · ${esc(proj(w.project_id)?.name)}</small></span><span class="meta">${esc(w.priority)}${HC[w.id] ? ` · ${HC[w.id]} hidden` : ''}</span>${NC[w.id] ? `<span class="need" data-tone="${wsTone(w.id)}">${NC[w.id]}</span>` : ''}</div>`).join('')}<div class="sec">Projects</div>${D.projects.filter(p=>(!p.archive||drafts.includeArchived)&&(hit(p.name)||hit(p.slug ?? '')||D.workstreams.some(w=>w.project_id===p.id&&matchesWorkstream(w)))).map(p=>`<div class="row proj" role="treeitem" tabindex="0" data-reading-key="phone:project:${esc(p.id)}" data-sel="proj:${esc(p.id)}">${esc(p.name)}${p.archive?' · Archived':''}</div>`).join('')}</div>`;
   h += `<form class="newproj" id="project-form"><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><input data-key="project-slug" placeholder="Slug (optional)" aria-label="New project slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Create project</button></form>`;
   h += `<p class="muted">${runPage?.runs.length??0} of ${runPage?.total??0} retained runs in this view loaded.</p>${runPage?.next_cursor ? '<button class="b" data-load-more-runs>Load older runs</button><p class="muted">Load older runs to include more history in lists and filtering. Needs you includes older actionable runs automatically.</p>' : ''}`;
   $('rail').innerHTML = h;
