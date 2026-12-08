@@ -2,7 +2,7 @@
 
 `drover doctor` has been read-only and has never run a remedy ([diagnostics](../diagnostics.md)). This ADR reverses that for one case: `drover doctor --fix` may run a fix from a fixed table. Everything else stays read-only: plain `drover doctor`, `GET /api/diagnostics` and Settings → Diagnostics never run a fix. Their `remedy` field is still a command for the owner to run.
 
-This ADR records the design decided on 2026-12-07 with the owner (ticket 05). The implementation is a later slice; until it ships, `--fix` does not exist and the guarantee in `docs/diagnostics.md` holds without exception.
+This ADR records the design decided on 2026-12-07 with the owner (ticket 05). The Herdr integration fix and the vendor installers are implemented; the service PATH refresh is a later slice. Plain `drover doctor` keeps the guarantee in `docs/diagnostics.md` without exception.
 
 ## Decision
 
@@ -14,7 +14,7 @@ This ADR records the design decided on 2026-12-07 with the owner (ticket 05). Th
   - The vendor installers for Claude, Codex and OpenCode. Before running one, doctor probes a short fixed list of per-vendor install locations; if the CLI is found there, it skips the installer and reports "installed but not on PATH".
   - The service PATH refresh, `service uninstall` then `service install`, only when the invoking PATH resolves the program. Both commands are printed first. It is skipped with a reason if an unmanaged hub holds the lock.
 - **Order.** Herdr integration, then vendor installers, then the PATH refresh, since installers feed later checks. A failed or timed-out fix does not stop the rest; each fix has its own timeout.
-- **Login never runs.** `--fix` only re-runs the read-only status probes ([CLI authentication](../cli-authentication.md)). It never touches SSH trust or credential files. The `remedy` for a `Missing` CLI authentication check will point at the installer, not at login (not yet implemented): a CLI that is not installed cannot be logged in.
+- **Login never runs.** `--fix` only re-runs the read-only status probes ([CLI authentication](../cli-authentication.md)). It never touches SSH trust or credential files. The `remedy` for a `Missing` CLI authentication check points at the installer, not at login: a CLI that is not installed cannot be logged in.
 - **No installer for Herdr or custom paths.** Herdr itself and custom executable paths get no installer fix; they stay report-only.
 - **Remote hosts are not fixed.** With `--fix --host X`, fixes for the remote host are printed as bound `ssh` commands and never run, followed by "remote fixes not performed"; the spoke protocol does not change. Fixes for Local's own checks still run, so the invocation is not a whole-run dry run. `--host local` is refused with `--fix` as ambiguous, because remote rows could not be told apart from this machine's.
 - **Output and exit status.** After the fixes, doctor re-checks. stdout stays the JSON array of that re-check, with no new fields. Progress, commands, results and a before/after summary go to stderr. Exit status is nonzero if and only if the re-check still has a Fail or Unable result; Warn and Pass exit zero.
