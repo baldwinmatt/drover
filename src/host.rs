@@ -182,10 +182,14 @@ pub struct Link {
     status_writes: Mutex<()>,
     diagnostic_ssh: bool,
     retired: AtomicBool,
-    /// The spoke identity and protocol of the last Hello this hub accepted;
-    /// cleared when a Hello is refused, and read only while that identity is
-    /// still the pinned one.
-    accepted_protocol: Mutex<Option<(String, u64)>>,
+    /// The spoke identity, protocol and Hello sequence number of the last
+    /// Hello this hub accepted; cleared when a later Hello is refused, and
+    /// read only while that identity is still the pinned one.
+    accepted_protocol: Mutex<Option<(String, u64, u64)>>,
+    /// Numbers each answered Hello. Connects can overlap on one Link (calls
+    /// from several tasks each open their own socket), so a refused handshake
+    /// may only forget a record written by an earlier Hello than its own.
+    hello_seq: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     checkpoint_reached: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
@@ -251,6 +255,7 @@ impl Link {
             diagnostic_ssh: false,
             retired: AtomicBool::new(false),
             accepted_protocol: Mutex::new(None),
+            hello_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             checkpoint_reached: Mutex::new(None),
         })
@@ -627,15 +632,18 @@ impl Link {
     /// answered, any outcome that is not an accept forgets the recorded
     /// protocol: it described a Hello that this handshake has superseded.
     async fn connect(&self) -> Result<Conn, CallErr> {
-        let mut heard = false;
+        let mut heard = None;
         let result = self.connect_checked(&mut heard).await;
-        if heard && result.is_err() {
-            *self.accepted_protocol.lock().unwrap() = None;
+        if let (Some(seq), true) = (heard, result.is_err()) {
+            let mut accepted = self.accepted_protocol.lock().unwrap();
+            if accepted.as_ref().is_some_and(|(_, _, at)| *at < seq) {
+                *accepted = None;
+            }
         }
         result
     }
 
-    async fn connect_checked(&self, heard: &mut bool) -> Result<Conn, CallErr> {
+    async fn connect_checked(&self, heard: &mut Option<u64>) -> Result<Conn, CallErr> {
         if self.retired.load(Ordering::SeqCst) {
             return Err(CallErr::Obsolete(
                 "host configuration changed; no input sent".into(),
@@ -647,7 +655,8 @@ impl Link {
             Ok(r) => r,
             Err(e) => return Err(CallErr::NotSent(e)),
         };
-        *heard = true;
+        let seq = self.hello_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *heard = Some(seq);
         let spoke_protocol = hello.data.get("protocol").and_then(Value::as_u64);
         if hello.ok && !crate::spoke::accepts_protocol(spoke_protocol) {
             return Err(CallErr::NotSent(format!(
@@ -700,7 +709,6 @@ impl Link {
                     "{} now answers as {spoke_id}, not the {p} it was bound to. Rebind to trust the new spoke.",
                     self.cfg.target
                 );
-                *self.accepted_protocol.lock().unwrap() = None;
                 self.mark_down_as_serial(HostState::IdentityMismatch, &msg, Some(&spoke_id));
                 return Err(CallErr::NotSent(msg));
             }
@@ -723,7 +731,7 @@ impl Link {
             alive: conn.alive.clone(),
         });
         *self.accepted_protocol.lock().unwrap() =
-            spoke_protocol.map(|protocol| (spoke_id.clone(), protocol));
+            spoke_protocol.map(|protocol| (spoke_id.clone(), protocol, seq));
         self.mark_ok_serial(&spoke_id, session.as_deref(), target.as_ref());
         Ok(conn)
     }
@@ -1019,8 +1027,8 @@ impl Link {
     /// state (a dropped link would mark it unreachable), and it is only used to
     /// word a refusal.
     pub fn spoke_protocol(&self) -> Option<u64> {
-        let accepted = self.accepted_protocol.lock().unwrap().clone()?;
-        (self.pinned().as_deref() == Some(accepted.0.as_str())).then_some(accepted.1)
+        let (spoke, protocol, _) = self.accepted_protocol.lock().unwrap().clone()?;
+        (self.pinned().as_deref() == Some(spoke.as_str())).then_some(protocol)
     }
 
     /// Check the link; opens it if needed.
@@ -2410,6 +2418,36 @@ done
         assert!(!link.ping().await);
         // spoke_protocol also needs a pin, which this test removed; read the record.
         assert_eq!(*link.accepted_protocol.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_handshake_forgets_only_a_record_from_an_earlier_hello() {
+        // Connects overlap on one Link: a refused handshake must not erase the
+        // record a later, accepted Hello wrote while it was in flight.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        write_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+ printf '%s\n' '{"ok":true,"data":{"protocol":4,"spoke_id":"s","herdr_session":"demo"}}'
+done
+"#,
+        );
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        // A record from an earlier Hello is dropped by the refusal.
+        *link.accepted_protocol.lock().unwrap() = Some(("s".into(), 6, 0));
+        assert!(link.connect().await.is_err());
+        assert_eq!(*link.accepted_protocol.lock().unwrap(), None);
+        // A record from a Hello answered after this attempt's own survives.
+        *link.accepted_protocol.lock().unwrap() = Some(("s".into(), 6, u64::MAX));
+        assert!(link.connect().await.is_err());
+        assert_eq!(
+            *link.accepted_protocol.lock().unwrap(),
+            Some(("s".into(), 6, u64::MAX))
+        );
     }
 
     #[tokio::test]
