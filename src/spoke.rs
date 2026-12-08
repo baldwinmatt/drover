@@ -464,6 +464,10 @@ impl Spoke {
                 cwd,
                 label,
             } => {
+                // This `bad_request` must stay before the journal and before
+                // Herdr: the hub reads it as proof that nothing was created and
+                // clears its create intent (see the `CreateWorkspace` arm in
+                // daemon.rs). Any later failure needs another error kind.
                 if cwd.len() > crate::MAX_PATH_BYTES
                     || !Path::new(&cwd).is_absolute()
                     || label.len() > MAX_WORKSPACE_LABEL

@@ -15000,16 +15000,30 @@ fn an_older_spoke_gets_a_named_disabled_reason_and_the_run_still_launches() {
     assert!(state_json(&p.join("hub")).get("herdr_workspaces").is_none());
 }
 
+/// What the shim spoke does with `create_workspace`.
+#[derive(Clone, Copy)]
+enum ShimCreate {
+    /// Relay it to the real spoke.
+    Relay,
+    /// Answer `bad_request` the way the real spoke answers a label or
+    /// directory it will not pass to Herdr: before Herdr, nothing created.
+    BadRequest,
+    /// Answer another error kind, which says nothing about whether it ran.
+    OtherError,
+    /// Exit without a reply: the link drops and the outcome is unknown.
+    DropReply,
+}
+
 /// A stand-in for `drover` on the execution host, relaying to the real relay.
 /// `protocol` is what its Hello reports. `inline_guidance` makes its
 /// `prepare_run` reply carry the 1.3 KB agent guidance inline, as a protocol 5
-/// spoke does. `refuse_create` answers `create_workspace` the way the real
-/// spoke answers a label or directory it will not pass to Herdr.
+/// spoke does. `create` decides what it does with `create_workspace`.
+/// A `protocol` of 0 leaves the field out of Hello.
 fn write_shim_spoke(
     dir: &std::path::Path,
     protocol: u32,
     inline_guidance: bool,
-    refuse_create: bool,
+    create: ShimCreate,
 ) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("shim-drover.py");
@@ -15021,21 +15035,35 @@ import json, subprocess, sys
 child = subprocess.Popen([{real:?}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 for line in sys.stdin:
     op = json.loads(line).get("op", "")
-    if op == "create_workspace" and {refuse_create}:
+    if op == "create_workspace" and {create_mode} == "bad_request":
         out = {{"ok": False, "error": {{"kind": "bad_request", "message": "workspace create needs an absolute directory and a label of at most 512 bytes; nothing was sent to Herdr"}}}}
         print(json.dumps(out), flush=True)
         continue
+    if op == "create_workspace" and {create_mode} == "other_error":
+        out = {{"ok": False, "error": {{"kind": "unavailable", "message": "the spoke could not reach Herdr"}}}}
+        print(json.dumps(out), flush=True)
+        continue
+    if op == "create_workspace" and {create_mode} == "drop":
+        sys.exit(1)
     child.stdin.write(line); child.stdin.flush()
     reply = child.stdout.readline()
     out = json.loads(reply)
     if op == "hello":
-        out["data"]["protocol"] = {protocol}
+        if {protocol} == 0:
+            out["data"].pop("protocol", None)
+        else:
+            out["data"]["protocol"] = {protocol}
     if op == "prepare_run" and {inline_guidance}:
         out["data"] += ["--append-system-prompt", "G" * 1300]
     sys.stdout.write(json.dumps(out) + "\n"); sys.stdout.flush()
 "#,
             real = env!("CARGO_BIN_EXE_drover"),
-            refuse_create = if refuse_create { "True" } else { "False" },
+            create_mode = match create {
+                ShimCreate::Relay => "\"relay\"",
+                ShimCreate::BadRequest => "\"bad_request\"",
+                ShimCreate::OtherError => "\"other_error\"",
+                ShimCreate::DropReply => "\"drop\"",
+            },
             inline_guidance = if inline_guidance { "True" } else { "False" },
         ),
     )
@@ -15044,19 +15072,13 @@ for line in sys.stdin:
     path
 }
 
-/// A hub whose host `linux` is reached through `write_shim_spoke`.
-fn shimmed_remote(
+/// A hub whose host `linux` is reached through `write_shim_spoke`, not yet
+/// waited on.
+fn shimmed_hub(
     protocol: u32,
     inline_guidance: bool,
-    refuse_create: bool,
-) -> (
-    tempfile::TempDir,
-    std::path::PathBuf,
-    Hub,
-    String,
-    String,
-    Spoke,
-) {
+    create: ShimCreate,
+) -> (tempfile::TempDir, std::path::PathBuf, Hub, String, Spoke) {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let spoke_log = p.join("spoke-herdr.log");
@@ -15069,7 +15091,7 @@ fn shimmed_remote(
             ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
         ],
     );
-    let shim = write_shim_spoke(p, protocol, inline_guidance, refuse_create);
+    let shim = write_shim_spoke(p, protocol, inline_guidance, create);
     let hub = start_args(
         &p.join("hub"),
         "demo",
@@ -15087,6 +15109,23 @@ fn shimmed_remote(
         ],
     );
     let cookie = login(&hub);
+    (dir, spoke_log, hub, cookie, spoke)
+}
+
+/// A hub whose host `linux` is reached through `write_shim_spoke`.
+fn shimmed_remote(
+    protocol: u32,
+    inline_guidance: bool,
+    create: ShimCreate,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Hub,
+    String,
+    String,
+    Spoke,
+) {
+    let (dir, spoke_log, hub, cookie, spoke) = shimmed_hub(protocol, inline_guidance, create);
     wait_host(&hub, &cookie, "the shimmed spoke to connect", |h| {
         h["state"] == "connected"
     });
@@ -15096,7 +15135,7 @@ fn shimmed_remote(
 
 #[test]
 fn a_protocol_5_spokes_inline_guidance_launch_says_the_spoke_must_be_upgraded() {
-    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(5, true, false);
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(5, true, ShimCreate::Relay);
     let run = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
     assert_eq!(run["status"], "failed", "{run}");
     let detail = run["detail"].as_str().unwrap();
@@ -15121,7 +15160,7 @@ fn a_protocol_5_spokes_inline_guidance_launch_says_the_spoke_must_be_upgraded() 
 
 #[test]
 fn a_current_spokes_overlong_launch_keeps_the_shorten_the_path_message() {
-    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, true, false);
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, true, ShimCreate::Relay);
     let run = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
     assert_eq!(run["status"], "failed", "{run}");
     let detail = run["detail"].as_str().unwrap();
@@ -15135,7 +15174,8 @@ fn a_current_spokes_overlong_launch_keeps_the_shorten_the_path_message() {
 
 #[test]
 fn a_spoke_bad_request_to_create_workspace_is_a_definite_refusal_with_its_message() {
-    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, false, true);
+    let (dir, spoke_log, hub, cookie, ws, _spoke) =
+        shimmed_remote(6, false, ShimCreate::BadRequest);
     let run = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
     assert_eq!(run["status"], "failed", "{run}");
     let detail = run["detail"].as_str().unwrap();
@@ -15149,6 +15189,61 @@ fn a_spoke_bad_request_to_create_workspace_is_a_definite_refusal_with_its_messag
     let again = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
     let detail = again["detail"].as_str().unwrap();
     assert!(!detail.contains("unknown outcome"), "{detail}");
+}
+
+/// Any create refusal except the spoke's own pre-Herdr `bad_request` leaves the
+/// outcome unknown: the journal entry stays and holds the next create back.
+fn assert_create_outcome_is_unknown_and_held(create: ShimCreate) {
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, false, create);
+    let cwd = dir.path().to_str().unwrap();
+    let run = remote_launch_settled(&hub, &cookie, &ws, cwd);
+    assert_eq!(run["status"], "failed", "{run}");
+    let detail = run["detail"].as_str().unwrap();
+    assert!(detail.contains("unknown outcome"), "{detail}");
+    assert_eq!(count(&spoke_log, "tab create"), 0);
+    let intents = &state_json(&dir.path().join("hub"))["herdr_workspace_intents"];
+    assert_eq!(intents.as_array().map(Vec::len), Some(1), "{intents}");
+    let again = remote_launch_settled(&hub, &cookie, &ws, cwd);
+    let detail = again["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("unknown outcome and is not retried"),
+        "{detail}"
+    );
+    assert_eq!(count(&spoke_log, "workspace create --cwd"), 0);
+}
+
+#[test]
+fn a_spoke_error_other_than_bad_request_to_create_workspace_is_an_unknown_outcome_with_the_hold() {
+    assert_create_outcome_is_unknown_and_held(ShimCreate::OtherError);
+}
+
+#[test]
+fn a_dropped_reply_to_create_workspace_is_an_unknown_outcome_with_the_hold() {
+    assert_create_outcome_is_unknown_and_held(ShimCreate::DropReply);
+}
+
+#[test]
+fn a_hello_without_a_protocol_is_refused_at_the_handshake_and_no_launch_is_attempted() {
+    // The handshake gate refuses it, so the launch-line fallback never sees an
+    // unknown protocol on a connected host: the host stays unreachable.
+    let (dir, spoke_log, hub, cookie, _spoke) = shimmed_hub(0, true, ShimCreate::Relay);
+    wait_host(
+        &hub,
+        &cookie,
+        "the protocol-less spoke to be refused",
+        |h| h["state"] == "unreachable",
+    );
+    let detail = host_view(&hub, &cookie, "linux")["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(detail.contains("speaks protocol unknown"), "{detail}");
+    assert_eq!(
+        count(&spoke_log, "tab create"),
+        0,
+        "{}",
+        dir.path().display()
+    );
 }
 
 #[test]

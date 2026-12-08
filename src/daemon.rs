@@ -2864,6 +2864,12 @@ impl Hub {
             // start, or the spoke's own `bad_request` (it checks the directory
             // and label before it journals or calls Herdr) proves nothing was
             // created.
+            //
+            // `bad_request` is trusted as "nothing was created" only because the
+            // spoke raises it before it journals the request or calls Herdr
+            // (`SpokeRequest::CreateWorkspace` in spoke.rs). It must stay a
+            // pre-Herdr validation kind: a `bad_request` raised after Herdr was
+            // called would clear the intent for a workspace that may exist.
             Err(e)
                 if matches!(
                     e.kind.as_str(),
