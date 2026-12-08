@@ -692,9 +692,10 @@ where
     F: FnOnce(Installation) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let dir = match crate::startup::directory(dir) {
+    // Never creates the directory: a typo'd or absent state has no service.
+    let dir = match std::fs::canonicalize(dir) {
         Ok(dir) => dir,
-        Err(error) => return Some(format!("state directory unavailable: {error:#}")),
+        Err(error) => return Some(format!("state directory unavailable: {error}")),
     };
     let value = match installation(&dir) {
         Ok(Some(value)) => value,
@@ -1040,8 +1041,19 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn path_refresh_blocker_never_creates_a_missing_state_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("typo");
+        let reason = path_refresh_blocker(&missing).await.unwrap();
+        assert!(reason.contains("unavailable"), "{reason}");
+        assert!(!missing.exists());
+    }
+    #[tokio::test]
     async fn a_foreign_hub_blocker_stops_the_planned_refresh_even_with_yes() {
-        use crate::doctor::{execute, plan_with, Check, FixRunner, RefreshContext, RunResult};
+        use crate::doctor::{
+            execute, plan_with, service_path_check, FixRunner, RefreshContext, RefreshProbe,
+            RunResult,
+        };
         struct Count(std::sync::Mutex<usize>);
         impl FixRunner for Count {
             fn run(
@@ -1057,34 +1069,37 @@ mod tests {
                 })
             }
         }
+        // The real blocker logic against a real held lock, with a foreign owner:
+        // no native manager is queried.
+        struct Foreign;
+        impl RefreshProbe for Foreign {
+            async fn blocker(&self, dir: &Path) -> Option<String> {
+                path_refresh_blocker_with(dir, |_| async {
+                    Err(anyhow::anyhow!(
+                        "held by a hub outside its installed service"
+                    ))
+                })
+                .await
+            }
+            async fn installed(&self, _: &Path) -> bool {
+                true
+            }
+        }
         let (dir, _value) = fixture();
         let _hub = crate::startup::lock_hub(dir.path()).unwrap();
-        // The real blocker logic with a foreign owner: no native manager is queried.
-        let foreign = |_| async {
-            Err(anyhow::anyhow!(
-                "held by a hub outside its installed service"
-            ))
-        };
-        let blocked = path_refresh_blocker_with(dir.path(), foreign).await;
-        assert!(blocked.is_some());
         let context = RefreshContext {
             state_dir: dir.path().to_owned(),
             drover: "drover".into(),
-            blocked,
         };
-        let warn: Check = crate::doctor::result(
-            "service PATH: claude",
-            crate::doctor::Outcome::Warn,
-            "Missing from captured service PATH; verified executable in this invoking process PATH: /x/claude",
-            "synthetic",
-            None,
-        );
-        assert_eq!(warn.host, "local");
+        let bin = tempfile::tempdir().unwrap();
+        tool(&bin.path().join("claude"));
+        let mut warn = service_path_check("claude", "", &bin.path().to_string_lossy(), dir.path());
+        warn.host = "local".into();
         let fixes = plan_with(&[warn], "herdr", None, Some(&context));
         assert_eq!(fixes.len(), 1);
         let runner = Count(Default::default());
         let mut err = Vec::new();
-        let done = execute(&fixes, true, false, &runner, &mut err).await;
+        let done = execute(&fixes, true, false, &runner, &Foreign, &mut err).await;
         let err = String::from_utf8(err).unwrap();
         assert!(!done.ran && *runner.0.lock().unwrap() == 0, "{err}");
         assert!(err.contains("skipped, held by a hub outside"), "{err}");

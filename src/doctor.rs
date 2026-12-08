@@ -610,7 +610,12 @@ fn resolve_executable(program: &str, path: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .find_map(|p| usable(p.join(program)))
 }
-fn service_path_check(program: &str, captured: &str, invoking: &str, dir: &Path) -> Check {
+pub(crate) fn service_path_check(
+    program: &str,
+    captured: &str,
+    invoking: &str,
+    dir: &Path,
+) -> Check {
     let service = resolve_executable(program, captured);
     let current = resolve_executable(program, invoking);
     let (outcome, detail) = if let Some(path) = service {
@@ -622,7 +627,7 @@ fn service_path_check(program: &str, captured: &str, invoking: &str, dir: &Path)
             ),
         )
     } else if let Some(path) = current {
-        (Outcome::Warn,format!("Missing from captured service PATH; verified executable in this invoking process PATH: {}. This does not prove the owner's interactive shell context",path.display()))
+        (Outcome::Warn,format!("Missing from captured service PATH; {PATH_RESOLVES}: {}. This does not prove the owner's interactive shell context",path.display()))
     } else {
         (Outcome::Warn,"Missing from captured service PATH; no verified alternative in this invoking process. No shell profiles were read".into())
     };
@@ -1032,6 +1037,9 @@ pub struct Fix {
     /// A second command run with the same program only if this one succeeds
     /// (the PATH refresh: uninstall, then install).
     pub then: Option<Vec<String>>,
+    /// State directory to re-probe when the first command fails, to learn
+    /// whether the service is still installed.
+    pub recheck: Option<PathBuf>,
 }
 impl Fix {
     /// Every command of this fix in run order, as displayed.
@@ -1104,9 +1112,26 @@ pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> 
 pub struct RefreshContext {
     pub state_dir: PathBuf,
     pub drover: String,
-    pub blocked: Option<String>,
 }
-/// The check detail that says the invoking PATH resolves the program.
+/// Reads the service state for the PATH refresh. Tests substitute a fake.
+pub trait RefreshProbe {
+    /// Why the refresh must not run for this state directory, if so.
+    fn blocker(&self, dir: &Path) -> impl std::future::Future<Output = Option<String>> + Send;
+    /// Whether a service installation still exists for this state directory.
+    fn installed(&self, dir: &Path) -> impl std::future::Future<Output = bool> + Send;
+}
+pub struct SystemProbe;
+impl RefreshProbe for SystemProbe {
+    async fn blocker(&self, dir: &Path) -> Option<String> {
+        crate::service::path_refresh_blocker(dir).await
+    }
+    async fn installed(&self, dir: &Path) -> bool {
+        // An installation that cannot be verified is not known to be gone.
+        !matches!(crate::service::installation(dir), Ok(None))
+    }
+}
+/// The check detail that says the invoking PATH resolves the program. One
+/// definition shared by the producer (`service_path_check`) and the fix table.
 const PATH_RESOLVES: &str = "verified executable in this invoking process PATH";
 pub fn plan_with(
     checks: &[Check],
@@ -1140,6 +1165,7 @@ pub fn plan_with(
                             "cannot probe install locations: HOME is not an absolute path".into()
                         }),
                         then: None,
+                        recheck: None,
                     });
                 }
             }
@@ -1168,6 +1194,7 @@ pub fn plan_with(
             installed_at: None,
             blocked: None,
             then: None,
+            recheck: None,
         });
     }
     if let Some(refresh) = refresh {
@@ -1194,8 +1221,9 @@ pub fn plan_with(
                 host: None,
                 timeout: SERVICE_TIMEOUT,
                 installed_at: None,
-                blocked: refresh.blocked.clone(),
+                blocked: None,
                 then: Some(service("install")),
+                recheck: Some(refresh.state_dir.clone()),
             });
         }
     }
@@ -1317,12 +1345,22 @@ fn report(err: &mut dyn std::io::Write, timeout: Duration, reply: &RunResult) ->
     }
     false
 }
+fn lost_service(install: &str) -> Check {
+    result(
+        "service PATH refresh",
+        Outcome::Fail,
+        "The service was uninstalled but the reinstall did not complete; no service is installed for this state directory. Run the remedy to install it again (after `service uninstall` if it reports an existing unit)",
+        "Fixed-table service PATH refresh",
+        Some(install.to_owned()),
+    )
+}
 /// Runs the fixes. Progress and results go to `err`.
-pub async fn execute<R: FixRunner>(
+pub async fn execute<R: FixRunner, P: RefreshProbe>(
     fixes: &[Fix],
     yes: bool,
     dry_run: bool,
     runner: &R,
+    probe: &P,
     err: &mut dyn std::io::Write,
 ) -> Executed {
     let mut done = Executed::default();
@@ -1355,6 +1393,13 @@ pub async fn execute<R: FixRunner>(
             }
             continue;
         }
+        // Only now, for a fix that will really run, read the service state.
+        if let Some(dir) = &fix.recheck {
+            if let Some(reason) = probe.blocker(dir).await {
+                let _ = writeln!(err, "$ {}\n  skipped, {reason}", commands.join("\n$ "));
+                continue;
+            }
+        }
         // Every command is shown before the first one runs.
         for command in &commands {
             let _ = writeln!(err, "$ {command}");
@@ -1363,26 +1408,43 @@ pub async fn execute<R: FixRunner>(
         let first = runner.run(&fix.program, &fix.args, fix.timeout).await;
         if !report(err, fix.timeout, &first) {
             if fix.then.is_some() {
-                let _ = writeln!(err, "  not run: the first command failed");
+                // A failed or killed uninstall may still have removed the unit.
+                let gone = match &fix.recheck {
+                    Some(dir) => !probe.installed(dir).await,
+                    None => false,
+                };
+                if gone {
+                    let _ = writeln!(
+                        err,
+                        "  FAILED: uninstall failed but the service is no longer installed, so it is NOT installed. Run: {}",
+                        commands[1]
+                    );
+                    done.failures.push(lost_service(&commands[1]));
+                } else {
+                    let _ = writeln!(
+                        err,
+                        "  not run: the first command failed; the service is still installed"
+                    );
+                }
             }
             continue;
         }
         let Some(args) = &fix.then else { continue };
         let _ = writeln!(err, "$ {}", commands[1]);
         let second = runner.run(&fix.program, args, fix.timeout).await;
-        if !report(err, fix.timeout, &second) {
+        if report(err, fix.timeout, &second) {
+            let _ = writeln!(
+                err,
+                "  the service's hub is stopped, not restarted; start it with: {}",
+                commands[1].replace("'install'", "'start'")
+            );
+        } else {
             let _ = writeln!(
                 err,
                 "  FAILED: the service was uninstalled and the reinstall failed, so it is now NOT installed. Run: {}",
                 commands[1]
             );
-            done.failures.push(result(
-                "service PATH refresh",
-                Outcome::Fail,
-                "The service was uninstalled but the reinstall failed; no service is installed for this state directory. Run the remedy to install it again",
-                "Fixed-table service PATH refresh",
-                Some(commands[1].clone()),
-            ));
+            done.failures.push(lost_service(&commands[1]));
         }
     }
     done
@@ -1406,7 +1468,8 @@ fn summary(label: &str, checks: &[Check]) -> String {
 pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Write) -> Vec<Check> {
     let observe = o.clone();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    // The refresh only exists for an explicit local --fix with a state directory.
+    // The refresh row exists only for an explicit --fix with a state directory.
+    // Its state is read lazily, only when the row is about to run.
     let refresh = match (&o.state_dir, o.fix) {
         (Some(dir), true) => Some(RefreshContext {
             state_dir: dir.clone(),
@@ -1414,7 +1477,6 @@ pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Wr
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned))
                 .unwrap_or_else(|| "drover".into()),
-            blocked: crate::service::path_refresh_blocker(dir).await,
         }),
         _ => None,
     };
@@ -1424,19 +1486,22 @@ pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Wr
         runner,
         home.as_deref(),
         refresh.as_ref(),
+        &SystemProbe,
         err,
     )
     .await
 }
-async fn fix_run<R, D, F>(
+async fn fix_run<R, D, F, P>(
     o: &Options,
     mut observe: D,
     runner: &R,
     home: Option<&Path>,
     refresh: Option<&RefreshContext>,
+    probe: &P,
     err: &mut dyn std::io::Write,
 ) -> Vec<Check>
 where
+    P: RefreshProbe,
     R: FixRunner,
     D: FnMut() -> F,
     F: std::future::Future<Output = Vec<Check>>,
@@ -1458,7 +1523,7 @@ where
     if fixes.is_empty() {
         let _ = writeln!(err, "doctor --fix: nothing to fix");
     }
-    let executed = execute(&fixes, o.yes, o.dry_run, runner, err).await;
+    let executed = execute(&fixes, o.yes, o.dry_run, runner, probe, err).await;
     if o.host.is_some() {
         let _ = writeln!(err, "remote fixes not performed");
     }
@@ -2023,6 +2088,28 @@ mod tests {
                 std::future::ready(reply)
             }
         }
+        /// Fake service state: a blocker reason, and what the post-failure
+        /// re-probe reports. Counts its calls.
+        #[derive(Default)]
+        struct Probe {
+            blocker: Option<String>,
+            still_installed: bool,
+            blocker_calls: Mutex<usize>,
+            installed_calls: Mutex<usize>,
+        }
+        impl RefreshProbe for Probe {
+            fn blocker(
+                &self,
+                _: &Path,
+            ) -> impl std::future::Future<Output = Option<String>> + Send {
+                *self.blocker_calls.lock().unwrap() += 1;
+                std::future::ready(self.blocker.clone())
+            }
+            fn installed(&self, _: &Path) -> impl std::future::Future<Output = bool> + Send {
+                *self.installed_calls.lock().unwrap() += 1;
+                std::future::ready(self.still_installed)
+            }
+        }
         fn row(name: &str, outcome: Outcome, host: &str) -> Check {
             let mut c = result(
                 name,
@@ -2083,7 +2170,7 @@ mod tests {
             runner: &Fake,
             home: Option<&Path>,
         ) -> (Vec<Check>, String) {
-            go_full(o, observations, runner, home, None).await
+            go_full(o, observations, runner, home, None, &Probe::default()).await
         }
         async fn go_full(
             o: &Options,
@@ -2091,6 +2178,7 @@ mod tests {
             runner: &Fake,
             home: Option<&Path>,
             refresh: Option<&RefreshContext>,
+            probe: &Probe,
         ) -> (Vec<Check>, String) {
             let queue = Mutex::new(observations);
             let mut err = Vec::new();
@@ -2108,6 +2196,7 @@ mod tests {
                 runner,
                 home,
                 refresh,
+                probe,
                 &mut err,
             )
             .await;
@@ -2184,6 +2273,7 @@ mod tests {
                 installed_at: None,
                 blocked: None,
                 then: None,
+                recheck: None,
             };
             let mut fixes = vec![
                 f(Stage::PathRefresh, "refresh"),
@@ -2476,25 +2566,32 @@ mod tests {
                 }
             }
         }
+        /// The real producer's Warn, so rewording its detail breaks these tests.
         fn service_warn(program: &str, resolves: bool) -> Check {
-            let mut c = row(&format!("service PATH: {program}"), Outcome::Warn, "local");
-            c.detail = if resolves {
-                "Missing from captured service PATH; verified executable in this invoking process PATH: /x/claude. This does not prove the owner's interactive shell context".into()
+            let dir = tempfile::tempdir().unwrap();
+            let invoking = if resolves {
+                use std::os::unix::fs::PermissionsExt;
+                let exe = dir.path().join(program);
+                std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                dir.path().to_string_lossy().into_owned()
             } else {
-                "Missing from captured service PATH; no verified alternative in this invoking process. No shell profiles were read".into()
+                String::new()
             };
+            let mut c = service_path_check(program, "", &invoking, Path::new("/state dir"));
+            assert_eq!(c.outcome, Outcome::Warn);
+            c.host = "local".into();
             c
         }
-        fn refresh_context(blocked: Option<&str>) -> RefreshContext {
+        fn refresh_context() -> RefreshContext {
             RefreshContext {
                 state_dir: PathBuf::from("/state dir"),
                 drover: "/bin/drover".into(),
-                blocked: blocked.map(Into::into),
             }
         }
         #[test]
         fn path_refresh_row_exists_only_when_the_invoking_path_resolves_the_program() {
-            let context = refresh_context(None);
+            let context = refresh_context();
             let plan_for = |checks: Vec<Check>| plan_with(&checks, "herdr", None, Some(&context));
             // Resolves: one Confirm row, uninstall then install, as argv.
             let fixes = plan_for(vec![
@@ -2541,25 +2638,59 @@ mod tests {
                 .collect();
             assert_eq!(stages, [Stage::VendorInstaller, Stage::PathRefresh]);
         }
+        fn refresh_options(yes: bool, dry_run: bool) -> Options {
+            let mut o = options(true, yes, dry_run, None);
+            o.state_dir = Some(PathBuf::from("/state dir"));
+            o
+        }
+        fn warned() -> Vec<Vec<Check>> {
+            vec![vec![service_warn("claude", true)], vec![]]
+        }
         #[tokio::test]
         async fn path_refresh_needs_yes_prints_both_commands_first_and_runs_in_order() {
-            let context = refresh_context(None);
-            let observations = vec![vec![service_warn("claude", true)], vec![]];
+            let context = refresh_context();
             let runner = Fake::new(vec![]);
-            // No --yes: both printed, nothing runs.
-            let o = options(true, false, false, None);
-            let (_, err) = go_full(&o, observations.clone(), &runner, None, Some(&context)).await;
+            let probe = Probe::default();
+            // No --yes: both printed, nothing runs, no state is read.
+            let (_, err) = go_full(
+                &refresh_options(false, false),
+                warned(),
+                &runner,
+                None,
+                Some(&context),
+                &probe,
+            )
+            .await;
             assert!(runner.calls().is_empty(), "{err}");
             assert!(err.contains("service' 'uninstall'") && err.contains("service' 'install'"));
             assert!(err.contains("skipped, needs --yes"), "{err}");
-            // --dry-run: would run, both.
-            let o = options(true, true, true, None);
-            let (_, err) = go_full(&o, observations.clone(), &runner, None, Some(&context)).await;
+            // --dry-run: would run, both; no state is read.
+            let (_, err) = go_full(
+                &refresh_options(true, true),
+                warned(),
+                &runner,
+                None,
+                Some(&context),
+                &probe,
+            )
+            .await;
             assert!(runner.calls().is_empty(), "{err}");
             assert_eq!(err.matches("would run: ").count(), 2, "{err}");
+            assert_eq!(
+                *probe.blocker_calls.lock().unwrap(),
+                0,
+                "lazy: only when it will run"
+            );
             // --yes: uninstall then install, both shown before either result.
-            let o = options(true, true, false, None);
-            let (checks, err) = go_full(&o, observations, &runner, None, Some(&context)).await;
+            let (checks, err) = go_full(
+                &refresh_options(true, false),
+                warned(),
+                &runner,
+                None,
+                Some(&context),
+                &probe,
+            )
+            .await;
             assert_eq!(
                 runner.calls(),
                 [
@@ -2570,21 +2701,48 @@ mod tests {
             let first_result = err.find("  ok").unwrap();
             assert!(err[..first_result].contains("'uninstall'"), "{err}");
             assert!(err[..first_result].contains("'install'"), "{err}");
+            assert!(err.contains("stopped, not restarted"), "{err}");
+            assert!(
+                err.contains("'service' 'start' '--state-dir' '/state dir'"),
+                "{err}"
+            );
             assert!(!unresolved(&checks), "{checks:?}");
         }
         #[tokio::test]
-        async fn path_refresh_skips_with_the_reason_and_runs_nothing_even_with_yes() {
-            let context = refresh_context(Some(
-                "selected state is held by a hub outside its installed service; stop it explicitly first",
-            ));
+        async fn a_fix_run_with_no_refresh_row_never_reads_service_state() {
+            let context = refresh_context();
             let runner = Fake::new(vec![]);
-            let o = options(true, true, false, None);
+            let probe = Probe::default();
+            let _ = go_full(
+                &refresh_options(true, false),
+                vec![broken(&["claude"]), healed()],
+                &runner,
+                None,
+                Some(&context),
+                &probe,
+            )
+            .await;
+            assert_eq!(*probe.blocker_calls.lock().unwrap(), 0);
+            assert_eq!(*probe.installed_calls.lock().unwrap(), 0);
+        }
+        #[tokio::test]
+        async fn path_refresh_skips_with_the_reason_and_runs_nothing_even_with_yes() {
+            let context = refresh_context();
+            let probe = Probe {
+                blocker: Some(
+                    "selected state is held by a hub outside its installed service; stop it explicitly first"
+                        .into(),
+                ),
+                ..Probe::default()
+            };
+            let runner = Fake::new(vec![]);
             let (_, err) = go_full(
-                &o,
+                &refresh_options(true, false),
                 vec![vec![service_warn("claude", true)]],
                 &runner,
                 None,
                 Some(&context),
+                &probe,
             )
             .await;
             assert!(runner.calls().is_empty(), "{err}");
@@ -2594,48 +2752,72 @@ mod tests {
             );
             assert!(!err.contains("needs --yes"), "{err}");
         }
+        fn exit(code: i32, output: &str) -> RunResult {
+            RunResult::Exited {
+                code: Some(code),
+                output: output.into(),
+            }
+        }
         #[tokio::test]
-        async fn a_failed_uninstall_stops_before_install() {
-            let context = refresh_context(None);
-            let runner = Fake::new(vec![RunResult::Exited {
-                code: Some(1),
-                output: "no service is installed".into(),
-            }]);
-            let o = options(true, true, false, None);
+        async fn a_failed_uninstall_that_left_the_service_installed_stops_before_install() {
+            let context = refresh_context();
+            let probe = Probe {
+                still_installed: true,
+                ..Probe::default()
+            };
+            let runner = Fake::new(vec![exit(1, "native error")]);
             let (checks, err) = go_full(
-                &o,
-                vec![vec![service_warn("claude", true)], vec![]],
+                &refresh_options(true, false),
+                warned(),
                 &runner,
                 None,
                 Some(&context),
+                &probe,
             )
             .await;
             assert_eq!(runner.calls().len(), 1, "{err}");
+            assert_eq!(*probe.installed_calls.lock().unwrap(), 1);
             assert!(err.contains("failed (exit 1)"), "{err}");
-            assert!(err.contains("not run"), "{err}");
-            assert!(
-                !err.contains("FAILED"),
-                "the service is still installed: {err}"
-            );
+            assert!(err.contains("the service is still installed"), "{err}");
+            assert!(!err.contains("FAILED"), "{err}");
             assert!(checks.iter().all(|c| c.check != "service PATH refresh"));
         }
         #[tokio::test]
+        async fn a_failed_or_timed_out_uninstall_that_removed_the_service_is_loud_and_nonzero() {
+            let context = refresh_context();
+            for reply in [exit(1, "bootout error"), RunResult::TimedOut] {
+                let probe = Probe::default(); // the unit is gone
+                let runner = Fake::new(vec![reply]);
+                let (checks, err) = go_full(
+                    &refresh_options(true, false),
+                    vec![
+                        vec![service_warn("claude", true)],
+                        vec![row("service environment", Outcome::Pass, "local")],
+                    ],
+                    &runner,
+                    None,
+                    Some(&context),
+                    &probe,
+                )
+                .await;
+                assert_eq!(runner.calls().len(), 1, "install is not attempted: {err}");
+                assert!(err.contains("FAILED"), "{err}");
+                assert!(err.contains("no longer installed"), "{err}");
+                let lost = checks
+                    .iter()
+                    .find(|c| c.check == "service PATH refresh")
+                    .unwrap();
+                assert_eq!(lost.outcome, Outcome::Fail);
+                assert!(lost.remedy.as_deref().unwrap().contains("'install'"));
+                assert!(unresolved(&checks), "exit must be nonzero");
+            }
+        }
+        #[tokio::test]
         async fn a_failed_install_after_uninstall_is_loud_and_keeps_the_exit_nonzero() {
-            let context = refresh_context(None);
-            let runner = Fake::new(vec![
-                RunResult::Exited {
-                    code: Some(0),
-                    output: String::new(),
-                },
-                RunResult::Exited {
-                    code: Some(1),
-                    output: "unit exists".into(),
-                },
-            ]);
-            let o = options(true, true, false, None);
-            // Every later check passes (no service installed, so no warning).
+            let context = refresh_context();
+            let runner = Fake::new(vec![exit(0, ""), exit(1, "unit exists")]);
             let (checks, err) = go_full(
-                &o,
+                &refresh_options(true, false),
                 vec![
                     vec![service_warn("claude", true)],
                     vec![row("service environment", Outcome::Pass, "local")],
@@ -2643,6 +2825,7 @@ mod tests {
                 &runner,
                 None,
                 Some(&context),
+                &Probe::default(),
             )
             .await;
             assert_eq!(runner.calls().len(), 2, "{err}");
@@ -2739,18 +2922,28 @@ mod tests {
                 installed_at: None,
                 blocked: None,
                 then: None,
+                recheck: None,
             };
             let runner = Fake::new(vec![]);
             let mut err = Vec::new();
-            let ran = execute(std::slice::from_ref(&fix), false, false, &runner, &mut err)
-                .await
-                .ran;
+            let ran = execute(
+                std::slice::from_ref(&fix),
+                false,
+                false,
+                &runner,
+                &Probe::default(),
+                &mut err,
+            )
+            .await
+            .ran;
             assert!(!ran);
             assert!(runner.calls().is_empty());
             let text = String::from_utf8(err).unwrap();
             assert!(text.contains("skipped, needs --yes"), "{text}");
             let mut err = Vec::new();
-            let ran = execute(&[fix], true, false, &runner, &mut err).await.ran;
+            let ran = execute(&[fix], true, false, &runner, &Probe::default(), &mut err)
+                .await
+                .ran;
             assert!(ran);
             assert_eq!(runner.calls(), ["installer --go"]);
         }

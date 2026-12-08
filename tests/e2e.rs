@@ -9231,20 +9231,29 @@ fn doctor_fix_vendor_installer_is_gated_probes_install_locations_and_never_runs_
 }
 
 #[test]
-fn doctor_fix_leaves_a_state_without_a_service_alone_even_with_yes() {
-    // No installation: no service PATH warning, so no PATH refresh is planned
-    // and nothing here reaches launchd or systemd.
-    let state = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_drover"))
-        .args(["doctor", "--cli", "claude", "--fix", "--yes", "--state-dir"])
-        .arg(state.path())
-        .env("PATH", state.path())
-        .env("HOME", state.path())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("'service' 'uninstall'"), "{stderr}");
-    assert!(!stderr.contains("'service' 'install'"), "{stderr}");
+fn doctor_fix_dry_run_never_creates_or_locks_a_state_directory() {
+    // Covers: --fix --dry-run with --state-dir must not create the directory
+    // (the PATH-refresh blocker probe is lazy and skipped on a dry run), and a
+    // state without a service plans no refresh. Nothing reaches launchd/systemd.
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("typo");
+    for extra in [&["--dry-run"][..], &["--yes", "--dry-run"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["doctor", "--cli", "claude", "--fix"])
+            .args(extra)
+            .arg("--state-dir")
+            .arg(&missing)
+            .env("PATH", root.path())
+            .env("HOME", root.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !missing.exists(),
+            "{extra:?} created the state dir: {stderr}"
+        );
+        assert!(!stderr.contains("'service' 'uninstall'"), "{stderr}");
+    }
 }
 
 fn doctor_output(args: &[&str]) -> serde_json::Value {
