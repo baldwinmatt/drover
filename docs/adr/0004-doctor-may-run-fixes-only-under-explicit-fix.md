@@ -16,7 +16,7 @@ This ADR records the design decided on 2026-12-07 with the owner (ticket 05). Th
 - **Order.** Herdr integration, then vendor installers, then the PATH refresh, since installers feed later checks. A failed or timed-out fix does not stop the rest; each fix has its own timeout.
 - **Login never runs.** `--fix` only re-runs the read-only status probes ([CLI authentication](../cli-authentication.md)). It never touches SSH trust or credential files. The `remedy` for a `Missing` CLI authentication check will point at the installer, not at login (not yet implemented): a CLI that is not installed cannot be logged in.
 - **No installer for Herdr or custom paths.** Herdr itself and custom executable paths get no installer fix; they stay report-only.
-- **Remote hosts are not fixed.** `--fix --host X` prints the bound `ssh` commands as a dry run and says "remote fixes not performed". The spoke protocol does not change.
+- **Remote hosts are not fixed.** With `--fix --host X`, fixes for the remote host are printed as bound `ssh` commands and never run, followed by "remote fixes not performed"; the spoke protocol does not change. Fixes for Local's own checks still run, so the invocation is not a whole-run dry run. `--host local` is refused with `--fix` as ambiguous, because remote rows could not be told apart from this machine's.
 - **Output and exit status.** After the fixes, doctor re-checks. stdout stays the JSON array of that re-check, with no new fields. Progress, commands, results and a before/after summary go to stderr. Exit status is nonzero if and only if the re-check still has a Fail or Unable result; Warn and Pass exit zero.
 
 ## Considered options
