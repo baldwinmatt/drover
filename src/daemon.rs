@@ -5807,14 +5807,42 @@ impl Hub {
         let label = continuation_label(&run);
         // Recorded before the request: the name can change before an
         // unconfirmed create is looked up, and the lookup must use this label.
+        // A label that cannot be saved refuses the launch, as after a lost
+        // reply and a hub restart the tab would be looked up under another label.
         let is_resume = resume_request(&run).is_some();
-        self.set(&run.id, |r| {
-            if is_resume {
-                r.resume_tab_label = Some(label.clone());
-            } else {
-                r.tab_label = Some(label.clone());
+        let recorded = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let before = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == run.id)
+                .map(|r| (r.tab_label.clone(), r.resume_tab_label.clone()));
+            let saved = store.update_run(&run.id, |r| {
+                if is_resume {
+                    r.resume_tab_label = Some(label.clone());
+                } else {
+                    r.tab_label = Some(label.clone());
+                }
+            });
+            if saved.is_err() {
+                // update_run keeps its change in memory; the refused run must
+                // not keep a label that was never recorded.
+                if let (Some((tab, resume)), Some(r)) =
+                    (before, store.data.runs.iter_mut().find(|r| r.id == run.id))
+                {
+                    r.tab_label = tab;
+                    r.resume_tab_label = resume;
+                }
             }
-        });
+            saved
+        };
+        if let Err(e) = recorded {
+            return fail(
+                format!("the run state could not be saved ({e:#}); nothing was sent to Herdr"),
+                true,
+            );
+        }
         let tab = match herdr
             .create_tab(
                 crate::host::RequestIdentity {

@@ -28,6 +28,21 @@ static int faulty_rename(const char *from, const char *to) {
         errno = EIO;
         return -1;
     }
+    // TEST_FAIL_TAB_LABEL_SAVE: fail the one state write that records a launch
+    // or resume tab label (`"tab_label": "..."`), then disarm.
+    const char *label_fault = getenv("TEST_FAIL_TAB_LABEL_SAVE");
+    if (label_fault && access(label_fault, F_OK) == 0 && strstr(from, "state.json.tmp")) {
+        FILE *f = fopen(from, "r");
+        if (f) {
+            char line[4096];
+            int matched = 0;
+            while (fgets(line, sizeof(line), f)) {
+                if (strstr(line, "\"tab_label\": \"")) matched = 1;
+            }
+            fclose(f);
+            if (matched) { unlink(label_fault); errno = EIO; return -1; }
+        }
+    }
     const char *armed = getenv("TEST_FAIL_STARTING_SAVE");
     const char *stage = "\"source_stage\": \"starting\"";
     const char *claimed = getenv("TEST_FAIL_CLAIMED_SAVE");

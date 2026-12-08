@@ -1569,6 +1569,63 @@ fn local_tabs_carry_the_friendly_run_name_and_two_same_cli_runs_stay_distinct() 
 }
 
 #[test]
+fn a_failed_label_save_refuses_the_launch_before_any_tab_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let shim = filesystem_fault_shim(dir.path());
+    let armed = dir.path().join("armed");
+    let log = dir.path().join("calls");
+    let hub_dir = dir.path().join("hub");
+    let h = start_with(
+        &hub_dir,
+        "demo",
+        &[
+            (
+                if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                },
+                shim.to_str().unwrap(),
+            ),
+            ("TEST_FAIL_TAB_LABEL_SAVE", armed.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    std::fs::write(&armed, "fail the tab label write").unwrap();
+    let (st, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({"cwd":dir.path(),"cli":"claude"}).to_string(),
+    );
+    assert_eq!(st, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("the refused launch to settle", || {
+        run_view(&h, &cookie, &id)["status"] == "failed"
+    });
+    assert!(!armed.exists(), "the label write must actually fail");
+    let run = run_view(&h, &cookie, &id);
+    let detail = run["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("could not be saved") && detail.contains("nothing was sent to Herdr"),
+        "{detail}"
+    );
+    assert_eq!(count(&log, "tab create"), 0);
+    assert_eq!(count(&log, "agent start"), 0);
+    // The refused run keeps no label that was never durably recorded.
+    let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+    let recorded = state["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap();
+    assert!(recorded.get("tab_label").is_none(), "{recorded}");
+}
+
+#[test]
 fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
     let r = remote(&[]);
     wait_host(&r.hub, &r.cookie, "connected", |h| {
