@@ -1,6 +1,6 @@
 //! Read-only, bounded setup checks. No agents, sessions or SSH trust are created.
-//! Checks never run a fix or a `Check::remedy`. The only fixes are the explicit
-//! `drover doctor --fix` of ADR 0004 (docs/adr/0004-doctor-may-run-fixes-only-under-explicit-fix.md),
+//! Checks never run a fix or a `Check::remedy`. The only fixes will be the explicit
+//! `drover doctor --fix`, specified by ADR 0004 and not yet implemented (docs/adr/0004-doctor-may-run-fixes-only-under-explicit-fix.md),
 //! which runs from a hard-coded table, never from `remedy`; plain `drover doctor`,
 //! `GET /api/diagnostics` and Settings stay read-only.
 use crate::{
