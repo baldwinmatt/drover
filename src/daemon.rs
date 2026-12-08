@@ -1111,40 +1111,106 @@ fn nothing_sent(kind: &str) -> Option<String> {
 const TAB_NAME_CHARS: usize = 48;
 
 /// A character a tab label must not carry: a control character or a Unicode
-/// format character that reorders or hides text (bidi embeddings, overrides and
-/// isolates, zero-width characters, the byte order mark).
+/// format character (category Cf) that reorders or hides text. The set is
+/// spelled out so no Unicode table crate is needed: the soft hyphen, the Arabic
+/// letter mark, the Mongolian vowel separator, zero-width characters and
+/// directional marks, bidi embeddings, overrides and isolates, the invisible
+/// operators and deprecated formatting characters, the byte order mark, the
+/// interlinear annotation marks and the tag characters.
 fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
-/// The text without ANSI CSI sequences (`ESC [` or the one-character C1 form,
-/// parameter and intermediate bytes, then a final byte), so none of their
-/// parameters is left behind as visible text.
+/// The longest escape sequence removed, in characters. A longer or unterminated
+/// one is not an escape the terminal would act on, and removing it could eat
+/// the rest of the name.
+const MAX_ESCAPE_CHARS: usize = 32;
+
+/// The text without terminal escape sequences, so none of their parameters or
+/// payload is left behind as visible text: CSI (`ESC [` or the C1 `U+009B`,
+/// parameter and intermediate bytes, then a final byte), the string escapes
+/// OSC, DCS, SOS, PM and APC (`ESC ]`, `P`, `X`, `^`, `_` or their C1 forms, up
+/// to BEL or ST), and escapes with intermediates such as `ESC ( B`. A sequence
+/// that is truncated, unterminated or longer than [`MAX_ESCAPE_CHARS`] costs
+/// only its introducer (and what was valid of it), never the text after it.
 fn without_terminal_escapes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let csi = c == '\u{9b}' || (c == '\u{1b}' && chars.next_if_eq(&'[').is_some());
-        if !csi {
-            out.push(c);
-            continue;
-        }
-        for next in chars.by_ref() {
-            if ('\u{40}'..='\u{7e}').contains(&next) {
-                break;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // The introducer and what kind of sequence it opens.
+        let (kind, mut j) = match c {
+            '\u{9b}' => ('[', i + 1),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => (']', i + 1),
+            '\u{1b}' => match chars.get(i + 1) {
+                Some('[') => ('[', i + 2),
+                Some(']' | 'P' | 'X' | '^' | '_') => (']', i + 2),
+                Some('\u{20}'..='\u{2f}') => ('(', i + 1),
+                // A lone ESC, or one before a control or ordinary character.
+                _ => ('\u{1b}', i + 1),
+            },
+            _ => {
+                out.push(c);
+                i += 1;
+                continue;
             }
+        };
+        let limit = (j + MAX_ESCAPE_CHARS).min(chars.len());
+        match kind {
+            '[' => {
+                while j < limit && ('\u{20}'..='\u{3f}').contains(&chars[j]) {
+                    j += 1;
+                }
+                if j < chars.len() && ('\u{40}'..='\u{7e}').contains(&chars[j]) {
+                    j += 1;
+                }
+            }
+            ']' => {
+                let end = (j..limit).find_map(|k| match chars[k] {
+                    '\u{7}' | '\u{9c}' => Some(k + 1),
+                    '\u{1b}' if chars.get(k + 1) == Some(&'\\') => Some(k + 2),
+                    _ => None,
+                });
+                // Without a terminator in range only the introducer goes.
+                if let Some(end) = end {
+                    j = end;
+                }
+            }
+            '(' => {
+                while j < limit && ('\u{20}'..='\u{2f}').contains(&chars[j]) {
+                    j += 1;
+                }
+                if j < chars.len() && ('\u{30}'..='\u{7e}').contains(&chars[j]) {
+                    j += 1;
+                }
+            }
+            _ => {}
         }
+        i = j;
     }
     out
 }
 
 /// The run's name as it is shown in the Drover UI, made safe for a tab label:
-/// ANSI CSI sequences, control and invisible format characters dropped, whitespace collapsed, at most [`TAB_NAME_CHARS`]
-/// characters (cut on a character boundary, marked with an ellipsis).
+/// terminal escape sequences, control and invisible format characters dropped,
+/// whitespace collapsed, then at most [`TAB_NAME_CHARS`] characters (cut on a
+/// character boundary, marked with an ellipsis). The cut comes last, so what is
+/// removed never counts toward the limit.
 fn tab_name(run: &Run) -> String {
     let name = without_terminal_escapes(&run.display_name());
     let mut words = name
@@ -11243,6 +11309,67 @@ mod tests {
             super::recorded_launch_tab_label(&recorded),
             format!("Agent 1 [{}]", run.id)
         );
+    }
+    #[test]
+    fn tab_names_lose_every_escape_and_format_character_but_keep_the_text_after_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let run = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+        let name = |text: &str| {
+            let mut r = run.clone();
+            r.custom_name = Some(text.into());
+            super::tab_name(&r)
+        };
+        let label = |text: &str| {
+            let mut r = run.clone();
+            r.custom_name = Some(text.into());
+            super::launch_tab_label(&r)
+        };
+        // OSC ends at BEL or ST, whatever its payload; DCS, PM, APC and SOS too.
+        assert_eq!(name("x\u{1b}]0;evil title\u{7}y"), "xy");
+        assert_eq!(name("x\u{1b}]8;;http://e.example/\u{1b}\\y"), "xy");
+        assert_eq!(
+            name("x\u{1b}Pq#0;2;0;0;0\u{1b}\\y\u{1b}^pm\u{7}\u{1b}_apc\u{7}z"),
+            "xyz"
+        );
+        assert_eq!(name("x\u{9d}0;title\u{9c}y"), "xy");
+        // Two-byte escapes with an intermediate.
+        assert_eq!(name("a\u{1b}(Bb\u{1b})0c\u{1b}#8d"), "abcd");
+        // An escape that is cut off costs only itself.
+        assert_eq!(name("name\u{1b}"), "name");
+        assert_eq!(name("name\u{1b}["), "name");
+        assert_eq!(name("name\u{1b}[12"), "name");
+        assert_eq!(name("ab\u{1b}[12\u{7}cd"), "abcd");
+        assert_eq!(name("ab\u{1b}[12\nrest of it"), "ab rest of it");
+        assert_eq!(name("ab\u{1b}]no terminator here"), "abno terminator here");
+        assert_eq!(name("ab\u{1b}Pno terminator here"), "abno terminator here");
+        let far = format!("ab\u{1b}]{}\u{7}cd", "p".repeat(40));
+        assert!(name(&far).ends_with("cd"), "{}", name(&far));
+        assert!(name(&far).starts_with("ab"), "{}", name(&far));
+        // A parameter run longer than the bound is not swallowed whole.
+        let long = format!("a\u{1b}[{}mb", "1".repeat(100));
+        let kept = name(&long);
+        assert!(kept.starts_with("a111"), "{kept}");
+        assert_eq!(kept.chars().count(), 48);
+        assert!(label(&long).ends_with(&format!(" [{}]", run.id)));
+        // Format characters (category Cf) go, each of the added ranges once.
+        assert_eq!(
+            name("a\u{ad}b\u{61c}c\u{180e}d\u{200b}e\u{2060}f\u{2064}g\u{206a}h\u{206f}i\u{fff9}j\u{fffb}k\u{e0001}l\u{e007f}m\u{202a}n\u{2066}o"),
+            "abcdefghijklmno"
+        );
+        // Text that is left empty falls back to the CLI's name.
+        assert_eq!(
+            label("\u{1b}]0;t\u{7}\u{200b}\u{2060}"),
+            format!("Codex [{}]", run.id)
+        );
+        // The cut counts only what is left: 48 characters stay whole, 49 are cut.
+        let exact = format!("\u{1b}[31m{}{}", "\u{e9}".repeat(48), "\u{200b}".repeat(10));
+        assert_eq!(name(&exact), "\u{e9}".repeat(48));
+        let over = format!("\u{1b}[31m{}{}", "\u{e9}".repeat(49), "\u{200b}".repeat(10));
+        assert_eq!(name(&over), format!("{}\u{2026}", "\u{e9}".repeat(47)));
+        assert!(label(&over).ends_with(&format!(" [{}]", run.id)));
     }
     /// A run whose latest continuation is a resume with this request id.
     fn run_resuming(request: &str) -> crate::state::Run {
