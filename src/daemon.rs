@@ -1110,13 +1110,15 @@ fn nothing_sent(kind: &str) -> Option<String> {
 /// The most characters of a run's name shown in its Herdr tab label.
 const TAB_NAME_CHARS: usize = 48;
 
-/// A character a tab label must not carry: a control character or a Unicode
-/// format character (category Cf) that reorders or hides text. The set is
-/// spelled out so no Unicode table crate is needed: the soft hyphen, the Arabic
-/// letter mark, the Mongolian vowel separator, zero-width characters and
-/// directional marks, bidi embeddings, overrides and isolates, the invisible
-/// operators and deprecated formatting characters, the byte order mark, the
-/// interlinear annotation marks and the tag characters.
+/// A character a tab label must not carry: a control character or one of the
+/// common Unicode format characters (category Cf) that reorder or hide text.
+/// The set is spelled out so no Unicode table crate is needed, and it is not
+/// every Cf code point: the soft hyphen, the Arabic letter mark, the Mongolian
+/// vowel separator, zero-width characters and directional marks, bidi
+/// embeddings, overrides and isolates, the invisible operators and deprecated
+/// formatting characters, the byte order mark, the interlinear annotation marks
+/// and the tag characters. Not covered: the Arabic number and end-of-ayah marks
+/// (U+0600-0605, U+06DD), the Syriac abbreviation mark (U+070F) and similar.
 fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -1135,8 +1137,8 @@ fn invisible(c: char) -> bool {
         )
 }
 
-/// The longest escape sequence removed, in characters. A longer or unterminated
-/// one is not an escape the terminal would act on, and removing it could eat
+/// The most characters removed after an escape's introducer. Beyond it the
+/// sequence is not one the terminal would act on, and removing more could eat
 /// the rest of the name.
 const MAX_ESCAPE_CHARS: usize = 32;
 
@@ -1144,9 +1146,18 @@ const MAX_ESCAPE_CHARS: usize = 32;
 /// payload is left behind as visible text: CSI (`ESC [` or the C1 `U+009B`,
 /// parameter and intermediate bytes, then a final byte), the string escapes
 /// OSC, DCS, SOS, PM and APC (`ESC ]`, `P`, `X`, `^`, `_` or their C1 forms, up
-/// to BEL or ST), and escapes with intermediates such as `ESC ( B`. A sequence
-/// that is truncated, unterminated or longer than [`MAX_ESCAPE_CHARS`] costs
-/// only its introducer (and what was valid of it), never the text after it.
+/// to BEL or ST), and escapes with intermediates such as `ESC ( B`.
+///
+/// What is not a complete escape is cut off, never swallowed whole:
+/// - A truncated or unterminated sequence costs only its introducer and what
+///   was valid of it; the text after it stays.
+/// - A CSI or intermediate sequence whose parameters run past
+///   [`MAX_ESCAPE_CHARS`] loses the introducer and its first
+///   [`MAX_ESCAPE_CHARS`] parameter characters, and the rest of the parameters
+///   stays as visible text. A string escape with no terminator within that
+///   bound loses only its introducer, and its payload stays as text.
+/// - A bare two-byte escape with no intermediate (`ESC c`, `ESC 7`, `ESC =`,
+///   `ESC M`) loses only the `ESC`; its final character stays as text.
 fn without_terminal_escapes(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
