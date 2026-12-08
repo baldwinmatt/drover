@@ -171,7 +171,8 @@ impl Cache {
                         value.status = Status::UnableToDetermine;
                         value.observed_ms = crate::state::now_ms();
                         value.reason="Authentication compatibility/status work exceeded the overall refresh bound after executable/context resolution; authentication remains unable to determine".into();
-                        self.remember(key, value.clone(), attempt.generation);
+                        // A superseded timed-out leader keeps its own unable result.
+                        let _ = self.remember(key, value.clone(), attempt.generation);
                         value
                     }
                     None => fallback,
@@ -317,7 +318,12 @@ impl Cache {
             result.reason="No usable executable was found in the selected execution PATH or verified standard alternative. Launch is blocked.".into();
         }
         result.observed_ms = crate::state::now_ms();
-        self.remember(key, result.clone(), attempt.generation);
+        // A leader that a Re-check superseded cannot cache its own result; it
+        // returns the newer cached entry when there is one, so the caller never
+        // holds a context id that no later observation can match.
+        if let Some(newer) = self.remember(key, result.clone(), attempt.generation) {
+            return newer;
+        }
         result
     }
     fn flight(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
@@ -347,13 +353,21 @@ impl Cache {
         }
         state.generation
     }
-    fn remember(&self, key: u64, value: Observation, generation: u64) {
+    /// Cache `value`. `Some` means it was not cached because a Re-check
+    /// superseded the work, and carries the fresh entry already cached for the
+    /// key, if any.
+    fn remember(&self, key: u64, value: Observation, generation: u64) -> Option<Observation> {
         let mut state = self.state.lock().unwrap();
         // Work started before Re-check cannot put a stale negative back after
         // invalidation. Dropping other-scope in-flight writes is conservative;
         // their existing entries remain valid and future probes stay bounded.
         if state.generation != generation {
-            return;
+            let now = crate::state::now_ms();
+            return state
+                .entries
+                .get(&key)
+                .filter(|entry| entry.fresh(now))
+                .map(|entry| entry.value.clone());
         }
         let entries = &mut state.entries;
         entries.retain(|_, v| v.fresh(value.observed_ms));
@@ -367,6 +381,7 @@ impl Cache {
                 created: tokio::time::Instant::now(),
             },
         );
+        None
     }
 }
 
@@ -1444,6 +1459,235 @@ mod tests {
         assert!(result.reason.contains("including context resolution"));
         assert!(cache.state.lock().unwrap().entries.is_empty());
     }
+    /// A fake `claude` whose status probe blocks (after touching
+    /// `<dir>/started-<cwd basename>`) until `<dir>/release` exists while
+    /// `<dir>/mode` holds `block`, and otherwise answers signed in at once.
+    fn gated_claude(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("claude");
+        let body = format!(
+            "kind=$(/bin/cat {mode})\nif [ \"$kind\" = block ]; then : > {dir}/started-$(/usr/bin/basename \"$PWD\"); while [ ! -e {release} ]; do /bin/sleep 0.01; done; fi\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
+            mode = quote(dir.join("mode").to_str().unwrap()),
+            dir = dir.to_str().unwrap(),
+            release = quote(dir.join("release").to_str().unwrap()),
+        );
+        std::fs::write(&exe, owned_claude_status_script(&body)).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.join("mode"), "block").unwrap();
+        exe.to_string_lossy().into_owned()
+    }
+
+    fn gated_selection(exe: &str, cwd: &Path) -> Selection {
+        Selection {
+            cli: "claude".into(),
+            cwd: cwd.to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.into()),
+            executable_image: None,
+            arguments: vec![],
+        }
+    }
+
+    async fn until_exists(path: &Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} never appeared", path.display()));
+    }
+
+    fn no_flight_is_held(cache: &Cache) -> bool {
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .flights
+            .values()
+            .all(|lock| lock.try_lock().is_ok())
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_leader_leaves_no_stuck_flight_and_waiters_and_later_calls_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let exe = gated_claude(&root);
+        let selection = gated_selection(&exe, &work);
+        let target = HerdrTarget::tui("owned-flight");
+        let cache = Arc::new(Cache::default());
+        let observe = |cache: Arc<Cache>, budget: Duration, force: bool| {
+            let (selection, target) = (selection.clone(), target.clone());
+            tokio::spawn(async move {
+                cache
+                    .observe_with_budget(&selection, "local", &target, Some("/bin"), force, budget)
+                    .await
+            })
+        };
+        // The leader's probe blocks; its small budget runs out under it.
+        let leader = observe(cache.clone(), Duration::from_millis(600), false);
+        until_exists(&root.join("started-work")).await;
+        // A waiter queues on the leader's flight with a generous budget.
+        let waiter = observe(cache.clone(), Duration::from_secs(20), false);
+        let leader = leader.await.unwrap();
+        assert_eq!(leader.status, Status::UnableToDetermine);
+        assert!(leader.reason.contains("overall refresh bound"));
+        // The waiter returns once the leader's flight is gone, without a probe
+        // of its own having to finish (the probe is still blocked): it reads
+        // the leader's remembered result.
+        let waiter = tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("waiter hung behind a timed-out leader")
+            .unwrap();
+        assert_eq!(waiter.context_id, leader.context_id);
+        assert!(no_flight_is_held(&cache), "no stuck flight slot");
+        // A later call does not hang either.
+        let later = tokio::time::timeout(
+            Duration::from_secs(10),
+            cache.observe_with_budget(
+                &selection,
+                "local",
+                &target,
+                Some("/bin"),
+                false,
+                Duration::from_secs(20),
+            ),
+        )
+        .await
+        .expect("a later call hung");
+        assert_eq!(later.context_id, leader.context_id);
+        // And once the CLI answers, a re-check returns the real status.
+        std::fs::write(root.join("mode"), "answer").unwrap();
+        let checked = tokio::time::timeout(
+            Duration::from_secs(10),
+            cache.observe_with_budget(
+                &selection,
+                "local",
+                &target,
+                Some("/bin"),
+                true,
+                Duration::from_secs(20),
+            ),
+        )
+        .await
+        .expect("a re-check hung");
+        assert_eq!(checked.status, Status::SignedIn);
+        std::fs::write(root.join("release"), "x").unwrap();
+        assert!(no_flight_is_held(&cache));
+    }
+
+    #[tokio::test]
+    async fn observations_of_different_keys_do_not_serialise() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let exe = gated_claude(&root);
+        let target = HerdrTarget::tui("owned-two-keys");
+        let cache = Arc::new(Cache::default());
+        let spawn = |cwd: PathBuf| {
+            let (cache, target, exe) = (cache.clone(), target.clone(), exe.clone());
+            tokio::spawn(async move {
+                cache
+                    .observe(
+                        &gated_selection(&exe, &cwd),
+                        "local",
+                        &target,
+                        Some("/bin"),
+                        false,
+                    )
+                    .await
+            })
+        };
+        let first = spawn(a);
+        let second = spawn(b);
+        // Both probes are inside the CLI at once: neither waited for the other.
+        until_exists(&root.join("started-a")).await;
+        until_exists(&root.join("started-b")).await;
+        std::fs::write(root.join("release"), "x").unwrap();
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        assert_eq!(first.status, Status::SignedIn);
+        assert_eq!(second.status, Status::SignedIn);
+        assert_ne!(first.context_id, second.context_id);
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_gets_a_different_context_id_and_the_same_key_reuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let exe = gated_claude(&root);
+        std::fs::write(root.join("mode"), "answer").unwrap();
+        let target = HerdrTarget::tui("owned-key");
+        let cache = Cache::default();
+        let observe = |selection: Selection, target: HerdrTarget| {
+            let cache = &cache;
+            async move {
+                cache
+                    .observe(&selection, "local", &target, Some("/bin"), false)
+                    .await
+            }
+        };
+        let first = observe(gated_selection(&exe, &a), target.clone()).await;
+        assert_eq!(
+            observe(gated_selection(&exe, &a), target.clone())
+                .await
+                .context_id,
+            first.context_id,
+            "the same key is one observation"
+        );
+        let other_dir = observe(gated_selection(&exe, &b), target.clone()).await;
+        assert_ne!(other_dir.context_id, first.context_id, "checkout");
+        let mut with_model = gated_selection(&exe, &a);
+        with_model.model = Some("opus".into());
+        let other_model = observe(with_model, target.clone()).await;
+        assert_ne!(other_model.context_id, first.context_id, "model");
+        let other_target = observe(gated_selection(&exe, &a), HerdrTarget::tui("elsewhere")).await;
+        assert_ne!(other_target.context_id, first.context_id, "target");
+    }
+
+    #[tokio::test]
+    async fn a_leader_superseded_by_a_recheck_returns_the_newer_cached_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let exe = gated_claude(&root);
+        let selection = gated_selection(&exe, &work);
+        let target = HerdrTarget::tui("owned-superseded");
+        let cache = Arc::new(Cache::default());
+        let leader = tokio::spawn({
+            let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
+            async move {
+                cache
+                    .observe(&selection, "local", &target, Some("/bin"), false)
+                    .await
+            }
+        });
+        until_exists(&root.join("started-work")).await;
+        // The re-check overlaps the blocked leader and caches a newer entry.
+        std::fs::write(root.join("mode"), "answer").unwrap();
+        let checked = cache
+            .observe(&selection, "local", &target, Some("/bin"), true)
+            .await;
+        assert_eq!(checked.status, Status::SignedIn);
+        std::fs::write(root.join("release"), "x").unwrap();
+        let leader = leader.await.unwrap();
+        assert_eq!(
+            leader.context_id, checked.context_id,
+            "the superseded leader returns the cached newer entry, not its own uncached id"
+        );
+        let later = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(later.context_id, checked.context_id);
+    }
+
     #[test]
     fn compatibility_requires_exact_advertised_commands_not_prose_or_prefixes() {
         assert!(advertised(
