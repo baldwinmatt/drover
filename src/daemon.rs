@@ -1110,14 +1110,46 @@ fn nothing_sent(kind: &str) -> Option<String> {
 /// The most characters of a run's name shown in its Herdr tab label.
 const TAB_NAME_CHARS: usize = 48;
 
+/// A character a tab label must not carry: a control character or a Unicode
+/// format character that reorders or hides text (bidi embeddings, overrides and
+/// isolates, zero-width characters, the byte order mark).
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+/// The text without ANSI CSI sequences (`ESC [` or the one-character C1 form,
+/// parameter and intermediate bytes, then a final byte), so none of their
+/// parameters is left behind as visible text.
+fn without_terminal_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let csi = c == '\u{9b}' || (c == '\u{1b}' && chars.next_if_eq(&'[').is_some());
+        if !csi {
+            out.push(c);
+            continue;
+        }
+        for next in chars.by_ref() {
+            if ('\u{40}'..='\u{7e}').contains(&next) {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The run's name as it is shown in the Drover UI, made safe for a tab label:
-/// control characters dropped, whitespace collapsed, at most [`TAB_NAME_CHARS`]
+/// ANSI CSI sequences, control and invisible format characters dropped, whitespace collapsed, at most [`TAB_NAME_CHARS`]
 /// characters (cut on a character boundary, marked with an ellipsis).
 fn tab_name(run: &Run) -> String {
-    let name = run.display_name();
+    let name = without_terminal_escapes(&run.display_name());
     let mut words = name
         .split_whitespace()
-        .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|w| w.chars().filter(|c| !invisible(*c)).collect::<String>())
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
@@ -11170,8 +11202,21 @@ mod tests {
         let messy = named("Fix\u{1b}[31m  the\n\tbug");
         assert_eq!(
             super::launch_tab_label(&messy),
-            format!("Fix[31m the bug [{}]", run.id)
+            format!("Fix the bug [{}]", run.id)
         );
+        // A whole CSI sequence goes (parameters, intermediates, final byte), in
+        // both the 7-bit and the C1 form; a lone ESC drops alone.
+        assert_eq!(
+            super::launch_tab_label(&named("a\u{1b}[1;38;5;196mb\u{1b}[2 qc\u{9b}0md\u{1b}e")),
+            format!("abcde [{}]", run.id)
+        );
+        // Bidi controls, zero-width characters and the BOM go; the ID stays last.
+        let spoofed = named("evil\u{202e}gnp.exe\u{2066}x\u{2069}\u{200b}\u{200f}\u{feff} run");
+        assert_eq!(
+            super::launch_tab_label(&spoofed),
+            format!("evilgnp.exex run [{}]", run.id)
+        );
+        assert!(super::launch_tab_label(&spoofed).ends_with(&format!(" [{}]", run.id)));
         let long = named(&"\u{e9}".repeat(200));
         let label = super::launch_tab_label(&long);
         assert_eq!(label.chars().count(), 48 + 2 + run.id.chars().count() + 1);
