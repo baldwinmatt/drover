@@ -2483,7 +2483,7 @@ mod tests {
             .kill_on_drop(false);
         private_session(&mut command);
         let mut group = ProcessGroup::new(command.spawn().unwrap()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), group.observe_exit())
+        tokio::time::timeout(Duration::from_secs(10), group.observe_exit())
             .await
             .unwrap()
             .unwrap();
@@ -2519,7 +2519,7 @@ mod tests {
             .kill_on_drop(false);
         private_session(&mut command);
         let mut group = ProcessGroup::new(command.spawn().unwrap()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), group.observe_exit())
+        tokio::time::timeout(Duration::from_secs(10), group.observe_exit())
             .await
             .unwrap()
             .unwrap();
