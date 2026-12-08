@@ -43,7 +43,7 @@
   #banner-more[data-tone="warn"] { background: var(--warn-bg); color: var(--warn); border-bottom-color: var(--warn); }
   #banner-more[data-tone="info"] { background: var(--info-bg); color: var(--info); border-bottom-color: var(--info); }
   .body { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; }
-  #rail { background: var(--rail); border-right: 1px solid var(--line); overflow: auto; padding-bottom: 20px; }
+  #rail { background: var(--rail); border-right: 1px solid var(--line); overflow: auto; padding-bottom: 20px; scroll-padding-top: 80px; }
   #detail { overflow: auto; padding: 22px clamp(16px, 3vw, 40px) 40px; }
   #detail > .wrap { max-width: 920px; }
   footer { border-top: 1px solid var(--line); background: var(--panel); padding: 5px 14px; color: var(--muted); font-size: 11.5px; display: flex; gap: 14px; flex-wrap: wrap; }
@@ -398,7 +398,7 @@ const linkedSummaryRequests=new Map(), missingRunSummaries=new Set();
 const linkedSummaryCache=new Map(), LINKED_SUMMARY_TTL_MS=30000;
 let sig = '', timer = null, sel = location.hash.slice(1) || '', m = 'list';
 const open = new Set(), drafts = {};
-let addingProject = false;
+let addingProject = false, focusAddProject = false;
 try{localStorage.removeItem('drover.cwd');}catch{}
 // Direct-launch drafts belong to one workstream; the checkout also belongs to one host.
 const dk=el=>el.dataset.scope?el.dataset.scope+'|'+el.dataset.key:el.dataset.key;
@@ -788,6 +788,7 @@ function rail() {
   h += `<form class="newproj" id="project-form" ${addingProject ? '' : 'hidden'}><input id="project-name" data-key="project-name" placeholder="New project name" required aria-label="New project name"><input data-key="project-slug" placeholder="Slug (optional)" aria-label="New project slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Create project</button></form>`;
   h += `<p class="muted">${runPage?.runs.length??0} of ${runPage?.total??0} retained runs in this view loaded.</p>${runPage?.next_cursor ? '<button class="b" data-load-more-runs>Load older runs</button><p class="muted">Load older runs to include more history in lists and filtering. Needs you includes older actionable runs automatically.</p>' : ''}`;
   $('rail').innerHTML = h;
+  if (focusAddProject) { focusAddProject = false; $('rail').querySelector('[data-add-project]')?.focus({preventScroll:true}); }
 }
 
 // ---- detail -------------------------------------------------------------------
@@ -2032,7 +2033,7 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-confirm-launch]'))) return confirmWorkflow(launchPreview);
   if ((t = c('[data-history-action]'))) { e.preventDefault(); return navigateHistory(t); }
   if ((t = c('[data-priority-step]'))) return changePriority(Number(t.dataset.priorityStep));
-  if (c('[data-add-project]')) { addingProject = !addingProject; render(); if (addingProject) $('project-name')?.focus(); return; }
+  if (c('[data-add-project]')) { addingProject = !addingProject; focusAddProject = !addingProject; render(); if (addingProject) $('project-name')?.focus(); return; }
   if ((t = c('[data-tog]'))) { const k = t.dataset.tog; open.has(k) ? open.delete(k) : open.add(k); e.stopPropagation(); return render(); }
   if (c('[data-back]')) { previewGeneration++;launchPreview=null;m = 'list'; return render(); }
   if ((t = c('[data-dismiss-question]'))) {dismissingQuestion=t.dataset.dismissQuestion;return render();}
@@ -2090,13 +2091,14 @@ document.addEventListener('submit', (e) => {
   }
   if ((t=f.dataset.deleteConfirm)) {const p=deletionPreview;if(!p||p.revision!==t)return;const confirmation=read('delete-confirm:'+t);return act(async()=>{const key='drover.deletion:'+p.target.kind+':'+p.target.id;if(localStorage.getItem(key))throw Error('Deletion outcome unknown; reconcile records before any further deletion.');localStorage.setItem(key,JSON.stringify({target:p.target,revision:p.revision}));try{await deletionAction(p.target,()=>post('/deletions',{expected:p,confirmation}));localStorage.removeItem(key);}catch(error){if(error.definitive)localStorage.removeItem(key);throw error;}pruneContinuationState(p.target);pruneDecisionState(p.target);deletionPreview=null;delete drafts['delete-confirm:'+t];runDetails.clear();runDetailErrors.clear();controlViews.clear();go('');},'Deletion refused or unconfirmed; refresh records before acting again','delete:'+t);}
   if ((t=f.dataset.identity)) { const kind=f.dataset.kind,key='identity:'+kind+':'+t+':';return act(async()=>{await post('/'+(kind==='project'?'projects':'workstreams')+'/'+encodeURIComponent(t)+'/edit',{name:read(key+'name'),slug:read(key+'slug')});delete drafts[key+'name'];delete drafts[key+'slug'];},'Edit refused'); }
-  if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name, slug: drafts['project-slug'] || null }); drafts['project-name'] = ''; drafts['project-slug']=''; addingProject = false; }, 'Create refused'); }
+  if (f.id === 'project-form') { const name = drafts['project-name']; return act(async () => { await post('/projects', { name, slug: drafts['project-slug'] || null }); drafts['project-name'] = ''; drafts['project-slug']=''; addingProject = false; focusAddProject = true; }, 'Create refused'); }
   if ((t = f.dataset.newws)) { const k = 'ws-name:' + t, name = drafts[k]; return act(async () => { await post(`/projects/${encodeURIComponent(t)}/workstreams`, { name, slug:drafts['ws-slug:'+t] || null }); drafts[k] = ''; drafts['ws-slug:'+t]=''; open.add(t); }, 'Create refused'); }
   if ((t = f.dataset.launch)) { const w=wsOf(t),scope='direct:'+t,host=drafts[scope+'|host']||null,cwdKey=scope+':'+directHost(w)+'|cwd',cwd=drafts[cwdKey]||'';return act(async () => { await post(`/workstreams/${encodeURIComponent(t)}/runs`, { agent_kind:drafts['launch-kind:'+t] || null, cwd, cli: drafts[scope+'|cli'] || null, host, prompt:drafts['direct-prompt:'+t]||null }); delete drafts[cwdKey]; }, 'Launch refused','launch:'+t); }
   if ((t = f.dataset.answerForm)) { const k = 'a:' + t, answer = drafts[k]; if (!answer) return; return act(async () => { await post(`/questions/${encodeURIComponent(t)}/answer`, { answer }); delete drafts[k]; }, 'Answer refused'); }
 });
 document.addEventListener('input', (e) => { const bi=e.target;if(bi.dataset.batchInput) {const draft=batchDraft(bi.dataset.batchInput);if(bi.dataset.field==='shared')draft.shared=bi.value;else draft[bi.dataset.field][bi.dataset.questionId]=bi.value;persistBatchDrafts();} const k = e.target.dataset && e.target.dataset.key; if (!k) return; drafts[dk(e.target)] = e.target.value; if(k.startsWith('owner-draft:')){try{if(e.target.value)localStorage.setItem(promptDraftStore(k.slice('owner-draft:'.length)),e.target.value);else localStorage.removeItem(promptDraftStore(k.slice('owner-draft:'.length)));}catch{}} if(k==='host'&&e.target.dataset.scope) render(); if(k.startsWith('source:')) {invalidateSourcePreview();const form=e.target.closest('[data-source-preview]'),prefix=k.slice(0,k.lastIndexOf(':')+1);if(k.endsWith(':instructions')) {drafts[prefix+'instructions-mode']='replace';const mode=form?.querySelector('[data-key$=":instructions-mode"]');if(mode)mode.value='replace';}else if(k.endsWith(':instructions-mode')&&e.target.value==='inherit') {delete drafts[prefix+'instructions'];render();}else if(k.endsWith(':workflow')) {if(valueOf(prefix+'instructions-mode','inherit')==='inherit')delete drafts[prefix+'instructions'];render();}} if (k.startsWith('launch:')) { previewGeneration++;launchPreview=null; if(k.endsWith(':workflow')) { delete drafts[k.replace(/workflow$/, 'instructions')]; delete drafts[k.replace(/workflow$/, 'model')]; render(); } else document.querySelector('[data-preview]')?.remove(); } if (k === 'filter') {render();searchPageCount=1;clearTimeout(runFilterTimer);runFilterTimer=setTimeout(()=>refresh(true),200);} });
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && addingProject && e.target.closest?.('#project-form')) { e.preventDefault(); addingProject = false; focusAddProject = true; return render(); }
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else {previewGeneration++;launchPreview=null;m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem],[role=button][data-sel]');
   if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }

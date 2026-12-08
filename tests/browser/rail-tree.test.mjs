@@ -83,6 +83,29 @@ try {
  await page.waitForFunction(()=>document.querySelector('#project-form').getClientRects().length===0);
  assert.equal(await page.$eval('[data-add-project]',e=>e.getAttribute('aria-expanded')),'false','form collapses after creating');
 
+ // Focus returns to "+ Project" on Escape and after a successful create.
+ await page.click('[data-add-project]');await page.waitForFunction(()=>document.activeElement?.id==='project-name');
+ await page.keyboard.press('Escape');
+ assert.equal(await page.$eval('#project-form',e=>e.getClientRects().length),0,'Escape closes the form');
+ assert.equal(await page.evaluate(()=>document.activeElement?.hasAttribute('data-add-project')),true,'Escape returns focus to + Project');
+ await page.click('[data-add-project]');await page.type('#project-name','Second new');await page.click('#project-form button');
+ await page.waitForFunction(()=>D.projects.some(p=>p.name==='Second new'));await page.waitForFunction(()=>document.querySelector('#project-form').getClientRects().length===0);
+ assert.equal(await page.evaluate(()=>document.activeElement?.hasAttribute('data-add-project')),true,'a successful create returns focus to + Project');
+
+ // The sticky filter never covers a row that was scrolled or focused into view.
+ const covered=await page.evaluate(()=>{
+  const filler=i=>({id:'fill-'+i,name:'Filler '+i,priority:'later',slug:'fill-'+i});
+  D.projects=[...D.projects,...Array.from({length:60},(_,i)=>filler(i))];render();
+  const rail=document.querySelector('#rail'),out=[];
+  const hit=row=>{const r=row.getBoundingClientRect(),el=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return el?.closest('[data-sel]')===row;};
+  for(const id of ['proj:fill-3','proj:fill-40','proj:pn']){
+   const row=rail.querySelector('[data-sel="'+id+'"]');rail.scrollTop=rail.scrollHeight;row.scrollIntoView();out.push(['scrollIntoView '+id,hit(row)]);
+   rail.scrollTop=rail.scrollHeight;row.focus();out.push(['focus '+id,hit(row)]);
+  }
+  return out.filter(([,ok])=>!ok).map(([n])=>n);
+ });
+ assert.deepEqual(covered,[],'rows scrolled or focused into view must not sit under the sticky filter');
+
  // The banner hint container is a live region.
  assert.equal(await page.$eval('#banner-more',e=>e.getAttribute('role')),'status');
  assert.deepEqual(errors,[]);
