@@ -99,8 +99,10 @@ fn shell_refuses_login(shell: &str) -> bool {
 
 /// The current user's login shell from the passwd database, if it has one.
 /// A failed lookup is `None`, which callers read as "do not skip".
-/// `getpwuid_r` writes into a local buffer, so parallel tests cannot clobber
-/// each other the way the shared record of `getpwuid` can.
+/// Uses `getpwuid_r`, which writes into a local buffer, rather than `getpwuid`,
+/// whose shared static record concurrent callers can overwrite. The tests that
+/// call this are gated with `--test-threads=1`, and no test here exercises
+/// concurrent lookups: the choice is a precaution, not a tested claim.
 fn login_shell() -> Option<String> {
     login_shell_with_buffer(1024)
 }
