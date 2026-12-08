@@ -98,21 +98,59 @@ fn shell_refuses_login(shell: &str) -> bool {
 }
 
 /// The current user's login shell from the passwd database, if it has one.
+/// A failed lookup is `None`, which callers read as "do not skip".
+/// `getpwuid_r` writes into a local buffer, so parallel tests cannot clobber
+/// each other the way the shared record of `getpwuid` can.
 fn login_shell() -> Option<String> {
+    login_shell_with_buffer(1024)
+}
+
+fn login_shell_with_buffer(mut size: usize) -> Option<String> {
     use std::ffi::CStr;
-    // SAFETY: getpwuid returns null or a pointer to a passwd record that stays
-    // valid until the next passwd call; the shell is copied out immediately.
-    unsafe {
-        let entry = libc::getpwuid(libc::getuid());
-        if entry.is_null() || (*entry).pw_shell.is_null() {
+    loop {
+        let mut buf = vec![0 as libc::c_char; size];
+        // SAFETY: an all-zero passwd is a valid out-parameter for getpwuid_r.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: entry, buf and found are live locals; buf's length is passed.
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut entry,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && size < 1 << 20 {
+            size *= 4;
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_shell.is_null() {
             return None;
         }
-        Some(
-            CStr::from_ptr((*entry).pw_shell)
+        // SAFETY: pw_shell points into buf, which is alive and NUL terminated.
+        return Some(
+            unsafe { CStr::from_ptr(entry.pw_shell) }
                 .to_string_lossy()
                 .into_owned(),
-        )
+        );
     }
+}
+
+#[test]
+fn login_shell_is_the_same_from_parallel_threads_and_grows_a_small_buffer() {
+    let expected = login_shell();
+    let threads: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(|| (0..200).map(|_| login_shell()).collect::<Vec<_>>()))
+        .collect();
+    for thread in threads {
+        for seen in thread.join().unwrap() {
+            assert_eq!(seen, expected);
+        }
+    }
+    // A buffer too small for the record is retried, not read as "no shell".
+    assert_eq!(login_shell_with_buffer(1), expected);
 }
 
 /// Returns None when sshd is absent, or the user cannot log in, and neither is required.
