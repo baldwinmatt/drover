@@ -199,7 +199,7 @@ fn redact(value: &str, limit: usize) -> String {
     }
     out.chars().take(limit).collect()
 }
-fn result(
+pub(crate) fn result(
     name: impl Into<String>,
     outcome: Outcome,
     detail: impl Into<String>,

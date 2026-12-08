@@ -1039,6 +1039,56 @@ mod tests {
             None
         );
     }
+    #[tokio::test]
+    async fn a_foreign_hub_blocker_stops_the_planned_refresh_even_with_yes() {
+        use crate::doctor::{execute, plan_with, Check, FixRunner, RefreshContext, RunResult};
+        struct Count(std::sync::Mutex<usize>);
+        impl FixRunner for Count {
+            fn run(
+                &self,
+                _: &str,
+                _: &[String],
+                _: Duration,
+            ) -> impl std::future::Future<Output = RunResult> + Send {
+                *self.0.lock().unwrap() += 1;
+                std::future::ready(RunResult::Exited {
+                    code: Some(0),
+                    output: String::new(),
+                })
+            }
+        }
+        let (dir, _value) = fixture();
+        let _hub = crate::startup::lock_hub(dir.path()).unwrap();
+        // The real blocker logic with a foreign owner: no native manager is queried.
+        let foreign = |_| async {
+            Err(anyhow::anyhow!(
+                "held by a hub outside its installed service"
+            ))
+        };
+        let blocked = path_refresh_blocker_with(dir.path(), foreign).await;
+        assert!(blocked.is_some());
+        let context = RefreshContext {
+            state_dir: dir.path().to_owned(),
+            drover: "drover".into(),
+            blocked,
+        };
+        let warn: Check = crate::doctor::result(
+            "service PATH: claude",
+            crate::doctor::Outcome::Warn,
+            "Missing from captured service PATH; verified executable in this invoking process PATH: /x/claude",
+            "synthetic",
+            None,
+        );
+        assert_eq!(warn.host, "local");
+        let fixes = plan_with(&[warn], "herdr", None, Some(&context));
+        assert_eq!(fixes.len(), 1);
+        let runner = Count(Default::default());
+        let mut err = Vec::new();
+        let done = execute(&fixes, true, false, &runner, &mut err).await;
+        let err = String::from_utf8(err).unwrap();
+        assert!(!done.ran && *runner.0.lock().unwrap() == 0, "{err}");
+        assert!(err.contains("skipped, held by a hub outside"), "{err}");
+    }
     fn tool(path: &Path) {
         std::fs::write(path, "#!/bin/sh\nprintf '%s' '{\"panes\":[]}'\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();

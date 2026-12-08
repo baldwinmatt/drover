@@ -2,7 +2,7 @@
 
 `drover doctor` has been read-only and has never run a remedy ([diagnostics](../diagnostics.md)). This ADR reverses that for one case: `drover doctor --fix` may run a fix from a fixed table. Everything else stays read-only: plain `drover doctor`, `GET /api/diagnostics` and Settings → Diagnostics never run a fix. Their `remedy` field is still a command for the owner to run.
 
-This ADR records the design decided on 2026-12-07 with the owner (ticket 05). The Herdr integration fix and the vendor installers are implemented; the service PATH refresh is a later slice. Plain `drover doctor` keeps the guarantee in `docs/diagnostics.md` without exception.
+This ADR records the design decided on 2026-12-07 with the owner (ticket 05). The Herdr integration fix, the vendor installers and the service PATH refresh are implemented. Plain `drover doctor` keeps the guarantee in `docs/diagnostics.md` without exception.
 
 ## Decision
 
