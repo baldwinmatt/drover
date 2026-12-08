@@ -1108,25 +1108,62 @@ impl FixRunner for SystemRunner {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let child = match command.spawn() {
+        // Own process group, so a timeout can kill the fix's descendants too.
+        command.process_group(0);
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return RunResult::SpawnFailed(format!("{error}")),
         };
-        // Dropping the future on timeout kills the child (kill_on_drop). The
-        // fix's own output goes to stderr, never to doctor's JSON stdout.
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Err(_) => RunResult::TimedOut,
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // The fix's own output goes to stderr, never to doctor's JSON stdout.
+        let work = async {
+            let (out, err, status) = tokio::join!(
+                capture(stdout, FIX_OUTPUT_LIMIT),
+                capture(stderr, FIX_OUTPUT_LIMIT),
+                child.wait()
+            );
+            status.map(|status| (status, out, err))
+        };
+        match tokio::time::timeout(timeout, work).await {
+            Err(_) => {
+                if let Some(pid) = pid {
+                    // SAFETY: killpg on the group this runner created.
+                    unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+                }
+                let _ = child.kill().await;
+                RunResult::TimedOut
+            }
             Ok(Err(error)) => RunResult::SpawnFailed(format!("{error}")),
-            Ok(Ok(out)) => RunResult::Exited {
-                code: out.status.code(),
+            Ok(Ok((status, out, err))) => RunResult::Exited {
+                code: status.code(),
                 output: format!(
                     "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err)
                 ),
             },
         }
     }
+}
+const FIX_OUTPUT_LIMIT: usize = 8192;
+/// Keep the first `limit` bytes and drain the rest so the child never blocks.
+async fn capture<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, limit: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while let Ok(n) = pipe.read(&mut buffer).await {
+        if n == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(&buffer[..n.min(room)]);
+    }
+    kept
 }
 /// True if any local fix actually ran. Progress and results go to `err`.
 pub async fn execute<R: FixRunner>(
@@ -1204,6 +1241,15 @@ where
 {
     let before = observe().await;
     if !o.fix {
+        return before;
+    }
+    if o.host.as_deref() == Some("local") {
+        // Remote rows would carry host "local", indistinguishable from this
+        // machine's rows; never risk running a local command for them.
+        let _ = writeln!(
+            err,
+            "doctor --fix: --host local is ambiguous with this machine; no fixes were run"
+        );
         return before;
     }
     let fixes = plan(&before, &o.herdr_bin);
@@ -2067,6 +2113,58 @@ mod tests {
                 RunResult::Exited { code, output } => {
                     assert_eq!(code, Some(4));
                     assert!(output.contains("out") && output.contains("err"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_remote_target_named_local_is_never_mistaken_for_the_local_host() {
+            let runner = Fake::new(vec![]);
+            let o = options(true, true, false, Some("local"));
+            let (_, err) = go(&o, vec![broken(&["claude"])], &runner).await;
+            assert!(runner.calls().is_empty(), "no local command may run: {err}");
+            assert!(err.contains("ambiguous"), "{err}");
+        }
+        #[tokio::test]
+        async fn a_timed_out_fix_kills_its_whole_process_group_and_output_is_capped() {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("pid");
+            let script = format!(
+                "sleep 30 & echo $! > {}; wait",
+                shell_quote(pidfile.to_str().unwrap())
+            );
+            let reply = SystemRunner
+                .run("sh", &["-c".into(), script], Duration::from_millis(500))
+                .await;
+            assert!(matches!(reply, RunResult::TimedOut));
+            let pid: i32 = std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut gone = false;
+            for _ in 0..50 {
+                // kill(pid, 0) fails with ESRCH once the process is gone (a
+                // reaped or zombie-less orphan); a live one returns 0.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(gone, "grandchild {pid} survived the timeout");
+            let reply = SystemRunner
+                .run(
+                    "sh",
+                    &["-c".into(), "head -c 1000000 /dev/zero | tr '\\0' x".into()],
+                    Duration::from_secs(10),
+                )
+                .await;
+            match reply {
+                RunResult::Exited { code, output } => {
+                    assert_eq!(code, Some(0));
+                    assert!(output.len() <= 16 * 1024, "{}", output.len());
                 }
                 other => panic!("{other:?}"),
             }
