@@ -9194,15 +9194,18 @@ fn doctor_fix_vendor_installer_is_gated_probes_install_locations_and_never_runs_
     assert!(stderr.contains("would run: 'bash' '-c'"), "{stderr}");
     assert!(std::fs::read_dir(&home).unwrap().next().is_none());
     // An unusable HOME never installs blind, even with --yes.
-    for bad in ["", "relative/home"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_drover"))
+    for bad in [None, Some(""), Some("relative/home")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+        command
             .args(["doctor", "--cli", "claude", "--fix", "--yes", "--herdr-bin"])
             .arg(&herdr)
             .env("PATH", &bin)
-            .env("HOME", bad)
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
+            .current_dir(dir.path());
+        match bad {
+            Some(value) => command.env("HOME", value),
+            None => command.env_remove("HOME"),
+        };
+        let out = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr
