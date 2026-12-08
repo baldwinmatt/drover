@@ -394,16 +394,25 @@ impl Spoke {
                 }
                 Ok(Some(e)) => {
                     // The in-flight entry landed on disk and only its
-                    // directory sync failed. Memory keeps it, as disk does, so
-                    // a replay answers `ambiguous` now and after a restart
-                    // alike, and never runs the operation behind a record it
-                    // cannot account for.
-                    return SpokeReply::err(HerdrError {
+                    // directory sync failed. The operation does not run behind
+                    // a record the spoke cannot account for, and it did not
+                    // run, so the entry is settled in memory as the reply
+                    // returned here: a retry gets the same answer, the hub
+                    // reads a definite failure rather than Started, and the
+                    // entry can be pruned. Disk may still hold the in-flight
+                    // entry until the next save; a restart before then
+                    // answers `ambiguous`, the safe direction.
+                    let reply = SpokeReply::err(HerdrError {
                         kind: "unavailable".into(),
                         message: format!(
-                            "could not confirm the journal entry reached disk, so the request was not run; the entry is kept and a retry of this request answers ambiguous: {e:#}"
+                            "could not confirm the journal entry reached disk, so the request was not run; a retry of this request gets this same answer: {e:#}"
                         ),
                     });
+                    j.entries.insert(
+                        request_id.to_string(),
+                        JournalEntry::settled(reply.clone(), crate::state::now_ms()),
+                    );
+                    return reply;
                 }
             }
         }
@@ -1176,43 +1185,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_save_that_landed_but_failed_to_sync_keeps_the_in_flight_entry_and_replays_ambiguous()
-    {
+    async fn a_save_that_landed_but_failed_to_sync_settles_the_entry_as_the_unavailable_reply() {
         let dir = tempfile::tempdir().unwrap();
         let ran = std::sync::atomic::AtomicUsize::new(0);
         let run = || async {
             ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             settled_ok()
         };
+        let first;
         {
             let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
-            let first = {
+            first = {
                 let _fault = crate::DirectorySyncFault::inject(libc::EIO);
                 spoke.once("r1", run).await
             };
             assert_eq!(first.error.as_ref().unwrap().kind, "unavailable");
             assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0, "not run");
-            // Memory agrees with disk: the entry is still there, in flight.
-            assert!(spoke.journal.lock().unwrap().entries["r1"].reply.is_none());
-            let replay = spoke.once("r1", run).await;
-            assert_eq!(replay.error.unwrap().kind, "ambiguous");
+            // The entry is settled in memory as that reply, with a time.
+            {
+                let j = spoke.journal.lock().unwrap();
+                let entry = &j.entries["r1"];
+                assert_eq!(entry.reply.as_ref().unwrap().error, first.error);
+                assert!(entry.settled_ms.is_some());
+            }
+            // Retries get the same answer and never run.
+            for _ in 0..2 {
+                let retry = spoke.once("r1", run).await;
+                assert_eq!(retry.error, first.error);
+            }
             assert_eq!(
                 ran.load(std::sync::atomic::Ordering::SeqCst),
                 0,
                 "never run"
             );
+            // The hub's Outcome read is a definite failure, not Started.
             let out = spoke
                 .handle(SpokeRequest::Outcome {
                     request_id: "r1".into(),
                 })
                 .await;
-            assert_eq!(parse_outcome(&out.data), Outcome::Started);
+            assert_eq!(
+                parse_outcome(&out.data),
+                Outcome::Done(Err(first.error.clone().unwrap()))
+            );
         }
-        // After a restart the same request still answers the same way.
+        // Disk still holds the in-flight entry (no save since): a restart
+        // answers `ambiguous`, the safe direction, and still never runs it.
         let spoke = reopen(dir.path()).unwrap();
         let replay = spoke.once("r1", run).await;
         assert_eq!(replay.error.unwrap().kind, "ambiguous");
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_settled_unavailable_entry_from_a_unsynced_save_is_prunable() {
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = Spoke::open(dir.path(), HerdrClient::new("herdr-unused", "none")).unwrap();
+        {
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            spoke.once("r1", || async { settled_ok() }).await;
+        }
+        let mut j = spoke.journal.lock().unwrap();
+        let at = j.entries["r1"].settled_ms.unwrap();
+        // Make it the oldest of more than 1000 settled entries, past the window.
+        for n in 0..JOURNAL_KEEP_SETTLED {
+            j.entries.insert(
+                format!("newer-{n:04}"),
+                JournalEntry::settled(settled_ok(), at + 1 + n as u64),
+            );
+        }
+        j.prune(at + JOURNAL_RETENTION_MS + 1);
+        assert!(
+            !j.entries.contains_key("r1"),
+            "pruned like any settled entry"
+        );
+        assert_eq!(j.entries.len(), JOURNAL_KEEP_SETTLED);
     }
 
     #[tokio::test]
