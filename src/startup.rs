@@ -67,20 +67,21 @@ pub(crate) fn lock_file(path: &Path) -> std::result::Result<Option<File>, LockFa
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(LockFailure::Open)?;
+    // A test fault returns early; the real flock below is the same
+    // unconditional code in test and production builds.
     #[cfg(test)]
-    let injected = FLOCK_FAULT.with(|fault| fault.get());
-    #[cfg(not(test))]
-    let injected: Option<i32> = None;
-    let error = match injected {
-        Some(code) => std::io::Error::from_raw_os_error(code),
-        // SAFETY: flock operates on the descriptor held by `file`.
-        None => {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(file));
-            }
-            std::io::Error::last_os_error()
-        }
-    };
+    if let Some(code) = FLOCK_FAULT.with(|fault| fault.get()) {
+        return lock_refusal(std::io::Error::from_raw_os_error(code));
+    }
+    // SAFETY: flock operates on the descriptor held by `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    lock_refusal(std::io::Error::last_os_error())
+}
+
+/// A failed `flock`: another holder is `Ok(None)`, anything else a failure.
+fn lock_refusal(error: std::io::Error) -> std::result::Result<Option<File>, LockFailure> {
     if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
         Ok(None)
     } else {
