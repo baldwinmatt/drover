@@ -1,6 +1,6 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 installSyntheticAuthentication();
-import {clickStable} from './actions.mjs';
+import {clickStable, activate} from './actions.mjs';
 // Drives the host view, the grouped host warning and a remote launch in
 // headless Chrome: a real hub, a real spoke, the SSH relay through a fake ssh,
 // and the synthetic fake Herdr. Run `cargo build` first, then `npm test`.
@@ -52,7 +52,7 @@ try {
   page.on('pageerror', e => errors.push(String(e)));
   await page.goto(`http://127.0.0.1:${port}/`);
   await loginWhenReady(page, token);
-  await page.waitForSelector('#project-name', { visible: true });
+  await page.waitForSelector('#project-name');
   const click = (text) => page.evaluate((t) => [...document.querySelectorAll('button')].find(b => b.textContent === t).click(), text);
 
   // The host view lists each host and its state.
@@ -64,6 +64,7 @@ try {
   assert.match(await page.$eval('#rail', e => e.innerText), /nothing needs you/);
 
   // Launch on the remote host from a workstream.
+  await clickStable(page, '[data-add-project]');
   await page.type('#project-name', 'Demo');
   await clickStable(page, '#project-form button');
   await page.waitForSelector('#rail [data-sel^="proj:"]', { visible: true });
@@ -104,7 +105,7 @@ try {
   const qid=asked.result.content[0].text.match(/q_[a-f0-9]+/)[0];
 
   // Opening the warning shows the host with Dismiss. Dismissing clears it for this outage.
-  await clickStable(page, '#rail .qrow');
+  await activate(page, '#rail .qrow');
   await page.waitForSelector('#detail [data-dismiss-host]', { visible: true });
   assert.match(await page.$eval('#detail', e => e.innerText), /1 run on this host keeps the last known state with controls off/);
   await click('Dismiss warning');
@@ -123,7 +124,7 @@ try {
   await page.waitForFunction(() => /Connected/.test(document.querySelector('#rail [data-sel="host:linux"]').innerText), { timeout: 15000 });
   await page.waitForSelector(`#detail .item[data-run="${runId}"] [data-verification="verified"]`, { timeout: 15000 });
 
-  await page.waitForSelector(`#rail [data-sel="q:${qid}"]`,{timeout:15000});await clickStable(page, `#rail [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
+  await page.waitForSelector(`#rail [data-sel="q:${qid}"]`,{timeout:15000});await activate(page, `#rail [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
   const answer=await tool('drover_get_answer',{question_id:qid,wait_seconds:10});assert.equal(answer.result.isError,false);assert.match(answer.result.content[0].text,/blue/);
   await page.waitForFunction(id=>!document.querySelector(`#rail [data-sel="q:${id}"]`),{timeout:15000},qid);
 

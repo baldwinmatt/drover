@@ -43,9 +43,10 @@ try {
 
   await page.goto(`http://127.0.0.1:${port}/`);
   await loginWhenReady(page, token);
-  await page.waitForSelector('#project-name', { visible: true });
+  await page.waitForSelector('#project-name');
 
   // Create a project and a workstream from the rail and project page.
+  await clickStable(page, '[data-add-project]');
   await page.type('#project-name', 'Demo');
   await clickStable(page, '#project-form button');
   await page.waitForSelector('#rail [data-sel^="proj:"]', { visible: true });

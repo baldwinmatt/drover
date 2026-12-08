@@ -1,6 +1,6 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 installSyntheticAuthentication();
-import {clickStable} from './actions.mjs';
+import {clickStable, activate} from './actions.mjs';
 // Real Chrome + real hub + synthetic tracker, documents and panes.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
@@ -27,7 +27,7 @@ try{
  for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name',{visible:true});
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
  const focusMapDecision=async selector=>{const disclosure=await page.$eval(selector,e=>{const d=e.closest('details[data-disclosure^="map-record:"]');return d&&!d.open?d.dataset.disclosure:null;});if(disclosure)await clickStable(page,`details[data-disclosure="${disclosure}"] > summary`);
   // A passive render can detach Puppeteer's queried handle before page.focus uses it.
   const focused=await page.evaluate(selector=>{const target=document.querySelector(selector);if(!target?.isConnected||target.disabled)return false;target.focus();return target===document.activeElement;},selector);
@@ -45,7 +45,7 @@ try{
  await api('/projects/'+empty+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${empty}"]`);await clickStable(page, `#rail [data-sel="proj:${empty}"]`);
  assert.equal(await page.$eval('[data-register-map] button',b=>b.disabled),false);await page.type('input[placeholder^="Checkout-relative"]','independent/map.md');await click('Register map');await page.waitForSelector('#rail .map');
  const emptyMap=(await api('/planning')).planning.maps.find(m=>m.project_id===empty);assert.equal(emptyMap.default_workstream_id,null);
- await clickStable(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ await activate(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
  // Observation timestamps must not collapse the open map form or replace its focused input.
  await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.focus('[data-update-map] input');
  const sameForm=await page.evaluate(async()=>{
@@ -79,10 +79,10 @@ try{
  // Ordinary textarea blur must not release the pressed rail node early.
  await focusMapDecision('[data-map-ticket="1"] [data-map-decision] textarea');
  // Query and measure in one page turn: a polled rail can detach a Puppeteer $eval handle.
- const projectPoint=await page.evaluate(selector=>{const row=document.querySelector(selector);if(!row?.isConnected)return null;const r=row.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;if(!r.width||!r.height||document.elementFromPoint(x,y)?.closest('[data-sel]')!==row)return null;return{x,y};},`#rail [data-sel="proj:${empty}"]`);assert(projectPoint,'the actual project press requires a connected visible hit-tested target');
+ const projectPoint=await page.evaluate(selector=>{const row=document.querySelector(selector);if(!row?.isConnected)return null;row.scrollIntoView({block:'center'});const r=row.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;if(!r.width||!r.height||document.elementFromPoint(x,y)?.closest('[data-sel]')!==row)return null;return{x,y};},`#rail [data-sel="proj:${empty}"]`);assert(projectPoint,'the actual project press requires a connected visible hit-tested target');
  const pointerTrace=[];const tracePointer=async phase=>pointerTrace.push({phase,...await page.evaluate(({point,project})=>{const element=document.elementFromPoint(point.x,point.y),row=document.querySelector(`#rail [data-sel="proj:${project}"]`),rect=row?.getBoundingClientRect();return {sel,hit:element?.closest('[data-sel]')?.dataset.sel,hitTag:element?.tagName,rowConnected:row?.isConnected,rect:rect&&{x:rect.x,y:rect.y,width:rect.width,height:rect.height},railScroll:$('rail').scrollTop,held:pointerRenderHeld,pointers:[...renderingPointers],deferred:deferredRender,scope:connection.scope,mutations:mutationsAvailable(),refreshing};},{point:projectPoint,project:empty})});
  await tracePointer('before-move');await page.mouse.move(projectPoint.x,projectPoint.y);await tracePointer('before-down');await page.mouse.down();await tracePointer('after-down');await page.evaluate(()=>refresh(true));await tracePointer('after-refresh');await page.mouse.up();await tracePointer('after-up');await page.waitForSelector('[data-register-map]').catch(async error=>{await tracePointer('failure');console.log(JSON.stringify({phase:'planning-pointer-failure',point:projectPoint,pointerTrace}));throw error;});console.log(JSON.stringify({phase:'planning-pointer-success',point:projectPoint,pointerTrace}));
- await clickStable(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
+ await activate(page, `#rail [data-sel="map:${emptyMap.id}"]`);await page.waitForSelector('[data-map-decision] textarea');
  // Every positive cancellation path must release a deferred render without a mouseup.
  for(const release of ['blur','pointercancel','lostpointercapture']) {
   await page.evaluate(mid=>go('map:'+mid),emptyMap.id);
@@ -151,9 +151,9 @@ try{
  assert.doesNotMatch(readFileSync(join(checkout,'independent/issues/02-pending.md'),'utf8'),/Answer for original authority/);
  const project=(await api('/projects',{name:'Planning project'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Source work'})).workstream.id;
  await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});await page.reload();await page.waitForSelector(`#rail [data-sel="proj:${project}"]`);await clickStable(page, `#rail [data-sel="proj:${project}"]`);if(await page.$eval(`#rail [data-sel="proj:${project}"]`,e=>e.getAttribute('aria-expanded')==='false'))await clickStable(page, `#rail [data-sel="proj:${project}"] [data-tog]`);
- await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForFunction(()=>[...document.querySelectorAll('#rail .map')].some(e=>e.innerText.includes('Browser map')));const map=(await api('/planning')).planning.maps.find(m=>m.project_id===project).id;
+ await page.waitForSelector('[data-register-map]');await page.type('input[placeholder^="Checkout-relative"]','map.md');await click('Register map');await page.waitForFunction(()=>[...document.querySelectorAll('#rail .map')].some(e=>e.textContent.includes('Browser map')));const map=(await api('/planning')).planning.maps.find(m=>m.project_id===project).id;
  await page.waitForSelector(`#rail .qrow[data-sel="map:${map}"]`);await click('−');await page.waitForFunction(()=>!document.querySelector('#rail .qrow[data-sel^="map:"]'));assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);await click('+');await page.waitForSelector(`#rail .qrow[data-sel="map:${map}"]`);
- await clickStable(page, `#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');await expandMapGroup('claimed');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
+ await activate(page, `#rail [data-sel="map:${map}"]`);await page.waitForSelector('[data-map-ticket="3"]');assert.equal(await page.$eval('[data-map-ticket="3"]',e=>e.dataset.ticketState),'blocked by unresolved tickets');await expandMapGroup('claimed');assert.match(await page.$eval('[data-map-ticket="4"]',e=>e.innerText),/claimed/);
  // Restore the build ticket for the later dispatch-frontier scenario.
  writeFileSync(join(checkout,'issues/03-ticket.md'),'# Ticket 3\nType: build\nStatus: open\nBlocked by: 1\n\n## Demo\nSynthetic task only.\n');
  await api('/maps/'+map+'/refresh',{});await page.evaluate(()=>refresh(true));
@@ -212,12 +212,12 @@ try{
  await page.mouse.move(workstreamPoint.x,workstreamPoint.y);await page.mouse.down();await page.evaluate(()=>refresh(true));await page.mouse.up();await page.waitForSelector('[data-read-document]');await clickStable(page, '[data-read-document]');await page.waitForSelector('[data-source-preview]');await page.$eval('[data-source-preview]',f=>f.requestSubmit());await page.waitForSelector('[data-source-confirmation]');assert.match(await page.$eval('[data-source-confirmation]',e=>e.innerText),/open threads[\s\S]*Ready for instructions/);await click('Confirm document launch');await waitForRunning();assert.match(await page.$eval('#detail',e=>e.innerText),/From document Proposal/);assert(await page.evaluate(async()=>{const result=await(await fetch('/api/runs/'+sel.slice(4)+'/detail/v1')).json();return settledRequestIds.has(result.run.source_request_id);}),'a normal accepted source POST settles its request terminally');
  // Resolved dependencies no longer appear as blockers on an eligible frontier ticket.
  writeFileSync(join(checkout,'issues/01-ticket.md'),'# Ticket 1\nType: build\nStatus: resolved\n');
- await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
+ await activate(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
  await page.waitForSelector('[data-map-ticket="3"][data-ticket-state="frontier"] [data-source-preview]');
  assert.doesNotMatch(await page.$eval('[data-map-ticket="3"]',e=>e.innerText),/blocked by/);
  // Synthetic proof: one ticket over the 128 KiB source limit is identified and never dispatchable; its dependent stays blocked; an eligible ticket stays dispatchable.
  writeFileSync(join(checkout,'issues/06-oversized.md'),'# Oversized\nType: build\nStatus: open\n\n## Body\n'+'x'.repeat(200*1024));writeFileSync(join(checkout,'issues/07-dependent.md'),'# Dependent\nType: task\nStatus: open\nBlocked by: 6\n');
- await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
+ await activate(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
  await page.waitForSelector('[data-map-ticket="6"]');
  assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.getAttribute('data-ticket-state')),/^unreadable: .*128 KiB/);
  assert.equal(await page.$$eval('[data-map-ticket="6"] [data-source-preview]',e=>e.length),0);
@@ -229,7 +229,7 @@ try{
  await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="6"]'));
  // Synthetic proof: one ticket with Status: closed is named with its rejected value and the supported values, and never dispatchable; its dependent stays blocked; the rest of the map stays usable and is not marked unavailable.
  writeFileSync(join(checkout,'issues/06-restore-candidate-ci.md'),'# Restore candidate CI\nType: build\nStatus: closed\n');writeFileSync(join(checkout,'issues/07-dependent.md'),'# Dependent\nType: task\nStatus: open\nBlocked by: 6\n');
- await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
+ await activate(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
  await page.waitForSelector('[data-map-ticket="6"]');
  assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.getAttribute('data-ticket-state')),/^unreadable: ticket 06-restore-candidate-ci\.md: invalid ticket status "closed"; supported statuses are open, claimed, resolved$/);
  assert.equal(await page.$$eval('[data-map-ticket="6"] [data-source-preview], [data-map-ticket="6"] [data-map-decision]',e=>e.length),0);
@@ -270,7 +270,7 @@ try{
  await updateSource('ui-retarget/map.md');await page.waitForFunction(()=>!document.getElementById('detail').innerText.includes('Source unavailable'));const accepted=(await api('/planning')).planning.maps.find(m=>m.id===map);assert.notEqual(accepted.location_binding,pinned.location_binding);assert.equal(accepted.registration_revision,pinned.registration_revision+1);
  await updateSource('map.md');await page.waitForFunction(()=>!document.getElementById('detail').innerText.includes('Source unavailable'));
  // Unavailable source retains the last known view but no dispatch button.
- rmSync(join(checkout,'map.md'));await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
+ rmSync(join(checkout,'map.md'));await activate(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');await page.waitForFunction(()=>/Source unavailable/.test(document.getElementById('detail').innerText));assert.equal(await page.$$eval('[data-source-preview]',e=>e.length),0);assert.match(readFileSync(join(checkout,'issues/04-ticket.md'),'utf8'),/Status: claimed/);
  assert.deepEqual(errors,[]);console.log('planning browser test passed: map source, project decision priority, claim before launch, lost reply/reload replay, structured answer, document seed, inaccessible source');
  }
 }finally{chmodSync(checkout,0o700);for(const b of bridges)b.kill();await browser?.close();hub.kill();rmSync(dir,{recursive:true,force:true});assert.deepEqual(interceptionErrors,[],'request interception failed');}
