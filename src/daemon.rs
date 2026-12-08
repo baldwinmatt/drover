@@ -5656,6 +5656,8 @@ impl Hub {
         if line > crate::herdr::LAUNCH_LINE_BUDGET {
             // A protocol 5 spoke returns the Claude guidance inline, which no
             // shorter path or model name can fix; only upgrading the spoke can.
+            // The hub did not observe that, only the older protocol, so the
+            // message says "most likely" and keeps the shorten advice as a fallback.
             let older_spoke = if remote && run.cli == "claude" {
                 herdr
                     .spoke_protocol()
@@ -5665,11 +5667,11 @@ impl Hub {
             };
             let detail = match older_spoke {
                 Some(protocol) => format!(
-                    "the spoke on host {} speaks protocol {protocol}, older than this hub's protocol {}, and returns the {} launch command with the agent guidance inline, about {line} bytes, over the {}-byte limit for a terminal line; nothing was sent to Herdr. Upgrade Drover on that host and restart its spoke (python3 tools/upgrade-spoke.py user@host path/to/drover; see docs/spoke.md, Upgrade a host)",
-                    run.host,
-                    crate::spoke::PROTOCOL,
+                    "the {} launch command is about {line} bytes, over the {}-byte limit for a terminal line; nothing was sent to Herdr. The spoke on host {} speaks protocol {protocol}, older than this hub's protocol {}, and a spoke older than this hub returns the agent guidance inline, which most likely explains it. Upgrade Drover on that host and restart its spoke (python3 tools/upgrade-spoke.py user@host path/to/drover; see docs/spoke.md, Upgrade a host); shorten the Drover state directory path or the model name if that does not help",
                     cli_label(&run.cli),
-                    crate::herdr::LAUNCH_LINE_BUDGET
+                    crate::herdr::LAUNCH_LINE_BUDGET,
+                    run.host,
+                    crate::spoke::PROTOCOL
                 ),
                 None => format!(
                     "the {} launch command is about {line} bytes, over the {}-byte limit for a terminal line; nothing was sent to Herdr. Shorten the Drover state directory path or the model name",

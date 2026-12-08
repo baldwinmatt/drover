@@ -15103,6 +15103,15 @@ fn a_protocol_5_spokes_inline_guidance_launch_says_the_spoke_must_be_upgraded() 
     assert!(detail.contains("speaks protocol 5"), "{detail}");
     assert!(detail.contains("Upgrade Drover on that host"), "{detail}");
     assert!(detail.contains("tools/upgrade-spoke.py"), "{detail}");
+    // It names what the hub saw (the older protocol) and hedges the cause.
+    assert!(detail.contains("most likely explains it"), "{detail}");
+    assert!(
+        detail.contains(
+            "shorten the Drover state directory path or the model name if that does not help"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("and returns the"), "{detail}");
     assert!(
         !detail.contains("Shorten the Drover state directory"),
         "{detail}"
