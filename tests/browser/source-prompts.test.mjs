@@ -94,7 +94,7 @@ try{
  // The final UI consent is accepted, but its HTTP reply is lost and prompt ACK is unknown.
  dropReply=true;
  await page.evaluate(()=>document.querySelector('[data-confirm-source]').click());await page.waitForSelector('[data-authentication-anyway]');
- assert.equal(await page.$eval('#authentication-confirmation pre',e=>e.textContent),confirmed);await captureDesktopThemes('frozen-source-auth-consent',['#authentication-confirmation pre','[data-authentication-anyway]']);
+ assert.equal(await page.$eval('#authentication-confirmation pre[data-authentication-prompt]',e=>e.textContent),confirmed);await captureDesktopThemes('frozen-source-auth-consent',['#authentication-confirmation pre[data-authentication-prompt]','[data-authentication-anyway]']);
  await page.evaluate(()=>{window.admittedAuthButton=document.querySelector('[data-authentication-anyway]');window.admittedAuthButton.click();});await page.waitForSelector('[data-authentication-read]:not([hidden])');await captureDesktopThemes('source-unknown-check',['[data-authentication-read]']);
  // An admitted unknown outcome survives draft invalidation and cannot consent twice.
  await page.evaluate(()=>{invalidateSourcePreview();window.admittedAuthButton.click();});assert.equal(confirmationPosts,2);assert(await page.$('#authentication-confirmation'));
