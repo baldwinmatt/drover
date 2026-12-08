@@ -79,10 +79,33 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], temp: Temp<'_>) -> Result<Repla
     })
 }
 
+/// The restore after a failed directory sync could not be completed, so the new
+/// record stayed on disk. It is the context layer over the sync error that
+/// started the restore, and keeps the restore failure as its `source`, so a
+/// caller walking the chain finds both and not just the restore's text.
+#[derive(Debug)]
+pub(crate) struct RestoreFailed {
+    context: &'static str,
+    restore: anyhow::Error,
+}
+
+impl std::fmt::Display for RestoreFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {:#}", self.context, self.restore)
+    }
+}
+
+impl std::error::Error for RestoreFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.restore.as_ref())
+    }
+}
+
 /// `replace`, but a failed directory sync puts `previous` back (or removes the
 /// file when there was none) and returns the sync error, so disk and memory
-/// agree. A failure to restore is reported with `restore_context` and the restore
-/// error, with the original sync error kept as the cause.
+/// agree. A failure to restore is reported as a `RestoreFailed` carrying
+/// `restore_context` and the restore error as its source, over the original sync
+/// error, which stays the root cause.
 pub(crate) fn replace_restoring(
     path: &Path,
     bytes: &[u8],
@@ -104,7 +127,10 @@ pub(crate) fn replace_restoring(
     if let Err(failed) = restored {
         // The new record landed and could not be undone: say so, and keep the
         // sync error that started the restore as the cause.
-        return Err(error.context(format!("{restore_context}: {failed:#}")));
+        return Err(error.context(RestoreFailed {
+            context: restore_context,
+            restore: failed,
+        }));
     }
     Err(error)
 }
@@ -232,6 +258,28 @@ mod tests {
                 error.root_cause().to_string(),
                 "Input/output error (os error 5)"
             );
+            // The restore failure is a typed source, not only text: both io
+            // errors are found by walking the chain.
+            let wrapper = error.downcast_ref::<RestoreFailed>().expect("typed");
+            let io_codes = |start: &(dyn std::error::Error + 'static)| {
+                let mut codes = Vec::new();
+                let mut next = Some(start);
+                while let Some(current) = next {
+                    if let Some(io) = current.downcast_ref::<std::io::Error>() {
+                        codes.extend(io.raw_os_error());
+                    }
+                    next = current.source();
+                }
+                codes
+            };
+            let restore_codes = io_codes(std::error::Error::source(wrapper).unwrap());
+            assert_eq!(restore_codes, [libc::ENOSPC], "restore error is the source");
+            let chain: Vec<i32> = error
+                .chain()
+                .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                .filter_map(std::io::Error::raw_os_error)
+                .collect();
+            assert_eq!(chain, [libc::EIO], "the original is the root of the chain");
         }
     }
 }
