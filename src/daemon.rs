@@ -1338,7 +1338,7 @@ impl Hub {
             .and_then(|token| {
                 self.authentication_admissions
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .take(&key, token)
             })
             .context(
@@ -1798,7 +1798,7 @@ impl Hub {
             let token = self
                 .authentication_admissions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .grant(&key, observed);
             let _admission = AuthenticationAdmissionGuard {
                 admissions: &self.authentication_admissions,
@@ -12181,7 +12181,7 @@ mod tests {
         let mut admissions = AuthenticationAdmissions::default();
         let a = admissions.grant("direct:w:1", observation("a"));
         let b = admissions.grant("direct:w:1", observation("b"));
-        admissions.grant("direct:w:2", observation("other"));
+        let other = admissions.grant("direct:w:2", observation("other"));
         assert_ne!(a, b);
         // Taken in reverse order: each consumes its own, never the first waiting.
         assert_eq!(admissions.take("direct:w:1", b).unwrap().context_id, "b");
@@ -12198,8 +12198,36 @@ mod tests {
         assert_eq!(admissions.take("direct:w:1", d).unwrap().context_id, "d");
         admissions.release("direct:w:1", d);
         assert!(admissions.take("direct:w:1", d).is_none());
-        assert!(admissions.take("direct:w:2", 2).is_some());
+        assert!(admissions.take("direct:w:2", other).is_some());
         assert!(admissions.is_empty());
+    }
+    #[tokio::test]
+    async fn a_poisoned_admissions_mutex_does_not_panic_the_taker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, workstream, settings) =
+            authentication_hub(dir.path(), r#"{"loggedIn":true,"authMethod":"claude.ai"}"#);
+        let scope = format!("direct:{workstream}");
+        // Poison the mutex the way a panicking holder would.
+        std::thread::scope(|threads| {
+            let _ = threads
+                .spawn(|| {
+                    let _held = h.authentication_admissions.lock().unwrap();
+                    panic!("poison the admissions mutex");
+                })
+                .join();
+        });
+        assert!(h.authentication_admissions.is_poisoned());
+        // A task with no permit is refused with the usual error, not a panic.
+        let error = ADMISSION_TOKEN
+            .scope(1, async {
+                h.take_authentication_admission(&scope, &settings)
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("preview it first"),
+            "{error:#}"
+        );
     }
     #[tokio::test]
     async fn overlapping_dispatches_each_consume_the_admission_granted_to_them() {
