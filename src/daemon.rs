@@ -17238,6 +17238,35 @@ esac
     }
 
     #[tokio::test]
+    async fn exit_stops_waiting_on_a_submitted_prompt_after_the_observation_bound() {
+        let _controls = UnprovenControls::enabled();
+        let held = "owner prompt is being delivered";
+        let rig = PromptRig::new("idle");
+        rig.send("req-1", "first").await.unwrap();
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+        let age = |ms: u64| {
+            rig.hub.store.lock().unwrap().data.deliveries[0].updated_ms =
+                crate::state::now_ms().saturating_sub(ms);
+        };
+        age(crate::state::DELIVERY_OBSERVE_MS - 5_000);
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(
+            controls.exit.reason.contains(held),
+            "{}",
+            controls.exit.reason
+        );
+        age(crate::state::DELIVERY_OBSERVE_MS + 1_000);
+        let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert!(
+            !controls.exit.reason.contains(held),
+            "{}",
+            controls.exit.reason
+        );
+        assert!(controls.interrupt.enabled, "{}", controls.interrupt.reason);
+        assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+    }
+
+    #[tokio::test]
     async fn a_delivery_hold_replaces_only_a_control_that_would_otherwise_be_enabled() {
         let held = "owner prompt is being delivered";
         let _controls = UnprovenControls::enabled();

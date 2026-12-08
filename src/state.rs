@@ -887,11 +887,20 @@ impl StateData {
     /// An owner prompt is being typed, awaits its first turn, or was delivered
     /// so recently that the pane may still read idle. No other input source may
     /// type into the pane meanwhile.
+    ///
+    /// A `Submitted` prompt holds only until `DELIVERY_OBSERVE_MS`, the bound
+    /// after which the delivery state machine already settles it as `unknown`
+    /// (`expire_submitted`). A turn that is never observed therefore cannot keep
+    /// Exit and auto-close held indefinitely; the delivery itself still resolves
+    /// as before. A clock earlier than the stamp reads as age 0 and holds.
     pub fn prompt_in_flight(&self, run_id: &str, now: u64) -> bool {
         self.deliveries.iter().any(|d| {
             d.run_id == run_id
                 && match d.state {
-                    DeliveryState::Submitting | DeliveryState::Submitted => true,
+                    DeliveryState::Submitting => true,
+                    DeliveryState::Submitted => {
+                        now.saturating_sub(d.updated_ms) < DELIVERY_OBSERVE_MS
+                    }
                     DeliveryState::Delivered => {
                         now.saturating_sub(d.updated_ms) < DELIVERY_SETTLE_MS
                     }
@@ -4272,6 +4281,46 @@ mod tests {
         assert_eq!(store.wake_marker(&run.id), Some(10));
         assert!(store.input_settling(&run.id, 5));
         assert!(!store.input_settling(&run.id, 10 + DELIVERY_SETTLE_MS));
+    }
+
+    #[test]
+    fn a_submitted_prompt_stops_holding_at_the_observation_bound() {
+        let (_dir, mut store, run, _question) = wake_fixture();
+        store.enqueue_owner_prompt(&run.id, "req-1", "a").unwrap();
+        store.claim_delivery(&run.id, "req-1").unwrap();
+        store
+            .settle_delivery(&run.id, "req-1", DeliveryState::Submitted, "typed")
+            .unwrap();
+        let at = 5_000_000;
+        store.data.deliveries[0].updated_ms = at;
+        assert_eq!(DELIVERY_OBSERVE_MS, 60_000);
+        // A clock reversal reads as age 0: it holds and cannot underflow.
+        for now in [0, at - 1, at, at + DELIVERY_OBSERVE_MS - 100] {
+            assert!(store.data.prompt_in_flight(&run.id, now), "{now}");
+            assert!(store.input_settling(&run.id, now), "{now}");
+        }
+        for now in [
+            at + DELIVERY_OBSERVE_MS,
+            at + DELIVERY_OBSERVE_MS + 1,
+            at + 10 * DELIVERY_OBSERVE_MS,
+        ] {
+            assert!(!store.data.prompt_in_flight(&run.id, now), "{now}");
+            assert!(!store.input_settling(&run.id, now), "{now}");
+        }
+        // The delivery itself is untouched by the hold ageing out.
+        assert_eq!(store.data.deliveries[0].state, DeliveryState::Submitted);
+        // Typing never ages out: Submitting still holds.
+        store.data.deliveries[0].state = DeliveryState::Submitting;
+        assert!(store
+            .data
+            .prompt_in_flight(&run.id, at + 10 * DELIVERY_OBSERVE_MS));
+        assert_eq!(
+            store.data.typing_hold(&run.id),
+            Some(InputHold::OwnerPrompt)
+        );
+        // Interrupt's hold (typing only) is unaffected for Submitted at any age.
+        store.data.deliveries[0].state = DeliveryState::Submitted;
+        assert_eq!(store.data.typing_hold(&run.id), None);
     }
 
     #[test]

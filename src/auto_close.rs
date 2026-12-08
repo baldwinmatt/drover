@@ -898,6 +898,46 @@ mod tests {
         );
     }
     #[test]
+    fn a_submitted_prompt_holds_the_input_rule_only_until_the_observation_bound() {
+        use crate::state::{DeliveryState, DELIVERY_OBSERVE_MS};
+        let (_dir, mut store, run) = fixture();
+        store
+            .enqueue_owner_prompt(&run.id, "req-1", "follow up")
+            .unwrap();
+        store.data.deliveries[0].state = DeliveryState::Submitted;
+        store.data.deliveries[0].updated_ms = 100_000;
+        let at = |now: u64| {
+            evaluate(
+                &store.data,
+                &run,
+                true,
+                &capability(),
+                Some(Identity::of(&run, "synthetic policy proof".into())),
+                Ok(None),
+                store.input_settling(&run.id, now),
+                now,
+            )
+        };
+        for now in [100_000, 100_000 + DELIVERY_OBSERVE_MS - 100] {
+            assert!(!at(now).eligible(), "held at {now}");
+        }
+        for now in [
+            100_000 + DELIVERY_OBSERVE_MS,
+            100_000 + 10 * DELIVERY_OBSERVE_MS,
+        ] {
+            let decision = at(now);
+            assert!(
+                decision
+                    .rules
+                    .iter()
+                    .find(|r| r.name == "input")
+                    .unwrap()
+                    .passed,
+                "input rule passes at {now}"
+            );
+        }
+    }
+    #[test]
     fn a_wake_still_sending_with_no_fresh_marker_alone_holds_the_input_rule() {
         let (_dir, mut store, run) = fixture();
         let question = store.ask_question(&run.id, "Which?", &[]).unwrap();
