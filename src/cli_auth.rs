@@ -112,6 +112,9 @@ impl Default for Cache {
 struct CacheState {
     entries: HashMap<u64, CacheEntry>,
     generation: u64,
+    /// Counts entries stored. An attempt records it when it begins, so an entry
+    /// stored later has a larger number: "created after this attempt began".
+    stored: u64,
     /// One lock per context key, held while a non-forced observation of that
     /// key is probing, so overlapping observers share one probe and one
     /// context id instead of each minting its own.
@@ -121,6 +124,8 @@ struct ObservationAttempt {
     /// The cache generation this attempt may write under. A leader that a
     /// Re-check superseded takes the new generation once, to look again.
     generation: std::sync::atomic::AtomicU64,
+    /// `CacheState::stored` when the attempt began; see `Cache::remember`.
+    began: u64,
     resolved: Mutex<Option<(u64, Observation)>>,
 }
 impl ObservationAttempt {
@@ -136,6 +141,12 @@ impl ObservationAttempt {
 /// What `Cache::remember` did with a result.
 enum Remembered {
     Stored,
+    /// The key already holds a fresh entry that this result may not replace: one
+    /// created after the attempt began (a concurrent Re-check or leader), or any
+    /// fresh entry when the result is only "unable to determine". It carries that
+    /// entry, which is the attempt's answer, so no two callers hold different
+    /// context ids for the key.
+    Existing(Box<Observation>),
     /// A Re-check superseded the work: nothing was cached; carries the fresh
     /// entry already cached for the key, if any.
     Superseded(Option<Box<Observation>>),
@@ -143,6 +154,8 @@ enum Remembered {
 struct CacheEntry {
     value: Observation,
     created: tokio::time::Instant,
+    /// The `CacheState::stored` count this entry was stored under.
+    sequence: u64,
 }
 impl CacheEntry {
     fn fresh(&self, now: u64) -> bool {
@@ -172,10 +185,10 @@ impl Cache {
     ) -> Observation {
         let fallback=unavailable(selection,host,target,"Authentication refresh exceeded its five-second overall bound, including context resolution; no usable executable or authentication was established");
         let deadline = tokio::time::Instant::now() + budget;
+        let (generation, began) = self.begin_observation(selection, host, target, force);
         let attempt = ObservationAttempt {
-            generation: self
-                .begin_observation(selection, host, target, force)
-                .into(),
+            generation: generation.into(),
+            began,
             resolved: Mutex::new(None),
         };
         match tokio::time::timeout_at(
@@ -193,9 +206,12 @@ impl Cache {
                         value.observed_ms = crate::state::now_ms();
                         value.reason="Authentication compatibility/status work exceeded the overall refresh bound after executable/context resolution; authentication remains unable to determine".into();
                         // A superseded timed-out leader returns the newer cached
-                        // entry when there is one, like a finished leader.
-                        match self.remember(key, value.clone(), attempt.generation()) {
-                            Remembered::Superseded(Some(newer)) => *newer,
+                        // entry when there is one, like a finished leader; and a
+                        // timeout never replaces a fresh entry.
+                        match self.remember(key, value.clone(), &attempt) {
+                            Remembered::Superseded(Some(newer)) | Remembered::Existing(newer) => {
+                                *newer
+                            }
                             _ => value,
                         }
                     }
@@ -348,8 +364,9 @@ impl Cache {
             // A leader that a Re-check superseded cannot cache its own result; it
             // returns the newer cached entry when there is one, so the caller never
             // holds a context id that no later observation can match.
-            match self.remember(key, result.clone(), attempt.generation()) {
+            match self.remember(key, result.clone(), attempt) {
                 Remembered::Stored => return result,
+                Remembered::Existing(existing) => return *existing,
                 Remembered::Superseded(Some(newer)) => return *newer,
                 // A Re-check in another checkout wiped this key's entry and cached
                 // nothing for it: look again once under the new generation, so the
@@ -376,7 +393,7 @@ impl Cache {
         host: &str,
         target: &HerdrTarget,
         force: bool,
-    ) -> u64 {
+    ) -> (u64, u64) {
         let mut state = self.state.lock().unwrap();
         if force {
             state.generation = state.generation.wrapping_add(1);
@@ -389,9 +406,10 @@ impl Cache {
                     || entry.value.cli != selection.cli
             });
         }
-        state.generation
+        (state.generation, state.stored)
     }
-    fn remember(&self, key: u64, value: Observation, generation: u64) -> Remembered {
+    fn remember(&self, key: u64, value: Observation, attempt: &ObservationAttempt) -> Remembered {
+        let generation = attempt.generation();
         let mut state = self.state.lock().unwrap();
         // Work started before Re-check cannot put a stale negative back after
         // invalidation. Dropping other-scope in-flight writes is conservative;
@@ -406,6 +424,19 @@ impl Cache {
                     .map(|entry| Box::new(entry.value.clone())),
             );
         }
+        // Two attempts that overlap (a slow Re-check and a leader that began
+        // while it ran) would each replace the other's entry, and each caller
+        // would hold a context id the cache no longer has. The entry stored
+        // first wins and is returned to both. An "unable to determine" result
+        // (a timeout) never replaces any fresh entry.
+        let now = crate::state::now_ms();
+        if let Some(existing) = state.entries.get(&key).filter(|entry| entry.fresh(now)) {
+            if existing.sequence > attempt.began || value.status == Status::UnableToDetermine {
+                return Remembered::Existing(Box::new(existing.value.clone()));
+            }
+        }
+        state.stored += 1;
+        let sequence = state.stored;
         let entries = &mut state.entries;
         entries.retain(|_, v| v.fresh(value.observed_ms));
         if entries.len() >= MAX_ENTRIES {
@@ -416,6 +447,7 @@ impl Cache {
             CacheEntry {
                 value,
                 created: tokio::time::Instant::now(),
+                sequence,
             },
         );
         Remembered::Stored
@@ -1827,6 +1859,205 @@ mod tests {
             "the superseded leader's id must be the cached one"
         );
         assert_ne!(leader.context_id, checked.context_id);
+    }
+
+    /// A fake `claude` with two gated probes: the first invocation blocks
+    /// until `<dir>/release-first` exists (after touching `started-first`), the
+    /// second until `<dir>/release-second` (after touching `started-second`).
+    /// Each then answers signed in. This orders two overlapping probes of one
+    /// key exactly, with no sleeps in the test.
+    fn staged_claude(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("claude");
+        let dir_q = quote(dir.to_str().unwrap());
+        let body = format!(
+            "if /bin/mkdir {dir_q}/first 2>/dev/null; then : > {dir_q}/started-first; gate={dir_q}/release-first; else : > {dir_q}/started-second; gate={dir_q}/release-second; fi\nwhile [ ! -e \"$gate\" ]; do /bin/sleep 0.01; done\nprintf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'; exit 0\n",
+        );
+        std::fs::write(&exe, owned_claude_status_script(&body)).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        exe.to_string_lossy().into_owned()
+    }
+
+    /// A slow Re-check begins first and a leader begins while it runs, so both
+    /// write under one generation. Whichever finishes second must return the
+    /// entry the first stored, never replace it with its own context id.
+    async fn overlapping_recheck_and_leader(recheck_finishes_first: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let _drain = (
+            ReleaseOnDrop(root.join("release-first")),
+            ReleaseOnDrop(root.join("release-second")),
+        );
+        let exe = staged_claude(&root);
+        let selection = gated_selection(&exe, &work);
+        let target = HerdrTarget::tui("owned-overlap");
+        let cache = Arc::new(Cache::default());
+        let spawn = |force: bool| {
+            tokio::spawn({
+                let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
+                async move {
+                    cache
+                        .observe(&selection, "local", &target, Some("/bin"), force)
+                        .await
+                }
+            })
+        };
+        let recheck = spawn(true);
+        until_exists(&root.join("started-first")).await;
+        let leader = spawn(false);
+        until_exists(&root.join("started-second")).await;
+        let (first, second) = if recheck_finishes_first {
+            ("release-first", "release-second")
+        } else {
+            ("release-second", "release-first")
+        };
+        std::fs::write(root.join(first), "x").unwrap();
+        let (early, late) = if recheck_finishes_first {
+            (recheck.await.unwrap(), {
+                std::fs::write(root.join(second), "x").unwrap();
+                leader.await.unwrap()
+            })
+        } else {
+            (leader.await.unwrap(), {
+                std::fs::write(root.join(second), "x").unwrap();
+                recheck.await.unwrap()
+            })
+        };
+        assert_eq!(
+            late.context_id, early.context_id,
+            "the later finisher returns the entry stored first"
+        );
+        let later = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(later.context_id, early.context_id, "and the cache holds it");
+    }
+
+    #[tokio::test]
+    async fn a_slow_recheck_does_not_replace_a_leaders_entry_made_while_it_ran() {
+        overlapping_recheck_and_leader(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_reprobing_leader_does_not_replace_a_rechecks_entry_made_while_it_ran() {
+        overlapping_recheck_and_leader(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_leader_never_caches_unable_over_a_fresh_entry_for_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let _drain = (
+            ReleaseOnDrop(root.join("release-first")),
+            ReleaseOnDrop(root.join("release-second")),
+        );
+        let exe = staged_claude(&root);
+        let selection = gated_selection(&exe, &work);
+        let target = HerdrTarget::tui("owned-timeout-overlap");
+        let cache = Arc::new(Cache::default());
+        let recheck = tokio::spawn({
+            let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
+            async move {
+                cache
+                    .observe(&selection, "local", &target, Some("/bin"), true)
+                    .await
+            }
+        });
+        until_exists(&root.join("started-first")).await;
+        let leader = tokio::spawn({
+            let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
+            async move {
+                cache
+                    .observe_with_budget(
+                        &selection,
+                        "local",
+                        &target,
+                        Some("/bin"),
+                        false,
+                        Duration::from_secs(3),
+                    )
+                    .await
+            }
+        });
+        until_exists(&root.join("started-second")).await;
+        // The Re-check finishes and caches while the leader's probe stays
+        // blocked; the leader's budget then runs out.
+        std::fs::write(root.join("release-first"), "x").unwrap();
+        let checked = recheck.await.unwrap();
+        assert_eq!(checked.status, Status::SignedIn);
+        let leader = leader.await.unwrap();
+        assert_eq!(leader.status, Status::SignedIn, "{}", leader.reason);
+        assert_eq!(leader.context_id, checked.context_id);
+        let later = cache
+            .observe(&selection, "local", &target, Some("/bin"), false)
+            .await;
+        assert_eq!(later.context_id, checked.context_id);
+    }
+
+    fn observation(status: Status) -> Observation {
+        Observation {
+            status,
+            cli: "claude".into(),
+            host: "local".into(),
+            target: HerdrTarget::tui("remember"),
+            context: String::new(),
+            context_id: crate::random_hex(16),
+            executable: None,
+            observed_ms: crate::state::now_ms(),
+            method: String::new(),
+            reason: String::new(),
+            login_command: String::new(),
+            alternative: false,
+        }
+    }
+
+    fn attempt_at(cache: &Cache) -> ObservationAttempt {
+        let state = cache.state.lock().unwrap();
+        ObservationAttempt {
+            generation: state.generation.into(),
+            began: state.stored,
+            resolved: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn remember_keeps_a_fresh_entry_against_unable_and_against_a_later_created_one() {
+        let cache = Cache::default();
+        let key = 7;
+        let before = observation(Status::SignedIn);
+        let early = attempt_at(&cache);
+        // An entry from before an attempt began is replaced by its signed result.
+        assert!(matches!(
+            cache.remember(key, before.clone(), &early),
+            Remembered::Stored
+        ));
+        let began_after = attempt_at(&cache);
+        let replacement = observation(Status::SignedIn);
+        assert!(matches!(
+            cache.remember(key, replacement.clone(), &began_after),
+            Remembered::Stored
+        ));
+        // ...but never an Unable result, even for an attempt that began after it.
+        let began_later = attempt_at(&cache);
+        match cache.remember(key, observation(Status::UnableToDetermine), &began_later) {
+            Remembered::Existing(kept) => assert_eq!(kept.context_id, replacement.context_id),
+            _ => panic!("an unable result must not replace a fresh entry"),
+        }
+        // An attempt that began before the entry was stored does not replace it
+        // either, whatever it found.
+        match cache.remember(key, observation(Status::SignedIn), &early) {
+            Remembered::Existing(kept) => assert_eq!(kept.context_id, replacement.context_id),
+            _ => panic!("an entry created after the attempt began must be kept"),
+        }
+        // With no fresh entry an Unable result is cached as before.
+        assert!(matches!(
+            cache.remember(8, observation(Status::UnableToDetermine), &early),
+            Remembered::Stored
+        ));
     }
 
     #[test]
