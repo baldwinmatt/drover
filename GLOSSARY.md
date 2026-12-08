@@ -16,6 +16,9 @@ Drover's durable record of an agent launched or adopted into a workstream. A run
 **Priority**  
 An owner-set rank (now, next, later, parked) on a workstream or project that orders the attention queue. Items below next stay out of the queue.
 
+**Rank**  
+An item's position among the unarchived projects, or the unarchived workstreams of one project, that share its priority. Projects and workstreams list by priority, then rank. Moving an item up or down swaps it with its nearest ranked neighbour in the same priority bucket; changing bucket means changing priority. Rank orders lists only: the attention queue stays priority, then oldest first.
+
 **Slug**  
 A short, editable, readable reference for a project or workstream, separate from its friendly name and its permanent identity.
 

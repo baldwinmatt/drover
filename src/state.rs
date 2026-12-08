@@ -28,6 +28,39 @@ pub enum Priority {
     Parked,
 }
 
+impl Priority {
+    /// Position of the bucket in a ranked list, highest first.
+    pub fn order(self) -> u8 {
+        match self {
+            Self::Now => 0,
+            Self::Next => 1,
+            Self::Later => 2,
+            Self::Parked => 3,
+        }
+    }
+}
+
+/// Which way a rank move goes: up is toward the front of the bucket.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Up,
+    Down,
+}
+
+/// The nearest entry before (up) or after (down) `index` that `same_bucket` accepts.
+fn neighbour_index<T>(
+    items: &[T],
+    index: usize,
+    direction: Direction,
+    same_bucket: impl Fn(&T) -> bool,
+) -> Option<usize> {
+    match direction {
+        Direction::Up => (0..index).rev().find(|&i| same_bucket(&items[i])),
+        Direction::Down => (index + 1..items.len()).find(|&i| same_bucket(&items[i])),
+    }
+}
+
 /// What a Herdr workspace is bound to: identity, never display names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceKey {
@@ -2499,6 +2532,83 @@ impl Store {
         Ok(workstream)
     }
 
+    /// Swap with the nearest neighbour in the same priority bucket. A project
+    /// at the edge, or an archived one (which holds no rank), is left as is.
+    pub fn move_project(&mut self, id: &str, direction: Direction) -> Result<Project> {
+        let index = self
+            .data
+            .projects
+            .iter()
+            .position(|p| p.id == id)
+            .with_context(|| format!("unknown project {id}"))?;
+        let project = &self.data.projects[index];
+        if project.archive.is_none() {
+            let neighbour = neighbour_index(&self.data.projects, index, direction, |p| {
+                p.archive.is_none() && p.priority == project.priority
+            });
+            if let Some(other) = neighbour {
+                self.data.projects.swap(index, other);
+                if let Err(e) = self.save() {
+                    self.data.projects.swap(index, other);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .clone())
+    }
+
+    /// As [`Store::move_project`], within one project's workstreams.
+    pub fn move_workstream(&mut self, id: &str, direction: Direction) -> Result<Workstream> {
+        let index = self
+            .data
+            .workstreams
+            .iter()
+            .position(|w| w.id == id)
+            .with_context(|| format!("unknown workstream {id}"))?;
+        let workstream = &self.data.workstreams[index];
+        if workstream.archive.is_none() {
+            let neighbour = neighbour_index(&self.data.workstreams, index, direction, |w| {
+                w.archive.is_none()
+                    && w.project_id == workstream.project_id
+                    && w.priority == workstream.priority
+            });
+            if let Some(other) = neighbour {
+                self.data.workstreams.swap(index, other);
+                if let Err(e) = self.save() {
+                    self.data.workstreams.swap(index, other);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(self
+            .data
+            .workstreams
+            .iter()
+            .find(|w| w.id == id)
+            .unwrap()
+            .clone())
+    }
+
+    /// Projects by priority, then stored position: the rank order.
+    pub fn ranked_projects(&self) -> Vec<Project> {
+        let mut projects = self.data.projects.clone();
+        projects.sort_by_key(|p| p.priority.order());
+        projects
+    }
+
+    /// Workstreams by priority, then stored position: the rank order.
+    pub fn ranked_workstreams(&self) -> Vec<Workstream> {
+        let mut workstreams = self.data.workstreams.clone();
+        workstreams.sort_by_key(|w| w.priority.order());
+        workstreams
+    }
+
     /// The first workflow prompt is input, so its intent must be durable before sending.
     pub fn begin_launch_prompt(&mut self, id: &str, observed: Option<String>) -> Result<bool> {
         let index = self
@@ -3798,6 +3908,174 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(items: &[String]) -> Vec<&str> {
+        items.iter().map(String::as_str).collect()
+    }
+    fn project_order(store: &Store) -> Vec<String> {
+        store.data.projects.iter().map(|p| p.name.clone()).collect()
+    }
+    fn archive_stub() -> Option<crate::lifecycle::Archive> {
+        Some(crate::lifecycle::Archive {
+            at_ms: 1,
+            action_id: "a".into(),
+            cascade: None,
+        })
+    }
+
+    #[test]
+    fn move_project_swaps_with_the_nearest_neighbour_in_its_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let a = store.create_project("A").unwrap();
+        let b = store.create_project("B").unwrap();
+        store.create_project("C").unwrap();
+        let moved = store.move_project(&b.id, Direction::Up).unwrap();
+        assert_eq!(moved.id, b.id);
+        assert_eq!(names(&project_order(&store)), ["B", "A", "C"]);
+        store.move_project(&a.id, Direction::Down).unwrap();
+        assert_eq!(names(&project_order(&store)), ["B", "C", "A"]);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(names(&project_order(&reopened)), ["B", "C", "A"]);
+    }
+
+    #[test]
+    fn move_at_the_bucket_edge_is_a_successful_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let a = store.create_project("A").unwrap();
+        let b = store.create_project("B").unwrap();
+        let before = store.data.clone();
+        assert_eq!(store.move_project(&a.id, Direction::Up).unwrap().id, a.id);
+        assert_eq!(store.move_project(&b.id, Direction::Down).unwrap().id, b.id);
+        assert_eq!(store.data, before);
+    }
+
+    #[test]
+    fn move_skips_neighbours_in_other_buckets_and_archived_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let a = store.create_project("A").unwrap();
+        let x = store.create_project("X").unwrap();
+        let gone = store.create_project("Gone").unwrap();
+        let c = store.create_project("C").unwrap();
+        store.set_project_priority(&x.id, Priority::Later).unwrap();
+        store.data.projects[2].archive = archive_stub();
+        store.save().unwrap();
+        // C's nearest ranked neighbour above is A: X is another bucket, Gone is archived.
+        store.move_project(&c.id, Direction::Up).unwrap();
+        assert_eq!(names(&project_order(&store)), ["C", "X", "Gone", "A"]);
+        // The skipped items keep their positions relative to each other.
+        store.move_project(&c.id, Direction::Down).unwrap();
+        assert_eq!(names(&project_order(&store)), ["A", "X", "Gone", "C"]);
+        // An archived project holds no rank, so moving it changes nothing.
+        let before = store.data.clone();
+        store.move_project(&gone.id, Direction::Up).unwrap();
+        assert_eq!(store.data, before);
+        // A project alone in its bucket has nowhere to go.
+        store.move_project(&x.id, Direction::Up).unwrap();
+        assert_eq!(store.data, before);
+        let _ = a;
+    }
+
+    #[test]
+    fn move_workstream_stays_inside_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let p = store.create_project("P").unwrap();
+        let q = store.create_project("Q").unwrap();
+        let w1 = store.create_workstream(&p.id, "w1").unwrap();
+        store.create_workstream(&q.id, "q1").unwrap();
+        let w2 = store.create_workstream(&p.id, "w2").unwrap();
+        let order = |s: &Store| -> Vec<String> {
+            s.data.workstreams.iter().map(|w| w.name.clone()).collect()
+        };
+        store.move_workstream(&w2.id, Direction::Up).unwrap();
+        assert_eq!(names(&order(&store)), ["w2", "q1", "w1"]);
+        let before = store.data.clone();
+        store.move_workstream(&w2.id, Direction::Up).unwrap();
+        assert_eq!(store.data, before, "q1 belongs to another project");
+        store
+            .set_workstream_priority(&w1.id, Priority::Now)
+            .unwrap();
+        store.move_workstream(&w1.id, Direction::Up).unwrap();
+        assert_eq!(
+            store.data.workstreams[2].id, w1.id,
+            "other bucket is skipped"
+        );
+    }
+
+    #[test]
+    fn move_with_an_unknown_id_is_an_error_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        store.create_project("A").unwrap();
+        let before = store.data.clone();
+        let e = store.move_project("missing", Direction::Up).unwrap_err();
+        assert!(e.to_string().contains("unknown project missing"));
+        let e = store
+            .move_workstream("missing", Direction::Down)
+            .unwrap_err();
+        assert!(e.to_string().contains("unknown workstream missing"));
+        assert_eq!(store.data, before);
+    }
+
+    #[test]
+    fn failed_move_save_rolls_the_order_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        let mut store = Store::open(&path).unwrap();
+        let p = store.create_project("A").unwrap();
+        let b = store.create_project("B").unwrap();
+        let w1 = store.create_workstream(&p.id, "w1").unwrap();
+        let w2 = store.create_workstream(&p.id, "w2").unwrap();
+        let before = store.data.clone();
+        // A directory in the way of the temporary file makes every save fail.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store.move_project(&b.id, Direction::Up).is_err());
+        assert!(store.move_workstream(&w2.id, Direction::Up).is_err());
+        assert_eq!(store.data, before);
+        std::fs::remove_dir(tmp).unwrap();
+        store.move_workstream(&w2.id, Direction::Up).unwrap();
+        assert_eq!(store.data.workstreams[0].id, w2.id);
+        let _ = w1;
+    }
+
+    #[test]
+    fn state_files_without_any_rank_data_load_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(dir.path());
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.create_project("A").unwrap();
+            store.create_project("B").unwrap();
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(!before.contains("rank"), "no new persisted field");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(names(&project_order(&store)), ["A", "B"]);
+    }
+
+    #[test]
+    fn ranked_lists_order_by_priority_then_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(state_path(dir.path())).unwrap();
+        let a = store.create_project("A").unwrap();
+        store.create_project("B").unwrap();
+        let c = store.create_project("C").unwrap();
+        store.set_project_priority(&a.id, Priority::Later).unwrap();
+        store.set_project_priority(&c.id, Priority::Now).unwrap();
+        let ranked: Vec<_> = store
+            .ranked_projects()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(ranked, ["C", "B", "A"]);
+        // The stored order is untouched, so a priority change keeps relative positions.
+        assert_eq!(names(&project_order(&store)), ["A", "B", "C"]);
+    }
 
     fn batch_fixture() -> (tempfile::TempDir, Store, String, QuestionBatchView) {
         let dir = tempfile::tempdir().unwrap();

@@ -254,6 +254,14 @@ pub enum Request {
         workstream_id: String,
         priority: Priority,
     },
+    MoveProject {
+        project_id: String,
+        direction: crate::state::Direction,
+    },
+    MoveWorkstream {
+        workstream_id: String,
+        direction: crate::state::Direction,
+    },
     ConfigureProject {
         project_id: String,
         default_host: Option<String>,
@@ -6899,8 +6907,8 @@ impl Hub {
                     ok: true,
                     ledger_error: s.storage_warning(),
                     herdr_session: self.herdr.session.clone(),
-                    projects: s.data.projects.clone(),
-                    workstreams: s.data.workstreams.clone(),
+                    projects: s.ranked_projects(),
+                    workstreams: s.ranked_workstreams(),
                     workflows: s.data.workflows.clone(),
                 }
             }
@@ -7123,6 +7131,33 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::MoveProject {
+                project_id,
+                direction,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .move_project(&project_id, direction)
+            {
+                Ok(project) => Response::Project { ok: true, project },
+                Err(e) => err(e),
+            },
+            Request::MoveWorkstream {
+                workstream_id,
+                direction,
+            } => match self
+                .store
+                .lock()
+                .unwrap()
+                .move_workstream(&workstream_id, direction)
+            {
+                Ok(workstream) => Response::Workstream {
+                    ok: true,
+                    workstream,
+                },
+                Err(e) => err(e),
+            },
             Request::AcknowledgeUncertainInput { run_id, expected } => match self
                 .store
                 .lock()
@@ -13885,6 +13920,70 @@ fi
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn move_requests_reorder_within_a_bucket_and_overview_lists_by_rank() {
+        use crate::state::Direction;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (a, b, c, w1, w2) = {
+            let mut s = hub.store.lock().unwrap();
+            let a = s.create_project("A").unwrap().id;
+            let b = s.create_project("B").unwrap().id;
+            let c = s.create_project("C").unwrap().id;
+            s.set_project_priority(&c, Priority::Now).unwrap();
+            let w1 = s.create_workstream(&a, "w1").unwrap().id;
+            let w2 = s.create_workstream(&a, "w2").unwrap().id;
+            (a, b, c, w1, w2)
+        };
+        let names = |r: Response| match r {
+            Response::Overview {
+                projects,
+                workstreams,
+                ..
+            } => (
+                projects.into_iter().map(|p| p.name).collect::<Vec<_>>(),
+                workstreams.into_iter().map(|w| w.name).collect::<Vec<_>>(),
+            ),
+            other => panic!("not an overview: {other:?}"),
+        };
+        let (projects, workstreams) = names(hub.handle(Request::Overview).await);
+        assert_eq!(projects, ["C", "A", "B"]);
+        assert_eq!(workstreams, ["w1", "w2"]);
+        let moved = hub
+            .handle(Request::MoveProject {
+                project_id: b.clone(),
+                direction: Direction::Up,
+            })
+            .await;
+        assert!(matches!(moved, Response::Project { ok: true, .. }));
+        let moved = hub
+            .handle(Request::MoveWorkstream {
+                workstream_id: w2,
+                direction: Direction::Up,
+            })
+            .await;
+        assert!(matches!(moved, Response::Workstream { ok: true, .. }));
+        let (projects, workstreams) = names(hub.handle(Request::Overview).await);
+        assert_eq!(projects, ["C", "B", "A"]);
+        assert_eq!(workstreams, ["w2", "w1"]);
+        // The edge is a no-op success; a stranger is an error.
+        let edge = hub
+            .handle(Request::MoveProject {
+                project_id: c,
+                direction: Direction::Up,
+            })
+            .await;
+        assert!(matches!(edge, Response::Project { ok: true, .. }));
+        let unknown = hub
+            .handle(Request::MoveWorkstream {
+                workstream_id: "missing".into(),
+                direction: Direction::Down,
+            })
+            .await;
+        assert!(matches!(unknown, Response::Err { ok: false, .. }));
+        let _ = (a, w1);
     }
 
     #[tokio::test(flavor = "current_thread")]

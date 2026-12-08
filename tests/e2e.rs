@@ -3244,6 +3244,47 @@ fn a_cancelled_ask_leaves_the_saved_answer_undelivered_and_retrievable() {
 }
 
 #[test]
+fn overview_lists_projects_by_priority_then_stored_position() {
+    let dir = tempfile::tempdir().unwrap();
+    // Older state has no rank data and keeps its file order within a bucket.
+    std::fs::write(
+        dir.path().join("state.json"),
+        r#"{"projects":[{"id":"p_a","name":"A"},{"id":"p_b","name":"B"},{"id":"p_c","name":"C"}],"workstreams":[]}"#,
+    )
+    .unwrap();
+    let mut h = start(dir.path(), "demo");
+    let cookie = login(&h);
+    let host = format!("127.0.0.1:{}", h.port);
+    let names = |h: &Hub| -> Vec<String> {
+        let o = json(&req(h.port, "GET", "/api/overview", &host, Some(&cookie), None).2);
+        o["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(&h), ["A", "B", "C"]);
+    let (status, _) = post(
+        &h,
+        &cookie,
+        "/api/projects/p_a/priority",
+        r#"{"priority":"later"}"#,
+    );
+    assert_eq!(status, 200);
+    let (status, _) = post(
+        &h,
+        &cookie,
+        "/api/projects/p_c/priority",
+        r#"{"priority":"now"}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(names(&h), ["C", "B", "A"]);
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+}
+
+#[test]
 fn priorities_default_validate_and_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     // State written before priority existed must still load.
@@ -3326,8 +3367,19 @@ fn priorities_default_validate_and_survive_restart() {
     let cookie = login(&h);
     let host = format!("127.0.0.1:{}", h.port);
     let overview = json(&req(h.port, "GET", "/api/overview", &host, Some(&cookie), None).2);
-    assert_eq!(overview["projects"][0]["priority"], "parked");
-    assert_eq!(overview["workstreams"][0]["priority"], "parked");
+    // Lists are ranked: the new next-priority items now precede the parked ones.
+    let find = |list: &str, id: &str| {
+        overview[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find("projects", "p_old")["priority"], "parked");
+    assert_eq!(find("workstreams", "w_old")["priority"], "parked");
+    assert_eq!(overview["projects"][1]["id"], "p_old");
 }
 
 #[test]
