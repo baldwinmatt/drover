@@ -849,9 +849,16 @@ struct AuthenticationConfirmation {
     result: Option<serde_json::Value>,
 }
 
+tokio::task_local! {
+    /// The admission token a confirmed launch's dispatch may consume. Set around
+    /// that dispatch only; any other path has none and so no permit.
+    static ADMISSION_TOKEN: u64;
+}
+
 /// Admissions waiting to be taken by a dispatch, per exact launch. Identical
-/// launches confirmed at the same moment each hold their own admission, so one
-/// cannot overwrite or consume another's.
+/// launches confirmed at the same moment each hold their own admission, and a
+/// dispatch consumes the one granted to it (by token), so one cannot overwrite
+/// or consume another's.
 #[derive(Default)]
 struct AuthenticationAdmissions {
     waiting: HashMap<String, Vec<(u64, crate::cli_auth::Observation)>>,
@@ -867,9 +874,10 @@ impl AuthenticationAdmissions {
             .push((token, observation));
         token
     }
-    fn take(&mut self, key: &str) -> Option<crate::cli_auth::Observation> {
+    fn take(&mut self, key: &str, token: u64) -> Option<crate::cli_auth::Observation> {
         let waiting = self.waiting.get_mut(key)?;
-        let (_, observation) = waiting.remove(0);
+        let at = waiting.iter().position(|(granted, _)| *granted == token)?;
+        let (_, observation) = waiting.remove(at);
         if waiting.is_empty() {
             self.waiting.remove(key);
         }
@@ -899,7 +907,7 @@ impl Drop for AuthenticationAdmissionGuard<'_> {
     fn drop(&mut self) {
         self.admissions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .release(&self.key, self.token);
     }
 }
@@ -1325,11 +1333,14 @@ impl Hub {
         settings: &crate::workflow::EffectiveLaunch,
     ) -> Result<()> {
         let key = Self::authentication_key(scope, settings);
-        let admitted = self
-            .authentication_admissions
-            .lock()
-            .unwrap()
-            .take(&key)
+        let token = ADMISSION_TOKEN.try_with(|token| *token).ok();
+        let admitted = token
+            .and_then(|token| {
+                self.authentication_admissions
+                    .lock()
+                    .unwrap()
+                    .take(&key, token)
+            })
             .context(
                 "Authentication confirmation is required for this exact launch; preview it first",
             )?;
@@ -1794,7 +1805,9 @@ impl Hub {
                 key,
                 token,
             };
-            let result = Box::pin(self.dispatch(original, Some(pending.2))).await;
+            let result = ADMISSION_TOKEN
+                .scope(token, Box::pin(self.dispatch(original, Some(pending.2))))
+                .await;
             return self.finish_authentication(&confirmation_id, result);
         }
         if let Request::AuthenticationConfirmationStatus { confirmation_id } = req {
@@ -12170,19 +12183,114 @@ mod tests {
         let b = admissions.grant("direct:w:1", observation("b"));
         admissions.grant("direct:w:2", observation("other"));
         assert_ne!(a, b);
-        assert!(admissions.take("direct:w:1").is_some());
-        assert!(admissions.take("direct:w:1").is_some(), "the second launch");
-        assert!(admissions.take("direct:w:1").is_none(), "one use each");
+        // Taken in reverse order: each consumes its own, never the first waiting.
+        assert_eq!(admissions.take("direct:w:1", b).unwrap().context_id, "b");
+        assert!(admissions.take("direct:w:1", b).is_none(), "one use each");
+        assert!(admissions.take("direct:w:2", a).is_none(), "another key");
+        assert_eq!(admissions.take("direct:w:1", a).unwrap().context_id, "a");
+        assert!(admissions.take("direct:w:1", a).is_none());
         // A finished dispatch releases only what it was granted, and only if
         // nothing took it.
         let c = admissions.grant("direct:w:1", observation("c"));
         let d = admissions.grant("direct:w:1", observation("d"));
         admissions.release("direct:w:1", c);
-        assert_eq!(admissions.take("direct:w:1").unwrap().context_id, "d");
+        assert!(admissions.take("direct:w:1", c).is_none());
+        assert_eq!(admissions.take("direct:w:1", d).unwrap().context_id, "d");
         admissions.release("direct:w:1", d);
-        assert!(admissions.take("direct:w:1").is_none());
-        assert!(admissions.take("direct:w:2").is_some());
+        assert!(admissions.take("direct:w:1", d).is_none());
+        assert!(admissions.take("direct:w:2", 2).is_some());
         assert!(admissions.is_empty());
+    }
+    #[tokio::test]
+    async fn overlapping_dispatches_each_consume_the_admission_granted_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, workstream, settings) =
+            authentication_hub(dir.path(), r#"{"loggedIn":true,"authMethod":"claude.ai"}"#);
+        let scope = format!("direct:{workstream}");
+        let key = Hub::authentication_key(&scope, &settings);
+        let executable = dir.path().join("claude");
+        let observation = |id: &str| crate::cli_auth::Observation {
+            status: crate::cli_auth::Status::SignedIn,
+            cli: "claude".into(),
+            host: LOCAL_HOST.into(),
+            target: h.herdr.target(),
+            context: "c".into(),
+            context_id: id.into(),
+            executable: Some(executable.to_string_lossy().into_owned()),
+            observed_ms: crate::state::now_ms(),
+            method: "m".into(),
+            reason: "r".into(),
+            login_command: "l".into(),
+            alternative: false,
+        };
+        let (a, b) = {
+            let mut admissions = h.authentication_admissions.lock().unwrap();
+            (
+                admissions.grant(&key, observation("a")),
+                admissions.grant(&key, observation("b")),
+            )
+        };
+        // The later grant dispatches first and takes its own, not waiting[0].
+        ADMISSION_TOKEN
+            .scope(b, async {
+                h.take_authentication_admission(&scope, &settings)
+            })
+            .await
+            .unwrap();
+        {
+            let admissions = h.authentication_admissions.lock().unwrap();
+            let left = &admissions.waiting[&key];
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].0, a, "the first launch's admission is untouched");
+        }
+        // The token b already used cannot take a's admission.
+        assert!(ADMISSION_TOKEN
+            .scope(b, async {
+                h.take_authentication_admission(&scope, &settings)
+            })
+            .await
+            .is_err());
+        ADMISSION_TOKEN
+            .scope(a, async {
+                h.take_authentication_admission(&scope, &settings)
+            })
+            .await
+            .unwrap();
+        assert!(h.authentication_admissions.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn dropping_an_admission_guard_tolerates_a_poisoned_mutex() {
+        let admissions = Mutex::new(AuthenticationAdmissions::default());
+        let observation = crate::cli_auth::Observation {
+            status: crate::cli_auth::Status::SignedIn,
+            cli: "claude".into(),
+            host: "local".into(),
+            target: HerdrTarget::tui("t"),
+            context: "c".into(),
+            context_id: "a".into(),
+            executable: Some("/bin/claude".into()),
+            observed_ms: 1,
+            method: "m".into(),
+            reason: "r".into(),
+            login_command: "l".into(),
+            alternative: false,
+        };
+        let token = admissions.lock().unwrap().grant("k", observation);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = admissions.lock().unwrap();
+            panic!("poison the admissions mutex");
+        }));
+        assert!(poisoned.is_err() && admissions.is_poisoned());
+        // Dropping the guard must neither panic nor leave the grant behind.
+        drop(AuthenticationAdmissionGuard {
+            admissions: &admissions,
+            key: "k".into(),
+            token,
+        });
+        assert!(admissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
     }
     #[tokio::test]
     async fn authentication_confirmation_is_one_use_and_checks_changed_preview() {
