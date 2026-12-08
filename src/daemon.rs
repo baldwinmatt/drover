@@ -3729,6 +3729,7 @@ impl Hub {
             .cloned()
     }
     async fn wake_saved_answers(&self) {
+        self.prune_wake_claim_failures();
         let pending: Vec<_> = self
             .store
             .lock()
@@ -3794,6 +3795,11 @@ impl Hub {
                     self.log_wake_claim_failure(&q.id, &error);
                     continue;
                 }
+                // The claim saved: a later outage on this question logs again.
+                self.wake_claim_failures_logged
+                    .lock()
+                    .unwrap()
+                    .remove(&q.id);
             }
             woken.insert(run.id.clone());
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
@@ -3826,6 +3832,21 @@ impl Hub {
             "could not save the wake claim for question {question_id}; the wake is skipped until saving works: {error:#}"
         );
         true
+    }
+
+    /// Forget the logged failure of every question that is no longer waiting
+    /// for a wake claim (answered and delivered, deleted, or already claimed),
+    /// so a second outage logs again and the set cannot grow without bound.
+    fn prune_wake_claim_failures(&self) {
+        let store = self.store.lock().unwrap();
+        self.wake_claim_failures_logged
+            .lock()
+            .unwrap()
+            .retain(|id| {
+                store.question(id).is_some_and(|q| {
+                    q.status == QuestionStatus::AnswerSaved && q.wake_outcome.is_none()
+                })
+            });
     }
 
     fn host_views(&self) -> Vec<HostView> {
@@ -11578,6 +11599,55 @@ mod tests {
         assert!(!hub.log_wake_claim_failure("q-1", &error));
         assert!(!hub.log_wake_claim_failure("q-1", &error));
         assert!(hub.log_wake_claim_failure("q-2", &error));
+    }
+
+    #[test]
+    fn a_logged_wake_claim_failure_is_forgotten_once_the_question_leaves_the_claim_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _, _) = authentication_hub(dir.path(), "{}");
+        let error = anyhow::anyhow!("disk full");
+        let (waiting, delivered) = {
+            let mut store = hub.store.lock().unwrap();
+            let project = store.create_project("P").unwrap();
+            let ws = store.create_workstream(&project.id, "W").unwrap();
+            let run = store.create_run(&ws.id, "claude", "/tmp", "test").unwrap();
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let q = store.ask_question(&run.id, "Which?", &[]).unwrap();
+                store.data.questions.last_mut().unwrap().status = QuestionStatus::AnswerSaved;
+                ids.push(q.id);
+            }
+            (ids[0].clone(), ids[1].clone())
+        };
+        for id in [&waiting, &delivered, &"gone".to_string()] {
+            assert!(hub.log_wake_claim_failure(id, &error));
+        }
+        // Still waiting: stays logged. Left the state or deleted: forgotten.
+        hub.store
+            .lock()
+            .unwrap()
+            .data
+            .questions
+            .iter_mut()
+            .find(|q| q.id == delivered)
+            .unwrap()
+            .status = QuestionStatus::Delivered;
+        hub.prune_wake_claim_failures();
+        assert_eq!(hub.wake_claim_failures_logged.lock().unwrap().len(), 1);
+        assert!(!hub.log_wake_claim_failure(&waiting, &error));
+        assert!(hub.log_wake_claim_failure(&delivered, &error));
+        // A claimed question (outcome set) is forgotten too.
+        hub.store
+            .lock()
+            .unwrap()
+            .data
+            .questions
+            .iter_mut()
+            .find(|q| q.id == waiting)
+            .unwrap()
+            .wake_outcome = Some(InputOutcome::Sending);
+        hub.prune_wake_claim_failures();
+        assert!(hub.wake_claim_failures_logged.lock().unwrap().is_empty());
     }
 
     fn authentication_hub(
