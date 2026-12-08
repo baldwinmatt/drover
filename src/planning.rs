@@ -341,6 +341,13 @@ pub struct MapTicket {
     /// map. A claim Drover cannot tie to a run is someone else's, or stale.
     #[serde(default)]
     pub drover_claim: bool,
+    /// The row's title is the generic placeholder Drover made because its file
+    /// gave none, not text read from the file. Set only by the reader; the hub
+    /// clears it once it has carried the last-seen title over, so it is never
+    /// persisted. Serialized only when set, to survive the hop from a source
+    /// worker or spoke to the hub.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placeholder_title: bool,
 }
 impl MapTicket {
     /// True for a row Drover could not read in full: too large, not UTF-8 or past
@@ -942,13 +949,19 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         reason: None,
         decision_since_ms: None,
         drover_claim: false,
+        placeholder_title: false,
     })
 }
-/// The generic title an unreadable row gets when its file gave none.
-fn has_fallback_title(t: &MapTicket) -> bool {
-    let prefix = format!("Ticket {} (", t.number);
-    t.title.starts_with(&prefix)
-        && (t.title.ends_with(" is unreadable") || t.title.ends_with(" has an invalid status"))
+/// The claim token an invalid-status row carries so it stays under Claimed:
+/// only from the header (before the first `## ` heading, which `metadata`
+/// reads), and only a token the claim format allows (at most 100 bytes).
+/// Anything longer, or a duplicated field, is dropped.
+fn carried_claim(text: &str) -> Option<String> {
+    metadata(text, "Drover claim:")
+        .ok()
+        .flatten()
+        .filter(|token| token.len() <= 100)
+        .map(str::to_owned)
 }
 fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
     let map_path = source_path(checkout, raw)?;
@@ -1024,6 +1037,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                     reason: Some(format!("unreadable: {error:#}")),
                     decision_since_ms: None,
                     drover_claim: false,
+                    placeholder_title: true,
                 });
                 continue;
             }
@@ -1042,12 +1056,14 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                 // unreadable (its last-known state is not trusted, no action is
                 // offered, a dependent stays blocked) while the rest of the map
                 // stays usable. Correcting the file recomputes the row.
+                let read_title = title(&text).ok();
                 tickets.push(MapTicket {
                     has_answer: false,
                     review_before_close: false,
                     content_hash: String::new(),
                     number,
-                    title: title(&text).unwrap_or_else(|_| {
+                    placeholder_title: read_title.is_none(),
+                    title: read_title.unwrap_or_else(|| {
                         format!("Ticket {number} ({name}) has an invalid status")
                     }),
                     path: p.strip_prefix(&root)?.to_string_lossy().into(),
@@ -1059,10 +1075,7 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
                     // unsupported-source row does, so the row stays under
                     // Claimed. (`header_claim` itself needs `Status: claimed`,
                     // which an invalid status never is.)
-                    claim: metadata(&text, "Drover claim:")
-                        .ok()
-                        .flatten()
-                        .map(str::to_owned),
+                    claim: carried_claim(&text),
                     reason: Some(format!("unreadable: ticket {name}: {error:#}")),
                     decision_since_ms: None,
                     drover_claim: false,
@@ -2293,7 +2306,7 @@ impl Store {
                         for t in next
                             .tickets
                             .iter_mut()
-                            .filter(|t| t.is_unreadable() && has_fallback_title(t))
+                            .filter(|t| t.is_unreadable() && t.placeholder_title)
                         {
                             if let Some(o) = old
                                 .tickets
@@ -2303,6 +2316,10 @@ impl Store {
                                 t.title = o.title.clone();
                             }
                         }
+                    }
+                    // The marker only says how to treat a fresh read; it is not state.
+                    for t in &mut next.tickets {
+                        t.placeholder_title = false;
                     }
                     // An unreadable row returning cannot prove it is a different ticket.
                     let reused: Vec<&MapTicket> = next.tickets.iter().filter(|t| {
@@ -4353,6 +4370,94 @@ mod tests {
         let reason = bad.reason.as_deref().unwrap();
         assert!(reason.contains(&"x".repeat(64)), "{reason}");
         assert!(!reason.contains(&"x".repeat(65)), "{reason}");
+    }
+    #[test]
+    fn a_carried_claim_is_capped_and_read_only_from_the_header() {
+        let d = fixture();
+        let claim_of = |body: &str| {
+            std::fs::write(d.path().join("issues/06-bad.md"), body).unwrap();
+            let snapshot = read(d.path());
+            let bad = snapshot.tickets.iter().find(|t| t.number == 6).unwrap();
+            assert!(bad.is_unreadable(), "{bad:?}");
+            bad.claim.clone()
+        };
+        let token = "t".repeat(100);
+        assert_eq!(
+            claim_of(&format!(
+                "# Bad\n\nType: build\nStatus: bogus\nDrover claim: {token}\n"
+            ))
+            .as_deref(),
+            Some(token.as_str()),
+            "a token of the allowed size is carried"
+        );
+        let long = "t".repeat(101);
+        assert_eq!(
+            claim_of(&format!(
+                "# Bad\n\nType: build\nStatus: bogus\nDrover claim: {long}\n"
+            )),
+            None,
+            "a longer token is dropped, not shown"
+        );
+        assert_eq!(
+            claim_of(
+                "# Bad\n\nType: build\nStatus: bogus\n\n## Notes\nDrover claim: in-the-body\n"
+            ),
+            None,
+            "a line after the first heading is prose, not the header"
+        );
+    }
+    #[test]
+    fn a_title_that_merely_looks_like_the_placeholder_is_never_replaced() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        let file = d.path().join("issues/02-ticket.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        let lookalike = "# Ticket 2 (02-ticket.md) has an invalid status";
+        std::fs::write(
+            &file,
+            original
+                .replace("Status: open", "Status: closed")
+                .replacen("# Ticket 2", lookalike, 1),
+        )
+        .unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let row = |s: &Store| {
+            let map = s.data.planning.maps.iter().find(|m| m.id == "m").unwrap();
+            map.snapshot
+                .as_ref()
+                .unwrap()
+                .tickets
+                .iter()
+                .find(|t| t.number == 2)
+                .cloned()
+                .unwrap()
+        };
+        let shown = row(&s);
+        assert!(shown.is_unreadable());
+        assert_eq!(shown.title, &lookalike[2..], "the file's own title stays");
+        assert!(!shown.placeholder_title, "the marker is never persisted");
+        // A row whose file gave no title does get the last one seen.
+        std::fs::write(&file, "x".repeat(MAX_FILE as usize + 1)).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let cut = row(&s);
+        assert!(cut.is_unreadable());
+        assert_eq!(cut.title, &lookalike[2..], "the last title read is carried");
+        assert!(!cut.placeholder_title);
+    }
+    #[test]
+    fn an_invalid_status_with_a_missing_or_oversized_title_still_fails_the_whole_map() {
+        let d = fixture();
+        for body in [
+            "Type: build\nStatus: bogus\n".to_string(),
+            format!("# {}\n\nType: build\nStatus: bogus\n", "t".repeat(501)),
+        ] {
+            std::fs::write(d.path().join("issues/06-bad.md"), body).unwrap();
+            let error = snapshot_at(d.path().to_str().unwrap(), "map.md").unwrap_err();
+            assert!(
+                format!("{error:#}").contains("title"),
+                "the title error is reported first: {error:#}"
+            );
+        }
     }
     #[test]
     fn a_title_read_from_the_file_is_not_replaced_by_the_stale_snapshot_title() {
