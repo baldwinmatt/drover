@@ -112,6 +112,10 @@ impl Default for Cache {
 struct CacheState {
     entries: HashMap<u64, CacheEntry>,
     generation: u64,
+    /// One lock per context key, held while a non-forced observation of that
+    /// key is probing, so overlapping observers share one probe and one
+    /// context id instead of each minting its own.
+    flights: HashMap<u64, Arc<tokio::sync::Mutex<()>>>,
 }
 struct ObservationAttempt {
     generation: u64,
@@ -228,6 +232,15 @@ impl Cache {
                 )
             }
         };
+        // Single flight per context key: a concurrent preview and its confirm
+        // must see one observation (one context id), not whichever probe wrote
+        // last. A waiter takes the finished observation from the cache. A
+        // forced Re-check always probes, and invalidates the cache itself.
+        let _flight = if force {
+            None
+        } else {
+            Some(self.flight(key).lock_owned().await)
+        };
         let now = crate::state::now_ms();
         if !force {
             if let Some(value) = self
@@ -306,6 +319,12 @@ impl Cache {
         result.observed_ms = crate::state::now_ms();
         self.remember(key, result.clone(), attempt.generation);
         result
+    }
+    fn flight(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.state.lock().unwrap();
+        // Locks nobody holds or waits on are dropped, so the map stays small.
+        state.flights.retain(|_, lock| Arc::strong_count(lock) > 1);
+        state.flights.entry(key).or_default().clone()
     }
     fn begin_observation(
         &self,
@@ -1136,6 +1155,46 @@ mod tests {
                 .await
                 .context_id
         );
+    }
+    #[tokio::test]
+    async fn overlapping_observations_of_one_context_share_one_probe_and_one_context_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude");
+        let count = dir.path().join("calls");
+        // A status probe slow enough that the observations overlap.
+        std::fs::write(&exe,owned_claude_status_script(&format!("printf x >> {}; sleep 0.4; printf '%s\\n' '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}'\n",quote(count.to_str().unwrap())))).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let selection = Selection {
+            cli: "claude".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            model: None,
+            executable: Some(exe.to_string_lossy().into()),
+            executable_image: None,
+            arguments: vec![],
+        };
+        let target = HerdrTarget::tui("owned");
+        let cache = Cache::default();
+        let observe = |delay: u64| {
+            let (cache, selection, target) = (&cache, &selection, &target);
+            async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                cache
+                    .observe(selection, "local", target, Some("/usr/bin:/bin"), false)
+                    .await
+            }
+        };
+        let (a, b, c) = tokio::join!(observe(0), observe(100), observe(200));
+        assert_eq!(a.status, Status::SignedIn);
+        assert_eq!(a.context_id, b.context_id);
+        assert_eq!(a.context_id, c.context_id);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x", "one probe");
+        // A forced Re-check still probes and mints a new observation.
+        let again = cache
+            .observe(&selection, "local", &target, Some("/usr/bin:/bin"), true)
+            .await;
+        assert_ne!(again.context_id, a.context_id);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
     }
     #[tokio::test]
     async fn expired_cache_cannot_be_reused_after_clock_correction() {

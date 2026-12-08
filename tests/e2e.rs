@@ -13585,6 +13585,58 @@ fn concurrent_launches_reuse_one_workspace() {
 }
 
 #[test]
+fn a_changed_authentication_context_still_refuses_the_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let host = format!("127.0.0.1:{}", h.port);
+    let body = serde_json::json!({ "cwd": cwd }).to_string();
+    let (status, _, preview) = req_raw(
+        h.port,
+        "POST",
+        &format!("/api/workstreams/{ws}/runs"),
+        &host,
+        Some(&cookie),
+        Some(&body),
+    );
+    assert_eq!(status, 400, "{preview}");
+    let id = json(&preview)["confirmation_id"]
+        .as_str()
+        .expect("a preview carries its confirmation")
+        .to_string();
+    // The checkout gains project settings after the preview: the execution
+    // context the owner saw is no longer the one a launch would run in.
+    std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+    std::fs::write(dir.path().join(".claude/settings.json"), "{}").unwrap();
+    let confirm = serde_json::json!({ "confirmation_id": id }).to_string();
+    let (_, _, refused) = req_raw(
+        h.port,
+        "POST",
+        "/api/authentication/confirm",
+        &host,
+        Some(&cookie),
+        Some(&confirm),
+    );
+    let refused = json(&refused);
+    assert_eq!(refused["result"]["ok"], false, "{refused}");
+    let message = refused["result"]["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Authentication or execution context changed")
+            && message.contains("Nothing launched"),
+        "{refused}"
+    );
+    assert_eq!(count(&log, "tab create"), 0);
+    assert_eq!(count(&log, "workspace create --cwd"), 0);
+}
+
+#[test]
 fn a_present_workspace_with_a_different_marker_is_refused_not_adopted() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
