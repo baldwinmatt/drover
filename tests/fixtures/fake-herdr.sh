@@ -11,7 +11,7 @@
 # Every call is appended to $FAKE_HERDR_LOG when set.
 # Workspaces live in the JSON file $FAKE_HERDR_WORKSPACES (snapshots list them, `workspace
 # create` adds one; a test edits the file to close one or change a label). Unset, a default
-# file is used (see below); set empty, the snapshot lists none. FAKE_HERDR_NO_WORKSPACE_API=1
+# file is used (see below); set empty, the snapshot omits the required `workspaces` list, as a malformed Herdr would. FAKE_HERDR_NO_WORKSPACE_API=1
 # removes `workspace create` from the CLI; FAKE_HERDR_WS_CREATE=fail refuses it, =lost creates the workspace but
 # answers with garbage, =signal creates it and dies, =error_after creates it then exits 1 with an
 # unrecognised error, =error_nothing does that without creating, =fail_blocksave refuses and then
@@ -36,7 +36,7 @@ fi
 # A consumer that never sets FAKE_HERDR_WORKSPACES still gets a working workspace API. The
 # state file sits beside a file it does set (panes, log or outage), else it is a temp file
 # keyed by the calling process, so each hub keeps its own workspaces. An explicitly empty
-# value turns workspace state off, so the snapshot lists none.
+# value turns workspace state off: the snapshot is passed through without a `workspaces` list (malformed).
 if [ "${FAKE_HERDR_WORKSPACES+x}" != x ]; then
   for base in "$FAKE_HERDR_PANES" "$FAKE_HERDR_LOG" "$FAKE_HERDR_OUTAGE"; do [ -n "$base" ] && break; done
   FAKE_HERDR_WORKSPACES="${base:-${TMPDIR:-/tmp}/fake-herdr-$(id -u)-$session-$PPID}.workspaces.json"

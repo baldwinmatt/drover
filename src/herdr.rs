@@ -693,17 +693,14 @@ fn parse_workspaces(bytes: &[u8]) -> Result<Vec<Workspace>, HerdrError> {
     if let Some(inner) = root.get("snapshot") {
         root = inner;
     }
+    // `workspaces` is a required member of a Herdr session snapshot (Herdr
+    // 0.9.5 and its API schema). A snapshot without it is malformed, never an
+    // empty session: only an explicit `[]` means no workspaces.
     let Some(list) = root.get("workspaces").and_then(Value::as_array) else {
-        // A snapshot that is otherwise a snapshot but omits the list describes
-        // an empty session; anything else is not a Herdr we can use.
-        return if root.get("panes").is_some() {
-            Ok(Vec::new())
-        } else {
-            Err(HerdrError::new(
-                WORKSPACE_UNSUPPORTED,
-                "the Herdr snapshot does not list workspaces",
-            ))
-        };
+        return Err(HerdrError::new(
+            WORKSPACE_UNSUPPORTED,
+            "the Herdr snapshot does not list workspaces",
+        ));
     };
     list.iter()
         .map(|w| {
@@ -1029,12 +1026,22 @@ exit 1
                 },
             ]
         );
-        // A snapshot that is otherwise a snapshot but omits the list is an empty session.
-        assert!(parse_workspaces(br#"{"result":{"snapshot":{"panes":[]}}}"#)
+        // Only an explicit empty list is an empty session.
+        assert!(parse_workspaces(br#"{"result":{"snapshot":{"workspaces":[]}}}"#)
             .unwrap()
             .is_empty());
-        let missing = parse_workspaces(br#"{"result":{"unrelated":true}}"#).unwrap_err();
-        assert_eq!(missing.kind, WORKSPACE_UNSUPPORTED);
+        // A snapshot without the list (Herdr marks it required), or with
+        // something that is not a list, is malformed and unreadable, never empty.
+        for malformed in [
+            &br#"{"result":{"snapshot":{"panes":[]}}}"#[..],
+            br#"{"result":{"snapshot":{"workspaces":null,"panes":[]}}}"#,
+            br#"{"result":{"snapshot":{"workspaces":{},"panes":[]}}}"#,
+            br#"{"panes":[]}"#,
+            br#"{"result":{"unrelated":true}}"#,
+        ] {
+            let error = parse_workspaces(malformed).unwrap_err();
+            assert_eq!(error.kind, WORKSPACE_UNSUPPORTED, "{malformed:?}");
+        }
         assert_eq!(parse_workspaces(b"nope").unwrap_err().kind, "bad_output");
         let created = br#"{"result":{"type":"workspace_created","workspace":{"workspace_id":"w3","label":"L"},"root_pane":{"pane_id":"w3:p1"}}}"#;
         assert_eq!(parse_new_workspace(created).unwrap().workspace_id, "w3");

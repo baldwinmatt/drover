@@ -14140,7 +14140,7 @@ fn names_starting_with_a_dash_cannot_break_the_workspace_label() {
 }
 
 #[test]
-fn a_snapshot_without_a_workspace_list_is_an_empty_session_not_an_unsupported_herdr() {
+fn a_snapshot_without_a_workspace_list_is_unreadable_and_creates_no_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
     let h = start_with(
@@ -14154,16 +14154,21 @@ fn a_snapshot_without_a_workspace_list_is_an_empty_session_not_an_unsupported_he
     let cookie = login(&h);
     let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
     let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
-    // The capability probe passed and the session lists none, so Drover asked
-    // for a workspace (this fixture then refuses to make one).
+    // Herdr requires `workspaces` in a snapshot. Without it the session is not
+    // readable, so the launch refuses like an unsupported Herdr: no workspace
+    // is created and nothing falls back to another one.
     assert_eq!(run["run"]["status"], "failed", "{run}");
     let detail = run_detail(&h, &cookie, &run);
     assert!(
-        detail.contains("could not create the workspace"),
+        detail.contains("Workspace grouping is unavailable")
+            && detail.contains("does not list workspaces"),
         "{detail}"
     );
-    assert!(!detail.contains("0.9.5"), "{detail}");
-    assert_eq!(count(&log, "workspace create --cwd"), 1);
+    assert_eq!(count(&log, "workspace create --cwd"), 0);
+    assert_eq!(count(&log, "tab create"), 0);
+    assert!(state_json(dir.path())
+        .get("herdr_workspace_intents")
+        .is_none());
 }
 
 // ---- Remote Markview sessions through a same-port forward (R07, ticket 24) ----
