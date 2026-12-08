@@ -649,6 +649,20 @@ impl std::fmt::Display for Unsupported {
     }
 }
 impl std::error::Error for Unsupported {}
+/// A ticket whose `Status:` is not one Drover supports. Only this one ticket is
+/// isolated: it is shown as unreadable with the rejected value, never
+/// dispatchable and never counted as resolved, and tickets that depend on it
+/// stay blocked. Every other malformed field still fails the whole read.
+#[derive(Debug)]
+struct InvalidStatus(String);
+impl std::fmt::Display for InvalidStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for InvalidStatus {}
+/// The statuses a map ticket may have.
+const TICKET_STATUSES: [&str; 3] = ["open", "claimed", "resolved"];
 fn open_regular(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
@@ -878,10 +892,13 @@ fn parse_ticket(number: u32, path: String, text: &str) -> Result<MapTicket> {
         "unsupported ticket type"
     );
     let status = metadata(text, "Status:")?.context("ticket has no Status")?;
-    ensure!(
-        matches!(status, "open" | "claimed" | "resolved"),
-        "invalid ticket status"
-    );
+    if !TICKET_STATUSES.contains(&status) {
+        return Err(InvalidStatus(format!(
+            "invalid ticket status {status:?}; supported statuses are {}",
+            TICKET_STATUSES.join(", ")
+        ))
+        .into());
+    }
     let blockers = metadata(text, "Blocked by:")?
         .unwrap_or("")
         .split(',')
@@ -998,12 +1015,39 @@ fn snapshot_at(checkout: &str, raw: &str) -> Result<MapSnapshot> {
         };
         revision.extend_from_slice(name.as_bytes());
         revision.extend_from_slice(text.as_bytes());
-        let ticket = parse_ticket(
+        let ticket = match parse_ticket(
             number,
             p.strip_prefix(&root)?.to_string_lossy().into(),
             &text,
-        )
-        .with_context(|| format!("parsing ticket {name}"))?;
+        ) {
+            Ok(ticket) => ticket,
+            Err(error) if error.downcast_ref::<InvalidStatus>().is_some() => {
+                // The ticket's own state cannot be verified, so it is shown
+                // unreadable (its last-known state is not trusted, no action is
+                // offered, a dependent stays blocked) while the rest of the map
+                // stays usable. Correcting the file recomputes the row.
+                tickets.push(MapTicket {
+                    has_answer: false,
+                    review_before_close: false,
+                    content_hash: String::new(),
+                    number,
+                    title: title(&text).unwrap_or_else(|_| {
+                        format!("Ticket {number} ({name}) has an invalid status")
+                    }),
+                    path: p.strip_prefix(&root)?.to_string_lossy().into(),
+                    kind: "unknown".into(),
+                    status: "unreadable".into(),
+                    blockers: vec![],
+                    owner_decision: false,
+                    claim: None,
+                    reason: Some(format!("unreadable: ticket {name}: {error:#}")),
+                    decision_since_ms: None,
+                    drover_claim: false,
+                });
+                continue;
+            }
+            Err(error) => return Err(error.context(format!("parsing ticket {name}"))),
+        };
         if ticket.status == "open"
             && !ticket.owner_decision
             && text.len() as u64 + CLAIM_HEADROOM > MAX_FILE
@@ -3975,6 +4019,111 @@ mod tests {
         claim(2, &snapshot.revision).unwrap();
     }
     #[test]
+    fn an_invalid_ticket_status_isolates_that_ticket_and_never_unblocks_dependents() {
+        let d = fixture();
+        let closed = d.path().join("issues/06-restore-candidate-ci.md");
+        std::fs::write(
+            &closed,
+            "# Restore candidate CI\n\nType: build\nStatus: closed\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("issues/07-dep.md"),
+            "# Dep\n\nType: task\nStatus: open\nBlocked by: 6\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("issues/08-dep2.md"),
+            "# Dep2\n\nType: task\nStatus: open\nBlocked by: 7\n",
+        )
+        .unwrap();
+        // A resolved ticket that depends on it stays resolved: its own row.
+        let before = std::fs::read(&closed).unwrap();
+        let snapshot = read(d.path());
+        let by = |n| snapshot.tickets.iter().find(|t| t.number == n).unwrap();
+        // The map still reads; independent tickets stay usable.
+        assert!(by(1).dispatch_eligible() && by(2).dispatch_eligible());
+        assert!(by(5).decision_pending());
+        // The bad ticket names itself, the value and the supported values.
+        let bad = by(6);
+        assert_eq!(bad.status, "unreadable");
+        assert!(bad.is_unreadable());
+        let reason = bad.reason.as_deref().unwrap();
+        for part in [
+            "06-restore-candidate-ci.md",
+            "\"closed\"",
+            "open, claimed, resolved",
+        ] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        assert!(bad.path.ends_with("06-restore-candidate-ci.md"));
+        // Never a frontier row, never dispatchable, no decision pending.
+        assert!(!bad.frontier() && !bad.dispatch_eligible() && !bad.decision_pending());
+        // Dependents stay blocked, transitively: unknown is not resolved.
+        assert!(!by(7).dispatch_eligible() && !by(8).dispatch_eligible());
+        assert!(by(7)
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("unreadable ticket 6"));
+        assert!(by(8)
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("blocked by unresolved"));
+        // No action touches the bad ticket or its dependents.
+        let claim = |ticket, revision: &str| {
+            execute_sync(SourceOperation::Claim {
+                checkout: d.path().to_str().unwrap().into(),
+                path: "map.md".into(),
+                ticket,
+                revision: revision.into(),
+                token: "invalid-status".into(),
+            })
+        };
+        assert!(claim(6, &snapshot.revision).is_err());
+        assert!(claim(7, &snapshot.revision).is_err());
+        assert_eq!(std::fs::read(&closed).unwrap(), before);
+        claim(2, &snapshot.revision).unwrap();
+        // Correcting the source recomputes the row and unblocks its dependent.
+        std::fs::write(
+            &closed,
+            "# Restore candidate CI\n\nType: build\nStatus: resolved\n",
+        )
+        .unwrap();
+        let fixed = read(d.path());
+        let by = |n| fixed.tickets.iter().find(|t| t.number == n).unwrap();
+        assert_eq!(by(6).status, "resolved");
+        assert!(by(7).dispatch_eligible());
+        assert_ne!(fixed.revision, snapshot.revision);
+    }
+    #[test]
+    fn a_misspelled_status_is_also_named_but_other_malformed_metadata_still_fails_the_map() {
+        let d = fixture();
+        for (status, shown) in [("Open", "\"Open\""), ("done", "\"done\"")] {
+            std::fs::write(
+                d.path().join("issues/06-odd.md"),
+                format!("# Odd\n\nType: build\nStatus: {status}\n"),
+            )
+            .unwrap();
+            let snapshot = read(d.path());
+            let row = snapshot.tickets.iter().find(|t| t.number == 6).unwrap();
+            assert!(row.reason.as_deref().unwrap().contains(shown), "{row:?}");
+        }
+        // The recorded policy for every other malformed field is unchanged.
+        for bad in [
+            "# T\n\nType: build\nStatus: open\nOwner decision: maybe\n",
+            "# T\n\nType: nonsense\nStatus: closed\n",
+            "# T\n\nType: build\nBlocked by: x\nStatus: open\n",
+        ] {
+            std::fs::write(d.path().join("issues/06-odd.md"), bad).unwrap();
+            assert!(
+                snapshot_at(d.path().to_str().unwrap(), "map.md").is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+    #[test]
     fn source_growing_past_the_limit_after_preview_cannot_be_claimed() {
         let d = fixture();
         let big = big_ticket(d.path(), 6, "", 93_399);
@@ -4145,6 +4294,40 @@ mod tests {
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
         std::fs::write(&file, &original).unwrap();
         s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(s.data.planning.reconciliations.is_empty());
+    }
+    #[test]
+    fn a_ticket_with_an_invalid_status_keeps_its_history_and_returns_cleanly() {
+        let d = fixture();
+        let (mut s, source, _, _) = reuse_fixture(&d);
+        run_on(&mut s, 2);
+        let file = d.path().join("issues/02-ticket.md");
+        let original = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, original.replace("Status: open", "Status: closed")).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        let row = |s: &Store, n| {
+            let map = s.data.planning.maps.iter().find(|m| m.id == "m").unwrap();
+            map.snapshot
+                .as_ref()
+                .unwrap()
+                .tickets
+                .iter()
+                .find(|t| t.number == n)
+                .cloned()
+                .unwrap()
+        };
+        // The row keeps the last title seen at its path, is unreadable and
+        // dispatches nothing; the map is not marked unavailable for it.
+        let bad = row(&s, 2);
+        assert!(bad.is_unreadable() && !bad.dispatch_eligible());
+        assert_eq!(bad.title, "Ticket 2");
+        assert!(bad.reason.as_deref().unwrap().contains("\"closed\""));
+        assert!(row(&s, 1).dispatch_eligible());
+        assert!(s.data.planning.maps[0].unavailable.is_none());
+        // Correcting the file returns the same ticket: no reconciliation.
+        std::fs::write(&file, &original).unwrap();
+        s.observe_map("m", &source, Ok(read(d.path()))).unwrap();
+        assert!(row(&s, 2).dispatch_eligible());
         assert!(s.data.planning.reconciliations.is_empty());
     }
     #[test]

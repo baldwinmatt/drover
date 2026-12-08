@@ -227,6 +227,21 @@ try{
  assert.equal(readFileSync(join(checkout,'issues/06-oversized.md'),'utf8').length,'# Oversized\nType: build\nStatus: open\n\n## Body\n'.length+200*1024,'authoritative content is never truncated');
  rmSync(join(checkout,'issues/06-oversized.md'));rmSync(join(checkout,'issues/07-dependent.md'));await click('Refresh map');
  await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="6"]'));
+ // Synthetic proof: one ticket with Status: closed is named with its rejected value and the supported values, and never dispatchable; its dependent stays blocked; the rest of the map stays usable and is not marked unavailable.
+ writeFileSync(join(checkout,'issues/06-restore-candidate-ci.md'),'# Restore candidate CI\nType: build\nStatus: closed\n');writeFileSync(join(checkout,'issues/07-dependent.md'),'# Dependent\nType: task\nStatus: open\nBlocked by: 6\n');
+ await clickStable(page, `#rail [data-sel="map:${map}"]`);await click('Refresh map');
+ await page.waitForSelector('[data-map-ticket="6"]');
+ assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.getAttribute('data-ticket-state')),/^unreadable: ticket 06-restore-candidate-ci\.md: invalid ticket status "closed"; supported statuses are open, claimed, resolved$/);
+ assert.equal(await page.$$eval('[data-map-ticket="6"] [data-source-preview], [data-map-ticket="6"] [data-map-decision]',e=>e.length),0);
+ assert.match(await page.$eval('[data-map-ticket="7"]',e=>e.getAttribute('data-ticket-state')),/unreadable ticket 6/);
+ assert.equal(await page.$$eval('[data-map-ticket="7"] [data-source-preview]',e=>e.length),0);
+ assert.equal(await page.$$eval('[data-map-ticket="3"][data-ticket-state="frontier"] [data-source-preview]',e=>e.length),1);
+ assert.doesNotMatch(await page.$eval('#detail',e=>e.innerText),/Source unavailable/);
+ assert.equal(readFileSync(join(checkout,'issues/06-restore-candidate-ci.md'),'utf8'),'# Restore candidate CI\nType: build\nStatus: closed\n','the source is never edited');
+ writeFileSync(join(checkout,'issues/06-restore-candidate-ci.md'),'# Restore candidate CI\nType: build\nStatus: resolved\n');await click('Refresh map');
+ await page.waitForFunction(()=>document.querySelector('[data-map-ticket="7"]')?.getAttribute('data-ticket-state')==='frontier');
+ rmSync(join(checkout,'issues/06-restore-candidate-ci.md'));rmSync(join(checkout,'issues/07-dependent.md'));await click('Refresh map');
+ await page.waitForFunction(()=>!document.querySelector('[data-map-ticket="6"]'));
  // Clearing a configured default sends null and retains the registered map.
  await page.$eval('[data-update-map]',f=>f.closest('details').open=true);await page.select('[data-update-map] select[data-key$=":workstream"]','');await page.$eval('[data-update-map]',f=>f.requestSubmit());
  await page.waitForFunction(async mid=>(await(await fetch('/api/planning')).json()).planning.maps.find(m=>m.id===mid).default_workstream_id===null,{},map);
