@@ -1027,9 +1027,11 @@ exit 1
             ]
         );
         // Only an explicit empty list is an empty session.
-        assert!(parse_workspaces(br#"{"result":{"snapshot":{"workspaces":[]}}}"#)
-            .unwrap()
-            .is_empty());
+        assert!(
+            parse_workspaces(br#"{"result":{"snapshot":{"workspaces":[]}}}"#)
+                .unwrap()
+                .is_empty()
+        );
         // A snapshot without the list (Herdr marks it required), or with
         // something that is not a list, is malformed and unreadable, never empty.
         for malformed in [
