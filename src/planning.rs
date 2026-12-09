@@ -2678,11 +2678,13 @@ pub(crate) fn preview_settings(
                 DocumentReference::File { path, .. } => path.clone(),
                 DocumentReference::Url { url } => url.clone(),
             };
-            let prompt = if link {
-                format!("The owner attached this link: {display}. Open it and read what it covers, using whatever access you have. Give the owner a short TL;DR and flag anything you could not read. Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full page contents into status reports.")
+            // Both kinds share the status protocol; only the lead-in and the last clause differ.
+            let (lead, noun) = if link {
+                (format!("The owner attached this link: {display}. Open it and read what it covers, using whatever access you have. Give the owner a short TL;DR and flag anything you could not read."), "page")
             } else {
-                format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation. Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full document or comment contents into status reports.")
+                (format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation."), "document or comment")
             };
+            let prompt = format!("{lead} Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full {noun} contents into status reports.");
             (
                 project,
                 ws,

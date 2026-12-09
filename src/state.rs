@@ -1886,28 +1886,32 @@ impl Store {
             !item_id.is_empty() && item_id.len() <= 512,
             "attention item id must be 1 to 512 bytes"
         );
-        self.transaction(|s| {
-            if s.data
+        if self
+            .data
+            .queue_acks
+            .get(item_id)
+            .is_some_and(|v| *v >= version)
+        {
+            return Ok(());
+        }
+        let previous = self.data.queue_acks.clone();
+        self.data.queue_acks.insert(item_id.to_string(), version);
+        while self.data.queue_acks.len() > QUEUE_ACK_CAP {
+            let oldest = self
+                .data
                 .queue_acks
-                .get(item_id)
-                .is_some_and(|v| *v >= version)
-            {
-                return Ok(());
-            }
-            s.data.queue_acks.insert(item_id.to_string(), version);
-            while s.data.queue_acks.len() > QUEUE_ACK_CAP {
-                let oldest = s
-                    .data
-                    .queue_acks
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != item_id)
-                    .min_by_key(|(_, v)| **v)
-                    .map(|(k, _)| k.clone())
-                    .expect("cap exceeds one entry");
-                s.data.queue_acks.remove(&oldest);
-            }
-            s.save()
-        })
+                .iter()
+                .filter(|(k, _)| k.as_str() != item_id)
+                .min_by_key(|(_, v)| **v)
+                .map(|(k, _)| k.clone())
+                .expect("cap exceeds one entry");
+            self.data.queue_acks.remove(&oldest);
+        }
+        let saved = self.save();
+        if saved.is_err() {
+            self.data.queue_acks = previous;
+        }
+        saved
     }
 
     /// Run `change`, which mutates the state and saves it. Any error, from the

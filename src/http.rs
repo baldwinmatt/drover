@@ -1447,7 +1447,6 @@ async fn detach_artifact(
 #[derive(Deserialize)]
 struct AckAttentionBody {
     item_id: String,
-    #[serde(default)]
     version: u64,
 }
 async fn ack_attention(State(app): State<Shared>, Json(b): Json<AckAttentionBody>) -> Response {
