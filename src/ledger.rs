@@ -718,6 +718,26 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 None,
             ));
         }
+        if let Some(closure) = &r.exit_closure {
+            if old.and_then(|o| o.exit_closure.as_ref()) != Some(closure) {
+                out.push(event(
+                    new,
+                    match closure.pane {
+                        crate::state::PaneClose::Closing => "pane_close_attempted",
+                        crate::state::PaneClose::Closed => "pane_closed",
+                        crate::state::PaneClose::Failed => "pane_close_failed",
+                    },
+                    "hub",
+                    EventContext {
+                        ws: Some(&r.workstream_id),
+                        project: None,
+                        run: Some(&r.id),
+                        artifact: None,
+                    },
+                    Some(closure.detail.clone()),
+                ));
+            }
+        }
         if r.trust_decision.is_some()
             && old.and_then(|o| o.trust_decision.as_ref()) != r.trust_decision.as_ref()
         {

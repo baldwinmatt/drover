@@ -497,7 +497,7 @@ function questionOpen(q) { return q.status==='waiting'||q.status==='answer_saved
 const liveTrustRequest = r => !!r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified';
 const liveNativeRequest = r => !!r.native_blocked && r.verification.state === 'verified';
 function runNeedsAttention(r) { return r.completion_problem || r.control_unsettled || r.exit_claim_attention || D.questions.some(q=>q.run_id===r.id && questionOpen(q)) || liveNativeRequest(r) || r.native_request_pending || liveTrustRequest(r) || unacknowledgedInputs(r).length || (D.artifact_data?.attention ?? []).some(a=>a.run_id===r.id && a.active && !a.acknowledged_ms); }
-function finishedRun(r) { return !!r.completed_ms && !runNeedsAttention(r); }
+function finishedRun(r) { return (!!r.completed_ms || r.closed_by_exit) && !runNeedsAttention(r); }
 // Every group lists newest first; one key orders all of them.
 const newestFirst = items => [...items].sort((a,b)=>b.created_ms-a.created_ms||(a.id<b.id?1:a.id>b.id?-1:0));
 function runGroups(rs, scope, row, includeArchived) {
@@ -532,7 +532,7 @@ function deletionControls(kind,id) {
 function scopeLifecycle(item,kind) {
  const parent=kind==='workstream' && proj(item.project_id)?.archive;
  const blockers=scopeBlockers.get(kind+':'+item.id) ?? [];
- return `<p>${item.archive?'Archived · ':''}History, claims and source files are preserved. Archive never exits panes.</p>${scopeStalePanel(item,kind)}<button class="b" data-scope-lifecycle="${esc(item.id)}" data-kind="${kind}" data-archived="${!item.archive}" ${parent?'disabled title="Restore the project first"':''}>${item.archive?'Restore':'Archive '+kind+'…'}</button>${item.archive?deletionControls(kind,item.id):''}${parent?'<p class="muted">Restore the project before this workstream.</p>':''}${blockers.length?`<div class="card urgent" data-scope-blockers><h3>Last archive attempt was blocked</h3>${blockers.map(b=>`<p>${runReferenceLink(b.run_id)} · ${esc(b.reason)}</p>`).join('')}</div>`:''}`;
+ return `<p>${item.archive?'Archived · ':''}History, claims and source files are preserved. Archive never exits or closes panes; use Exit on a live agent.</p>${scopeStalePanel(item,kind)}<button class="b" data-scope-lifecycle="${esc(item.id)}" data-kind="${kind}" data-archived="${!item.archive}" ${parent?'disabled title="Restore the project first"':''}>${item.archive?'Restore':'Archive '+kind+'…'}</button>${item.archive?deletionControls(kind,item.id):''}${parent?'<p class="muted">Restore the project before this workstream.</p>':''}${blockers.length?`<div class="card urgent" data-scope-blockers><h3>Last archive attempt was blocked</h3>${blockers.map(b=>`<p>${runReferenceLink(b.run_id)} · ${esc(b.reason)}</p>`).join('')}</div>`:''}`;
 }
 const staleOf=r=>r.stale??D.staleRuns?.[r.id], unverifiedOf=r=>r.unverified_archive??D.unverifiedArchives?.[r.id];
 function unverifiedBanner(r) {
@@ -697,7 +697,7 @@ function allNeeds() {
   for (const r of D.runs) {
     if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
     const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
-    if(r.completed_ms && r.completion_outcome==='succeeded' && !reported && !r.archived_ms && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});
+    if(r.completed_ms && r.completion_outcome==='succeeded' && !r.closed_by_exit && !reported && !r.archived_ms && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});
     if (uncertain || reported || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : reported ? 'reported' : 'native', run: r, ms: r.attention_since_ms ?? r.reported_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
@@ -1046,13 +1046,19 @@ async function loadControls(id) {
  catch(error){controlViews.set(id,{error:error.message,read_ms:Date.now()});}
  finally{controlReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
 }
+function exitClosureNote(r) {
+ const c=r.exit_closure;if(!c)return '';
+ const pane=c.pane==='closed'?'Pane closed after a verified Exit.':c.pane==='failed'?'Pane still open: close it in Herdr. Drover does not retry.':'Pane close was attempted and its result is unknown: check Herdr. Drover does not retry.';
+ const archive=r.archived_ms?'':c.archive_blocked&&c.pane==='closed'?' Not archived: '+esc(c.archive_blocked):'';
+ return `<p data-exit-closure="${esc(c.pane)}">${esc(pane)}${archive}</p>`;
+}
 function controlPanel(r) {
  let view=controlViews.get(r.id);const pending=controlPending(r.id);
  if(view?.auto_close && r.auto_close && (view.auto_close.phase!==r.auto_close.phase || view.auto_close.decisions.length!==r.auto_close.decision_count)){controlViews.delete(r.id);view=null;}
  if(!view || Date.now()-view.read_ms>5000)void loadControls(r.id);
  if(!view)return '<p>Checking native controls…</p>';
  if(view.error)return `<p class="muted">Controls unavailable: ${esc(view.error)}</p><button class="b" data-check-control="${esc(r.id)}">Re-check controls</button>`;
- return `<section data-native-controls><h3>Conversation controls</h3><p class="muted">${esc(view.identity.cli_version)} · ${esc(view.identity.host)}</p>${['interrupt','exit'].map(action=>{const cap=view[action];return `<button class="b" data-control-run="${esc(r.id)}" data-action="${action}" ${!cap.enabled||pending?'disabled':''}>${action==='exit'?'Exit…':'Interrupt'}</button><p class="muted">${esc(cap.method??cap.reason)}</p>`;}).join('')}${pending?'<p>Control outcome needs checking. Nothing will be resent.</p>':''}<button class="b" data-check-control="${esc(r.id)}">Check outcome</button>${view.exited_ms?'<p>Agent exited. Questions and saved answers remain for explicit verified resume.</p>':''}${view.native_request_pending&&!view.exited_ms?'<p>A previously verified native request remains pending. Reconcile the run or open its pane before archiving.</p>':''}${view.exited_approval_pending?`<p>Agent exited with a native request pending. The request cannot be answered in the exited agent.</p><button class="b" data-dismiss-exited-approval="${esc(r.id)}" data-exited-ms="${view.exited_ms}">Dismiss exited request record</button>`:''}${view.claimed_work?'<p class="warn">Dispatched map work may still be claimed. Open the source ticket to review it; Drover did not release or resolve it.</p>':''}${view.attempts.map(a=>`<p data-control-action="${esc(a.action)}" data-control-outcome="${esc(a.outcome)}">${esc(a.action)} · ${esc(a.outcome)} · ${esc(a.detail)}</p>${['sending','submitted','uncertain'].includes(a.outcome)&&!a.owner_confirmed_running_ms&&!a.observed_absent_ms&&!view.exited_ms?`<button class="b" data-control-still-running="${esc(r.id)}" data-request="${esc(a.request_id)}">I inspected: same conversation still running</button>`:''}`).join('')}</section>`;
+ return `<section data-native-controls><h3>Conversation controls</h3><p class="muted">${esc(view.identity.cli_version)} · ${esc(view.identity.host)}</p>${['interrupt','exit'].map(action=>{const cap=view[action];return `<button class="b" data-control-run="${esc(r.id)}" data-action="${action}" ${!cap.enabled||pending?'disabled':''}>${action==='exit'?'Exit…':'Interrupt'}</button><p class="muted">${esc(cap.method??cap.reason)}</p>`;}).join('')}${pending?'<p>Control outcome needs checking. Nothing will be resent.</p>':''}<button class="b" data-check-control="${esc(r.id)}">Check outcome</button>${view.exited_ms?'<p>Agent exited. Questions and saved answers remain for explicit verified resume.</p>':''}${view.exit_unconfirmed?'<p class="warn" data-exit-unconfirmed>Exit not confirmed: the agent was still seen after 30 seconds. Its pane stays open and the run stays live.</p>':''}${exitClosureNote(r)}${view.native_request_pending&&!view.exited_ms?'<p>A previously verified native request remains pending. Reconcile the run or open its pane before archiving.</p>':''}${view.exited_approval_pending?`<p>Agent exited with a native request pending. The request cannot be answered in the exited agent.</p><button class="b" data-dismiss-exited-approval="${esc(r.id)}" data-exited-ms="${view.exited_ms}">Dismiss exited request record</button>`:''}${view.claimed_work?'<p class="warn">Dispatched map work may still be claimed. Open the source ticket to review it; Drover did not release or resolve it.</p>':''}${view.attempts.map(a=>`<p data-control-action="${esc(a.action)}" data-control-outcome="${esc(a.outcome)}">${esc(a.action)} · ${esc(a.outcome)} · ${esc(a.detail)}</p>${['sending','submitted','uncertain'].includes(a.outcome)&&!a.owner_confirmed_running_ms&&!a.observed_absent_ms&&!view.exited_ms?`<button class="b" data-control-still-running="${esc(r.id)}" data-request="${esc(a.request_id)}">I inspected: same conversation still running</button>`:''}`).join('')}</section>`;
 }
 // ---- owner prompts: a per-run draft, a durable queue and a send control ----------
 const promptViews=new Map(),promptReads=new Set(),promptEditing=new Set(),promptEditStale=new Set();
@@ -1146,7 +1152,7 @@ async function sendOwnerPrompt(id,text) {
 async function sendControl(id,action) {
  if(!mutationsAvailable()){showConnectionBlock();return;}
  const view=controlViews.get(id);if(!view?.[action]?.enabled||controlPending(id))return;
- if(action==='exit'&&!confirm(view.exit.method+'? Pending questions, history and map claims are retained.'))return;
+ if(action==='exit'&&!confirm('Exit this agent? Drover sends its own exit ('+view.exit.method+'), waits up to 30 seconds for a verified exit, then closes its pane and archives the run unless something blocks the archive. History, pending questions and map claims are retained.'))return;
  const request={request_id:crypto.randomUUID(),action,expected:view.identity};
  try{localStorage.setItem('drover.control:'+id,JSON.stringify(request));}catch{banner('Control not attempted: cannot save its confirmation');return;}
  try{const value=await post('/runs/'+encodeURIComponent(id)+'/controls',request);if(!Array.isArray(value.controls?.attempts)||!value.controls.attempts.some(attempt=>attempt.request_id===request.request_id))throw Error('The control receipt is incomplete; check its outcome.');settleMutation(request.request_id,true);controlViews.set(id,{...value.controls,read_ms:Date.now()});localStorage.removeItem('drover.control:'+id);await refresh(true);}

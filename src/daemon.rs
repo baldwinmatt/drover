@@ -4165,8 +4165,7 @@ impl Hub {
         anyhow::ensure!(
             run.host == LOCAL_HOST
                 && !run.adopted
-                && run.exited_ms.is_none()
-                && run.archived_ms.is_none(),
+                && run.exited_ms.is_none(),
             "No current launched local native instance"
         );
         let executable = self
@@ -4303,6 +4302,7 @@ impl Hub {
                 _ => capability,
             }
         };
+        let exit_unconfirmed = run.exit_unconfirmed(crate::state::now_ms());
         Ok(View {
             identity,
             interrupt: gated(Action::Interrupt, interrupt_hold),
@@ -4313,6 +4313,7 @@ impl Hub {
             exited_approval_pending,
             native_request_pending,
             auto_close: run.auto_close,
+            exit_unconfirmed,
         })
     }
     async fn confirm_control_running(
@@ -4465,7 +4466,7 @@ impl Hub {
                 Identity::of(latest, expected.cli_version.clone())
                     .with_process(expected.process.clone())
                     == expected
-                    && latest.archived_ms.is_none(),
+                    && (action == Action::Exit || latest.archived_ms.is_none()),
                 "Run changed after native observation"
             );
             if let Some(guard) = auto_guard {
@@ -5203,6 +5204,159 @@ impl Hub {
         Self::recheck_run_identity(&store, &run)?;
         self.validate_recorded_endpoint(&store.data, &run)?;
         store.set_run_archived(id, true, anyway)
+    }
+
+    /// After a verified Exit: close the run's pane once, then archive the run
+    /// unless an archive blocker applies. The pane close is saved before it is
+    /// attempted and is never repeated, whatever its outcome; an archived run
+    /// stays archived and sheds its unverified mark.
+    pub(crate) async fn finish_exits(&self) {
+        use crate::state::PaneClose;
+        let ids: Vec<String> = {
+            let store = self.store.lock().unwrap();
+            store
+                .data
+                .runs
+                .iter()
+                .filter(|r| {
+                    r.host == LOCAL_HOST && r.closed_by_exit() && r.exit_closure.is_none()
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        self.settle_stale_closings().await;
+        for id in ids {
+            let guard = self.interactions.lock().await;
+            let Ok(run) = self.recorded_run(&id) else {
+                continue;
+            };
+            if run.exit_closure.is_some() || !run.closed_by_exit() {
+                continue;
+            }
+            if run.auto_close.phase == crate::auto_close::Phase::Grace {
+                let _ = self.store.lock().unwrap().update_run(&id, |r| {
+                    r.auto_close.cancel_for_exit(crate::state::now_ms());
+                });
+            }
+            // An auto-close Exit settles to Closed here: archiving takes the run out of the tick.
+            let _ = self.reconcile_auto_close_attempt(&id);
+            if self.endpoint_for_run(&run).is_err() {
+                continue;
+            }
+            // An unreadable snapshot proves nothing: nothing is closed or recorded,
+            // and the next poll looks again.
+            let Ok(panes) = self.herdr.panes().await else {
+                continue;
+            };
+            let pane = run
+                .pane_id
+                .as_deref()
+                .and_then(|id| panes.iter().find(|p| p.pane_id == id));
+            let (closed, detail) = match pane {
+                None => (PaneClose::Closed, "The pane was already gone".to_string()),
+                Some(pane) if pane.terminal_id.is_none() || pane.terminal_id != run.terminal_id => (
+                    PaneClose::Failed,
+                    "The pane now holds a different terminal; it was not closed".to_string(),
+                ),
+                Some(_) => {
+                    match self.store.lock().unwrap().begin_exit_closure(&id) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(error) => {
+                            eprintln!("could not record the pane close: {error:#}");
+                            continue;
+                        }
+                    }
+                    match self
+                        .herdr
+                        .close_pane(run.pane_id.as_deref().unwrap_or_default())
+                        .await
+                    {
+                        Ok(()) => (PaneClose::Closed, "Closed after a verified Exit".into()),
+                        Err(error) => (
+                            PaneClose::Failed,
+                            format!(
+                                "Pane still open or unconfirmed: check Herdr and close it there ({})",
+                                error.message
+                            ),
+                        ),
+                    }
+                }
+            };
+            drop(guard);
+            let blocked = if closed == PaneClose::Closed {
+                None
+            } else {
+                Some(detail.clone())
+            };
+            let blocked = match blocked {
+                Some(reason) => Some(reason),
+                None if run.archived_ms.is_some() => None,
+                None => self
+                    .archive_run(&id, !(run.proven_never_started() && run.source_release_pending()))
+                    .await
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            };
+            let mut store = self.store.lock().unwrap();
+            let saved = store
+                .settle_exit_closure(&id, closed, &detail, blocked)
+                .and_then(|()| {
+                    if run.archived_ms.is_some() && closed == PaneClose::Closed {
+                        store.clear_unverified_archive(&id)
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = saved {
+                eprintln!("could not record the pane close outcome: {error:#}");
+            }
+        }
+    }
+
+    /// A `Closing` record older than a minute means the hub stopped mid-call.
+    /// Read the pane once, never close it again, and record what was seen.
+    async fn settle_stale_closings(&self) {
+        use crate::state::PaneClose;
+        let stale: Vec<Run> = {
+            let now = crate::state::now_ms();
+            let store = self.store.lock().unwrap();
+            store
+                .data
+                .runs
+                .iter()
+                .filter(|r| {
+                    r.host == LOCAL_HOST
+                        && r.exit_closure.as_ref().is_some_and(|c| {
+                            c.pane == PaneClose::Closing && now.saturating_sub(c.at_ms) > 60_000
+                        })
+                })
+                .cloned()
+                .collect()
+        };
+        for run in stale {
+            let Ok(panes) = self.herdr.panes().await else {
+                continue;
+            };
+            let gone = run
+                .pane_id
+                .as_deref()
+                .is_none_or(|id| !panes.iter().any(|p| p.pane_id == id));
+            let (pane, detail) = if gone {
+                (PaneClose::Closed, "The pane is gone (the close was interrupted)")
+            } else {
+                (
+                    PaneClose::Failed,
+                    "Pane still open: the close was interrupted; close it in Herdr",
+                )
+            };
+            let _ = self.store.lock().unwrap().settle_exit_closure(
+                &run.id,
+                pane,
+                detail,
+                (!gone).then(|| detail.to_string()),
+            );
+        }
     }
 
     /// What the owner can do about a run whose process cannot be verified.
@@ -7885,6 +8039,7 @@ async fn monitor(hub: Arc<Hub>) {
             if let Response::Err { error, .. } = response {
                 eprintln!("local host observation failed: {error}");
             }
+            local.finish_exits().await;
             tokio::time::sleep(HOST_POLL).await;
         }
     });
@@ -17110,7 +17265,7 @@ esac
             std::fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}]}}\\n' \"$(cat '{d}/status')\"\nelse\n echo \"$*\" >> '{d}/calls'\n echo \"ARGC=$# TEXT=$6\" >> '{d}/argv'\n [ -e '{d}/jam' ] && mkdir '{d}/state.json.tmp'\n [ -e '{d}/slow' ] && sleep 5\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
+                    "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ] && [ -e '{d}/closed' ]; then\n echo '{{\"panes\":[]}}'\nelif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}]}}\\n' \"$(cat '{d}/status')\"\nelse\n echo \"$*\" >> '{d}/calls'\n [ \"$3 $4\" = 'pane close' ] && [ ! -e '{d}/fail' ] && touch '{d}/closed'\n echo \"ARGC=$# TEXT=$6\" >> '{d}/argv'\n [ -e '{d}/jam' ] && mkdir '{d}/state.json.tmp'\n [ -e '{d}/slow' ] && sleep 5\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
                     d = dir.path().display()
                 ),
             )
@@ -17123,6 +17278,36 @@ esac
         }
         fn status(&self, status: &str) {
             std::fs::write(self.dir.path().join("status"), status).unwrap();
+        }
+        fn closes(&self) -> usize {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("pane close"))
+                .count()
+        }
+        /// The run's Exit was observed: the agent is gone from its pane.
+        fn confirm_exit(&self) {
+            use crate::run_controls::{Action, Attempt, Identity, Outcome};
+            self.hub
+                .store
+                .lock()
+                .unwrap()
+                .update_run(&self.run, |r| {
+                    r.exited_ms = Some(1);
+                    r.control_actions.push(Attempt {
+                        request_id: "exit-1".into(),
+                        action: Action::Exit,
+                        identity: Identity::of(r, "v".into()),
+                        method: "/exit".into(),
+                        outcome: Outcome::Confirmed,
+                        at_ms: 1,
+                        detail: "Observed agent absence".into(),
+                        owner_confirmed_running_ms: None,
+                        observed_absent_ms: Some(1),
+                    });
+                })
+                .unwrap();
         }
         fn fail_sends(&self) {
             std::fs::write(self.dir.path().join("fail"), "").unwrap();
@@ -17157,6 +17342,138 @@ esac
                 d.updated_ms = crate::state::now_ms() - 10_000;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_verified_exit_closes_the_pane_once_then_archives_the_run() {
+        let rig = PromptRig::new("idle");
+        rig.confirm_exit();
+        rig.hub.finish_exits().await;
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert_eq!(rig.closes(), 1);
+        assert_eq!(
+            run.exit_closure.as_ref().unwrap().pane,
+            crate::state::PaneClose::Closed
+        );
+        assert!(run.archived_ms.is_some(), "archived after the pane closed");
+        rig.hub.finish_exits().await;
+        assert_eq!(rig.closes(), 1, "a pane is never closed twice");
+    }
+
+    #[tokio::test]
+    async fn a_verified_exit_cancels_a_pending_auto_close_grace() {
+        let rig = PromptRig::new("idle");
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| {
+                r.auto_close.phase = crate::auto_close::Phase::Grace;
+                r.auto_close.started_ms = Some(1);
+                r.auto_close.deadline_ms = Some(61_000);
+                r.auto_close.request_id = Some("auto_x".into());
+            })
+            .unwrap();
+        rig.confirm_exit();
+        rig.hub.finish_exits().await;
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert_eq!(run.auto_close.phase, crate::auto_close::Phase::NotClosed);
+        assert!(run.auto_close.deadline_ms.is_none());
+        assert!(run.auto_close.request_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unverified_exit_never_closes_a_pane() {
+        let rig = PromptRig::new("idle");
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .update_run(&rig.run, |r| {
+                r.control_actions.push(crate::run_controls::Attempt {
+                    request_id: "exit-1".into(),
+                    action: crate::run_controls::Action::Exit,
+                    identity: crate::run_controls::Identity::of(r, "v".into()),
+                    method: "/exit".into(),
+                    outcome: crate::run_controls::Outcome::Submitted,
+                    at_ms: 1,
+                    detail: "submitted".into(),
+                    owner_confirmed_running_ms: None,
+                    observed_absent_ms: None,
+                });
+            })
+            .unwrap();
+        rig.hub.finish_exits().await;
+        assert_eq!(rig.closes(), 0);
+        assert!(rig
+            .hub
+            .recorded_run(&rig.run)
+            .unwrap()
+            .exit_closure
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_pane_close_is_journaled_never_retried_and_keeps_the_run_closed() {
+        let rig = PromptRig::new("idle");
+        rig.confirm_exit();
+        rig.fail_sends();
+        rig.hub.finish_exits().await;
+        rig.hub.finish_exits().await;
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert_eq!(rig.closes(), 1, "no retry");
+        let closure = run.exit_closure.clone().unwrap();
+        assert_eq!(closure.pane, crate::state::PaneClose::Failed);
+        assert!(closure.archive_blocked.unwrap().contains("Pane still open"));
+        assert!(run.archived_ms.is_none());
+        assert!(run.closed_by_exit());
+    }
+
+    #[tokio::test]
+    async fn an_archive_blocker_leaves_the_exited_run_unarchived_with_its_reason() {
+        let rig = PromptRig::new("idle");
+        rig.confirm_exit();
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .ask_question(&rig.run, "Which?", &[])
+            .unwrap();
+        rig.hub.finish_exits().await;
+        let run = rig.hub.recorded_run(&rig.run).unwrap();
+        assert_eq!(rig.closes(), 1, "the pane still closes");
+        assert!(run.archived_ms.is_none());
+        let closure = run.exit_closure.unwrap();
+        assert_eq!(closure.pane, crate::state::PaneClose::Closed);
+        assert!(closure.archive_blocked.unwrap().contains("questions"));
+    }
+
+    #[tokio::test]
+    async fn an_archived_unverified_run_stays_archived_and_loses_its_unverified_mark() {
+        let rig = PromptRig::new("idle");
+        rig.hub
+            .store
+            .lock()
+            .unwrap()
+            .set_run_archived_unverified(
+                &rig.run,
+                true,
+                true,
+                Some(crate::state::UnverifiedArchive {
+                    kind: "target_changed".into(),
+                    recorded_session: "x".into(),
+                    current_target: "y".into(),
+                    probe: "z".into(),
+                    at_ms: 1,
+                }),
+            )
+            .unwrap();
+        rig.confirm_exit();
+        rig.hub.finish_exits().await;
+        let store = rig.hub.store.lock().unwrap();
+        assert_eq!(rig.closes(), 1);
+        assert!(store.data.runs[0].archived_ms.is_some());
+        assert!(store.data.unverified_archives.is_empty());
     }
 
     #[tokio::test]
@@ -18185,7 +18502,7 @@ esac
                 capability.reason
             );
         }
-        // So does an archived one, and a run on another host.
+        // An archived run refuses Interrupt; Exit alone reaches it, with the same proofs.
         rig.hub
             .store
             .lock()
@@ -18196,7 +18513,12 @@ esac
             })
             .unwrap();
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
-        assert!(controls.exit.reason.contains("Restore this archived run"));
+        assert!(controls.interrupt.reason.contains("Restore this archived run"));
+        assert!(
+            !controls.exit.reason.contains("Restore this archived run"),
+            "{}",
+            controls.exit.reason
+        );
         rig.hub
             .store
             .lock()

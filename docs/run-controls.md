@@ -56,7 +56,17 @@ What it does:
 - The ledger event `run_archived_unverified` stores the recorded session, the current target and the probe result, never pane contents or prompts.
 - Permanent deletion still requires archive first. The deletion preview lists runs archived unverified (their processes are not stopped by deleting records) and held ticket claims.
 
-Verified native Exit stays available for live conversations. To remove the process itself, close the pane in Herdr.
+Archive and Archive unverified never close a pane. To stop the process, use **Exit** (below), or close the pane in Herdr.
+
+## Exit closes the pane
+
+Exit is offered on every agent, including archived runs (an archived-unverified run's process may still be live), with the same process, version and idle proofs; interrupt stays refused for archived runs. Remote, unmeasured-OS and unverified cases keep their disabled reason and the pane link ([ADR 0005](adr/0005-exit-may-close-the-pane-after-a-verified-exit.md)).
+
+1. A confirm dialog names the steps.
+2. Drover sends the CLI's own exit and waits up to 30 seconds for a verified exit (a fresh observation of the agent's absence). Without one, the run view says "Exit not confirmed"; the pane stays open and nothing is resent.
+3. After a verified exit the run counts as closed: it is in the Finished group, never a Finished queue item, and a pending auto-close grace is cancelled.
+4. Drover then closes the pane. The attempt is saved before the call and journaled (`pane_close_attempted`, `pane_closed` or `pane_close_failed`) and never retried. A failed or unknown close shows "Pane still open: close it in Herdr". A pane that now holds a different terminal is not closed.
+5. Drover then archives the run, subject to the usual blockers (open questions, pending approvals, uncertain input, unsettled controls). A blocked run stays exited and un-archived with the reason on its run view. An already archived run stays archived and loses its unverified mark.
 
 ## Owner prompts
 

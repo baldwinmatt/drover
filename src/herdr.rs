@@ -395,6 +395,14 @@ impl HerdrClient {
             .map(|_| ())
     }
 
+    /// Close one pane. Destructive: callers use it only after a verified Exit,
+    /// and never retry it.
+    pub async fn close_pane(&self, pane: &str) -> Result<(), HerdrError> {
+        self.exec(&["pane", "close", pane], self.timeout)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), HerdrError> {
         let mut args = vec!["agent", "send-keys", pane];
         args.extend(keys);

@@ -304,6 +304,17 @@ impl State {
         self.evaluation = None;
         self.record(now);
     }
+    /// The run was exited, so a pending grace has nothing left to close.
+    pub fn cancel_for_exit(&mut self, now: u64) {
+        if self.phase == Phase::Grace {
+            self.phase = Phase::NotClosed;
+            self.reason = "Auto-close grace cancelled: the agent exited".into();
+            self.started_ms = None;
+            self.deadline_ms = None;
+            self.request_id = None;
+            self.record(now);
+        }
+    }
     /// Returns true when durable state changed. Identical polling is inert.
     pub fn observe(&mut self, evaluation: Evaluation, now: u64) -> bool {
         if self.keep_open

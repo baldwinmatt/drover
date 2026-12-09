@@ -137,6 +137,18 @@ PYDIR
   echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
 ;;
 "tab close") echo '{"result":{"type":"tab_closed"}}' ;;
+"pane close")
+  # Removes the pane from the file named by $FAKE_HERDR_PANES, when there is one.
+  if [ -n "$FAKE_HERDR_PANES" ] && [ -f "$FAKE_HERDR_PANES" ]; then
+    python3 - "$FAKE_HERDR_PANES" "$3" <<'PYCLOSE'
+import json,sys
+path,pane=sys.argv[1:3]
+data=json.load(open(path))
+data["panes"]=[p for p in data["panes"] if p["pane_id"]!=pane]
+json.dump(data,open(path,"w"))
+PYCLOSE
+  fi
+  echo '{"result":{"type":"pane_closed"}}' ;;
 "agent read")
   # The trust dialog shows while the file named by $FAKE_HERDR_TRUST exists.
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then

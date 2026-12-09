@@ -242,8 +242,7 @@ impl VersionProof {
         ensure!(
             run.host == crate::state::LOCAL_HOST
                 && !run.adopted
-                && run.exited_ms.is_none()
-                && run.archived_ms.is_none(),
+                && run.exited_ms.is_none(),
             "No current launched local native instance"
         );
         ensure!(
@@ -303,8 +302,7 @@ impl VersionProof {
         ensure!(
             run.host == crate::state::LOCAL_HOST
                 && !run.adopted
-                && run.exited_ms.is_none()
-                && run.archived_ms.is_none(),
+                && run.exited_ms.is_none(),
             "No current launched local native instance"
         );
         process.ensure_foreground(&self.bridge_executable)
@@ -398,7 +396,14 @@ pub struct View {
     pub claimed_work: bool,
     pub exited_approval_pending: bool,
     pub native_request_pending: bool,
+    /// An Exit was sent but no verified exit followed within [`EXIT_WAIT_MS`]:
+    /// the pane stays open and the run live.
+    #[serde(default)]
+    pub exit_unconfirmed: bool,
 }
+
+/// How long a sent Exit may wait for a verified exit before it is called unconfirmed.
+pub const EXIT_WAIT_MS: u64 = 30_000;
 
 /// Exact native versions are enabled only after the recorded live verification.
 /// Unknown versions and remote transport cells never inherit local evidence.
@@ -428,7 +433,9 @@ pub(crate) fn capability_on_platform(
             "Remote CLI control has not been live-verified over this spoke; open the pane",
         );
     }
-    if run.archived_ms.is_some() {
+    // Exit alone reaches an archived run: its process may still be live (Archive
+    // unverified), and the same proofs below apply.
+    if run.archived_ms.is_some() && action != Action::Exit {
         return Capability::disabled("Restore this archived run first");
     }
     if run.exited_ms.is_some() {
@@ -631,7 +638,8 @@ impl Store {
         let run = &self.data.runs[index];
         self.data.ensure_active_workstream(&run.workstream_id)?;
         ensure!(
-            run.archived_ms.is_none() && run.exited_ms.is_none(),
+            (attempt.action == Action::Exit || run.archived_ms.is_none())
+                && run.exited_ms.is_none(),
             "archived or exited run cannot receive input"
         );
         ensure!(
@@ -1006,6 +1014,77 @@ mod tests {
         assert!(
             !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
         );
+    }
+    #[test]
+    fn exit_is_enabled_for_an_archived_run_with_the_same_proofs_but_interrupt_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let mut run = store.create_run(&w.id, "codex", "/tmp", "demo").unwrap();
+        run.status = RunStatus::Running;
+        run.agent_session = Some("native".into());
+        let pane = Pane {
+            pane_id: "p".into(),
+            workspace_id: None,
+            tab_id: None,
+            terminal_id: Some("t".into()),
+            focused: false,
+            agent_status: Some("idle".into()),
+            agent: Some("codex".into()),
+            agent_session: Some("native".into()),
+            cwd: None,
+        };
+        let proof = policy_proof(&run, "codex-cli 0.173.0");
+        run.archived_ms = Some(5);
+        assert!(
+            capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
+        );
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "linux")
+                .enabled
+        );
+        assert!(
+            !capability_on_platform(&run, Some(&pane), None, Action::Exit, "macos").enabled,
+            "the process proof is still required"
+        );
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Interrupt, "macos")
+                .enabled
+        );
+        run.host = "remote".into();
+        assert!(
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos")
+                .enabled
+        );
+    }
+    #[test]
+    fn an_exit_without_a_verified_absence_after_thirty_seconds_is_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let mut run = store.create_run(&w.id, "codex", "/tmp", "demo").unwrap();
+        let mut attempt = Attempt {
+            request_id: "x".into(),
+            action: Action::Exit,
+            identity: Identity::of(&run, "v".into()),
+            method: "/exit".into(),
+            outcome: Outcome::Submitted,
+            at_ms: 1_000,
+            detail: String::new(),
+            owner_confirmed_running_ms: None,
+            observed_absent_ms: None,
+        };
+        run.control_actions.push(attempt.clone());
+        assert!(!run.exit_unconfirmed(1_000 + EXIT_WAIT_MS));
+        assert!(run.exit_unconfirmed(1_001 + EXIT_WAIT_MS));
+        attempt.outcome = Outcome::Confirmed;
+        run.control_actions = vec![attempt.clone()];
+        assert!(!run.exit_unconfirmed(999_999), "a verified exit is confirmed");
+        attempt.outcome = Outcome::NotSent;
+        run.control_actions = vec![attempt];
+        assert!(!run.exit_unconfirmed(999_999), "nothing was sent");
     }
     #[test]
     fn exited_request_dismissal_is_bound_transactional_and_retains_the_record() {

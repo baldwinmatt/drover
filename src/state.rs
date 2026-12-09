@@ -203,8 +203,32 @@ pub struct UnverifiedArchive {
     pub at_ms: u64,
 }
 
+/// What happened to the pane after a verified Exit. `Closing` is saved before
+/// the destructive call, so a restart that finds it knows the result is unknown.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneClose {
+    Closing,
+    Closed,
+    Failed,
+}
+
+/// The closing steps after a verified Exit: pane close, then archive. Written
+/// once per run and never retried, so an uncertain close is never repeated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitClosure {
+    pub pane: PaneClose,
+    pub detail: String,
+    pub at_ms: u64,
+    /// Why the run was left exited but not archived, when an archive blocker applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_blocked: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_closure: Option<ExitClosure>,
     #[serde(default)]
     pub native_session: Option<crate::continuation::NativeSession>,
     #[serde(default)]
@@ -367,6 +391,30 @@ impl Run {
                 .completion_identity
                 .as_ref()
                 .is_some_and(|identity| CompletionIdentity::of(self).as_ref() == Some(identity))
+    }
+    /// An Exit was verified: the run is closed whether or not it ever reported completion.
+    pub fn closed_by_exit(&self) -> bool {
+        self.control_actions.iter().any(|a| {
+            a.action == crate::run_controls::Action::Exit
+                && a.outcome == crate::run_controls::Outcome::Confirmed
+        })
+    }
+    /// A sent Exit has waited past the verification window without a verified exit.
+    pub fn exit_unconfirmed(&self, now_ms: u64) -> bool {
+        self.exited_ms.is_none()
+            && self
+                .control_actions
+                .iter()
+                .rev()
+                .find(|a| a.action == crate::run_controls::Action::Exit)
+                .is_some_and(|a| {
+                    matches!(
+                        a.outcome,
+                        crate::run_controls::Outcome::Submitted
+                            | crate::run_controls::Outcome::Uncertain
+                    ) && a.owner_confirmed_running_ms.is_none()
+                        && now_ms.saturating_sub(a.at_ms) > crate::run_controls::EXIT_WAIT_MS
+                })
     }
     pub fn completion_needs_attention(&self) -> bool {
         match self.completion_outcome {
@@ -1547,6 +1595,7 @@ impl Store {
         self.data.ensure_active_workstream(workstream_id)?;
         let run = Run {
             native_session: None,
+            exit_closure: None,
             predecessor_run_id: None,
             continuations: Vec::new(),
             completion_outcome: None,
@@ -2008,6 +2057,57 @@ impl Store {
         Ok(r)
     }
 
+    /// Claim the one pane-close attempt for a run whose Exit was verified.
+    /// False when it was already attempted: it is never repeated.
+    pub fn begin_exit_closure(&mut self, id: &str) -> Result<bool> {
+        let run = self
+            .data
+            .runs
+            .iter_mut()
+            .find(|r| r.id == id)
+            .context("unknown run")?;
+        if run.exit_closure.is_some() || !run.closed_by_exit() {
+            return Ok(false);
+        }
+        let previous = run.exit_closure.take();
+        run.exit_closure = Some(ExitClosure {
+            pane: PaneClose::Closing,
+            detail: "Closing the pane after a verified Exit".into(),
+            at_ms: now_ms(),
+            archive_blocked: None,
+        });
+        if let Err(error) = self.save() {
+            if let Some(run) = self.data.runs.iter_mut().find(|r| r.id == id) {
+                run.exit_closure = previous;
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+    pub fn settle_exit_closure(
+        &mut self,
+        id: &str,
+        pane: PaneClose,
+        detail: &str,
+        archive_blocked: Option<String>,
+    ) -> Result<()> {
+        self.update_run(id, |r| {
+            r.exit_closure = Some(ExitClosure {
+                pane,
+                detail: detail.into(),
+                at_ms: now_ms(),
+                archive_blocked,
+            });
+        })
+        .map(|_| ())
+    }
+    /// A verified Exit ends an archived run's unverified mark: its process is gone.
+    pub fn clear_unverified_archive(&mut self, id: &str) -> Result<()> {
+        if self.data.unverified_archives.remove(id).is_some() {
+            self.save()?;
+        }
+        Ok(())
+    }
     /// Archive changes only visibility; retain the whole run and all linked records.
     pub fn set_run_archived(&mut self, id: &str, archived: bool, anyway: bool) -> Result<Run> {
         self.set_run_archived_unverified(id, archived, anyway, None)

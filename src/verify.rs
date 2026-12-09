@@ -179,6 +179,7 @@ mod tests {
     fn run() -> Run {
         Run {
             native_session: None,
+            exit_closure: None,
             predecessor_run_id: None,
             continuations: Vec::new(),
             completion_outcome: None,

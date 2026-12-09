@@ -11,6 +11,12 @@ pub struct RunSummary {
     pub exited_approval_pending: bool,
     pub exit_claim_attention: bool,
     pub exited_ms: Option<u64>,
+    /// An Exit was verified: the run counts as closed.
+    #[serde(default)]
+    pub closed_by_exit: bool,
+    /// What happened to the pane and the archive after a verified Exit.
+    #[serde(default)]
+    pub exit_closure: Option<crate::state::ExitClosure>,
     pub control_unsettled: bool,
     pub last_control: Option<crate::run_controls::Attempt>,
     pub herdr_target: Option<crate::herdr::HerdrTarget>,
@@ -98,6 +104,8 @@ impl From<crate::daemon::RunView> for RunSummary {
             exited_approval_pending: r.pending_exited_approval(),
             exit_claim_attention: view.exit_claim_attention,
             exited_ms: r.exited_ms,
+            closed_by_exit: r.closed_by_exit(),
+            exit_closure: r.exit_closure.clone(),
             control_unsettled: r.controls_unsettled(),
             last_control: r.control_actions.last().cloned(),
             herdr_target: r.herdr_target,
