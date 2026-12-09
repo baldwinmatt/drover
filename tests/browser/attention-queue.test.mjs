@@ -58,6 +58,14 @@ try {
  // After the ack the item leaves the queue, the rail's Needs you and the per-workstream counts.
  await page.evaluate(()=>{D.queueAcks={'fin:d0':10};workspaceAttention();render();});
  assert.deepEqual(await page.evaluate(()=>({q:queue().length,title:document.title,counts:needCounts(queue()),rail:document.querySelectorAll('#rail .qrow[data-sel="t:d0"],#rail .qrow[data-sel="fin:d0"]').length})),{q:0,title:'Drover (0)',counts:{},rail:0});
+ // The Needs you page lists acknowledged and hidden items in collapsed groups.
+ await page.evaluate(()=>{sel='attention:';render();});
+ let panel=await page.$eval('#detail',e=>e.innerText);
+ assert.match(panel,/Nothing needs your attention/);assert.match(panel,/Acknowledged \(1\)/);assert.doesNotMatch(panel,/Agent reports it finished/);
+ await page.evaluate(()=>document.querySelector('#detail [data-run-group="attention:Acknowledged"]').click());
+ panel=await page.$eval('#detail',e=>e.innerText);assert.match(panel,/Agent reports it finished/);
+ assert.equal(await page.evaluate(()=>attentionRow(needs()[0],'detail-attention').includes('data-ack-need')),false);
+ await page.evaluate(()=>document.querySelector('#detail [data-run-group="attention:Acknowledged"]').click());
  // A newer occurrence of the same item (later version) re-enters the queue.
  await page.evaluate(()=>{D.runs[0].completed_ms=20;D.queueAcks={'fin:d0':10};});
  assert.equal(await page.evaluate(()=>queue().length),1);
