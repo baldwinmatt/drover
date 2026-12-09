@@ -809,10 +809,10 @@ function rail() {
   const matchesWorkstream = w => (!scopeIsArchived(w.id)||drafts.includeArchived) && (hit(w.name) || hit(w.slug ?? '') || hit(proj(w.project_id)?.name ?? '') || hit(proj(w.project_id)?.slug ?? '') || runsOf(w.id).some(r => (!r.archived_ms || drafts.includeArchived) && (hit(runName(r)) || hit(r.id))));
   let h = `<div class="filter"><input data-key="filter" placeholder="Filter…  ( / )" aria-label="Filter" id="filter"><label><input type="checkbox" data-include-archived ${drafts.includeArchived?'checked':''}> Include archived (${D.runs.filter(r=>r.archived_ms).length+D.projects.filter(p=>p.archive).length+D.workstreams.filter(w=>w.archive).length})</label></div>`;
   h += `<div class="row" role="treeitem" tabindex="0" data-reading-key="navigation:runs" data-sel="runs:"><span class="t">All agent runs</span>${runPage?.scope===''?`<span class="meta">${runPage.unfiltered_total}</span>`:''}</div>`;
-  h += `<div class="sec"><span>Needs you</span><span data-tone="${worstTone(N)}">${N.length}</span></div>`;
-  if (!N.length) h += `<div class="row muted">nothing needs you</div>`;
+  h += `<div class="sec" role="treeitem" tabindex="0" data-reading-key="navigation:attention-heading" data-sel="attention:" style="cursor:pointer"><span>Needs you</span><span data-tone="${worstTone(N)}">${N.length}</span></div>`;
+  if (!N.length) h += `<div class="row muted" role="treeitem" tabindex="0" data-reading-key="navigation:attention-empty" data-sel="attention:">nothing needs you</div>`;
   for (const n of N) h += attentionRow(n,'attention');
-  h += `<div class="row muted" id="hidden-needs">${A.filter(n => !admitted(n)).length} items hidden below next</div>`;
+  h += `<div class="row muted" id="hidden-needs" role="treeitem" tabindex="0" data-reading-key="navigation:attention-hidden" data-sel="attention:">${A.filter(n => !admitted(n)).length} items hidden below next</div>`;
   h += `<div class="sec"><span>Hosts</span><span>${D.hosts.length}</span></div>`;
   for (const x of D.hosts) h += `<div class="row host" role="treeitem" tabindex="0" data-reading-key="host:${esc(x.id)}" data-sel="host:${esc(x.id)}" aria-selected="${sel === 'host:' + x.id}"><span class="dot ${x.state === 'connected' ? 'running' : x.state === 'connecting' ? 'launching' : 'failed'}"></span><span class="t">${esc(x.id)}</span><span class="meta">${esc(HSTATE[x.state] ?? x.state)}</span></div>`;
   h += `<div class="desktop-tree"><div class="sec"><span>Projects</span><span>${D.workstreams.length} workstreams</span></div>`;

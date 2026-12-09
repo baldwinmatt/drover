@@ -75,6 +75,14 @@ try {
  // A newer occurrence of the same item (later version) re-enters the queue.
  await page.evaluate(()=>{D.runs[0].completed_ms=20;D.queueAcks={'fin:d0':10};});
  assert.equal(await page.evaluate(()=>queue().length),1);
+ // The rail's Needs you heading and its empty and hidden rows open the attention queue.
+ await page.evaluate(()=>{sel='';render();});
+ await page.evaluate(()=>{D.queueAcks={'fin:d0':99};});
+ for(const q of ['#rail .sec[data-sel="attention:"]','#rail [data-reading-key="navigation:attention-empty"]','#rail #hidden-needs']){
+  await page.evaluate(()=>{sel='';render();});
+  await page.evaluate(q=>document.querySelector(q).click(),q);
+  assert.match(await page.$eval('#detail',e=>e.innerText),/Needs you/);assert.equal(await page.evaluate(()=>sel),'attention:');
+ }
  // Login resets the title.
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed'}));
