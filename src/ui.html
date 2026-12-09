@@ -340,14 +340,14 @@ function activeRecovery() {
 }
 function updateConnection() {
   const outer=['browser','hub'].includes(connection.scope),recovery=outer?null:activeRecovery(),node=$('connection');
-  node.hidden=!authenticated;node.dataset.scope=outer?connection.scope:recovery.scope;
+  node.hidden=!authenticated||(!outer&&recovery.scope==='connected');node.dataset.scope=outer?connection.scope:recovery.scope;
   let message=outer?(connection.scope==='browser'?(connection.uncertain?'Browser cannot reach the hub. The network failure does not locate the fault. Check your network.':'Browser disconnected. Check your network.'):'Hub unavailable. Retry now, or restart the hub using its existing startup method.'):recovery.html;
   if(outer)message+=' Host and agent state cannot currently be checked. Nothing is queued.';
   node.innerHTML=message+` Last updated ${observationTime(connection.lastUpdated)}.${outer?' Retrying automatically. <button class="b" data-retry-connection>Retry now</button>':''}`;
   $('stale-since').hidden=!authenticated||!outer;
   $('stale-since').innerHTML=`Last-known view · stale since ${observationTime(connection.since)}. Read-only navigation and drafts remain available.`;
-  $('reconnect-notice').hidden=!authenticated||!reconnectText;
   if(reconnectText)reconnectText=reconnectNotice();
+  $('reconnect-notice').hidden=!authenticated||!reconnectText||!reconnectPendingCount();
   $('reconnect-notice').textContent=reconnectText;
 }
 function reconnectPendingCount() {
