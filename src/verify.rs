@@ -30,6 +30,10 @@ pub struct Verification {
     pub terminal_absent: bool,
     /// Actions the owner may take on this run right now.
     pub controls: Vec<String>,
+    /// The pane can be shown in Herdr. True when the pane, terminal and CLI match,
+    /// even if the conversation inside changed: showing a pane sends no input.
+    #[serde(default)]
+    pub focusable: bool,
 }
 
 fn v(state: VerificationState, reason: &str) -> Verification {
@@ -38,6 +42,7 @@ fn v(state: VerificationState, reason: &str) -> Verification {
         reason: reason.into(),
         terminal_absent: false,
         controls: Vec::new(),
+        focusable: false,
     }
 }
 
@@ -68,6 +73,7 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
             reason: "the pane matches the recorded server, terminal and agent".into(),
             terminal_absent: false,
             controls: vec!["focus".into()],
+            focusable: true,
         },
     }
 }
@@ -159,7 +165,12 @@ pub fn matching_instance<'a>(
     if let Some(expected) = &run.agent_session {
         match &live.agent_session {
             Some(s) if s == expected => {}
-            Some(_) => return Err(v(Reused, "the pane now holds a different agent session")),
+            Some(_) => {
+                return Err(Verification {
+                    focusable: true,
+                    ..v(Reused, "the pane now holds a different agent session")
+                })
+            }
             None => return Err(v(Unverified, "Herdr no longer reports the agent session")),
         }
     }
@@ -262,6 +273,24 @@ mod tests {
         let r = verify(&run(), &[pane()], "s");
         assert_eq!(r.state, VerificationState::Verified);
         assert_eq!(r.controls, vec!["focus"]);
+    }
+
+    #[test]
+    fn a_changed_conversation_in_the_same_pane_and_terminal_can_be_focused_but_nothing_else() {
+        let mut cleared = pane();
+        cleared.agent_session = Some("new-conversation".into());
+        let r = verify(&run(), &[cleared.clone()], "s");
+        assert_eq!(r.state, VerificationState::Reused);
+        assert!(r.focusable, "showing a pane sends no input");
+        assert!(r.controls.is_empty(), "no control may act on a new conversation");
+        // A different terminal, a different CLI or a missing pane is never focusable.
+        let mut other_terminal = cleared.clone();
+        other_terminal.terminal_id = Some("term_b".into());
+        assert!(!verify(&run(), &[other_terminal], "s").focusable);
+        let mut other_cli = cleared;
+        other_cli.agent = Some("codex".into());
+        assert!(!verify(&run(), &[other_cli], "s").focusable);
+        assert!(!verify(&run(), &[], "s").focusable);
     }
 
     #[test]

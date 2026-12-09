@@ -3218,6 +3218,7 @@ impl Hub {
                 reason: format!("Execution target uncertain: {error:#}"),
                 terminal_absent: false,
                 controls: Vec::new(),
+                focusable: false,
             },
             Ok(endpoint) => match panes {
                 Ok(_) => verify(&run, presence.as_ref().unwrap(), &endpoint.session()),
@@ -5776,7 +5777,7 @@ impl Hub {
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
         let frame = crate::continuation::presence_frame(&run, &panes);
         let verification = verify(&run, &frame, &self.endpoint_for_run(&run)?.session());
-        if !verification.controls.iter().any(|c| c == "focus") {
+        if !verification.focusable {
             anyhow::bail!("refused: {} ({})", verification.reason, run.id);
         }
         let pane = run.pane_id.as_deref().unwrap_or_default();
