@@ -33,6 +33,10 @@ try {
  await setup([run('done',{completed_ms:5,completion_outcome:'succeeded'})]);
  let r=await page.evaluate(()=>({ids:queue().map(n=>n.id),tone:needTone(queue()[0]),row:attentionRow(queue()[0],'attention'),title:document.title}));
  assert.deepEqual(r.ids,['fin:done']);assert.equal(r.tone,'info');assert.match(r.row,/Finished/);assert.match(r.row,/Clears when you acknowledge it/);assert.equal(r.title,'Drover (1)');
+ // Selecting a Finished item opens its run (the synthetic run is too bare for the real panel, so stub it), not an empty pane.
+ await page.evaluate(()=>{window.__rp=runPanel;runPanel=r=>'RUN PANEL '+r.id;sel='fin:done';render();});
+ assert.match(await page.$eval('#detail',e=>e.innerText),/RUN PANEL done/);
+ await page.evaluate(()=>{runPanel=window.__rp;sel='';});
  // Failed, archived and unfinished runs are not Finished.
  await setup([run('f',{completed_ms:5,completion_outcome:'failed',completion_problem:true}),run('a',{completed_ms:5,completion_outcome:'succeeded',archived_ms:9}),run('u',{})]);
  assert.deepEqual(await page.evaluate(()=>allNeeds().map(n=>n.id)),['t:f']);
@@ -43,7 +47,7 @@ try {
  await setup(finished(2));assert.equal(await page.$('.attention-more'),null);
  await setup(finished(5));assert.equal(await page.$eval('.attention-more',e=>e.textContent),'(3 more items, open queue to see full list)');assert.equal(await page.evaluate(()=>document.title),'Drover (5)');
  await setup(finished(3));assert.equal(await page.$eval('.attention-more',e=>e.textContent),'(1 more item, open queue to see full list)');
- // Ack posts to the hub, which stores it; the item leaves the queue but stays in Needs you.
+ // Ack posts to the hub, which stores it; the item leaves the queue.
  await setup(finished(1));
  const before=await page.evaluate(()=>({q:queue().length,all:needs().length}));assert.deepEqual(before,{q:1,all:1});
  await page.evaluate(()=>{window.__acks=[];const f=window.fetch;window.fetch=(u,o)=>{if(String(u).includes('/attention/ack'))window.__acks.push(JSON.parse(o.body));return f(u,o);};});

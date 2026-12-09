@@ -1864,6 +1864,7 @@ function detail() {
   else if(t==='attention') h=attentionPanel();
   else if (t === 'q') { const q = D.questions.find(x => x.id === id); h = q ? needPanel({ kind: 'question', q, run: runOf(q.run_id), ms: q.asked_ms }) : ''; }
   else if(t==='control'&&runOf(id)) h=runPanel(runOf(id));
+  else if(t==='fin'&&runOf(id)) h=runPanel(runOf(id));
   else if (t === 't') { const n = needs().find(x => x.id === sel); h = n ? needPanel(n) : runOf(id) ? runPanel(runOf(id)) : ''; }
   else if (t === 'h' && hostOf(id)) h = hostPanel(hostOf(id));
   else if(t==='artifact-attention') {const n=allNeeds().find(n=>n.id===sel);h=n ? needPanel(n) : '<p>This attention item is cleared.</p>';}
