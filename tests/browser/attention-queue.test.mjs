@@ -51,16 +51,12 @@ try {
  await page.waitForFunction(()=>window.__acks.length===1);
  assert.deepEqual(await page.evaluate(()=>window.__acks[0]),{item_id:'fin:d0',version:10});
  const overview=await api('/overview');assert.equal(overview.queue_acks['fin:d0'],10,'the hub stored the ack');
- // After the ack the synthetic item leaves the queue only; allNeeds/needs still hold it.
- await page.evaluate(()=>{D.queueAcks={'fin:d0':10};workspaceAttention();});
- assert.deepEqual(await page.evaluate(()=>({q:queue().length,all:needs().length,title:document.title,counts:needCounts(needs())})),{q:0,all:1,title:'Drover (0)',counts:{w:1}});
+ // After the ack the item leaves the queue, the rail's Needs you and the per-workstream counts.
+ await page.evaluate(()=>{D.queueAcks={'fin:d0':10};workspaceAttention();render();});
+ assert.deepEqual(await page.evaluate(()=>({q:queue().length,title:document.title,counts:needCounts(queue()),rail:document.querySelectorAll('#rail .qrow[data-sel="t:d0"],#rail .qrow[data-sel="fin:d0"]').length})),{q:0,title:'Drover (0)',counts:{},rail:0});
  // A newer occurrence of the same item (later version) re-enters the queue.
  await page.evaluate(()=>{D.runs[0].completed_ms=20;D.queueAcks={'fin:d0':10};});
  assert.equal(await page.evaluate(()=>queue().length),1);
- // Acked items show in the full list marked, without another Ack button.
- await page.evaluate(()=>{D.runs[0].completed_ms=10;});
- assert.match(await page.evaluate(()=>attentionRow(needs()[0],'attention')),/Acknowledged · still needs you in its workstream/);
- assert.equal(await page.evaluate(()=>attentionRow(needs()[0],'attention').includes('data-ack-need')),false);
  // Login resets the title.
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed'}));
