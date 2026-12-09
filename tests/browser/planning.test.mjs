@@ -27,7 +27,8 @@ try{
  for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ // Project setup sections are collapsed by default; this test works inside them.
+await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
  const focusMapDecision=async selector=>{const disclosure=await page.$eval(selector,e=>{const d=e.closest('details[data-disclosure^="map-record:"]');return d&&!d.open?d.dataset.disclosure:null;});if(disclosure)await clickStable(page,`details[data-disclosure="${disclosure}"] > summary`);
   // A passive render can detach Puppeteer's queried handle before page.focus uses it.
   const focused=await page.evaluate(selector=>{const target=document.querySelector(selector);if(!target?.isConnected||target.disabled)return false;target.focus();return target===document.activeElement;},selector);

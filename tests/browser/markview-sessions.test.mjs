@@ -78,7 +78,8 @@ try{
  page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const select=selector=>page.evaluate(sel=>{const element=document.querySelector(sel);if(!element)throw Error('missing element '+sel);element.click();},selector);
  const api=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},path,body);
- await page.goto(`http://127.0.0.1:${port}/`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#project-name');
+ // Project setup sections are collapsed by default; this test works inside them.
+await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}/`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#project-name');
  const project=(await api('/projects',{name:'Markview demo'})).project.id;
  const file=(await api('/artifacts/attach',{scope:{kind:'project',id:project},reference:{kind:'file',host:'local',path:join(docs,'design.md')},group:'doc',title:'Design doc'})).artifact.id;
  const folder=(await api('/artifacts/attach',{scope:{kind:'project',id:project},reference:{kind:'file',host:'local',path:docs},group:'doc',title:'Docs folder'})).artifact.id;

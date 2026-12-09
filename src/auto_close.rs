@@ -141,6 +141,15 @@ pub fn evaluate(
         !document,
         "Document runs remain open for owner instructions",
     );
+    let dispatched = run
+        .source_preview
+        .as_ref()
+        .is_some_and(|p| matches!(p.source, crate::planning::RunSource::Map { .. }));
+    rule(
+        "ephemeral_ticket_run",
+        dispatched,
+        "Auto-close applies only to agents launched from a map ticket, which answer one ticket per session",
+    );
     rule(
         "follow_up_review",
         !data.artifact_data.attention.iter().any(|a| {
@@ -150,10 +159,6 @@ pub fn evaluate(
     );
     let ticket = match source {
         Ok(evidence) => {
-            let dispatched = run
-                .source_preview
-                .as_ref()
-                .is_some_and(|p| matches!(p.source, crate::planning::RunSource::Map { .. }));
             rule(
                 "source_available",
                 !dispatched || evidence.is_some(),
@@ -531,6 +536,22 @@ mod tests {
                 r.completion_identity = crate::state::CompletionIdentity::of(r);
             })
             .unwrap();
+        // Auto-close applies only to map-ticket runs.
+        let evidence = ticket();
+        let preview = source_preview(
+            &run,
+            crate::planning::RunSource::Map {
+                map_id: evidence.map_id.clone(),
+                ticket: evidence.ticket,
+                ticket_path: evidence.path.clone(),
+                revision: evidence.revision.clone(),
+                source: evidence.authority.registration.clone(),
+                registration: Box::new(evidence.authority.registration.clone()),
+            },
+        );
+        let run = store
+            .update_run(&run.id, |r| r.source_preview = Some(preview.clone()))
+            .unwrap();
         (dir, store, run)
     }
     fn capability() -> Capability {
@@ -659,8 +680,8 @@ mod tests {
             "All done",
         ] {
             let legacy = store.report_completion(&run.id, message, true).unwrap();
-            assert!(!policy(&store.data, &legacy, true, Ok(None)).eligible());
-            assert!(policy(&store.data, &legacy, true, Ok(None))
+            assert!(!policy(&store.data, &legacy, true, Ok(Some(ticket()))).eligible());
+            assert!(policy(&store.data, &legacy, true, Ok(Some(ticket())))
                 .reason()
                 .contains("explicitly attested"));
         }
@@ -678,7 +699,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(reported.completion_needs_attention());
-            assert!(!policy(&store.data, &reported, true, Ok(None)).eligible());
+            assert!(!policy(&store.data, &reported, true, Ok(Some(ticket()))).eligible());
         }
         let success = store
             .report_completion_outcome(
@@ -690,7 +711,7 @@ mod tests {
             .unwrap();
         assert!(success.successfully_completed());
         assert!(!success.completion_needs_attention());
-        assert!(policy(&store.data, &success, true, Ok(None)).eligible());
+        assert!(policy(&store.data, &success, true, Ok(Some(ticket()))).eligible());
         let before = store.data.clone();
         let failed_save = dir.path().join("state.json.tmp");
         std::fs::create_dir(&failed_save).unwrap();
@@ -715,7 +736,7 @@ mod tests {
             replacement.completion_identity,
             CompletionIdentity::of(&replacement)
         );
-        assert!(!policy(&store.data, &replacement, true, Ok(None)).eligible());
+        assert!(!policy(&store.data, &replacement, true, Ok(Some(ticket()))).eligible());
         assert!(replacement.completion_needs_attention());
         let progress = store
             .report_completion_outcome(
@@ -728,7 +749,7 @@ mod tests {
         assert!(progress.completed_ms.is_none());
         assert!(progress.completion_outcome.is_none());
         assert!(progress.completion_identity.is_none());
-        assert!(!policy(&store.data, &progress, true, Ok(None)).eligible());
+        assert!(!policy(&store.data, &progress, true, Ok(Some(ticket()))).eligible());
         let legacy_json = serde_json::to_value(&run).unwrap();
         let mut legacy_json = legacy_json.as_object().unwrap().clone();
         legacy_json.remove("completion_outcome");
@@ -740,40 +761,43 @@ mod tests {
     #[test]
     fn policy_blocks_follow_up_failures_documents_reviews_and_unverified_native_cells() {
         let (_dir, mut store, run) = fixture();
-        assert!(policy(&store.data, &run, true, Ok(None)).eligible());
-        assert!(policy(&store.data, &run, false, Ok(None))
+        assert!(policy(&store.data, &run, true, Ok(Some(ticket()))).eligible());
+        assert!(policy(&store.data, &run, false, Ok(Some(ticket())))
             .reason()
             .contains("off"));
         let mut missing_source = run.clone();
         missing_source.source_request_id = Some("old-map-dispatch".into());
-        assert!(policy(&store.data, &missing_source, true, Ok(None))
-            .reason()
-            .contains("source launch identity"));
+        missing_source.source_preview = None;
+        assert!(
+            policy(&store.data, &missing_source, true, Ok(Some(ticket())))
+                .reason()
+                .contains("source launch identity")
+        );
         let mut incomplete = run.clone();
         incomplete.completed_ms = None;
-        assert!(!policy(&store.data, &incomplete, true, Ok(None)).eligible());
+        assert!(!policy(&store.data, &incomplete, true, Ok(Some(ticket()))).eligible());
         let question = store
             .ask_question(&run.id, "PRIVATE QUESTION BODY", &[])
             .unwrap();
-        let waiting = policy(&store.data, &run, true, Ok(None));
+        let waiting = policy(&store.data, &run, true, Ok(Some(ticket())));
         assert!(waiting.reason().contains("question"));
         store
             .answer_question(&question.id, "PRIVATE ANSWER BODY")
             .unwrap();
-        assert!(policy(&store.data, &run, true, Ok(None))
+        assert!(policy(&store.data, &run, true, Ok(Some(ticket())))
             .reason()
             .contains("saved answer"));
         store.data.questions[0].status = QuestionStatus::Delivered;
-        assert!(policy(&store.data, &run, true, Ok(None)).eligible());
+        assert!(policy(&store.data, &run, true, Ok(Some(ticket()))).eligible());
         let mut approval = run.clone();
         approval.native_approval_pending = true;
-        assert!(policy(&store.data, &approval, true, Ok(None))
+        assert!(policy(&store.data, &approval, true, Ok(Some(ticket())))
             .reason()
             .contains("native approval"));
         let mut failed = run.clone();
         failed.reported_status = Some("Implementation finished; required tests are red".into());
         failed.completion_outcome = Some(crate::state::CompletionOutcome::Blocked);
-        assert!(policy(&store.data, &failed, true, Ok(None))
+        assert!(policy(&store.data, &failed, true, Ok(Some(ticket())))
             .reason()
             .contains("blocker"));
         let mut document = run.clone();
@@ -788,7 +812,7 @@ mod tests {
                 },
             },
         ));
-        assert!(policy(&store.data, &document, true, Ok(None))
+        assert!(policy(&store.data, &document, true, Ok(Some(ticket())))
             .reason()
             .contains("Document"));
         store
@@ -808,7 +832,7 @@ mod tests {
                 active: true,
                 acknowledged_ms: None,
             });
-        assert!(policy(&store.data, &run, true, Ok(None))
+        assert!(policy(&store.data, &run, true, Ok(Some(ticket())))
             .reason()
             .contains("review"));
         store.data.artifact_data.attention[0].acknowledged_ms = Some(2);
@@ -823,7 +847,7 @@ mod tests {
             true,
             &unverified,
             None,
-            Ok(None),
+            Ok(Some(ticket())),
             false,
             100_000
         )
@@ -844,7 +868,7 @@ mod tests {
                 true,
                 &capability(),
                 Some(Identity::of(run, "synthetic policy proof".into())),
-                Ok(None),
+                Ok(Some(ticket())),
                 store.input_settling(&run.id, 100_000),
                 100_000,
             )
@@ -913,7 +937,10 @@ mod tests {
                 true,
                 &capability(),
                 Some(Identity::of(&run, "synthetic policy proof".into())),
-                Ok(None),
+                Ok(Some(TicketEvidence {
+                    observed_ms: now,
+                    ..ticket()
+                })),
                 store.input_settling(&run.id, now),
                 now,
             )
@@ -953,7 +980,10 @@ mod tests {
                 true,
                 &capability(),
                 Some(Identity::of(&run, "synthetic policy proof".into())),
-                Ok(None),
+                Ok(Some(TicketEvidence {
+                    observed_ms: now,
+                    ..ticket()
+                })),
                 store.input_settling(&run.id, now),
                 now,
             )
@@ -970,6 +1000,20 @@ mod tests {
         }
         store.data.questions[0].wake_outcome = Some(crate::state::InputOutcome::Submitted);
         assert!(held(&store, 100_000).eligible(), "no marker, not sending");
+    }
+    #[test]
+    fn only_map_ticket_runs_are_ephemeral_enough_to_auto_close() {
+        let (_dir, store, run) = fixture();
+        assert!(policy(&store.data, &run, true, Ok(Some(ticket()))).eligible());
+        let mut ticketless = run.clone();
+        ticketless.source_preview = None;
+        let refused = policy(&store.data, &ticketless, true, Ok(None));
+        assert!(!refused.eligible());
+        assert!(
+            refused.reason().contains("one ticket per session"),
+            "{}",
+            refused.reason()
+        );
     }
     #[test]
     fn source_freshness_answer_review_and_context_changes_cancel_the_grace() {
@@ -1030,7 +1074,7 @@ mod tests {
     #[test]
     fn a_new_even_delivered_question_restarts_grace_and_private_bodies_never_enter_evidence() {
         let (_dir, mut store, run) = fixture();
-        let before = policy(&store.data, &run, true, Ok(None));
+        let before = policy(&store.data, &run, true, Ok(Some(ticket())));
         let mut state = State::default();
         state.observe(before.clone(), 100);
         let q = store
@@ -1038,7 +1082,7 @@ mod tests {
             .unwrap();
         store.answer_question(&q.id, "PRIVATE ANSWER BODY").unwrap();
         store.data.questions[0].status = QuestionStatus::Delivered;
-        let fresh = policy(&store.data, &run, true, Ok(None));
+        let fresh = policy(&store.data, &run, true, Ok(Some(ticket())));
         assert!(fresh.eligible());
         assert!(!before.same_context(&fresh));
         assert!(state.observe(fresh.clone(), 200));
@@ -1087,7 +1131,7 @@ mod tests {
             .unwrap();
         store.data.questions[0].status = QuestionStatus::Delivered;
         let before = store.data.clone();
-        let evaluation = policy(&store.data, &run, true, Ok(None));
+        let evaluation = policy(&store.data, &run, true, Ok(Some(ticket())));
         let mut state = State::default();
         state.observe(evaluation.clone(), 100);
         for now in 101..201 {

@@ -188,6 +188,8 @@
   .attention-heading small { margin-right: auto; color: var(--muted); font-size: 10px; }
   #workspace-attention .qrow { padding: 5px 0; border: 0; font-size: 12px; }
   #workspace-attention .qrow .l2 { font-size: 10px; }
+  .attention-more { color: var(--muted); font-size: 11px; padding: 3px 0; cursor: pointer; }
+  .qrow .ack { margin-top: 3px; font-size: 11px; }
   .attention-empty { color: var(--muted); font-size: 12px; padding: 12px 0; }
   .all-runs-scroll { overflow-x: auto; margin-top: 15px; border-top: 1px solid var(--line); }
   .all-runs-table { width: 100%; min-width: 880px; border-collapse: collapse; table-layout: fixed; text-align: left; }
@@ -695,6 +697,7 @@ function allNeeds() {
   for (const r of D.runs) {
     if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
     const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
+    if(r.completed_ms && r.completion_outcome==='succeeded' && !reported && !r.archived_ms && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});
     if (uncertain || reported || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : reported ? 'reported' : 'native', run: r, ms: r.attention_since_ms ?? r.reported_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
@@ -705,16 +708,20 @@ function allNeeds() {
 const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.workstream_id ? wsOf(n.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
 const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needPriority(n));
 function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
+// Acknowledging takes an item out of the attention queue; it stays in its workstream's Needs you.
+const ackVersion = n => n.kind==='map' ? (n.map.attention_since_ms ?? n.map.source_problem_since_ms ?? 0) : (n.ms ?? 0);
+const isAcked = n => D.queueAcks && Object.hasOwn(D.queueAcks,n.id) && D.queueAcks[n.id] >= ackVersion(n);
+const queue = (items) => needs(items).filter(n => !isAcked(n));
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run || n.workstream_id) {const id=n.run?.workstream_id ?? n.workstream_id;c[id]=(c[id]||0)+1;} return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
-const KIND = { reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map' };
+const KIND = { finished:'Finished', reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map' };
 // Red = broken, amber = a choice is waiting, blue = FYI.
-const NEED_TONE = { reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', saved:'info' };
+const NEED_TONE = { reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', saved:'info', finished:'info' };
 const needTone = n => n.kind === 'map' ? (n.map.unavailable ? 'bad' : 'info') : n.kind === 'host' ? (!n.host || n.host.state === 'unreachable' || n.host.state === 'identity_mismatch' ? 'bad' : 'warn') : NEED_TONE[n.kind] ?? 'warn';
 const worstTone = items => items.some(n => needTone(n) === 'bad') ? 'bad' : items.some(n => needTone(n) === 'warn') ? 'warn' : items.length ? 'info' : 'muted';
 // `reported` clears when `completion_needs_attention` turns false: a new verified success report,
 // a resume (which resets the outcome) or archiving the run; there is no separate acknowledgement.
-const CLEARS = { reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
+const CLEARS = { finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;
@@ -722,13 +729,14 @@ const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers 
 // ---- rail ---------------------------------------------------------------------
 function attentionRow(n,presentation) {
     const label = n.kind==='map' && n.map.unavailable ? 'Map source problem' : KIND[n.kind], chip = needTone(n), clears = n.kind==='map' && n.map.unavailable ? 'the source problem is fixed' : CLEARS[n.kind];
-    return `<div class="qrow" data-tone="${chip}" role="${presentation==='attention'?'treeitem':'button'}" tabindex="0" data-reading-key="${esc(presentation)}:${esc(n.id)}" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${n.run ? esc(runName(n.run)) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${plural(n.affected,'run')} affected` : n.kind==='map' ? `${n.map.snapshot?.title ?? n.map.source.path} · ${n.map.unavailable ? 'Source unavailable · frontier unverified' : plural(n.count,'frontier ticket')}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind==='reported' ? (n.run.completion_outcome==='failed'?'Agent reports failure':n.run.completion_outcome==='blocked'?'Agent reports a blocker':'Completion outcome needs verification') : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${n.run ? kindTag(n.run) + ' · ' + esc(n.run.cli) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div><div class="clears">Clears when ${esc(clears)}</div></div>`;
+    return `<div class="qrow" data-tone="${chip}" role="${presentation==='attention'?'treeitem':'button'}" tabindex="0" data-reading-key="${esc(presentation)}:${esc(n.id)}" data-sel="${esc(n.id)}" aria-selected="${sel === n.id}"><div class="l1"><span class="chip ${chip}">${label}</span><span class="tx">${n.run ? esc(runName(n.run)) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? `Local host unreachable · ${plural(n.affected,'run')} affected` : n.kind==='map' ? `${n.map.snapshot?.title ?? n.map.source.path} · ${n.map.unavailable ? 'Source unavailable · frontier unverified' : plural(n.count,'frontier ticket')}` : n.kind === 'artifact' ? `${n.attention.kind.replaceAll('_',' ')} · ${n.artifact?.title ?? 'PR'}` : n.q ? n.q.text : n.kind === 'uncertain' ? 'Input may have reached the pane; inspect it before acting' : n.kind==='finished' ? 'Agent reports it finished successfully' : n.kind==='reported' ? (n.run.completion_outcome==='failed'?'Agent reports failure':n.run.completion_outcome==='blocked'?'Agent reports a blocker':'Completion outcome needs verification') : n.kind === 'trust' ? 'Claude Code asks to trust the working directory' : n.run.cli + ' needs a decision in its pane')}</span></div><div class="l2">${n.run ? kindTag(n.run) + ' · ' + esc(n.run.cli) + ' · ' : ''}${esc(n.host ? hostLine(n.host) : n.kind === 'host' ? D.session : n.kind==='map' ? proj(n.project_id)?.name ?? '' : n.kind==='artifact' ? (wsOf(n.workstream_id)?.name ?? proj(n.project_id)?.name ?? '') : where(n.run))} · ${ago(n.ms)}</div><div class="clears">Clears when ${esc(clears)}</div>${presentation==='attention'&&isAcked(n)?'<div class="clears">Acknowledged · still needs you in its workstream</div>':isAcked(n)?'':`<button class="b ack" data-ack-need="${esc(n.id)}" data-ack-version="${ackVersion(n)}" title="Take this out of the attention queue; it stays in its workstream's Needs you">Ack</button>`}</div>`;
 }
 function workspaceAttention() {
- const N=needs();
- $('workspace-attention').innerHTML=`<div class="attention-heading"><strong data-tone="${worstTone(N)}">◉ Needs you · ${N.length}</strong><small>Priority, then oldest first</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?N.slice(0,2).map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}`;
+ const N=queue();
+ document.title=`Drover (${N.length})`;
+ $('workspace-attention').innerHTML=`<div class="attention-heading"><strong data-tone="${worstTone(N)}">◉ Needs you · ${N.length}</strong><small>Priority, then oldest first</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?N.slice(0,2).map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}${N.length>2?`<div class="attention-more" data-sel="attention:">(${plural(N.length-2,'more item')}, open queue to see full list)</div>`:''}`;
 }
-function attentionPanel() {const A=allNeeds(),N=needs(A);return `<h2 data-tone="${worstTone(N)}">Needs you</h2><p class="muted">${N.length} items · ${A.length-N.length} hidden below next</p>${N.map(n=>attentionRow(n,'detail-attention')).join('')||'<p class="muted">Nothing needs your attention.</p>'}`;}
+function attentionPanel() {const A=allNeeds(),N=queue(A),all=needs(A);return `<h2 data-tone="${worstTone(N)}">Needs you</h2><p class="muted">${N.length} items · ${all.length-N.length} acknowledged · ${A.length-all.length} hidden below next</p>${N.map(n=>attentionRow(n,'detail-attention')).join('')||'<p class="muted">Nothing needs your attention.</p>'}`;}
 
 const panelGroupPreferences = new Map();
 function panelGroupOpen(key, fallback=true) {
@@ -754,9 +762,13 @@ function workstreamMaps(w) {return D.planning.maps.filter(map=>!map.archive&&map
 
 const needMark = (count, tone) => `<span class="need" data-tone="${tone}" title="${count} need you">● ${count}</span>`;
 function docRows(w) {
-  const rows = (D.artifact_data?.attachments ?? []).filter(a => a.active && a.scope.kind === 'workstream' && a.scope.id === w.id).map(a => artifactOf(a.artifact_id)).filter(Boolean);
-  const part = (group, label, items) => items.length ? panelGroup('rail-docs:workstream:' + w.id + ':' + group, label, items.length, items.map(a => `<div class="row doc"><span class="t" title="${esc(a.title)}">${esc(a.title)}</span></div>`).join(''), false, 'map-tree') : '';
-  return part('doc', 'Docs', rows.filter(a => a.group === 'doc')) + part('other', 'Other', rows.filter(a => a.group !== 'doc'));
+  const rows = (D.artifact_data?.attachments ?? []).filter(a => a.active && a.scope.kind === 'workstream' && a.scope.id === w.id).map(a => ({att: a, art: artifactOf(a.artifact_id)})).filter(x => x.art);
+  // Docs and links open their detail page; other artifacts (PRs) have no page of their own yet.
+  const row = ({att, art}) => (art.group === 'doc' || art.group === 'link')
+    ? `<div class="row doc" role="treeitem" tabindex="0" data-reading-key="rail-doc:${esc(att.id)}" data-sel="document:${esc(att.id)}" aria-selected="${sel === 'document:' + att.id}"><span class="t" title="${esc(art.title)}">${esc(art.title)}</span></div>`
+    : `<div class="row doc"><span class="t" title="${esc(art.title)}">${esc(art.title)}</span></div>`;
+  const part = (group, label, items) => items.length ? panelGroup('rail-docs:workstream:' + w.id + ':' + group, label, items.length, items.map(row).join(''), false, 'map-tree') : '';
+  return part('doc', 'Docs', rows.filter(x => x.art.group === 'doc')) + part('link', 'Links', rows.filter(x => x.art.group === 'link')) + part('other', 'Other', rows.filter(x => x.art.group !== 'doc' && x.art.group !== 'link'));
 }
 // Rank: position among the unarchived siblings that share a priority (the overview already lists them in rank order).
 // Archived items take no rank; "finished" is a run state, so workstreams have no finished state to exclude.
@@ -980,12 +992,12 @@ function artifactCard(a, attachment) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;
   const key='artifact:'+(attachment?.id??a.id);
-  return `<details class="artifact-entry" data-artifact="${esc(a.id)}" data-panel-group="${esc(key)}" ${panelGroupOpen(key,false)?'open':''}><summary data-reading-key="artifact-summary:${esc(key)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : markviewLocal(a) ? `<a href="#" data-markview-open="${esc(a.id)}" title="Open in Markview">${esc(a.title)}</a>` : esc(a.title)}</strong>${!a.classification?.detected?.verified&&a.classification?.declared==='map'?'<span class="artifact-warning">Possible map — source unverified</span>':''}<small>Details &amp; actions</small>${attachment && a.group==='doc' && !String(a.access).startsWith('Directory') ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : ''}</summary><div class="artifact-actions"><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${artifactTypeControls(a,attachment)}${markviewControls(a)}${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>runReferenceLink(id) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div></details>`;
+  return `<details class="artifact-entry" data-artifact="${esc(a.id)}" data-panel-group="${esc(key)}" ${panelGroupOpen(key,false)?'open':''}><summary data-reading-key="artifact-summary:${esc(key)}"><strong>${url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a>` : markviewLocal(a) ? `<a href="#" data-markview-open="${esc(a.id)}" title="Open in Markview">${esc(a.title)}</a>` : esc(a.title)}</strong>${!a.classification?.detected?.verified&&a.classification?.declared==='map'?'<span class="artifact-warning">Possible map — source unverified</span>':''}<small>Details &amp; actions</small>${attachment && a.group==='doc' && !String(a.access).startsWith('Directory') ? `<button class="b" data-read-document="${esc(attachment.id)}">Start from document</button>` : attachment && a.group==='link' && a.identity.kind==='url' ? `<button class="b" data-read-document="${esc(attachment.id)}">Start an agent on this</button>` : ''}</summary><div class="artifact-actions"><p class="muted">${['file','unresolved_file'].includes(ref.kind) ? esc(ref.host+':'+ref.path)+' · ' : ''}${esc(a.access)}${a.github ? ' · '+esc(a.github.state)+' · '+(a.github.approved_reviews?.length ?? 0)+' approval reviews' : ''}</p>${artifactTypeControls(a,attachment)}${markviewControls(a)}${a.source_runs.length ? `<p>Reported by ${a.source_runs.map(id=>runReferenceLink(id) + (runOf(id) ? ' ' + kindTag(runOf(id)) : '')).join(', ')}</p>` : ''}${attachment ? `<button class="b" data-detach-artifact="${esc(attachment.id)}" data-attachment-revision="${attachment.revision}">Detach</button>` : ''}</div></details>`;
 }
 function artifactAttachmentForms(scope) {const key=scope.kind+':'+scope.id;return `<form class="card" data-attach-artifact="${esc(key)}"><strong>Attach artifact</strong>${field('artifact-ref:'+key,'URL or absolute file path')}${field('artifact-host:'+key,'File host (local by default)','local')}${field('artifact-title:'+key,'Artifact title (optional)')}<label>Group<select data-key="artifact-group:${esc(key)}" data-default="doc" aria-label="Artifact group"><option value="doc">Docs</option><option value="link">Links</option></select></label><button class="b">Attach</button></form><form class="actions" data-attach-existing="${esc(key)}">${field('artifact-existing:'+key,'Existing artifact ID')}<button class="b">Attach existing</button></form>`;}
-function artifactPanel(scope,controls=true) {
+function artifactPanel(scope,controls=true,heading=true) {
   const key=scope.kind+':'+scope.id, attachments=(D.artifact_data?.attachments ?? []).filter(a=>a.active && a.scope.kind===scope.kind && a.scope.id===scope.id);
-  return `<h3>Artifacts</h3>${[['pr','PRs'],['doc','Docs'],['link','Links']].map(([group,label])=>{const rows=attachments.filter(x=>artifactOf(x.artifact_id)?.group===group);return panelGroup('artifacts:'+key+':'+group,label,rows.length,`<div data-artifact-group="${group}">${rows.map(x=>artifactCard(artifactOf(x.artifact_id),x)).join('')||'<p class="muted">None attached.</p>'}</div>`);}).join('')}${controls?artifactAttachmentForms(scope):''}`;
+  return `${heading?'<h3>Artifacts</h3>':''}${[['pr','PRs'],['doc','Docs'],['link','Links']].map(([group,label])=>{const rows=attachments.filter(x=>artifactOf(x.artifact_id)?.group===group);return panelGroup('artifacts:'+key+':'+group,label,rows.length,`<div data-artifact-group="${group}">${rows.map(x=>artifactCard(artifactOf(x.artifact_id),x)).join('')||'<p class="muted">None attached.</p>'}</div>`);}).join('')}${controls?artifactAttachmentForms(scope):''}`;
 }
 function githubWatchCard(w,p) {
   const owner=String(w.repository).split('/')[0];
@@ -995,9 +1007,9 @@ function githubWatchCard(w,p) {
 function githubHelp(p) {
   return panelGroup('github-help:'+p.id,'? GitHub setup help',null,`<div class="card" data-github-help><p>Drover reads GitHub with a fine-grained, read-only token. It never shows or accepts a token here.</p><ol><li>In GitHub, create a fine-grained personal access token. Set the resource owner to the repository's owner (the account or organization in the URL).</li><li>Grant read access to Pull requests, Commit statuses, Checks, Administration and Contents, plus Metadata.</li><li>Save a JSON file with mode 0600 that maps the lowercase owner login to the token, for example <code>{"owner-login":"TOKEN"}</code>.</li><li>Set <code>DROVER_GITHUB_TOKENS_FILE</code> to that file's path and restart the hub. Drover re-reads the file on each refresh.</li></ol><p><strong>Your GitHub login</strong> is matched against pull request authors and requested reviewers. It does not select the token; the repository owner does.</p><p class="muted">Each watch card shows only whether a credential is configured for its owner.</p></div>`,false);
 }
-function githubPanel(p) {
+function githubPanel(p,heading=true) {
   const watches=(D.artifact_data?.watches ?? []).filter(w=>w.project_id===p.id);
-  return `<h3>GitHub observation</h3><p class="muted">Read-only observation of selected repositories. Review and merge in GitHub.</p>${githubHelp(p)}${watches.map(w=>githubWatchCard(w,p)).join('')}<form class="card" data-watch-repository="${esc(p.id)}">${field('github-repo:'+p.id,'GitHub repository URL')}${field('github-owner:'+p.id,'Your GitHub login')}<p class="muted">Matched against pull request authors and requested reviewers. It does not choose the token; the repository owner does.</p><button class="b">Watch repository</button></form><button class="b" data-refresh-github>Refresh GitHub</button>`;
+  return `${heading?'<h3>GitHub observation</h3>':''}<p class="muted">Read-only observation of selected repositories. Review and merge in GitHub.</p>${githubHelp(p)}${watches.map(w=>githubWatchCard(w,p)).join('')}<form class="card" data-watch-repository="${esc(p.id)}">${field('github-repo:'+p.id,'GitHub repository URL')}${field('github-owner:'+p.id,'Your GitHub login')}<p class="muted">Matched against pull request authors and requested reviewers. It does not choose the token; the repository owner does.</p><button class="b">Watch repository</button></form><button class="b" data-refresh-github>Refresh GitHub</button>`;
 }
 const kindLabels = {review:'Review',research:'Research',implementation:'Implementation',grilling:'Grilling',design:'Design',none:'Agent'};
 const runName = r => r ? (r.custom_name || `${kindLabels[r.agent_kind] ?? 'Agent'} ${r.kind_number ?? '?'}`) : 'Unavailable run';
@@ -1223,8 +1235,7 @@ function field(key, label, fallback = '', type = 'input') {
 }
 function projectWorkflows(p) {
   const workflows = D.workflows.filter(w => w.project_id === p.id);
-  return `<h3>Execution settings</h3><form data-execution="${esc(p.id)}" class="card">${field('host:'+p.id,'Project default host',p.default_host ?? '')}${D.hosts.map(h=>field(h.local ? 'checkout:'+p.id : 'checkout:'+p.id+':'+h.id,h.local ? 'Local project checkout' : 'Checkout on '+h.id,p.checkouts[h.id] ?? '')).join('')}<p class="muted">Configure a checkout on each execution host. Leave the default host empty to choose at launch.</p><button class="b">Save execution settings</button></form>
-  <h3>Workflows</h3>${[...workflows, {id:'new', name:'', instructions:'', cli:null, model:null,host:null}].map(w => { const draftId=w.id==='new' ? 'new:'+p.id : w.id; return `<form class="card" data-workflow="${esc(w.id)}" data-project="${esc(p.id)}"><strong>${w.id === 'new' ? 'New workflow' : esc(w.name) + ' · revision ' + w.revision}</strong>${field('wf-name:'+draftId,'Workflow name',w.name)}${field('wf-instructions:'+draftId,'Reusable instructions',w.instructions,'textarea')}${kindSelect('wf-kind:'+draftId,w.agent_kind ?? '',true)}${field('wf-cli:'+draftId,'Default CLI (optional)',w.cli ?? '')}${field('wf-model:'+draftId,'Default model (optional)',w.model ?? '')}${field('wf-host:'+draftId,'Preferred host (optional)',w.host ?? '')}<button class="b">Save workflow</button></form>`; }).join('')}`;
+  return panelGroup('proj:'+p.id+':execution','Execution settings',null,`<form data-execution="${esc(p.id)}" class="card">${field('host:'+p.id,'Project default host',p.default_host ?? '')}${D.hosts.map(h=>field(h.local ? 'checkout:'+p.id : 'checkout:'+p.id+':'+h.id,h.local ? 'Local project checkout' : 'Checkout on '+h.id,p.checkouts[h.id] ?? '')).join('')}<p class="muted">Configure a checkout on each execution host. Leave the default host empty to choose at launch.</p><button class="b">Save execution settings</button></form>`,false)+panelGroup('proj:'+p.id+':workflows','Workflows',workflows.length,`${[...workflows, {id:'new', name:'', instructions:'', cli:null, model:null,host:null}].map(w => { const draftId=w.id==='new' ? 'new:'+p.id : w.id; return `<form class="card" data-workflow="${esc(w.id)}" data-project="${esc(p.id)}"><strong>${w.id === 'new' ? 'New workflow' : esc(w.name) + ' · revision ' + w.revision}</strong>${field('wf-name:'+draftId,'Workflow name',w.name)}${field('wf-instructions:'+draftId,'Reusable instructions',w.instructions,'textarea')}${kindSelect('wf-kind:'+draftId,w.agent_kind ?? '',true)}${field('wf-cli:'+draftId,'Default CLI (optional)',w.cli ?? '')}${field('wf-model:'+draftId,'Default model (optional)',w.model ?? '')}${field('wf-host:'+draftId,'Preferred host (optional)',w.host ?? '')}<button class="b">Save workflow</button></form>`; }).join('')}`,false);
 }
 function launchOptions(w) {
   const key='launch:'+w.id+':', workflowId = valueOf(key+'workflow', D.workflows.find(f => f.project_id === w.project_id)?.id ?? '');
@@ -1326,13 +1337,18 @@ function wsPanel(w) {
 }
 function projPanel(p) {
   const wss = D.workstreams.filter(w => w.project_id === p.id && (!w.archive||drafts.includeArchived||p.archive)).sort(byPriority);
-  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}${nameEditor(p,'project')}${scopeLifecycle(p,'project')}
-   ${projectMaps(p)}
-   ${projectWorkflows(p)}
-   ${artifactPanel({kind:'project',id:p.id})}
-   ${githubPanel(p)}
+  const maps = D.planning.maps.filter(m => m.project_id === p.id && !m.archive), key = k => 'proj:' + p.id + ':' + k;
+  const attached = (D.artifact_data?.attachments ?? []).filter(a => a.active && a.scope.kind === 'project' && a.scope.id === p.id).length;
+  const watches = (D.artifact_data?.watches ?? []).filter(w => w.project_id === p.id).length;
+  // Workstreams come first; every setup section below is collapsed until opened.
+  return `<h2>${esc(p.name)}</h2><div class="crumb">Project · <span class="mono">${esc(p.id)}</span></div>${priorityControls(p, 'project')}
    <h3>Workstreams ${wss.length}</h3>${wss.map(w => `<div class="item click" data-sel="ws:${esc(w.id)}"><span class="t">${esc(w.name)}</span><span class="muted">${runsOf(w.id).length} runs loaded</span></div>`).join('') || '<div class="muted">No workstreams yet.</div>'}
-   <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><input data-key="ws-slug:${esc(p.id)}" placeholder="Slug (optional)" aria-label="New workstream slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Add workstream</button></form>`;
+   <form class="actions" data-newws="${esc(p.id)}"><input data-key="ws-name:${esc(p.id)}" placeholder="New workstream name" required aria-label="New workstream name"><input data-key="ws-slug:${esc(p.id)}" placeholder="Slug (optional)" aria-label="New workstream slug" maxlength="40" pattern="[a-z0-9]+(-[a-z0-9]+)*"><button class="b">Add workstream</button></form>
+   ${panelGroup(key('maps'), 'Maps', maps.length, projectMaps(p, false), false)}
+   ${panelGroup(key('artifacts'), 'Artifacts', attached, artifactPanel({kind:'project',id:p.id}, true, false), false)}
+   ${panelGroup(key('github'), 'GitHub observation', watches, githubPanel(p, false), false)}
+   ${projectWorkflows(p)}
+   ${nameEditor(p,'project')}${scopeLifecycle(p,'project')}`;
 }
 
 let sourcePreview=null,sourceGeneration=0,sourceBusy=false;
@@ -1347,10 +1363,10 @@ function sourceStillCurrent(expected) {
   return a?.active && a.revision===s.attachment_revision;
 }
 function wsOptions(project,selected) {return D.workstreams.filter(w=>w.project_id===project&&!w.archive).map(w=>`<option value="${esc(w.id)}" ${w.id===selected?'selected':''}>${esc(w.name)}</option>`).join('');}
-function projectMaps(p) {
+function projectMaps(p,heading=true) {
  const maps=D.planning.maps.filter(m=>m.project_id===p.id),ws=D.planning.project_workstreams[p.id] ?? D.workstreams.find(w=>w.project_id===p.id)?.id;
  const activeMaps=maps.filter(m=>!m.archive),archivedMaps=maps.filter(m=>m.archive);
- return `<h3>Maps</h3>${activeMaps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)}${m.unavailable?' · unavailable':''}</p>`).join('')||'<p class="muted">No maps registered.</p>'}${archivedMaps.length?`<details data-disclosure="archived-maps:${esc(p.id)}" data-archived-maps><summary>Archived maps (${archivedMaps.length})</summary>${archivedMaps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)} · <button class="b" data-map-lifecycle="${esc(m.id)}" data-action="restore">Restore map</button></p>`).join('')}</details>`:''}<form class="card" data-register-map="${esc(p.id)}"><strong>Register a map</strong><label>Authoritative host<select data-key="map-host:${esc(p.id)}" data-default="local">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('map-path:'+p.id,'Checkout-relative map path (for example .scratch/feature/map.md)')}<label>Default workstream<select data-key="map-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}"><option value="">No default workstream</option>${wsOptions(p.id,ws)}</select></label><button class="b">Register map</button></form><form class="actions" data-default-workstream="${esc(p.id)}"><label>Project default workstream<select data-key="project-default-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}">${wsOptions(p.id,ws)}</select></label><button class="b" ${!ws?'disabled':''}>Save default workstream</button></form>`;
+ return `${heading?'<h3>Maps</h3>':''}${activeMaps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)}${m.unavailable?' · unavailable':''}</p>`).join('')||'<p class="muted">No maps registered.</p>'}${archivedMaps.length?`<details data-disclosure="archived-maps:${esc(p.id)}" data-archived-maps><summary>Archived maps (${archivedMaps.length})</summary>${archivedMaps.map(m=>`<p>${lnk('map:'+m.id,m.snapshot?.title ?? m.source.path)} · ${esc(m.source.host)} · <button class="b" data-map-lifecycle="${esc(m.id)}" data-action="restore">Restore map</button></p>`).join('')}</details>`:''}${panelGroup('proj:'+p.id+':register-map','Register a map',null,`<form class="card" data-register-map="${esc(p.id)}"><strong>Register a map</strong><label>Authoritative host<select data-key="map-host:${esc(p.id)}" data-default="local">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('map-path:'+p.id,'Checkout-relative map path (for example .scratch/feature/map.md)')}<label>Default workstream<select data-key="map-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}"><option value="">No default workstream</option>${wsOptions(p.id,ws)}</select></label><button class="b">Register map</button></form>`,false)}<form class="actions" data-default-workstream="${esc(p.id)}"><label>Project default workstream<select data-key="project-default-ws:${esc(p.id)}" data-default="${esc(ws ?? '')}">${wsOptions(p.id,ws)}</select></label><button class="b" ${!ws?'disabled':''}>Save default workstream</button></form>`;
 }
 async function saveMapForm(f) {const id=f.dataset.registerMap,read=s=>f.querySelector(`[data-key="${CSS.escape(s)}"]`).value;return act(()=>post('/projects/'+encodeURIComponent(id)+'/maps',{map_id:f.dataset.mapId||null,host:read('map-host:'+id),path:read('map-path:'+id),workstream_id:read('map-ws:'+id)||null}),'Map registration refused');}
 function sourceForm(request,project,defaultWs,requiredHost) {
@@ -1655,7 +1671,7 @@ function needPanel(n) {
   if(n.kind==='host') return n.host ? hostPanel(n.host) : localHostPanel();
   if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null)}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
   const r = n.run;
-  if (n.kind === 'reported' || n.kind === 'control' || n.kind === 'trust' || n.kind === 'native' || n.kind === 'uncertain') return runPanel(r);
+  if (n.kind === 'finished' || n.kind === 'reported' || n.kind === 'control' || n.kind === 'trust' || n.kind === 'native' || n.kind === 'uncertain') return runPanel(r);
   return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, runName(r))} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;
 }
 function hostPanel(x) {
@@ -1981,7 +1997,7 @@ async function refresh(force) {
   try {
     const [o, r, q, p, hs, a, planning, settings] = await Promise.all([api('/overview'), readRunPages(), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning'),api('/settings')]);
     if(generation!==refreshGeneration || epoch!==connectionEpoch || !authenticated || !navigator.onLine) return;
-    const next = {settings:settings.settings, planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, workstreams: o.workstreams, workflows: o.workflows, staleRuns: o.stale_runs??{}, unverifiedArchives: o.unverified_archives??{}, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), batches:q.batches??[], questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
+    const next = {settings:settings.settings, planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, queueAcks: o.queue_acks??{}, workstreams: o.workstreams, workflows: o.workflows, staleRuns: o.stale_runs??{}, unverifiedArchives: o.unverified_archives??{}, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), batches:q.batches??[], questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const ledgerWarning = $('ledger-warning');
     ledgerWarning.textContent = o.ledger_error || '';
     ledgerWarning.hidden = !o.ledger_error;
@@ -2084,6 +2100,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-copy-forward]'))) {const id=t.dataset.copyForward,f=(D.artifact_data?.markview?.sessions??[]).find(x=>x.id===id)?.forward;return (async()=>{try{await navigator.clipboard.writeText(f.command);markviewCopied.add(id);}catch{banner('Copy failed. Select the command and copy it by hand.');}render();document.querySelector(`[data-copy-forward="${CSS.escape(id)}"]`)?.focus({preventScroll:true});})();}
   if((t=c('[data-stop-markview]'))) return act(()=>post('/markview/'+encodeURIComponent(t.dataset.stopMarkview)+'/stop',{}),'Stop refused','markview-stop:'+t.dataset.stopMarkview);
   if((t=c('[data-detach-artifact]'))) return act(()=>post('/attachments/'+encodeURIComponent(t.dataset.detachArtifact)+'/detach',{revision:Number(t.dataset.attachmentRevision)}),'Detach refused');
+  if((t=c('[data-ack-need]'))) {e.stopPropagation();return act(()=>post('/attention/ack',{item_id:t.dataset.ackNeed,version:Number(t.dataset.ackVersion)}),'Acknowledgment refused');}
   if((t=c('[data-ack-artifact]'))) return act(()=>post('/artifact-attention/'+encodeURIComponent(t.dataset.ackArtifact)+'/ack',{}),'Acknowledgment refused');
   if(c('[data-refresh-github]')) return act(()=>post('/github/refresh',{}),'GitHub refresh refused');
   if((t=c('[data-unwatch]'))) return act(()=>post('/projects/'+encodeURIComponent(t.dataset.project)+'/github/watches',{repository:t.dataset.unwatch,owner_login:t.dataset.owner,enabled:false}),'Watch change refused');
@@ -2174,7 +2191,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus], #detail .primary:not(:disabled)'); if (a) { e.preventDefault(); a.focus(); } }
 });
 
-function showLogin() { authenticated=false;connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
+function showLogin() { authenticated=false;document.title='Drover';connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
 async function start() {
   authenticated=true;
   $('login').hidden = true; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = false;

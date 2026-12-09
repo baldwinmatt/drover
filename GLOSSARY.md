@@ -51,7 +51,10 @@ A planning record owned by one project that names a destination and tracks the d
 _Avoid_: Wayfinder map
 
 **Needs you**  
-The UI name for the attention queue.
+The UI name for the attention queue. Its top strip, the Needs you page and the tab title (`Drover (n)`) count only items you have not acknowledged. A **Finished** item (an agent that reported success and is not archived) joins it until you acknowledge it, resume or archive the run.
+
+**Ack**  
+Takes one attention item out of the queue without clearing its cause. The item stays in its workstream's Needs you and returns if it recurs with a newer version. Stored as `queue_acks` in the state file; `POST /api/attention/ack` with `{item_id, version}`.
 
 **Execution host**  
 A machine where agent runs execute: the hub's own machine (host `local`) or a remote machine managed through a spoke over SSH.

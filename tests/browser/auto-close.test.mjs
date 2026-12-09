@@ -91,6 +91,16 @@ try {
   assert.equal(await value('auto-project:p_arch'),'true');assert.equal(await value('auto-workstream:w_arch'),'false');assert.equal(await value('auto-workstream:w_arch2'),'true','Restored scopes show prior preference');
  }
  const exitCalls=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(line=>line.includes('agent prompt')&&line.includes('/exit')):[];
+ // Auto-close applies only to map-ticket runs, so the seeded runs are given a real map-ticket source:
+// register a map whose ticket 1 is resolved with an Answer, then copy its source preview onto each run.
+ const checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));writeFileSync(join(checkout,'map.md'),'# Auto-close source fixture\n');
+ const shared=join(checkout,'issues/01-shared.md');writeFileSync(shared,'# Shared ticket\nType: build\nStatus: open\n');
+ const ticket=join(checkout,'issues/02-fixture.md');writeFileSync(ticket,'# Synthetic source task\nType: build\nStatus: open\n');
+ assert((await api('/projects/p/execution',{default_host:'local',checkouts:{local:checkout}})).ok);const registration=await api('/projects/p/maps',{host:'local',path:'map.md',workstream_id:'w'});assert(registration.ok,JSON.stringify(registration));
+ const sharedPreview=await api('/source-launches/preview',{request:{kind:'map',map_id:registration.map.id,ticket:1},options:{cli:'codex'}});assert(sharedPreview.ok,JSON.stringify(sharedPreview));
+ writeFileSync(shared,'# Shared ticket\nType: build\nStatus: resolved\n\n## Answer\nSynthetic shared result.\n');
+ await stop();{const file=join(state,'state.json'),data=JSON.parse(readFileSync(file,'utf8'));for(const r of data.runs)r.source_preview=sharedPreview.source_preview;writeFileSync(file,JSON.stringify(data));}
+ await start();await login();
  for(const [id,[pane]] of Object.entries(targets))await startNative([id],pane);
  await complete('off');await complete('disabled_override');await pause(2500);assert.match((await detail('off')).auto_close.reason,/off/);assert.match((await detail('disabled_override')).auto_close.reason,/off/);assert.equal(exitCalls().length,0);
  if(process.platform!=='darwin'){
@@ -120,10 +130,8 @@ try {
   for(let i=0;i<100&&!existsSync(raceEntered);i++)await pause(10);assert(existsSync(raceEntered),'Final native snapshot was held after durable Exit intent');const racedQuestion=await rpc({op:'ask_question',run_id:'late_at_send',text:'Synthetic question arriving after Exit intent?',choices:[]});assert(racedQuestion.ok);writeFileSync(raceRelease,'1');rmSync(raceEnable);const raced=await phase('late_at_send','not_closed');assert.equal(raced.control_actions.at(-1).outcome,'not_sent');assert.equal(raced.auto_close.decisions.findLast(d=>d.phase==='not_closed').evaluation.rules.find(r=>r.name==='questions').passed,false,'Not-sent decision records the final failed question rule');assert.equal(exitCalls().length,beforeRace,'Latest question is checked after final snapshot and before input');
   await complete('replaced');const replaced=await phase('replaced','grace');setPane({pane_id:targets.replaced[0],terminal_id:'replacement',agent:'codex',agent_session:'sess-1',agent_status:'idle'});await phase('replaced','not_closed');assert(!(await api('/runs/replaced/auto-close/close-now',{expected_started_ms:replaced.auto_close.started_ms})).ok);assert.equal(exitCalls().length,1,'Replacement never receives input');
   // Real source registration/dispatch exercises fresh Markdown evidence and leaves claims/files untouched.
-  const checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));writeFileSync(join(checkout,'map.md'),'# Auto-close source fixture\n');const ticket=join(checkout,'issues/01-fixture.md');writeFileSync(ticket,'# Synthetic source task\nType: build\nStatus: open\n');
-  assert((await api('/projects/p/execution',{default_host:'local',checkouts:{local:checkout}})).ok);const registration=await api('/projects/p/maps',{host:'local',path:'map.md',workstream_id:'w'});assert(registration.ok,JSON.stringify(registration));
   setPane({pane_id:'w1:p9',terminal_id:'term_new',workspace_id:'w1',agent:'codex',agent_session:'map-native',agent_status:'idle'});
-  const preview=await api('/source-launches/preview',{request:{kind:'map',map_id:registration.map.id,ticket:1},options:{cli:'codex'}});assert(preview.ok,JSON.stringify(preview));const launched=await api('/source-launches',{request_id:'auto-close-source',expected:preview.source_preview});assert(launched.ok,JSON.stringify(launched));const dispatched=launched.run.id;
+  const preview=await api('/source-launches/preview',{request:{kind:'map',map_id:registration.map.id,ticket:2},options:{cli:'codex'}});assert(preview.ok,JSON.stringify(preview));const launched=await api('/source-launches',{request_id:'auto-close-source',expected:preview.source_preview});assert(launched.ok,JSON.stringify(launched));const dispatched=launched.run.id;
   for(let i=0;i<100;i++){const run=await detail(dispatched);if(run.status==='running'&&run.launch_prompt_outcome==='submitted')break;assert(i<99,JSON.stringify(run));await pause(100);}await startNative([dispatched],'w1:p9');await attested(dispatched);await complete(dispatched);
   for(let i=0;i<100;i++){const run=await detail(dispatched);if(run.auto_close.reason.includes('Ticket still'))break;assert(i<99,JSON.stringify(run.auto_close));await pause(100);}assert.equal(exitCalls().length,1,'Claimed unresolved source stays open');
   const claim=readFileSync(ticket,'utf8');writeFileSync(ticket,claim.replace('Status: claimed','Status: resolved')+'\n## Answer\nSynthetic verified result.\n');let sourceGrace=await phase(dispatched,'grace');assert(sourceGrace.auto_close.evaluation.ticket.content_hash.startsWith('sha256:'));

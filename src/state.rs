@@ -697,6 +697,10 @@ pub struct HostOutage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateData {
+    /// Attention-queue items the owner acknowledged, by item id, with the item's
+    /// version when acknowledged. An item stays in its workstream's Needs you.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub queue_acks: std::collections::BTreeMap<String, u64>,
     /// Runs archived without verifying their process, by run ID. Kept on
     /// Restore so the warning and blocker return; removed with the run.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -813,6 +817,7 @@ impl std::ops::Deref for DeliveryView {
 
 /// Most prompts that may wait for one run.
 pub const DELIVERY_QUEUE_CAP: usize = 5;
+const QUEUE_ACK_CAP: usize = 2000;
 /// Terminal records (delivered, failed, dropped, dismissed) kept per run; the
 /// newest by arrival survive and live records are never pruned.
 pub const DELIVERY_TERMINAL_CAP: usize = 20;
@@ -1872,6 +1877,37 @@ impl Store {
             .iter()
             .find(|i| &i.key == key)
             .cloned()
+    }
+
+    /// Acknowledging keeps the larger version, so a late older ack never unhides a
+    /// newer occurrence. The newest entries are kept when the map grows past its cap.
+    pub fn ack_attention(&mut self, item_id: &str, version: u64) -> Result<()> {
+        anyhow::ensure!(
+            !item_id.is_empty() && item_id.len() <= 512,
+            "attention item id must be 1 to 512 bytes"
+        );
+        self.transaction(|s| {
+            if s.data
+                .queue_acks
+                .get(item_id)
+                .is_some_and(|v| *v >= version)
+            {
+                return Ok(());
+            }
+            s.data.queue_acks.insert(item_id.to_string(), version);
+            while s.data.queue_acks.len() > QUEUE_ACK_CAP {
+                let oldest = s
+                    .data
+                    .queue_acks
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != item_id)
+                    .min_by_key(|(_, v)| **v)
+                    .map(|(k, _)| k.clone())
+                    .expect("cap exceeds one entry");
+                s.data.queue_acks.remove(&oldest);
+            }
+            s.save()
+        })
     }
 
     /// Run `change`, which mutates the state and saves it. Any error, from the
@@ -3904,6 +3940,31 @@ mod tests {
             action_id: "a".into(),
             cascade: None,
         })
+    }
+
+    #[test]
+    fn ack_attention_keeps_the_newest_version_persists_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        store.ack_attention("t:run", 50).unwrap();
+        store.ack_attention("t:run", 20).unwrap();
+        assert_eq!(
+            store.data.queue_acks["t:run"], 50,
+            "an older ack never lowers the version"
+        );
+        store.ack_attention("t:run", 90).unwrap();
+        assert!(store.ack_attention("", 1).is_err());
+        let reopened = Store::open(path).unwrap();
+        assert_eq!(reopened.data.queue_acks["t:run"], 90);
+        for n in 0..(QUEUE_ACK_CAP as u64 + 5) {
+            store.ack_attention(&format!("item{n}"), 100 + n).unwrap();
+        }
+        assert_eq!(store.data.queue_acks.len(), QUEUE_ACK_CAP);
+        assert!(store
+            .data
+            .queue_acks
+            .contains_key(&format!("item{}", QUEUE_ACK_CAP + 4)));
     }
 
     #[test]

@@ -2643,9 +2643,15 @@ pub(crate) fn preview_settings(
                 .iter()
                 .find(|x| x.id == a.artifact_id)
                 .context("unknown document artifact")?;
+            let link = artifact.group == crate::artifacts::ArtifactGroup::Link;
             ensure!(
-                artifact.group == crate::artifacts::ArtifactGroup::Doc,
-                "select an artifact in Docs to start a document run"
+                artifact.group == crate::artifacts::ArtifactGroup::Doc
+                    || (link
+                        && matches!(
+                            artifact.identity,
+                            crate::artifacts::ArtifactIdentity::Url { .. }
+                        )),
+                "select an artifact in Docs, or a URL in Links, to start a run"
             );
             let reference = match &artifact.identity {
                 crate::artifacts::ArtifactIdentity::File { host, path }
@@ -2672,7 +2678,11 @@ pub(crate) fn preview_settings(
                 DocumentReference::File { path, .. } => path.clone(),
                 DocumentReference::Url { url } => url.clone(),
             };
-            let prompt = format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation. Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full document or comment contents into status reports.");
+            let prompt = if link {
+                format!("The owner attached this link: {display}. Open it and read what it covers, using whatever access you have. Give the owner a short TL;DR and flag anything you could not read. Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full page contents into status reports.")
+            } else {
+                format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation. Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full document or comment contents into status reports.")
+            };
             (
                 project,
                 ws,

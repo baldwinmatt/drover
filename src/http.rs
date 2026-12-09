@@ -123,6 +123,7 @@ fn build_router(
         .route("/markview/:id/stop", post(stop_markview))
         .route("/attachments/:id/detach", post(detach_artifact))
         .route("/artifact-attention/:id/ack", post(acknowledge_artifact))
+        .route("/attention/ack", post(ack_attention))
         .route("/projects/:id/github/watches", post(watch_repository))
         .route("/github/refresh", post(refresh_github))
         .route("/ledger", get(ledger))
@@ -1439,6 +1440,22 @@ async fn detach_artifact(
         Request::DetachArtifact {
             attachment_id: id,
             expected_revision: body.revision,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct AckAttentionBody {
+    item_id: String,
+    #[serde(default)]
+    version: u64,
+}
+async fn ack_attention(State(app): State<Shared>, Json(b): Json<AckAttentionBody>) -> Response {
+    forward(
+        &app,
+        Request::AckAttention {
+            item_id: b.item_id,
+            version: b.version,
         },
     )
     .await

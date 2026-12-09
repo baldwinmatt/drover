@@ -53,7 +53,7 @@ try {
  assert.equal(tree.after[0].startsWith('row run'),true,'the agent row is directly under its workstream');
  const firstGroup=tree.after.findIndex(s=>s.includes('[map-tree')||s.includes('[rail-'));
  assert(firstGroup>0,'sub-groups come after the agents: '+JSON.stringify(tree.after));
- for(const key of ['map-tree:workstream:wn','rail-docs:workstream:wn:doc','rail-docs:workstream:wn:other'])assert(tree.after.some(s=>s.includes('['+key+':false]')),'collapsed by default: '+key+' in '+JSON.stringify(tree.after));
+ for(const key of ['map-tree:workstream:wn','rail-docs:workstream:wn:doc','rail-docs:workstream:wn:link'])assert(tree.after.some(s=>s.includes('['+key+':false]')),'collapsed by default: '+key+' in '+JSON.stringify(tree.after));
  assert.equal(tree.after.filter(s=>s.includes('Finished]')||s.includes('Archived]')).length,2,'Finished and Archived toggles remain');
 
  // Quiet marker: "● n", no filled badge.

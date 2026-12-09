@@ -42,7 +42,8 @@ try{
  }));
  const releasePreview=async()=>{const held=heldPreviews.shift();const response=page.waitForResponse(r=>r.url()===held.request.url());await held.request.respond({status:held.status,contentType:'application/json',body:held.body});await response;await page.evaluate(()=>refresh(true));};
  const waitHeld=async()=>{const deadline=Date.now()+10000;while(!heldPreviews.length){assert(Date.now()<deadline);await new Promise(r=>setTimeout(r,10));}};
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
+ // Project setup sections are collapsed by default; this test works inside them.
+await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
  const queue=()=>page.$$eval('#rail .qrow',rows=>rows.map(r=>r.dataset.sel));
  assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext']);assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);
  // Project priority does not override the questions' workstream priority.
