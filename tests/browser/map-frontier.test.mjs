@@ -52,8 +52,8 @@ try {
  const mapNeeds=()=>page.evaluate(map=>({all:allNeeds().filter(n=>n.kind==='map'&&n.map.id===map).map(n=>({id:n.id,count:n.count,ms:n.ms,unavailable:!!n.map.unavailable})),admitted:needs().filter(n=>n.kind==='map'&&n.map.id===map).length}),map);
  const originalAge=(await api('/planning')).planning.maps.find(m=>m.id===map).attention_since_ms;
  assert(originalAge>0);assert.deepEqual(await mapNeeds(),{all:[{id:'map:'+map,count:7,ms:originalAge,unavailable:false}],admitted:1});
- assert.equal(await page.$$eval('#rail .qrow[data-sel^="map:"]',es=>es.length),1,'one map item replaces all per-ticket decisions');
- assert.match(await page.$eval('#rail .qrow[data-sel^="map:"]',e=>e.textContent),/7 frontier tickets/);
+ assert.equal(await page.$$eval('#workspace-attention .qrow[data-sel^="map:"]',es=>es.length),1,'one map item replaces all per-ticket decisions');
+ assert.match(await page.$eval('#workspace-attention .qrow[data-sel^="map:"]',e=>e.textContent),/7 frontier tickets/);
  if(evidence)await page.screenshot({path:join(evidence,'map-attention-count.png'),fullPage:true});
  // Workstream priority cannot silence a project-owned map item.
  await api('/workstreams/'+ws+'/priority',{priority:'parked'});await open();assert.equal((await mapNeeds()).admitted,1);
@@ -65,7 +65,7 @@ try {
  await api('/projects/'+project+'/priority',{priority:'next'});await open();
  await api('/scopes/lifecycle',{scope:{kind:'project',id:project},archived:true,anyway:true});await open();assert.equal((await mapNeeds()).all.length,0);
  await api('/scopes/lifecycle',{scope:{kind:'project',id:project},archived:false,anyway:true});await open();assert.equal((await mapNeeds()).all[0].ms,originalAge);
- await page.click('#rail .qrow[data-sel="map:'+map+'"]');await page.waitForSelector('[data-map-summary]');
+ await page.click('#workspace-attention .qrow[data-sel="map:'+map+'"]');await page.waitForSelector('[data-map-summary]');
 
  assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'1/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11');
  assert.deepEqual(await page.$$eval('[data-map-group]',es=>es.map(e=>[e.dataset.mapGroup,e.open,e.querySelector('summary').textContent])),[['frontier',true,'Frontier (7)'],['claimed',false,'Claimed (2)'],['blocked',false,'Blocked (1)'],['resolved',false,'Resolved (1)']]);
@@ -92,7 +92,7 @@ try {
  mkdirSync(join(checkout,'empty/issues'),{recursive:true});writeFileSync(join(checkout,'empty/map.md'),'# Empty\n');const empty=(await api('/projects/'+project+'/maps',{host:'local',path:'empty/map.md',workstream_id:ws})).map.id;
  await page.evaluate(async id=>{await refresh(true);go('map:'+id);},empty);assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'0/0 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'empty frontier has no disclosure');assert(!await page.$eval('[data-map-group="claimed"]',e=>e.open));await open();
  // Failed source refresh retains exactly the valid counts and disables dispatch.
- renameSync(join(checkout,'map.md'),join(checkout,'missing.md'));await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^1\/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11 · stale/);assert.equal(await page.$('[data-source-preview]'),null);assert(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.disabled));assert.deepEqual(await mapNeeds(),{all:[{id:'map:'+map,count:null,ms:originalAge,unavailable:true}],admitted:1});assert.match(await page.$eval('#rail .qrow[data-sel="map:'+map+'"]',e=>e.textContent),/Map source problem.*frontier unverified/);if(evidence)await page.screenshot({path:join(evidence,'map-attention-source-problem.png'),fullPage:true});renameSync(join(checkout,'missing.md'),join(checkout,'map.md'));
+ renameSync(join(checkout,'map.md'),join(checkout,'missing.md'));await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^1\/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11 · stale/);assert.equal(await page.$('[data-source-preview]'),null);assert(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.disabled));assert.deepEqual(await mapNeeds(),{all:[{id:'map:'+map,count:null,ms:originalAge,unavailable:true}],admitted:1});assert.match(await page.$eval('#workspace-attention .qrow[data-sel="map:'+map+'"]',e=>e.textContent),/Map source problem.*frontier unverified/);if(evidence)await page.screenshot({path:join(evidence,'map-attention-source-problem.png'),fullPage:true});renameSync(join(checkout,'missing.md'),join(checkout,'map.md'));
  // New valid snapshots replace the summary, including zero and all resolved.
  for(let n=1;n<=11;n++)ticket(n);await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^0\/11 resolved/);assert.equal((await mapNeeds()).all[0].ms,originalAge);assert.equal((await mapNeeds()).all[0].count,11);
  // Agent work also accepts explicit owner-supplied decisions through the guarded writer.

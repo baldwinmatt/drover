@@ -43,7 +43,7 @@ try {
  assert(requests.includes('/api/run-summaries/v1'),'polling must request compact summaries');
  assert(!requests.includes('/api/runs'),'polling requested the legacy full list');
  assert(!requests.some(p=>p.endsWith('/detail/v1')),'unopened run details fetched eagerly');
- assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',e=>e.length),1,'older uncertainty vanished from attention');
+ assert.equal(await page.$$eval('#workspace-attention [data-sel="t:run_0"]',e=>e.length),1,'older uncertainty vanished from attention');
  await observePolling();
  assert(!requests.some(p=>p.endsWith('/detail/v1')),'background polling fetched details');
  // The global page excludes old attention/reference cache rows until loaded.
@@ -51,7 +51,7 @@ try {
  assert.equal(await page.$$eval('.all-runs-table tbody tr',rows=>rows.length),50);
  assert.equal(await page.$('.all-runs-table [data-run="run_0"]'),null,'old actionable cache row is outside this page');
  assert.equal(await page.$('.all-runs-table [data-run="run_3"]'),null,'history reference is outside this page');
- assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',rows=>rows.length),1,'old actionable row remains in the real queue');
+ assert.equal(await page.$$eval('#workspace-attention [data-sel="t:run_0"]',rows=>rows.length),1,'old actionable row remains in the real queue');
  assert.match(await page.$eval('#detail',e=>e.innerText),/50 shown · 50 of 56 retained runs loaded/);
  await api('/runs/run_55/archive',{anyway:true});await page.evaluate(()=>refresh(true));assert.equal(await page.$('.all-runs-table [data-run="run_55"]'),null);assert.match(await page.$eval('#detail',e=>e.innerText),/49 shown · 50 of 56 retained runs loaded/);await activate(page,'#rail [data-include-archived]');await page.waitForSelector('.all-runs-table [data-run="run_55"]');assert.equal(await page.$$eval('.all-runs-table tbody tr',rows=>rows.length),50,'Include archived preserves page membership');await api('/runs/run_55/restore',{});await activate(page,'#rail [data-include-archived]');await page.evaluate(()=>refresh(true));await page.waitForSelector('.all-runs-table [data-run="run_55"]');
  await activate(page,'#detail [data-load-more-runs]');await page.waitForSelector('.all-runs-table [data-run="run_0"]');
@@ -61,7 +61,7 @@ try {
  assert.deepEqual(await page.$$eval('.all-runs-table tbody tr',rows=>rows.map(r=>r.dataset.run)),['run_2']);
  assert.match(await page.$eval('#detail',e=>e.innerText),/1 shown · 1 of 1 retained runs loaded/);
  assert.equal(await page.$eval('#rail [data-reading-key="navigation:runs"] .meta',e=>e.textContent),'56','global navigation count is independent of the search page');
- assert.equal(await page.$$eval('#rail [data-sel="t:run_0"]',rows=>rows.length),1);
+ assert.equal(await page.$$eval('#workspace-attention [data-sel="t:run_0"]',rows=>rows.length),1);
  await setValue(page,'#filter','');await page.waitForFunction(()=>runPage?.search==='');
  // Preserve an actual server search page while observing a later real rename.
  // Its returned membership remains authoritative until the next search read.
@@ -78,9 +78,9 @@ try {
  await activate(page,'#rail .desktop-tree [data-sel="ws:old"]');await page.waitForSelector('[data-run="run_1"]',{timeout:3000});
  await activate(page,'#rail .desktop-tree [data-sel="ws:w"]');await page.waitForSelector('[data-load-more-runs]');await activate(page,'[data-load-more-runs]');await page.waitForSelector('[data-run="run_2"]');
  assert.equal(await page.$$eval('#detail [data-run]',e=>e.length),55,'pagination hid or duplicated retained history');
- await activate(page,'#rail [data-sel="t:run_0"]');await page.waitForSelector('[data-final-prompt]');
+ await activate(page,'#workspace-attention [data-sel="t:run_0"]');await page.waitForSelector('[data-final-prompt]');
  await activate(page,'#rail .desktop-tree [data-sel="ws:w"]');await page.waitForSelector('[data-run="run_55"]');
- await activate(page,'#rail [data-sel="t:run_0"]');await page.waitForSelector('[data-final-prompt]',{timeout:3000});
+ await activate(page,'#workspace-attention [data-sel="t:run_0"]');await page.waitForSelector('[data-final-prompt]',{timeout:3000});
  assert.equal(await page.$eval('[data-final-prompt]',e=>e.textContent),prompt,'cached attention details vanished on reopening');
  writeFileSync(outage,'offline');await observePolling();
  await activate(page,'#rail [data-sel="host:local"]');await page.waitForSelector('#detail [data-sel="run:run_1"]',{timeout:3000});

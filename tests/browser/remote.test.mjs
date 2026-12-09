@@ -61,7 +61,7 @@ try {
   await clickStable(page, '#rail [data-sel="host:linux"]');
   await page.waitForSelector('#detail [data-host-state="connected"]', { visible: true });
   assert.match(await page.$eval('#detail', e => e.innerText), /fakehost[\s\S]*Connected[\s\S]*spoke_/);
-  assert.match(await page.$eval('#rail', e => e.innerText), /nothing needs you/);
+  assert.match(await page.$eval('#workspace-attention', e => e.innerText), /Nothing needs your attention/);
 
   // Launch on the remote host from a workstream.
   await clickStable(page, '[data-add-project]');
@@ -87,9 +87,9 @@ try {
   // Cut the link: one warning with the number of affected runs; the run keeps its state, controls off.
   writeFileSync(down, '');
   for (const pid of readFileSync(pids, 'utf8').split('\n').filter(Boolean)) { try { process.kill(Number(pid), 'SIGKILL'); } catch {} }
-  await page.waitForSelector('#rail .qrow', { visible: true, timeout: 15000 });
-  assert.equal((await page.$$('#rail .qrow')).length, 1);
-  assert.match(await page.$eval('#rail .qrow', e => e.innerText), /Host linux unreachable · 1 run affected/);
+  await page.waitForSelector('#workspace-attention .qrow', { visible: true, timeout: 15000 });
+  assert.equal((await page.$$('#workspace-attention .qrow')).length, 1);
+  assert.match(await page.$eval('#workspace-attention .qrow', e => e.innerText), /Host linux unreachable · 1 run affected/);
   await page.waitForSelector('#detail [data-status="running"]');
   assert.equal((await page.$$('#detail [data-focus]')).length, 0, 'controls must be off');
   assert.match(await page.$eval('#detail', e => e.innerText), /Not checked/);
@@ -105,13 +105,13 @@ try {
   const qid=asked.result.content[0].text.match(/q_[a-f0-9]+/)[0];
 
   // Opening the warning shows the host with Dismiss. Dismissing clears it for this outage.
-  await page.evaluate(()=>document.querySelector('#rail .qrow').scrollIntoView({block:'nearest'}));await clickStable(page, '#rail .qrow');
+  await page.evaluate(()=>document.querySelector('#workspace-attention .qrow').scrollIntoView({block:'nearest'}));await clickStable(page, '#workspace-attention .qrow');
   await page.waitForSelector('#detail [data-dismiss-host]', { visible: true });
   assert.match(await page.$eval('#detail', e => e.innerText), /1 run on this host keeps the last known state with controls off/);
   await click('Dismiss warning');
-  await page.waitForFunction(() => !document.querySelector('#rail .qrow'), { timeout: 15000 });
+  await page.waitForFunction(() => !document.querySelector('#workspace-attention .qrow'), { timeout: 15000 });
   await sleep(2500);
-  assert.equal((await page.$$('#rail .qrow')).length, 0, 'a dismissed warning must not return during the same outage');
+  assert.equal((await page.$$('#workspace-attention .qrow')).length, 0, 'a dismissed warning must not return during the same outage');
   assert.match(await page.$eval('#rail [data-sel="host:linux"]', e => e.innerText), /Unreachable/);
 
   // The launch form will not offer an unreachable host.
@@ -124,9 +124,9 @@ try {
   await page.waitForFunction(() => /Connected/.test(document.querySelector('#rail [data-sel="host:linux"]').innerText), { timeout: 15000 });
   await page.waitForSelector(`#detail .item[data-run="${runId}"] [data-verification="verified"]`, { timeout: 15000 });
 
-  await page.waitForSelector(`#rail [data-sel="q:${qid}"]`,{timeout:15000});await page.evaluate(id=>document.querySelector(`#rail [data-sel="q:${id}"]`).scrollIntoView({block:'nearest'}),qid);await clickStable(page, `#rail [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
+  await page.waitForSelector(`#workspace-attention [data-sel="q:${qid}"]`,{timeout:15000});await page.evaluate(id=>document.querySelector(`#workspace-attention [data-sel="q:${id}"]`).scrollIntoView({block:'nearest'}),qid);await clickStable(page, `#workspace-attention [data-sel="q:${qid}"]`);await page.waitForSelector('#questions [data-status="waiting"]');await click('blue');
   const answer=await tool('drover_get_answer',{question_id:qid,wait_seconds:10});assert.equal(answer.result.isError,false);assert.match(answer.result.content[0].text,/blue/);
-  await page.waitForFunction(id=>!document.querySelector(`#rail [data-sel="q:${id}"]`),{timeout:15000},qid);
+  await page.waitForFunction(id=>!document.querySelector(`#workspace-attention [data-sel="q:${id}"]`),{timeout:15000},qid);
 
   assert.deepEqual(errors, [], 'page raised JavaScript errors');
   console.log('remote browser test passed');

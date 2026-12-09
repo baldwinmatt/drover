@@ -60,9 +60,6 @@ try {
  assert.equal(tree.need,'● 1');
  const quiet=await page.$eval('#rail .row.ws .need',e=>{const s=getComputedStyle(e);return {bg:s.backgroundColor,color:s.color};});
  assert.equal(quiet.bg,'rgba(0, 0, 0, 0)','the need marker has no filled badge');
- // Needs-you section count takes its tone colour (rail .sec data-tone has CSS).
- const secTone=await page.evaluate(()=>{const e=document.querySelector('#rail .sec [data-tone]'),probe=document.createElement('span');probe.style.color='var(--'+(e.dataset.tone==='info'?'info':e.dataset.tone)+')';document.body.append(probe);const r={tone:e.dataset.tone,own:getComputedStyle(e).color,want:getComputedStyle(probe).color,muted:(probe.style.color='var(--muted)',getComputedStyle(probe).color)};probe.remove();return r;});
- if(secTone.tone!=='muted')assert.equal(secTone.own,secTone.want,'.sec data-tone colours the count');
 
  // Muted Finished/Archived toggles keep their text.
  assert.deepEqual(await page.$$eval('#rail [data-run-group]',els=>els.map(e=>e.textContent)),['Finished (1)','Archived (1)']);

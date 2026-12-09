@@ -135,16 +135,16 @@ try {
   const mcp = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', join(dir, 'hub.sock'), '--run', runId], { stdio: ['pipe', 'pipe', 'inherit'] });
   const reply = new Promise(res => { let buf = ''; mcp.stdout.on('data', d => { buf += d; if (buf.includes('\n')) res(JSON.parse(buf.split('\n')[0])); }); });
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question: 'Which color?', choices: ['red', 'blue'] } } }) + '\n');
-  await page.waitForSelector('#rail .qrow', { visible: true, timeout: 15000 });
-  assert.match(await page.$eval('#rail', e => e.innerText), /NEEDS YOU[\s\S]*Question[\s\S]*Which color\?/i);
-  await clickStable(page, '#rail .qrow');
+  await page.waitForSelector('#workspace-attention .qrow', { visible: true, timeout: 15000 });
+  assert.match(await page.$eval('#workspace-attention', e => e.innerText), /NEEDS YOU[\s\S]*Question[\s\S]*Which color\?/i);
+  await clickStable(page, '#workspace-attention .qrow');
   await page.waitForSelector('#questions [data-status="waiting"]', { visible: true });
   assert.match(await page.$eval('#questions', e => e.innerText), /Waiting for owner[\s\S]*Which color\?/);
   await click('blue');
   const answer = await reply;
   assert.match(answer.result.content[0].text, /blue/);
   // Delivered clears the item from Needs you; the confirmation stays on the run.
-  await page.waitForFunction(() => !document.querySelector('#rail .qrow'), { timeout: 15000 });
+  await page.waitForFunction(() => !document.querySelector('#workspace-attention .qrow'), { timeout: 15000 });
   await clickStable(page, `#rail [data-sel="run:${runId}"]`);
   await page.waitForSelector('#questions [data-status="delivered"]', { timeout: 15000 });
   assert.match(await page.$eval('#questions', e => e.innerText), /Delivered[\s\S]*Answer: blue/);

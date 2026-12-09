@@ -44,12 +44,12 @@ try{
  const waitHeld=async()=>{const deadline=Date.now()+10000;while(!heldPreviews.length){assert(Date.now()<deadline);await new Promise(r=>setTimeout(r,10));}};
  // Project setup sections are collapsed by default; this test works inside them.
 await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
- const queue=()=>page.$$eval('#rail .qrow',rows=>rows.map(r=>r.dataset.sel));
- assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext']);assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);
+ const queue=()=>page.evaluate(()=>queue().map(n=>n.id));
+ assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext']);assert.equal(await page.evaluate(()=>allNeeds().filter(n=>!admitted(n)).length),1);
  // Project priority does not override the questions' workstream priority.
  if(!await page.$('#rail [data-sel="ws:wpark"]')) await click('[data-tog="p"]');await click('#rail [data-sel="ws:wpark"]');await click('[aria-label="Raise workstream priority"]');await page.waitForSelector('[data-priority="later"]');await click('[aria-label="Raise workstream priority"]');await page.waitForSelector('[data-priority="next"]');
  assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext','q:qpark']);assert.match(await page.$eval('#queue-toast',e=>e.innerText),/5 in Needs you \(\+1\)/);
- await click('[aria-label="Lower workstream priority"]');await page.waitForSelector('[data-priority="later"]');assert.equal((await queue()).length,4);assert.match(await page.$eval('#hidden-needs',e=>e.innerText),/1 items hidden/);
+ await click('[aria-label="Lower workstream priority"]');await page.waitForSelector('[data-priority="later"]');assert.equal((await queue()).length,4);assert.equal(await page.evaluate(()=>allNeeds().filter(n=>!admitted(n)).length),1);
  // Phone cards are globally ordered and do not depend on desktop expansion.
  await page.setViewport({width:390,height:844});await page.evaluate(()=>{open.clear();render();});
  assert.deepEqual(await page.$$eval('.phone-workstream',rows=>rows.map(r=>r.dataset.sel)),['ws:wnow','ws:wbnow','ws:wnext','ws:wpark']);
@@ -59,7 +59,7 @@ await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.
  setOutage(true);await page.evaluate(()=>refresh(true));assert.equal((await queue()).at(-1),'host:local');assert.equal((await queue()).filter(x=>x==='host:local').length,1);
  await page.evaluate(async()=>{for(const w of D.workstreams) await post('/workstreams/'+w.id+'/priority',{priority:'parked'});await refresh(true);});assert.deepEqual(await queue(),['host:local']);
  await click('#rail [data-sel="host:local"]');assert.match(await page.$eval('#detail',e=>e.innerText),/4 runs affected/);const firstOutage=await page.evaluate(()=>D.panes.outage);assert.deepEqual(await page.$$eval('#detail a[data-sel^="run:"]',e=>e.map(x=>x.dataset.sel).sort()),['run:rnow','run:rnext','run:rpark','run:runcertain'].sort());await click('[data-dismiss-host]');await page.waitForFunction(()=>D.panes.outage.dismissed);await page.reload();await page.waitForSelector('#project-name');assert.deepEqual(await queue(),[]);assert.equal(await page.evaluate(()=>D.panes.outage.id),firstOutage.id);
- const otherView=await browser.newPage();await otherView.goto(`http://127.0.0.1:${port}/#host:local`);await otherView.waitForSelector('#project-name');assert.equal(await otherView.$('#rail .qrow[data-sel="host:local"]'),null);assert.equal(await otherView.evaluate(()=>D.panes.outage.id),firstOutage.id);assert.equal(await otherView.evaluate(()=>D.panes.outage.dismissed),true);await otherView.close();
+ const otherView=await browser.newPage();await otherView.goto(`http://127.0.0.1:${port}/#host:local`);await otherView.waitForSelector('#project-name');assert.equal(await otherView.$('#workspace-attention .qrow[data-sel="host:local"]'),null);assert.equal(await otherView.evaluate(()=>D.panes.outage.id),firstOutage.id);assert.equal(await otherView.evaluate(()=>D.panes.outage.dismissed),true);await otherView.close();
  setOutage(false);await page.evaluate(()=>refresh(true));setOutage(true);await page.evaluate(()=>refresh(true));assert.deepEqual(await queue(),['host:local']);assert.notEqual(await page.evaluate(()=>D.panes.outage.id),firstOutage.id);setOutage(false);await page.evaluate(()=>refresh(true));assert.deepEqual(await queue(),[]);
  await page.evaluate(async()=>{for(const [id,priority] of [['wnow','now'],['wnext','next'],['wpark','later'],['wbnow','now']]) await post('/workstreams/'+id+'/priority',{priority});await refresh(true);});
  await page.evaluate(()=>go('proj:p'));

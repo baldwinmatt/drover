@@ -92,27 +92,7 @@ try {
  });
  check('independent rail insertion',railPositions.after.rail,railPositions.before.rail);
  check('rail insertion retains detail',railPositions.after.detail,railPositions.before.detail);
- // Both nodes come from the real rail renderer and deliberately share navigation
- // identity. Their reading/focus identity must keep each presentation independent.
- const duplicateMap=await page.evaluate(({project,ws})=>{
-  const p=proj(project),map={id:'reading-duplicate-map',project_id:project,default_workstream_id:ws,source:{host:'local',path:'reading-map.md'},snapshot:{title:'Reading presentation map',tickets:[{number:1,title:'Synthetic ticket',kind:'build',status:'open',blockers:[]}]},attention_since_ms:1,unavailable:null};
-  const filler=(side,i)=>({...p,id:'duplicate-'+side+'-'+i,name:'Reading '+side+' '+i});D.projects=[...Array.from({length:35},(_,i)=>filler('before',i)),p,...Array.from({length:35},(_,i)=>filler('after',i))];D.planning.maps.push(map);open.add(project);panelGroupPreferences.set('map-tree:workstream:'+ws,true);render();
-  const semantic='map:'+map.id,treeSelector='#rail .desktop-tree .row.map[data-sel="'+semantic+'"]',attentionSelector='#rail .qrow[data-sel="'+semantic+'"]',rail=document.querySelector('#rail');
-  const locate=()=>{const tree=document.querySelector(treeSelector),attention=document.querySelector(attentionSelector);if(!tree||!attention)throw Error('both actual map presentations required');return {tree,attention};};
-  const first=locate();first.tree.scrollIntoView({block:'start'});first.tree.focus({preventScroll:true});const before={top:first.tree.getBoundingClientRect().top,scrollTop:rail.scrollTop,occurrences:document.querySelectorAll('#rail [data-sel="'+semantic+'"]').length,attentionTop:first.attention.getBoundingClientRect().top};
-  render();let current=locate();const unchanged={top:current.tree.getBoundingClientRect().top,focused:document.activeElement===current.tree};
-  D.projects.unshift(filler('insert',0));render();current=locate();const changed={top:current.tree.getBoundingClientRect().top,focused:document.activeElement===current.tree};
-  map.snapshot.tickets[0].status='resolved';render();const remaining=document.querySelector(treeSelector),withoutAttention={top:remaining.getBoundingClientRect().top,focused:document.activeElement===remaining,attentionAbsent:!document.querySelector(attentionSelector)};
-  map.snapshot.tickets[0].status='open';render();current=locate();const returned={top:current.tree.getBoundingClientRect().top,focused:document.activeElement===current.tree};
-  current.attention.scrollIntoView({block:'start'});current.attention.focus({preventScroll:true});const attentionBefore=current.attention.getBoundingClientRect().top;render();current=locate();
-  return {before,unchanged,changed,withoutAttention,returned,attentionBefore,attentionAfter:current.attention.getBoundingClientRect().top,attentionFocused:document.activeElement===current.attention,semanticIds:[current.tree.dataset.sel,current.attention.dataset.sel],semantic};
- },{project,ws});
- assert.equal(duplicateMap.before.occurrences,2);assert(duplicateMap.before.scrollTop>500);assert(duplicateMap.before.attentionTop<0);
- check('lower map occurrence unchanged refresh',duplicateMap.unchanged.top,duplicateMap.before.top);assert(duplicateMap.unchanged.focused,'lower map occurrence retains focus');
- check('lower map occurrence insertion above',duplicateMap.changed.top,duplicateMap.before.top);assert(duplicateMap.changed.focused,'changed lower map occurrence retains focus');
- check('lower map occurrence attention removal',duplicateMap.withoutAttention.top,duplicateMap.before.top);assert(duplicateMap.withoutAttention.attentionAbsent&&duplicateMap.withoutAttention.focused,'removing attention keeps tree presentation focus');
- check('lower map occurrence attention return',duplicateMap.returned.top,duplicateMap.before.top);assert(duplicateMap.returned.focused,'returning attention keeps tree presentation focus');
- check('attention map occurrence unchanged refresh',duplicateMap.attentionAfter,duplicateMap.attentionBefore);assert(duplicateMap.attentionFocused,'attention map occurrence retains focus');assert.deepEqual(duplicateMap.semanticIds,[duplicateMap.semantic,duplicateMap.semantic],'navigation identity remains shared');
+ // The rail holds each map once now (Needs you left the rail), so the two-presentation case no longer exists.
  await page.evaluate(()=>refresh(true));
  await probe('desktop');await probe('phone');await probe('phone-document');
  assert.deepEqual(errors,[],'guarded request or page errors');assert.deepEqual(failures,[],'reading position changed');

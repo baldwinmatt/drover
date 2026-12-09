@@ -53,7 +53,7 @@ try {
   await page.emulateMediaFeatures([{name:'prefers-color-scheme',value:theme}]);
   await page.evaluate(()=>go('ws:wa'));await page.waitForSelector('.workspace-grid');
   assert.equal(await page.$eval('html',e=>getComputedStyle(e).getPropertyValue('--accent').trim()),theme==='light'?'#4a53d6':'#f2b84b');
-  assert(await page.$eval('#workspace-attention',e=>e.getBoundingClientRect().height>0));assert.equal(await page.$$eval('#rail .qrow[data-sel^="q:"]',els=>els.length),1,'batch remains one attention item');
+  assert(await page.$eval('#workspace-attention',e=>e.getBoundingClientRect().height>0));assert.equal(await page.$$eval('#workspace-attention .qrow[data-sel^="q:"]',els=>els.length),1,'batch remains one attention item');
   assert.equal(await page.$$eval('#workspace-attention .qrow[data-sel^="q:"]',els=>els.length),1,'workspace shows the real batch queue');
   assert.equal(await page.$eval('.workspace-heading h2',e=>e.textContent),'Implementation');await page.waitForFunction(()=>runPage?.scope===runListScope()&&refreshing===0);assert.equal(await page.$('#rail [data-reading-key="navigation:runs"] .meta'),null,'a scoped run total is never presented as the global count');
   assert.equal(await page.$eval('[data-artifact="desktop-link"] a',e=>e.href),'https://example.com/reference');

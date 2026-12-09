@@ -123,7 +123,7 @@ try {
   D.runs=D.runs.slice(0,1);D.panes={error:{message:'offline'},outage:{id:'singular',started_ms:1,dismissed:false},affected_run_ids:[D.runs[0].id]};
   go('host:local');
  });
- assert.match(await a.$eval('#rail [data-sel="host:local"]',e=>e.textContent),/1 run affected/);
+ assert.match(await a.$eval('#workspace-attention [data-sel="host:local"]',e=>e.textContent),/1 run affected/);
  assert.match(await a.$eval('#detail',e=>e.textContent),/1 run affected/);
  await a.evaluate(()=>refresh(true));
  await a.evaluate(async()=>{go('ws:wb');await changePriority(1);});
