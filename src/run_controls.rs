@@ -10,6 +10,12 @@ pub enum Action {
     Interrupt,
     Exit,
 }
+impl Action {
+    /// Exit alone reaches an archived run: its process may still be live.
+    pub fn reaches_archived_run(self) -> bool {
+        self == Self::Exit
+    }
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -435,7 +441,7 @@ pub(crate) fn capability_on_platform(
     }
     // Exit alone reaches an archived run: its process may still be live (Archive
     // unverified), and the same proofs below apply.
-    if run.archived_ms.is_some() && action != Action::Exit {
+    if run.archived_ms.is_some() && !action.reaches_archived_run() {
         return Capability::disabled("Restore this archived run first");
     }
     if run.exited_ms.is_some() {
@@ -638,7 +644,7 @@ impl Store {
         let run = &self.data.runs[index];
         self.data.ensure_active_workstream(&run.workstream_id)?;
         ensure!(
-            (attempt.action == Action::Exit || run.archived_ms.is_none())
+            (attempt.action.reaches_archived_run() || run.archived_ms.is_none())
                 && run.exited_ms.is_none(),
             "archived or exited run cannot receive input"
         );

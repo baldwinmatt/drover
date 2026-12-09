@@ -4466,7 +4466,7 @@ impl Hub {
                 Identity::of(latest, expected.cli_version.clone())
                     .with_process(expected.process.clone())
                     == expected
-                    && (action == Action::Exit || latest.archived_ms.is_none()),
+                    && (action.reaches_archived_run() || latest.archived_ms.is_none()),
                 "Run changed after native observation"
             );
             if let Some(guard) = auto_guard {
@@ -5213,18 +5213,33 @@ impl Hub {
     pub(crate) async fn finish_exits(&self) {
         use crate::state::PaneClose;
         let ids: Vec<String> = {
+            let now = crate::state::now_ms();
             let store = self.store.lock().unwrap();
             store
                 .data
                 .runs
                 .iter()
                 .filter(|r| {
-                    r.host == LOCAL_HOST && r.closed_by_exit() && r.exit_closure.is_none()
+                    // Only a recent exit is finished here: closing the panes of runs
+                    // exited long ago, before this existed, is never Drover's call.
+                    r.exit_closure.is_none()
+                        && r.host == LOCAL_HOST
+                        && r.exited_ms
+                            .is_some_and(|t| now.saturating_sub(t) < EXIT_FINISH_WINDOW_MS)
+                        && r.closed_by_exit()
                 })
                 .map(|r| r.id.clone())
                 .collect()
         };
         self.settle_stale_closings().await;
+        if ids.is_empty() {
+            return;
+        }
+        // One snapshot serves the whole tick. An unreadable one proves nothing:
+        // nothing is closed or recorded, and the next poll looks again.
+        let Ok(panes) = self.herdr.panes().await else {
+            return;
+        };
         for id in ids {
             let guard = self.interactions.lock().await;
             let Ok(run) = self.recorded_run(&id) else {
@@ -5243,11 +5258,6 @@ impl Hub {
             if self.endpoint_for_run(&run).is_err() {
                 continue;
             }
-            // An unreadable snapshot proves nothing: nothing is closed or recorded,
-            // and the next poll looks again.
-            let Ok(panes) = self.herdr.panes().await else {
-                continue;
-            };
             let pane = run
                 .pane_id
                 .as_deref()
@@ -5284,30 +5294,22 @@ impl Hub {
                 }
             };
             drop(guard);
-            let blocked = if closed == PaneClose::Closed {
+            let blocked = if closed != PaneClose::Closed {
+                Some(detail.clone())
+            } else if run.archived_ms.is_some() {
                 None
             } else {
-                Some(detail.clone())
-            };
-            let blocked = match blocked {
-                Some(reason) => Some(reason),
-                None if run.archived_ms.is_some() => None,
-                None => self
-                    .archive_run(&id, !(run.proven_never_started() && run.source_release_pending()))
+                let anyway = !(run.proven_never_started() && run.source_release_pending());
+                self.archive_run(&id, anyway)
                     .await
                     .err()
-                    .map(|error| format!("{error:#}")),
+                    .map(|error| format!("{error:#}"))
             };
-            let mut store = self.store.lock().unwrap();
-            let saved = store
-                .settle_exit_closure(&id, closed, &detail, blocked)
-                .and_then(|()| {
-                    if run.archived_ms.is_some() && closed == PaneClose::Closed {
-                        store.clear_unverified_archive(&id)
-                    } else {
-                        Ok(())
-                    }
-                });
+            let saved = self
+                .store
+                .lock()
+                .unwrap()
+                .settle_exit_closure(&id, closed, &detail, blocked);
             if let Err(error) = saved {
                 eprintln!("could not record the pane close outcome: {error:#}");
             }
@@ -8028,6 +8030,8 @@ fn tracks_local_pane(r: &Run, pane: &Pane, session: &str) -> bool {
 
 /// How often each remote host is checked.
 const HOST_POLL: Duration = Duration::from_secs(2);
+/// A verified exit is finished (pane closed, run archived) only while it is this recent.
+const EXIT_FINISH_WINDOW_MS: u64 = 10 * 60_000;
 
 /// Keep every link checked, and reconcile uncertain launches once it is back.
 async fn monitor(hub: Arc<Hub>) {
@@ -17294,7 +17298,7 @@ esac
                 .lock()
                 .unwrap()
                 .update_run(&self.run, |r| {
-                    r.exited_ms = Some(1);
+                    r.exited_ms = Some(crate::state::now_ms());
                     r.control_actions.push(Attempt {
                         request_id: "exit-1".into(),
                         action: Action::Exit,
