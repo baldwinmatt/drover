@@ -33,6 +33,12 @@ try {
  await setup([run('done',{completed_ms:5,completion_outcome:'succeeded'})]);
  let r=await page.evaluate(()=>({ids:queue().map(n=>n.id),tone:needTone(queue()[0]),row:attentionRow(queue()[0],'attention'),title:document.title}));
  assert.deepEqual(r.ids,['fin:done']);assert.equal(r.tone,'info');assert.match(r.row,/Finished/);assert.match(r.row,/Clears when you acknowledge it/);assert.equal(r.title,'Drover (1)');
+ // A verified pane gets a Focus pane button on its queue row; an unverified one does not.
+ await page.evaluate(()=>{D.runs[0].verification={state:'verified',controls:['focus']};});
+ assert.match(await page.evaluate(()=>attentionRow(queue()[0],'attention')),/data-focus="done"[^>]*>Focus pane/);
+ await page.evaluate(()=>{D.runs[0].verification={state:'verified',controls:[]};});
+ assert.doesNotMatch(await page.evaluate(()=>attentionRow(queue()[0],'attention')),/data-focus/);
+ await page.evaluate(()=>{D.runs[0].verification={state:'verified'};});
  // Selecting a Finished item opens its run (the synthetic run is too bare for the real panel, so stub it), not an empty pane.
  await page.evaluate(()=>{window.__rp=runPanel;runPanel=r=>'RUN PANEL '+r.id;sel='fin:done';render();});
  assert.match(await page.$eval('#detail',e=>e.innerText),/RUN PANEL done/);
