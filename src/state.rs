@@ -1213,6 +1213,23 @@ impl Store {
                     "Source launch stopped before any Herdr launch attempt; nothing started".into();
                 dirty = true;
             }
+            // Before the line-limit refusal was classified, a refused fresh start
+            // was stored as Unknown. Herdr rejects such a line before queuing
+            // input, so the recorded refusal proves nothing reached the shell.
+            if r.status == RunStatus::Unknown
+                && r.continuations.is_empty()
+                && r.agent_session.is_none()
+                && r.detail.contains("`herdr agent start`")
+                && crate::herdr::is_line_limit_refusal(&r.detail)
+            {
+                r.status = RunStatus::Failed;
+                r.start_refused_before_input = true;
+                r.detail = format!(
+                    "Launch refused before any input reached the shell: {}",
+                    r.detail.trim_start_matches("Launch outcome unknown: ")
+                );
+                dirty = true;
+            }
             if r.status == RunStatus::Launching {
                 r.status = RunStatus::Unknown;
                 r.awaiting_owner = None;
@@ -4357,6 +4374,21 @@ mod tests {
             .remove("start_refused_before_input");
         let old: Run = serde_json::from_value(value).unwrap();
         assert!(!old.start_refused_before_input);
+    }
+
+    #[test]
+    fn a_legacy_unknown_line_limit_refusal_is_settled_as_never_started_on_open() {
+        let (dir, mut s, run, _) = batch_fixture();
+        s.update_run(&run, |r| {
+            r.status = RunStatus::Unknown;
+            r.detail = "Launch outcome unknown: `herdr agent start` on session 'default' failed (exit 1): input contains a 1207-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry".into();
+        })
+        .unwrap();
+        drop(s);
+        let s = Store::open(state_path(dir.path())).unwrap();
+        let r = s.data.runs.iter().find(|r| r.id == run).unwrap();
+        assert!(r.proven_never_started());
+        assert!(r.detail.starts_with("Launch refused before any input"));
     }
 
     #[test]
