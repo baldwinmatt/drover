@@ -1154,16 +1154,21 @@ fn read_open(file: &mut std::fs::File) -> Result<LedgerRead> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if let Some(id) = tombstone_of(&line) {
-            result.deleted.insert(id);
-            continue;
-        }
+        // Nearly every line is an event, so parse as one first; only a line
+        // that is not an event is tried as a tombstone.
         match serde_json::from_slice(&line) {
             Ok(event) => result.events.push(event),
-            // A crash may tear a UTF-8 code point in the final record. Decode
-            // each complete record independently so prior outcomes survive.
-            Err(_) if !line.ends_with(b"\n") => break,
             Err(error) => {
+                if let Some(id) = tombstone_of(&line) {
+                    result.deleted.insert(id);
+                    continue;
+                }
+                // A crash may tear a UTF-8 code point in the final record.
+                // Decode each complete record independently so prior outcomes
+                // survive.
+                if !line.ends_with(b"\n") {
+                    break;
+                }
                 result.skipped_records += 1;
                 log_skipped_record(&line, line_number, &error);
             }

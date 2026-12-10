@@ -333,13 +333,14 @@ fn build(
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            if crate::ledger::tombstone_of(&line).is_some() {
-                continue;
-            }
+            // Parse as an event first; only a non-event line is checked for a
+            // tombstone, which is expected and not an incomplete read.
             let event: LedgerEvent = match serde_json::from_slice(&line) {
                 Ok(e) => e,
                 Err(_) => {
-                    incomplete = true;
+                    if crate::ledger::tombstone_of(&line).is_none() {
+                        incomplete = true;
+                    }
                     continue;
                 }
             };
