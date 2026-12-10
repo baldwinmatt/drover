@@ -4,7 +4,7 @@ Drover tracks a developer’s coding-agent work and the results it produces. It 
 
 ## Git history
 
-Keep `main` linear. Land work by rebase or cherry-pick so history is a straight line; never create merge commits. When fanning out to worktree branches, cherry-pick each branch's commits onto `main` in order.
+Keep `main` linear. Land work by rebase and fast-forward merge, or by cherry-pick, so history is a straight line; never create merge commits. When fanning out to worktree branches, rebase each branch onto `main` and fast-forward, or cherry-pick its commits in order.
 
 ## Agent skills
 
