@@ -60,7 +60,7 @@ Takes one attention item out of the queue without clearing its cause. The item l
 A machine where agent runs execute: the hub's own machine (host `local`) or a remote machine managed through a spoke over SSH.
 
 **Ledger**  
-The append-only `ledger.jsonl` history of owner-visible events. It feeds history and recovery, and with the registry it is the durable record; `state.json` remains authoritative for current work but is disposable.
+The append-only `ledger.jsonl` history of owner-visible events. It feeds history and recovery, and with the registry it is the durable record; `state.json` remains authoritative for current work but is disposable. It is never rewritten: deleting a history entry appends a tombstone that hides the entry from readers, history and `recover --ledger`, and the entry's text stays on disk (delete hides; it never erases).
 
 **Owner data**  
 The files the owner authors or the settings dialog edits: connection configuration, behaviour settings and the registry. Losing them loses the owner's choices.

@@ -732,8 +732,6 @@ pub enum Response {
     },
     LedgerDeleted {
         ok: bool,
-        purge_pending: bool,
-        message: Option<String>,
     },
     Ledger {
         ok: bool,
@@ -7070,11 +7068,7 @@ impl Hub {
             },
             Request::DeleteLedgerEvent { event_id } => {
                 match self.store.lock().unwrap().delete_ledger_event(&event_id) {
-                    Ok(message) => Response::LedgerDeleted {
-                        ok: true,
-                        purge_pending: message.is_some(),
-                        message,
-                    },
+                    Ok(()) => Response::LedgerDeleted { ok: true },
                     Err(e) => err(e),
                 }
             }

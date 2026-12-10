@@ -30,6 +30,20 @@ pub struct LedgerEvent {
     pub reference: Option<String>,
     pub outcome: Option<String>,
 }
+/// Appended when the owner deletes a history entry. The ledger is never
+/// rewritten: readers hide every event whose id a tombstone names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tombstone {
+    pub deleted: String,
+    pub at_ms: u64,
+}
+/// The deleted event id, if `line` is a tombstone record.
+pub(crate) fn tombstone_of(line: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Tombstone>(line)
+        .ok()
+        .map(|t| t.deleted)
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PushProvenance {
     pub report_id: String,
@@ -1103,8 +1117,11 @@ fn regular(mut options: std::fs::OpenOptions, path: &Path) -> Result<std::fs::Fi
 
 #[derive(Default)]
 pub(crate) struct LedgerRead {
+    /// Events not hidden by a tombstone.
     pub events: Vec<LedgerEvent>,
     pub skipped_records: usize,
+    /// Every id a tombstone names, including ids with no surviving event.
+    pub deleted: BTreeSet<String>,
 }
 
 fn log_skipped_record(line: &[u8], number: usize, error: &serde_json::Error) {
@@ -1137,6 +1154,10 @@ fn read_open(file: &mut std::fs::File) -> Result<LedgerRead> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        if let Some(id) = tombstone_of(&line) {
+            result.deleted.insert(id);
+            continue;
+        }
         match serde_json::from_slice(&line) {
             Ok(event) => result.events.push(event),
             // A crash may tear a UTF-8 code point in the final record. Decode
@@ -1149,6 +1170,13 @@ fn read_open(file: &mut std::fs::File) -> Result<LedgerRead> {
         }
     }
     Ok(result)
+}
+
+/// `read_open` with tombstoned events removed, for readers.
+fn read_visible(file: &mut std::fs::File) -> Result<LedgerRead> {
+    let mut read = read_open(file)?;
+    read.events.retain(|e| !read.deleted.contains(&e.id));
+    Ok(read)
 }
 
 fn open_existing(path: &Path) -> Result<Option<std::fs::File>> {
@@ -1172,7 +1200,7 @@ pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
 
 pub(crate) fn read_with_count(path: &Path) -> Result<LedgerRead> {
     match open_existing(path)? {
-        Some(mut file) => read_open(&mut file),
+        Some(mut file) => read_visible(&mut file),
         None => Ok(LedgerRead::default()),
     }
 }
@@ -1224,7 +1252,7 @@ fn still_authoritative(file: &std::fs::File, path: &Path) -> Result<()> {
 }
 /// The same verified descriptor is used for repair, dedupe and append. A broken
 /// ledger path leaves the state outbox intact instead of blocking owner actions.
-pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -> Result<()> {
+pub fn flush(path: &Path, pending: &[LedgerEvent]) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     let mut file = regular(options, path)?;
@@ -1233,7 +1261,7 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
     let existing = read_open(&mut file)?;
     let mut ids: BTreeSet<_> = existing.events.into_iter().map(|e| e.id).collect();
     for event in pending {
-        if deleted.contains(&event.id) || !ids.insert(event.id.clone()) {
+        if !ids.insert(event.id.clone()) {
             continue;
         }
         let mut line = serde_json::to_vec(event)?;
@@ -1247,38 +1275,34 @@ pub fn flush(path: &Path, pending: &[LedgerEvent], deleted: &BTreeSet<String>) -
     crate::sync_parent(path)
 }
 
-/// Remove all pending IDs in one replacement, preserving unparseable bytes.
-pub(crate) fn purge(path: &Path, ids: &BTreeSet<String>) -> Result<()> {
-    let Some(mut source) = open_existing(path)? else {
-        return Ok(());
-    };
-    if !find_record(&mut source, |id| ids.contains(id))? {
-        return Ok(());
-    }
-    source.rewind()?;
-    let mut reader = BufReader::new(&source);
-    let tmp = path.with_extension(format!("jsonl.{}.tmp", crate::random_hex(12)));
+/// Append a tombstone for each id not already tombstoned. Never rewrites the
+/// ledger: the file only grows. Returns once the records are on disk.
+pub(crate) fn tombstone<'a>(path: &Path, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    let mut file = regular(options, &tmp)?;
-    let result = (|| -> Result<()> {
-        let mut line = vec![];
-        while reader.read_until(b'\n', &mut line)? != 0 {
-            if !serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| ids.contains(&e.id)) {
-                // Preserve every other byte, including undecodable complete lines.
-                file.write_all(&line)?;
-            }
-            line.clear();
+    options.read(true).append(true).create(true);
+    let mut file = regular(options, path)?;
+    still_authoritative(&file, path)?;
+    repair_tail(&mut file)?;
+    let mut known = read_open(&mut file)?.deleted;
+    for id in ids {
+        if !known.insert(id.clone()) {
+            continue;
         }
-        file.sync_all()?;
-        still_authoritative(&source, path)?;
-        std::fs::rename(&tmp, path)?;
-        crate::sync_parent(path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+        let mut line = serde_json::to_vec(&Tombstone {
+            deleted: id.clone(),
+            at_ms: now_ms(),
+        })?;
+        line.push(b'\n');
+        file.write_all(&line)?;
     }
-    result
+    file.sync_all()?;
+    still_authoritative(&file, path)?;
+    crate::sync_parent(path)
+}
+
+/// The ids the ledger at `path` has tombstoned.
+pub(crate) fn tombstones(path: &Path) -> Result<BTreeSet<String>> {
+    read_with_count(path).map(|read| read.deleted)
 }
 
 #[cfg(test)]
@@ -1311,7 +1335,7 @@ mod tests {
         s.delete_ledger_event(&id).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.windows(bad.len()).any(|w| w == bad));
-        let history = crate::history::read(&path, &s.data.ledger_deleted, &p.id, &w.id);
+        let history = crate::history::read(&path, &s.history_deletions(), &p.id, &w.id);
         assert_eq!(history.status, crate::history::HistoryStatus::Incomplete);
         assert!(crate::recovery::recover(&path).unwrap().events > 0);
     }
@@ -1336,9 +1360,62 @@ mod tests {
         let read = read_with_count(&path).unwrap();
         assert_eq!(read.skipped_records, 0);
         assert!(read.events.iter().any(|e| e.kind == "run_moved"));
-        let history = crate::history::read(&path, &s.data.ledger_deleted, &p.id, &w.id);
+        let history = crate::history::read(&path, &s.history_deletions(), &p.id, &w.id);
         assert_eq!(history.status, crate::history::HistoryStatus::Ready);
         assert!(format!("{:?}", history.entries).contains("Run moved into this workstream"));
+    }
+
+    #[test]
+    fn deleting_appends_a_tombstone_and_never_rewrites_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut s = Store::open(&state).unwrap();
+        s.create_project("Secret").unwrap();
+        let id = s.ledger_events().unwrap()[0].id.clone();
+        let path = s.ledger_path();
+        let before = std::fs::read(&path).unwrap();
+        s.delete_ledger_event(&id).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(&before), "the ledger only grows");
+        assert!(
+            String::from_utf8_lossy(&after).contains("Secret"),
+            "delete hides; it does not erase"
+        );
+        assert!(s.ledger_events().unwrap().is_empty());
+        // Losing state.json cannot bring the entry back.
+        std::fs::remove_file(&state).unwrap();
+        let reopened = Store::open(&state).unwrap();
+        assert!(reopened.ledger_events().unwrap().is_empty());
+        let outline = crate::recovery::recover(&path).unwrap();
+        assert_eq!(outline.events, 0);
+        assert_eq!(outline.skipped_records, 0);
+        assert!(outline.projects.is_empty());
+        // Deleting twice is quiet and appends nothing.
+        let mut again = reopened;
+        again.delete_ledger_event(&id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn legacy_ledger_deleted_ids_become_tombstones_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut s = Store::open(&state).unwrap();
+        s.create_project("Old").unwrap();
+        let id = s.ledger_events().unwrap()[0].id.clone();
+        drop(s);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        json["ledger_deleted"] = serde_json::json!([id]);
+        std::fs::write(&state, serde_json::to_vec(&json).unwrap()).unwrap();
+        let s = Store::open(&state).unwrap();
+        let ledger = s.ledger_path();
+        let s = s.with_ledger_path(ledger.clone());
+        assert!(s.ledger_events().unwrap().is_empty());
+        assert!(tombstones(&ledger).unwrap().contains(&id));
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(rewritten.get("ledger_deleted").is_none());
     }
 
     #[test]
@@ -1348,7 +1425,7 @@ mod tests {
         s.create_project("P").unwrap();
         for id in ["event_missing", "reports:123"] {
             assert!(s.delete_ledger_event(id).is_err());
-            assert!(!s.data.ledger_deleted.contains(id));
+            assert!(!s.history_deletions().contains(id));
         }
     }
 
@@ -1535,7 +1612,7 @@ mod tests {
             .unwrap()
             .write_all(b"{\"id\":\"unfinished")
             .unwrap();
-        flush(&ledger, std::slice::from_ref(&event), &BTreeSet::new()).unwrap();
+        flush(&ledger, std::slice::from_ref(&event)).unwrap();
         assert_eq!(read(&ledger).unwrap().len(), 1);
         s.delete_ledger_event(&event.id).unwrap();
         drop(s);
@@ -1553,11 +1630,11 @@ mod durability_tests {
         let path = dir.path().join("ledger.jsonl");
         {
             let _fault = crate::DirectorySyncFault::inject(libc::EIO);
-            assert!(flush(&path, &[], &BTreeSet::new()).is_err());
+            assert!(flush(&path, &[]).is_err());
         }
         {
             let _fault = crate::DirectorySyncFault::inject(libc::ENOSYS);
-            flush(&path, &[], &BTreeSet::new()).unwrap();
+            flush(&path, &[]).unwrap();
         }
     }
 }

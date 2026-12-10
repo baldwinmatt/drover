@@ -333,6 +333,9 @@ fn build(
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
+            if crate::ledger::tombstone_of(&line).is_some() {
+                continue;
+            }
             let event: LedgerEvent = match serde_json::from_slice(&line) {
                 Ok(e) => e,
                 Err(_) => {
@@ -1211,12 +1214,7 @@ mod tests {
         );
         std::fs::write(&path, [base.as_slice(), b"{bad-tail"].concat()).unwrap();
         let torn = reader.page(source.clone(), None, None).next_cursor.unwrap();
-        crate::ledger::flush(
-            &path,
-            &[event("repair", "run_adopted", 1000)],
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        crate::ledger::flush(&path, &[event("repair", "run_adopted", 1000)]).unwrap();
         assert!(
             reader.page(source, Some(&torn), None).reset_required,
             "repair rewrites the saved prefix even when the final file grows"

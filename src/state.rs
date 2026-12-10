@@ -796,11 +796,11 @@ pub struct StateData {
     pub artifact_data: crate::artifacts::ArtifactData,
     #[serde(default)]
     pub ledger_outbox: Vec<crate::ledger::LedgerEvent>,
-    #[serde(default)]
-    pub ledger_deleted: std::collections::BTreeSet<String>,
-    /// Missing in older state files, where every tombstone needed checking.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ledger_pending_purges: Option<std::collections::BTreeSet<String>>,
+    /// Read only, from state files written before tombstones lived in the
+    /// ledger. Converted to ledger tombstones when the store opens its ledger,
+    /// then dropped from `state.json`.
+    #[serde(default, rename = "ledger_deleted", skip_serializing)]
+    legacy_ledger_deleted: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub host_outages: std::collections::BTreeMap<String, HostOutage>,
     #[serde(default)]
@@ -1081,7 +1081,6 @@ pub struct Store {
     /// workflows, and `state.json` stops carrying them.
     registry: Option<crate::registry::RegistryHandle>,
     committed: StateData,
-    ledger_purge_error: Option<String>,
     /// In memory only: set while the last state write landed but its directory
     /// sync failed. Cleared by the next write whose sync succeeds.
     durability_warning: Option<String>,
@@ -1229,20 +1228,21 @@ impl Store {
             }
             None => None,
         };
-        if data.ledger_pending_purges.is_none() && !data.ledger_deleted.is_empty() {
-            data.ledger_pending_purges = Some(data.ledger_deleted.clone());
-        }
         let mut store = Self {
             path,
             registry,
             ledger_override: None,
-            ledger_purge_error: None,
             durability_warning: None,
             wake_typed_ms: Default::default(),
             committed: data.clone(),
-            history_deleted: std::sync::Arc::new(data.ledger_deleted.clone()),
+            history_deleted: std::sync::Arc::new(data.legacy_ledger_deleted.clone()),
             data,
         };
+        // Read-only here: legacy deletions move into the ledger once its final
+        // path is known (`with_ledger_path`).
+        let mut hidden = crate::ledger::tombstones(&store.ledger_path()).unwrap_or_default();
+        hidden.extend(store.data.legacy_ledger_deleted.iter().cloned());
+        store.history_deleted = std::sync::Arc::new(hidden);
         store.flush_ledger();
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = store.migrate_slugs();
@@ -1480,23 +1480,12 @@ impl Store {
         Ok(())
     }
     fn flush_ledger(&mut self) {
-        if self.data.ledger_outbox.is_empty()
-            && self.data.ledger_error.is_none()
-            && self
-                .data
-                .ledger_pending_purges
-                .as_ref()
-                .is_none_or(|ids| ids.is_empty())
-        {
+        if self.data.ledger_outbox.is_empty() && self.data.ledger_error.is_none() {
             return;
         }
         let previous_error = self.data.ledger_error.take();
         if !self.data.ledger_outbox.is_empty() {
-            match crate::ledger::flush(
-                &self.ledger_path(),
-                &self.data.ledger_outbox,
-                &self.data.ledger_deleted,
-            ) {
+            match crate::ledger::flush(&self.ledger_path(), &self.data.ledger_outbox) {
                 Ok(()) => {
                     self.data.ledger_outbox.clear();
                     self.committed.ledger_outbox.clear();
@@ -1511,39 +1500,12 @@ impl Store {
                 eprintln!("{error}");
             }
         }
-        let mut purged = false;
-        let path = self.ledger_path();
-        if let Some(pending) = self
-            .data
-            .ledger_pending_purges
-            .as_mut()
-            .filter(|ids| !ids.is_empty())
-        {
-            match crate::ledger::purge(&path, pending) {
-                Ok(()) => {
-                    pending.clear();
-                    self.ledger_purge_error = None;
-                    purged = true;
-                }
-                Err(error) => {
-                    let message = format!(
-                        "Entry hidden; physical purge pending and will be retried: {error:#}"
-                    );
-                    if self.ledger_purge_error.as_ref() != Some(&message) {
-                        eprintln!("{message}");
-                    }
-                    self.ledger_purge_error = Some(message);
-                }
-            }
-        }
-        if purged || previous_error != self.data.ledger_error {
+        if previous_error != self.data.ledger_error {
             if let Err(error) = self.write_state() {
-                // The first commit retains the tombstones and any pending
-                // operations. Both append and purge can be replayed on restart.
+                // The first commit retains the outbox; the append replays on restart.
                 eprintln!("could not persist ledger checkpoint: {error:#}");
             }
             self.committed.ledger_error = self.data.ledger_error.clone();
-            self.committed.ledger_pending_purges = self.data.ledger_pending_purges.clone();
         }
     }
     pub fn ledger_path(&self) -> PathBuf {
@@ -1551,10 +1513,34 @@ impl Store {
             .clone()
             .unwrap_or_else(|| self.path.with_file_name("ledger.jsonl"))
     }
-    /// Keep the ledger at `path` instead of beside `state.json`.
+    /// Keep the ledger at `path` instead of beside `state.json`. Deletions an
+    /// older `state.json` recorded become ledger tombstones here, once.
     pub fn with_ledger_path(mut self, path: PathBuf) -> Self {
         self.ledger_override = Some(path);
+        self.adopt_ledger_deletions();
         self
+    }
+    /// Load the ledger's tombstones, and move any legacy `ledger_deleted` ids
+    /// out of `state.json` into the ledger.
+    fn adopt_ledger_deletions(&mut self) {
+        let path = self.ledger_path();
+        let mut hidden = crate::ledger::tombstones(&path).unwrap_or_default();
+        if !self.data.legacy_ledger_deleted.is_empty() {
+            match crate::ledger::tombstone(&path, &self.data.legacy_ledger_deleted) {
+                Ok(()) => {
+                    self.data.legacy_ledger_deleted.clear();
+                    if let Err(error) = self.write_state() {
+                        eprintln!("could not drop converted deletions from state: {error:#}");
+                    }
+                    self.committed.legacy_ledger_deleted.clear();
+                }
+                Err(error) => eprintln!(
+                    "could not write ledger tombstones for earlier deletions; they stay hidden and will be retried: {error:#}"
+                ),
+            }
+        }
+        hidden.extend(self.data.legacy_ledger_deleted.iter().cloned());
+        self.history_deleted = std::sync::Arc::new(hidden);
     }
     pub fn ledger_events(&self) -> Result<Vec<crate::ledger::LedgerEvent>> {
         Ok(self.ledger_read()?.events)
@@ -1563,44 +1549,28 @@ impl Store {
         let mut ledger = crate::ledger::read_with_count(&self.ledger_path())?;
         ledger
             .events
-            .retain(|e| !self.data.ledger_deleted.contains(&e.id));
+            .retain(|e| !self.history_deleted.contains(&e.id));
         Ok(ledger)
     }
     pub(crate) fn history_deletions(&self) -> std::sync::Arc<std::collections::BTreeSet<String>> {
         self.history_deleted.clone()
     }
-    pub fn delete_ledger_event(&mut self, id: &str) -> Result<Option<String>> {
-        if !self.data.ledger_deleted.contains(id) {
-            anyhow::ensure!(
-                self.data.ledger_outbox.iter().any(|e| e.id == id)
-                    || crate::ledger::contains(&self.ledger_path(), id)?,
-                "unknown ledger event {id}"
-            );
+    /// Hide a history entry by appending a tombstone to the ledger. This hides;
+    /// it never erases: the entry's text stays in `ledger.jsonl`.
+    pub fn delete_ledger_event(&mut self, id: &str) -> Result<()> {
+        if self.history_deleted.contains(id) {
+            return Ok(());
         }
-        let inserted = self.data.ledger_deleted.insert(id.into());
-        let previous_pending = self.data.ledger_pending_purges.clone();
-        if inserted {
-            self.data
-                .ledger_pending_purges
-                .get_or_insert_default()
-                .insert(id.into());
-        }
-        if let Err(error) = self.save() {
-            if inserted {
-                self.data.ledger_deleted.remove(id);
-                self.data.ledger_pending_purges = previous_pending;
-            }
-            return Err(error);
-        }
-        if inserted {
-            self.history_deleted = std::sync::Arc::new(self.data.ledger_deleted.clone());
-        }
-        Ok(self.ledger_purge_error.clone().filter(|_| {
-            self.data
-                .ledger_pending_purges
-                .as_ref()
-                .is_some_and(|ids| ids.contains(id))
-        }))
+        anyhow::ensure!(
+            self.data.ledger_outbox.iter().any(|e| e.id == id)
+                || crate::ledger::contains(&self.ledger_path(), id)?,
+            "unknown ledger event {id}"
+        );
+        crate::ledger::tombstone(&self.ledger_path(), [&id.to_string()])?;
+        let mut hidden = (*self.history_deleted).clone();
+        hidden.insert(id.into());
+        self.history_deleted = std::sync::Arc::new(hidden);
+        Ok(())
     }
 
     /// Register `id` at SSH `target`, keeping any identity already pinned.

@@ -120,7 +120,6 @@ mod tests {
                     "https://user:password@example.org/private?token=secret",
                 ),
             ],
-            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);

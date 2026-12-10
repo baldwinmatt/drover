@@ -127,3 +127,9 @@ Linux archives are built on Ubuntu 22.04, the oldest Ubuntu runner GitHub offers
 Each archive's `drover --version` (which prefixes `drover `) and `manifest.json` carry the build label (`build_label`, stored without that prefix: Cargo version, short commit and `clean build`). When the packager builds from Git it records the commit in the extracted source so the label is not "source not recorded", and refuses to package a binary whose label does not name that clean commit. A build from an imported `--source-archive` has no Git history and reports an unrecorded source.
 
 Proof: the label and identity step is **real** on macOS aarch64 (a local run of the packager, whose binary printed the clean label). The workflow file is parsed and its glibc comparison exercised locally, but the Linux jobs and the glibc floor have **not** run on real runners; that is **synthetic**, pending the first workflow run.
+
+## Backing up and deleting history
+
+Back up the owner-data directory (`config.toml`, `settings.toml`, `registry.toml`; until the tier defaults switch on this is the state directory) and the durable-history directory (`ledger.jsonl`). The machine-state directory (`state.json`, sockets, locks, tokens) is optional: Drover starts without it and loses only live runtime identity. Drover has no backup hook; copy the files yourself.
+
+The ledger is append-only and Drover never rewrites it. Deleting a history entry appends a tombstone, so the entry stays hidden even after `state.json` is lost, and `drover recover --ledger` leaves it out of its outline. The deleted entry's text is still in `ledger.jsonl`: delete hides, it never erases. A `ledger_deleted` list in an older `state.json` is converted to tombstones the first time the hub opens its ledger.

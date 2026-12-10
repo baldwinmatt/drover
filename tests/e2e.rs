@@ -10952,27 +10952,27 @@ fn state_and_ledger_sync_parent_directories() {
         200
     );
     assert!(
-        count(&log, "directory sync") >= before + 2,
-        "state and ledger deletion renames must sync their parent"
+        count(&log, "directory sync") > before,
+        "the ledger tombstone append must sync its parent"
     );
 }
 
 #[test]
-fn completed_purges_do_not_touch_ledger_on_unrelated_saves() {
+fn unrelated_saves_never_touch_the_ledger_after_a_deletion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.json");
     let mut store = drover::state::Store::open(&path).unwrap();
     let project = store.create_project("P").unwrap();
     let event = store.ledger_events().unwrap().remove(0);
     store.delete_ledger_event(&event.id).unwrap();
-    drop(store);
-    std::fs::remove_file(dir.path().join("ledger.jsonl")).unwrap();
-    let mut store = drover::state::Store::open(&path).unwrap();
-    assert!(!dir.path().join("ledger.jsonl").exists());
+    let ledger = std::fs::read(dir.path().join("ledger.jsonl")).unwrap();
     store
         .configure_project(&project.id, None, Default::default())
         .unwrap();
-    assert!(!dir.path().join("ledger.jsonl").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("ledger.jsonl")).unwrap(),
+        ledger
+    );
 }
 
 #[test]
@@ -10998,76 +10998,50 @@ fn malformed_ledger_count_is_exposed_to_api_and_recovery() {
 }
 
 #[test]
-fn failed_ledger_purge_is_partial_success_and_restart_finishes_it() {
+fn a_deletion_survives_losing_state_json_and_recover_honours_it() {
     let dir = tempfile::tempdir().unwrap();
-    let shim = filesystem_fault_shim(dir.path());
-    let armed = dir.path().join("purge-fault");
     let state = dir.path().join("hub");
-    let env = [
-        (
-            if cfg!(target_os = "macos") {
-                "DYLD_INSERT_LIBRARIES"
-            } else {
-                "LD_PRELOAD"
-            },
-            shim.to_str().unwrap(),
-        ),
-        ("TEST_FAIL_LEDGER_PURGE", armed.to_str().unwrap()),
-    ];
-    let mut h = start_with(&state, "demo", &env);
+    let mut h = start(&state, "demo");
     let c = login(&h);
     assert_eq!(
-        post(&h, &c, "/api/projects", r#"{"name":"Erased project"}"#).0,
+        post(&h, &c, "/api/projects", r#"{"name":"Hidden project"}"#).0,
         200
     );
     let id = get(&h, &c, "/api/ledger")["events"][0]["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    std::fs::write(&armed, "").unwrap();
     let (status, reply) = post(&h, &c, &format!("/api/ledger/{id}/delete"), "{}");
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["purge_pending"], true);
-    assert_eq!(count(&armed, "purge attempt"), 1);
+    assert!(reply.get("purge_pending").is_none(), "{reply}");
     assert!(get(&h, &c, "/api/ledger")["events"]
         .as_array()
         .unwrap()
         .is_empty());
-    assert_eq!(
-        post(
-            &h,
-            &c,
-            "/api/projects",
-            r#"{"name":"Recorded during purge failure"}"#
-        )
-        .0,
-        200
+    // Delete hides; the ledger keeps the text and only grows.
+    let ledger = std::fs::read_to_string(state.join("ledger.jsonl")).unwrap();
+    assert!(ledger.contains("Hidden project"), "{ledger}");
+    assert!(
+        ledger.contains(&format!("\"deleted\":\"{id}\"")),
+        "{ledger}"
     );
-    let events = get(&h, &c, "/api/ledger");
-    assert_eq!(
-        events["events"][0]["project_name"],
-        "Recorded during purge failure"
-    );
-    assert!(get(&h, &c, "/api/overview")["ledger_error"].is_null());
     h.child.kill().unwrap();
     h.child.wait().unwrap();
-    std::fs::remove_file(&armed).unwrap();
-    h = start_with(&state, "demo", &env);
+    std::fs::remove_file(state.join("state.json")).unwrap();
+    h = start(&state, "demo");
     let c = login(&h);
-    assert_eq!(
-        get(&h, &c, "/api/ledger")["events"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(get(&h, &c, "/api/ledger")["events"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(get(&h, &c, "/api/ledger")["skipped_records"], 0);
     let recovered = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args(["recover", "--ledger"])
         .arg(state.join("ledger.jsonl"))
         .output()
         .unwrap();
     assert!(recovered.status.success());
-    assert!(!String::from_utf8_lossy(&recovered.stdout).contains("Erased project"));
+    assert!(!String::from_utf8_lossy(&recovered.stdout).contains("Hidden project"));
 }
 
 #[test]
