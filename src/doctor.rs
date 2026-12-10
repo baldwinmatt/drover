@@ -731,8 +731,10 @@ pub fn layout_checks(state_dir: Option<&Path>) -> Vec<Check> {
             Some("drover doctor --fix --yes".into()),
         )];
     }
-    let mut checks = registry_checks(&layout);
-    checks.extend(config_checks(&layout));
+    // One parse of the registry feeds both checks.
+    let registry = crate::registry::RegistryHandle::open(&layout.registry_file());
+    let mut checks = registry_checks(&layout, &registry);
+    checks.extend(config_checks(&layout, &registry));
     if !layout.state_file().exists()
         && (layout.registry_file().exists() || layout.ledger_file().exists())
     {
@@ -750,13 +752,16 @@ pub fn layout_checks(state_dir: Option<&Path>) -> Vec<Check> {
     checks
 }
 
+/// The registry as `RegistryHandle::open` read it: parsed once, then shared.
+pub type OpenedRegistry =
+    anyhow::Result<Option<(crate::registry::RegistryHandle, crate::registry::Registry)>>;
 /// Read-only check of `registry.toml`: it must parse, and every run's workstream
 /// id should be in it. A registry that does not exist is not a finding.
-pub fn registry_checks(layout: &crate::paths::Layout) -> Vec<Check> {
+pub fn registry_checks(layout: &crate::paths::Layout, opened: &OpenedRegistry) -> Vec<Check> {
     let path = layout.registry_file();
-    let loaded = match crate::registry::load(&path) {
+    let loaded = match opened {
         Ok(None) => return Vec::new(),
-        Ok(Some((registry, _))) => registry,
+        Ok(Some((_, registry))) => registry,
         Err(error) => {
             return vec![result(
                 "registry file",
@@ -804,7 +809,7 @@ pub fn registry_checks(layout: &crate::paths::Layout) -> Vec<Check> {
 /// Read-only check of `config.toml` and `settings.toml` with the hub's startup
 /// validation, and of a leftover failed-rollback marker. Files that do not
 /// exist are not a finding: missing means built-in defaults.
-pub fn config_checks(layout: &crate::paths::Layout) -> Vec<Check> {
+pub fn config_checks(layout: &crate::paths::Layout, opened: &OpenedRegistry) -> Vec<Check> {
     let mut checks = Vec::new();
     let marker = layout.state.join(crate::settings::ROLLBACK_MARKER);
     if let Ok(detail) = std::fs::read_to_string(&marker) {
@@ -821,11 +826,10 @@ pub fn config_checks(layout: &crate::paths::Layout) -> Vec<Check> {
     if !toml {
         return checks;
     }
-    let registry = crate::registry::RegistryHandle::open(&layout.registry_file())
-        .ok()
-        .flatten();
-    let registry = registry
+    let registry = opened
         .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
         .map(|(handle, parsed)| (handle.clone(), parsed));
     match crate::settings::Settings::open_in(&layout.config, &layout.state, Default::default(), registry) {
         Ok(_) => checks.push(check(
@@ -1766,6 +1770,19 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn layout_checks_parse_the_registry_once() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::override_root(root.path());
+        std::fs::create_dir_all(&layout.config).unwrap();
+        std::fs::write(layout.registry_file(), "").unwrap();
+        std::fs::write(layout.config.join(crate::settings::CONFIG_TOML), "").unwrap();
+        crate::registry::PARSES.with(|n| n.set(0));
+        let checks = layout_checks(Some(root.path()));
+        assert_eq!(crate::registry::PARSES.with(|n| n.get()), 1);
+        assert!(checks.iter().any(|c| c.check == "registry file"));
+        assert!(checks.iter().any(|c| c.check == "configuration files"));
+    }
     use super::*;
     #[test]
     fn versions_discard_unrelated_output_and_unknown_formats_stay_unknown() {
