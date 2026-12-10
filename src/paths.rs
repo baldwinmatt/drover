@@ -168,7 +168,7 @@ pub fn state_dir_args(state: &Path) -> String {
     state_dir_flag(state).map_or(String::new(), |flag| {
         format!(
             " --state-dir {}",
-            crate::doctor::shell_quote(&flag.to_string_lossy())
+            crate::cli_auth::quote(&flag.to_string_lossy())
         )
     })
 }

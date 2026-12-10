@@ -100,7 +100,7 @@ fn acquire(legacy: &Path, layout: &Layout) -> Result<std::fs::File, String> {
             let flag = |dir: &Path| {
                 format!(
                     " --state-dir {}",
-                    crate::doctor::shell_quote(&dir.to_string_lossy())
+                    crate::cli_auth::quote(&dir.to_string_lossy())
                 )
             };
             let new_flag = if layout.state.starts_with(legacy) {

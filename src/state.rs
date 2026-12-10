@@ -1577,9 +1577,7 @@ impl Store {
             "unknown ledger event {id}"
         );
         crate::ledger::tombstone(&self.ledger_path(), [&id.to_string()])?;
-        let mut hidden = (*self.history_deleted).clone();
-        hidden.insert(id.into());
-        self.history_deleted = std::sync::Arc::new(hidden);
+        std::sync::Arc::make_mut(&mut self.history_deleted).insert(id.into());
         Ok(())
     }
 

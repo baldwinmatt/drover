@@ -6,6 +6,7 @@
 //! (docs/adr/0008-doctor-migrates-the-legacy-layout.md) adds one narrow exception: with
 //! `--fix --yes`, doctor migrates a legacy one-directory layout, creating the tier
 //! directories and writing owner data.
+use crate::cli_auth::quote as shell_quote;
 use crate::{
     daemon,
     herdr::HerdrClient,
@@ -279,9 +280,6 @@ fn ssh_command(remote: &str, command: &str) -> String {
 }
 pub(crate) fn remote_version_remedy(remote: &str, program: &str) -> String {
     ssh_command(remote, &format!("{} --version", shell_quote(program)))
-}
-pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 fn stored_target_check(name: impl Into<String>, value: Option<&serde_json::Value>) -> Check {
     let mut observed = match value
