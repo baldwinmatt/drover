@@ -1,5 +1,6 @@
 //! Native, per-user hub ownership. The manager owns process lifetime; Drover
 //! owns only its exact generated unit and selected-state installation record.
+use crate::paths::Layout;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,6 +42,10 @@ pub struct Installation {
     path: String,
     herdr_setting: String,
     herdr_executable: Option<PathBuf>,
+    /// The `--state-dir` value that selects `state_dir`, replayed into the unit.
+    /// Never stored in the manifest: the caller's selection supplies it.
+    #[serde(skip)]
+    state_dir_flag: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -261,8 +266,7 @@ impl Installation {
     fn render(&self) -> Result<String> {
         let binary = text(&self.executable)?;
         let dir = text(&self.state_dir)?;
-        let flag = crate::paths::state_dir_flag(&self.state_dir);
-        let flag = flag.as_deref().map(text).transpose()?;
+        let flag = self.state_dir_flag.as_deref().map(text).transpose()?;
         let mut args = vec![binary, "hub"];
         if let Some(flag) = flag {
             args.extend(["--state-dir", flag]);
@@ -342,11 +346,13 @@ impl Installation {
         format!("{}.service", self.label)
     }
 }
-pub fn installation(dir: &Path) -> Result<Option<Installation>> {
+pub fn installation(layout: &Layout) -> Result<Option<Installation>> {
+    let dir = &layout.state;
     let Some(bytes) = optional_owned(&manifest(dir))? else {
         return Ok(None);
     };
-    let value: Installation = serde_json::from_slice(&bytes)?;
+    let mut value: Installation = serde_json::from_slice(&bytes)?;
+    value.state_dir_flag = layout.state_dir_flag();
     value.validate(dir)?;
     Ok(Some(value))
 }
@@ -537,10 +543,12 @@ async fn stop(value: &Installation) -> Result<()> {
     }
 }
 
-pub async fn execute(dir: &Path, action: Action) -> Result<Status> {
-    let dir = crate::startup::directory(dir)?;
+pub async fn execute(layout: &Layout, action: Action) -> Result<Status> {
+    let mut layout = layout.clone();
+    layout.state = crate::startup::directory(&layout.state)?;
+    let dir = layout.state.clone();
     let _operation = crate::startup::lock_operation(&dir).await?;
-    let mut installed = installation(&dir)?;
+    let mut installed = installation(&layout)?;
     match action {
         Action::Install => {
             if installed.is_none() {
@@ -564,6 +572,7 @@ pub async fn execute(dir: &Path, action: Action) -> Result<Status> {
                     herdr_setting: settings.effective().restart.herdr_bin.clone(),
                     herdr_executable: resolve(&settings.effective().restart.herdr_bin, &path),
                     path,
+                    state_dir_flag: layout.state_dir_flag(),
                 };
                 ensure!(!native(&value).await?.loaded,"the native manager already has this service label; inspect it before installing anything");
                 let rendered = value.render()?;
@@ -639,7 +648,7 @@ pub async fn execute(dir: &Path, action: Action) -> Result<Status> {
         }
         Action::Status => {}
     }
-    status(&dir, None).await
+    status(&layout, None).await
 }
 
 /// Removes the unit and the manifest. `Ok(Some(_))` means both removals
@@ -685,20 +694,25 @@ async fn refuse_foreign_hub(value: &Installation) -> Result<()> {
 
 /// Why `doctor --fix` must not refresh this state's service PATH (uninstall,
 /// then install), or `None` when it may. Read-only: it never changes the unit.
-pub async fn path_refresh_blocker(dir: &Path) -> Option<String> {
-    path_refresh_blocker_with(dir, |value| async move { refuse_foreign_hub(&value).await }).await
+pub async fn path_refresh_blocker(layout: &Layout) -> Option<String> {
+    path_refresh_blocker_with(
+        layout,
+        |value| async move { refuse_foreign_hub(&value).await },
+    )
+    .await
 }
-async fn path_refresh_blocker_with<F, Fut>(dir: &Path, owner: F) -> Option<String>
+async fn path_refresh_blocker_with<F, Fut>(layout: &Layout, owner: F) -> Option<String>
 where
     F: FnOnce(Installation) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
     // Never creates the directory: a typo'd or absent state has no service.
-    let dir = match std::fs::canonicalize(dir) {
+    let mut layout = layout.clone();
+    layout.state = match std::fs::canonicalize(&layout.state) {
         Ok(dir) => dir,
         Err(error) => return Some(format!("state directory unavailable: {error}")),
     };
-    let value = match installation(&dir) {
+    let value = match installation(&layout) {
         Ok(Some(value)) => value,
         Ok(None) => return Some("no service is installed for this state directory".into()),
         Err(error) => return Some(format!("installation could not be verified: {error:#}")),
@@ -715,8 +729,9 @@ where
 
 /// Called while the selected-state open coordination lock is already held.
 /// Some means service ownership applies: never fall back to an unmanaged hub.
-pub async fn open_installed(dir: &Path) -> Result<Option<String>> {
-    let Some(value) = installation(dir)? else {
+pub async fn open_installed(layout: &Layout) -> Result<Option<String>> {
+    let dir = &layout.state;
+    let Some(value) = installation(layout)? else {
         return Ok(None);
     };
     refuse_foreign_hub(&value).await?;
@@ -733,11 +748,11 @@ pub async fn open_installed(dir: &Path) -> Result<Option<String>> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("selected service did not expose authenticated login; run drover service status{} and inspect native user-manager logs. No unmanaged hub was started", crate::paths::state_dir_args(dir))
+    bail!("selected service did not expose authenticated login; run drover service status{} and inspect native user-manager logs. No unmanaged hub was started", layout.state_dir_args())
 }
 
-pub fn hub_installation(dir: &Path, generation: Option<&str>) -> Result<Option<Installation>> {
-    match (installation(dir)?,generation) {
+pub fn hub_installation(layout: &Layout, generation: Option<&str>) -> Result<Option<Installation>> {
+    match (installation(layout)?,generation) {
         (None,None)=>Ok(None),
         (Some(value),Some(id)) if value.generation==id=>Ok(Some(value)),
         (Some(_),_)=>bail!("selected state belongs to an installed service; use drover service start or uninstall it before foreground use"),
@@ -761,7 +776,8 @@ pub fn captured_path(value: &Installation) -> &str {
     &value.path
 }
 
-pub async fn status(dir: &Path, current_generation: Option<&str>) -> Result<Status> {
+pub async fn status(layout: &Layout, current_generation: Option<&str>) -> Result<Status> {
+    let dir = &layout.state;
     let settings = crate::settings::Settings::open(dir, Default::default())?;
     let mut view = Status {
         installed: false,
@@ -770,8 +786,8 @@ pub async fn status(dir: &Path, current_generation: Option<&str>) -> Result<Stat
         label: None,
         unit_path: None,
         state_dir: dir.into(),
-        state_dir_flag: crate::paths::state_dir_flag(dir),
-        config_path: dir.join("config.json"),
+        state_dir_flag: layout.state_dir_flag(),
+        config_path: layout.config.join(crate::settings::CONFIG_TOML),
         executable: None,
         captured_path: None,
         captured_herdr: None,
@@ -785,7 +801,7 @@ pub async fn status(dir: &Path, current_generation: Option<&str>) -> Result<Stat
         warnings: Vec::new(),
         last_restart: None,
     };
-    let Some(value) = installation(dir)? else {
+    let Some(value) = installation(layout)? else {
         return Ok(view);
     };
     view.installed = true;
@@ -878,10 +894,11 @@ fn save_receipts(dir: &Path, values: &BTreeMap<String, RestartReceipt>) -> Resul
     )
 }
 pub async fn request_restart(
-    dir: &Path,
+    layout: &Layout,
     generation: &str,
     request: RestartRequest,
 ) -> Result<RestartReceipt> {
+    let dir = &layout.state;
     let _operation = crate::startup::lock_operation(dir).await?;
     let mut values = receipts(dir)?;
     if let Some(existing) = values.get(&request.request_id) {
@@ -902,24 +919,24 @@ pub async fn request_restart(
         "invalid restart request ID"
     );
     ensure!(values.len()<10000,"service restart receipt capacity reached; inspect private service records before requesting more");
-    validate_restart(dir, generation, &request).await?;
+    validate_restart(layout, generation, &request).await?;
     let receipt=RestartReceipt {request:request.clone(),created_ms:crate::state::now_ms(),outcome:"queued".into(),detail:"Restart requested. Nothing will be automatically resent; reconnect with drover open for this state directory.".into()};
     values.insert(request.request_id.clone(), receipt.clone());
     save_receipts(dir, &values)?;
-    let dir = dir.to_path_buf();
+    let layout = layout.clone();
     let generation = generation.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let _ = perform_restart(&dir, &generation, &request).await;
+        let _ = perform_restart(&layout, &generation, &request).await;
     });
     Ok(receipt)
 }
 async fn validate_restart(
-    dir: &Path,
+    layout: &Layout,
     generation: &str,
     request: &RestartRequest,
 ) -> Result<Installation> {
-    let value = installation(dir)?.context("no service is installed")?;
+    let value = installation(layout)?.context("no service is installed")?;
     ensure!(
         value.generation == generation && request.generation == generation,
         "service installation changed; reload status"
@@ -928,7 +945,7 @@ async fn validate_restart(
         request.process == crate::process_identity::ProcessIdentity::current()?,
         "hub process changed; reload status instead of repeating restart"
     );
-    validate_restart_settings(dir, request.revision)?;
+    validate_restart_settings(&layout.state, request.revision)?;
     let owner = native(&value).await?;
     ensure!(
         owner.can_restart_process(std::process::id()),
@@ -945,7 +962,12 @@ fn validate_restart_settings(dir: &Path, revision: u64) -> Result<()> {
     ensure!(settings.effective().restart.state_dir.as_ref().is_none_or(|destination|destination==dir),"state directory changes require explicit migration/reinstall; restart never redirects state");
     Ok(())
 }
-async fn perform_restart(dir: &Path, generation: &str, request: &RestartRequest) -> Result<()> {
+async fn perform_restart(
+    layout: &Layout,
+    generation: &str,
+    request: &RestartRequest,
+) -> Result<()> {
+    let dir = &layout.state;
     let _operation = crate::startup::lock_operation(dir).await?;
     let mut values = receipts(dir)?;
     let receipt = values
@@ -954,7 +976,7 @@ async fn perform_restart(dir: &Path, generation: &str, request: &RestartRequest)
     if receipt.outcome != "queued" {
         return Ok(());
     }
-    let value = match validate_restart(dir, generation, request).await {
+    let value = match validate_restart(layout, generation, request).await {
         Ok(value) => value,
         Err(error) => {
             receipt.outcome = "not_sent".into();
@@ -982,6 +1004,10 @@ async fn perform_restart(dir: &Path, generation: &str, request: &RestartRequest)
 mod tests {
     use super::*;
 
+    fn at(dir: &Path) -> Layout {
+        Layout::standalone(dir)
+    }
+
     // Filesystem fixtures do not impersonate a native manager.
     fn fixture() -> (tempfile::TempDir, Installation) {
         let dir = tempfile::tempdir().unwrap();
@@ -1000,11 +1026,12 @@ mod tests {
             manager,
             unit_path: state_dir.join(format!("{label}.{suffix}")),
             label,
-            state_dir,
+            state_dir: state_dir.clone(),
             executable: std::env::current_exe().unwrap(),
             path: "/usr/bin:/bin".into(),
             herdr_setting: "herdr".into(),
             herdr_executable: None,
+            state_dir_flag: Some(state_dir.clone()),
         };
         std::fs::write(&value.unit_path, value.render().unwrap()).unwrap();
         write_private(
@@ -1018,12 +1045,15 @@ mod tests {
     async fn path_refresh_blocker_covers_not_installed_free_lock_and_a_foreign_hub() {
         // Not installed.
         let empty = tempfile::tempdir().unwrap();
-        let reason = path_refresh_blocker(empty.path()).await.unwrap();
+        let reason = path_refresh_blocker(&at(empty.path())).await.unwrap();
         assert!(reason.contains("no service is installed"), "{reason}");
         // Installed, no hub: may refresh. Owner is never consulted.
         let (dir, _value) = fixture();
         let never = |_| async { panic!("owner must not be asked when the lock is free") };
-        assert_eq!(path_refresh_blocker_with(dir.path(), never).await, None);
+        assert_eq!(
+            path_refresh_blocker_with(&at(dir.path()), never).await,
+            None
+        );
         // An unmanaged hub holds the lock: skip with the owner's reason.
         let _hub = crate::startup::lock_hub(dir.path()).unwrap();
         let foreign = |_| async {
@@ -1031,13 +1061,13 @@ mod tests {
                 "held by a hub outside its installed service"
             ))
         };
-        let reason = path_refresh_blocker_with(dir.path(), foreign)
+        let reason = path_refresh_blocker_with(&at(dir.path()), foreign)
             .await
             .unwrap();
         assert!(reason.contains("outside its installed service"), "{reason}");
         // The service's own hub holds it: may refresh.
         assert_eq!(
-            path_refresh_blocker_with(dir.path(), |_| async { Ok(()) }).await,
+            path_refresh_blocker_with(&at(dir.path()), |_| async { Ok(()) }).await,
             None
         );
     }
@@ -1045,7 +1075,7 @@ mod tests {
     async fn path_refresh_blocker_never_creates_a_missing_state_directory() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("typo");
-        let reason = path_refresh_blocker(&missing).await.unwrap();
+        let reason = path_refresh_blocker(&at(&missing)).await.unwrap();
         assert!(reason.contains("unavailable"), "{reason}");
         assert!(!missing.exists());
     }
@@ -1074,27 +1104,28 @@ mod tests {
         // no native manager is queried.
         struct Foreign;
         impl RefreshProbe for Foreign {
-            async fn blocker(&self, dir: &Path) -> Option<String> {
-                path_refresh_blocker_with(dir, |_| async {
+            async fn blocker(&self, layout: &Layout) -> Option<String> {
+                path_refresh_blocker_with(layout, |_| async {
                     Err(anyhow::anyhow!(
                         "held by a hub outside its installed service"
                     ))
                 })
                 .await
             }
-            async fn installed(&self, _: &Path) -> bool {
+            async fn installed(&self, _: &Layout) -> bool {
                 true
             }
         }
         let (dir, _value) = fixture();
         let _hub = crate::startup::lock_hub(dir.path()).unwrap();
         let context = RefreshContext {
-            state_dir: dir.path().to_owned(),
+            layout: at(dir.path()),
             drover: "drover".into(),
         };
         let bin = tempfile::tempdir().unwrap();
         tool(&bin.path().join("claude"));
-        let mut warn = service_path_check("claude", "", &bin.path().to_string_lossy(), dir.path());
+        let mut warn =
+            service_path_check("claude", "", &bin.path().to_string_lossy(), &at(dir.path()));
         warn.host = "local".into();
         let fixes = plan_with(&[warn], "herdr", None, Some(&context));
         assert_eq!(fixes.len(), 1);
@@ -1430,9 +1461,9 @@ mod tests {
             binary.to_string_lossy()
         );
         assert_eq!(std::fs::read(&value.unit_path).unwrap(), before);
-        assert!(hub_installation(&value.state_dir, None).is_err());
+        assert!(hub_installation(&at(&value.state_dir), None).is_err());
         assert_eq!(
-            hub_installation(&value.state_dir, Some(&value.generation))
+            hub_installation(&at(&value.state_dir), Some(&value.generation))
                 .unwrap()
                 .unwrap()
                 .state_dir,
@@ -1447,7 +1478,10 @@ mod tests {
         .unwrap();
         assert!(validate_restart_settings(&value.state_dir, document.revision).is_err());
         assert_eq!(
-            installation(&value.state_dir).unwrap().unwrap().state_dir,
+            installation(&at(&value.state_dir))
+                .unwrap()
+                .unwrap()
+                .state_dir,
             value.state_dir
         );
         assert!(!value.state_dir.join("destination").exists());
@@ -1459,14 +1493,14 @@ mod tests {
         let state = value.state_dir.join("state.json");
         std::fs::write(&state, b"durable data").unwrap();
         std::fs::write(&value.unit_path, b"unrelated replacement").unwrap();
-        assert!(installation(&value.state_dir).is_err());
+        assert!(installation(&at(&value.state_dir)).is_err());
         assert_eq!(
             std::fs::read(&value.unit_path).unwrap(),
             b"unrelated replacement"
         );
         std::fs::remove_file(manifest(&value.state_dir)).unwrap();
         std::os::unix::fs::symlink(&state, manifest(&value.state_dir)).unwrap();
-        assert!(installation(&value.state_dir).is_err());
+        assert!(installation(&at(&value.state_dir)).is_err());
         assert!(write_private(&manifest(&value.state_dir), b"overwrite").is_err());
         assert_eq!(std::fs::read(&state).unwrap(), b"durable data");
     }
@@ -1506,7 +1540,7 @@ mod tests {
         assert!(restart_receipt(&value.state_dir, "invalid/request").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(
-            request_restart(&value.state_dir, &value.generation, request.clone())
+            request_restart(&at(&value.state_dir), &value.generation, request.clone())
                 .await
                 .unwrap()
                 .outcome,
@@ -1516,7 +1550,7 @@ mod tests {
         let mut changed = request;
         changed.revision = 1;
         assert!(
-            request_restart(&value.state_dir, &value.generation, changed)
+            request_restart(&at(&value.state_dir), &value.generation, changed)
                 .await
                 .is_err()
         );
@@ -1535,6 +1569,33 @@ mod tests {
             .panes()
             .await
             .is_err());
+    }
+
+    #[test]
+    fn a_standalone_directory_named_state_replays_as_itself_in_the_unit() {
+        let (dir, mut value) = fixture();
+        let named = value.state_dir.join("state");
+        std::fs::create_dir(&named).unwrap();
+        value.state_dir_flag = Layout::standalone(&named).state_dir_flag();
+        let unit = value.render().unwrap();
+        let named = named.to_str().unwrap();
+        // launchd and systemd spell the argument pair differently.
+        assert!(
+            unit.contains(&format!(
+                "<string>--state-dir</string><string>{named}</string>"
+            )) || unit.contains(&format!("\"--state-dir\" \"{named}\"")),
+            "{unit}"
+        );
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn status_shows_the_config_tiers_config_toml() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout::override_root(root.path());
+        std::fs::create_dir_all(&layout.state).unwrap();
+        let view = status(&layout, None).await.unwrap();
+        assert_eq!(view.config_path, layout.config.join("config.toml"));
     }
 
     #[test]
@@ -1595,6 +1656,7 @@ mod durability_tests {
             path: "/usr/bin:/bin".into(),
             herdr_setting: "herdr".into(),
             herdr_executable: None,
+            state_dir_flag: Some(state_dir.clone()),
         };
         std::fs::write(&value.unit_path, value.render().unwrap()).unwrap();
         write_private(&manifest(&state_dir), &serde_json::to_vec(&value).unwrap()).unwrap();
@@ -1612,7 +1674,9 @@ mod durability_tests {
             .expect("the unlanded durability is reported");
         assert!(error.downcast_ref::<crate::ChangeLanded>().is_some());
         assert!(
-            installation(&state_dir).unwrap().is_none(),
+            installation(&Layout::standalone(&state_dir))
+                .unwrap()
+                .is_none(),
             "retry sees no service"
         );
     }

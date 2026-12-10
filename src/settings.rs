@@ -290,6 +290,9 @@ pub struct Settings {
     pub flags: Overrides,
     pub active_restart: Restart,
     pub state_dir: PathBuf,
+    /// The `--state-dir` value that selected `state_dir` (none: the default
+    /// tiers), for command lines and the service unit the hub shows or checks.
+    pub state_dir_flag: Option<PathBuf>,
 }
 /// Where the owner's configuration is stored.
 #[derive(Debug)]
@@ -380,6 +383,7 @@ impl Settings {
             flags,
             active_restart: active.restart,
             state_dir: state_dir.to_path_buf(),
+            state_dir_flag: None,
         })
     }
     pub fn effective(&self) -> Config {
@@ -608,8 +612,9 @@ fn parse_config_toml(path: &Path, text: &str, config: &mut Config) -> Result<()>
     CONFIG_PARSES.with(|n| n.set(n.get() + 1));
     let document = toml_edit::Document::parse(text)
         .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))?;
-    let parsed: ConfigIn = serde::Deserialize::deserialize(toml_edit::de::Deserializer::from(document.clone()))
-        .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))?;
+    let parsed: ConfigIn =
+        serde::Deserialize::deserialize(toml_edit::de::Deserializer::from(document.clone()))
+            .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))?;
     // Reserved names (`jobs`, `web_tunnel`, `ledger_backup`) are read so they are accepted; they have no effect yet.
     let _ = (&parsed.jobs, &parsed.web_tunnel, &parsed.ledger_backup);
     config.local_target = parsed.local_target;
@@ -940,7 +945,12 @@ mod tests {
     }
     fn open_toml(dir: &Path) -> Result<Settings> {
         let registry = crate::registry::RegistryHandle::open(&dir.join("registry.toml"))?;
-        Settings::open_in(dir, dir, Default::default(), registry.as_ref().map(|(h, r)| (h.clone(), r)))
+        Settings::open_in(
+            dir,
+            dir,
+            Default::default(),
+            registry.as_ref().map(|(h, r)| (h.clone(), r)),
+        )
     }
 
     #[test]

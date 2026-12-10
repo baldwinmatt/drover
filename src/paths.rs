@@ -22,25 +22,37 @@ pub struct Layout {
     pub state: PathBuf,
     /// Durable history: `ledger.jsonl`.
     pub share: PathBuf,
+    /// The `--state-dir` value that selects this layout, recorded when it was
+    /// resolved: none for the default XDG tiers.
+    flag: Option<PathBuf>,
 }
 
 impl Layout {
-    /// Every tier is the one directory (the legacy layout).
-    pub fn legacy(dir: impl Into<PathBuf>) -> Self {
-        let dir = dir.into();
-        Self {
-            config: dir.clone(),
-            state: dir.clone(),
-            share: dir,
-        }
-    }
-
     /// An override root holding `config/`, `state/` and `share/`.
     pub fn override_root(root: &Path) -> Self {
         Self {
             config: root.join("config"),
             state: root.join("state"),
             share: root.join("share"),
+            flag: Some(root.to_path_buf()),
+        }
+    }
+
+    /// A bare state directory with no tiers around it (as in tests). Replaying
+    /// its selection names the directory itself, whatever it is called.
+    pub fn standalone(state: impl Into<PathBuf>) -> Self {
+        let state = state.into();
+        Self::for_state(state.clone(), Some(state))
+    }
+
+    /// A state directory and the `--state-dir` value that selected it, for code
+    /// that holds only those two (every tier is the state directory).
+    pub fn for_state(state: PathBuf, flag: Option<PathBuf>) -> Self {
+        Self {
+            config: state.clone(),
+            share: state.clone(),
+            state,
+            flag,
         }
     }
 
@@ -57,18 +69,15 @@ impl Layout {
             config: tier("XDG_CONFIG_HOME", ".config"),
             state: tier("XDG_STATE_HOME", ".local/state"),
             share: tier("XDG_DATA_HOME", ".local/share"),
+            flag: None,
         }
     }
 
-    /// The layout a command uses. `flag` beats `DROVER_STATE_DIR`; either one
-    /// is an override root holding `config/`, `state/` and `share/`. With
-    /// neither, the XDG tiers under the home directory (never the working
-    /// directory, never `~/Library`).
-    pub fn resolve(flag: Option<PathBuf>) -> Self {
-        Self::resolve_with(flag, std::env::var_os(STATE_DIR_ENV).map(PathBuf::from))
-    }
-
-    pub fn resolve_with(flag: Option<PathBuf>, env: Option<PathBuf>) -> Self {
+    /// The layout a command uses. `flag` beats `env` (`DROVER_STATE_DIR`, see
+    /// [`state_dir_env`]); either one is an override root holding `config/`,
+    /// `state/` and `share/`. With neither, the XDG tiers under the home
+    /// directory (never the working directory, never `~/Library`).
+    pub fn resolve(flag: Option<PathBuf>, env: Option<PathBuf>) -> Self {
         match flag.or(env) {
             Some(root) => Self::override_root(&root),
             None => Self::tiered(&home_dir(), |name| {
@@ -79,13 +88,40 @@ impl Layout {
 
     /// The directory a pre-tier install keeps everything in: the override root
     /// when one is given, else `./drover-data`.
-    pub fn legacy_dir(flag: Option<PathBuf>) -> PathBuf {
-        Self::legacy_dir_with(flag, std::env::var_os(STATE_DIR_ENV).map(PathBuf::from))
-    }
-
-    pub fn legacy_dir_with(flag: Option<PathBuf>, env: Option<PathBuf>) -> PathBuf {
+    pub fn legacy_dir(flag: Option<PathBuf>, env: Option<PathBuf>) -> PathBuf {
         flag.or(env)
             .unwrap_or_else(|| PathBuf::from(LEGACY_DEFAULT_DIR))
+    }
+
+    /// The resolved layout, the legacy directory and the legacy files found
+    /// there (see [`Layout::legacy_files`]), as every legacy check needs them.
+    pub fn legacy_found(
+        flag: Option<PathBuf>,
+        env: Option<PathBuf>,
+    ) -> (Self, PathBuf, Vec<&'static str>) {
+        let legacy = Self::legacy_dir(flag.clone(), env.clone());
+        let layout = Self::resolve(flag, env);
+        let found = layout.legacy_files(&legacy);
+        (layout, legacy, found)
+    }
+
+    /// The `--state-dir` value that selects this layout, as it was resolved: none
+    /// for the default tiers. An existing directory is canonical, matching the
+    /// canonical state directory the service and the hub use.
+    pub fn state_dir_flag(&self) -> Option<PathBuf> {
+        self.flag
+            .as_ref()
+            .map(|flag| std::fs::canonicalize(flag).unwrap_or_else(|_| flag.clone()))
+    }
+
+    /// ` --state-dir <flag>` for a command line shown to the owner, or nothing.
+    pub fn state_dir_args(&self) -> String {
+        self.state_dir_flag().map_or(String::new(), |flag| {
+            format!(
+                " --state-dir {}",
+                crate::cli_auth::quote(&flag.to_string_lossy())
+            )
+        })
     }
 
     /// Legacy files sitting directly in `dir` while no new-tier file exists:
@@ -110,9 +146,6 @@ impl Layout {
     pub fn state_file(&self) -> PathBuf {
         self.state.join("state.json")
     }
-    pub fn config_file(&self) -> PathBuf {
-        self.config.join("config.json")
-    }
     pub fn registry_file(&self) -> PathBuf {
         self.config.join(crate::registry::FILE_NAME)
     }
@@ -122,6 +155,11 @@ impl Layout {
     pub fn socket(&self) -> PathBuf {
         crate::state::socket_path(&self.state)
     }
+}
+
+/// `DROVER_STATE_DIR`, the override root when no `--state-dir` flag is given.
+pub fn state_dir_env() -> Option<PathBuf> {
+    std::env::var_os(STATE_DIR_ENV).map(PathBuf::from)
 }
 
 /// The home directory: `HOME` when it is absolute, else the passwd entry.
@@ -135,42 +173,13 @@ fn home_dir() -> PathBuf {
     unsafe {
         let entry = libc::getpwuid(libc::geteuid());
         if !entry.is_null() && !(*entry).pw_dir.is_null() {
-            let dir = std::ffi::CStr::from_ptr((*entry).pw_dir).to_owned();
-            let bytes = dir.into_bytes();
+            let dir = std::ffi::CStr::from_ptr((*entry).pw_dir).to_bytes();
             return PathBuf::from(
-                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes),
+                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(dir),
             );
         }
     }
     PathBuf::from("/")
-}
-
-/// The `--state-dir` value that selects `state` as the state tier: none when it
-/// is the default tier, the override root when it is `<root>/state`, and the
-/// directory itself otherwise (a standalone state directory, as in tests).
-pub fn state_dir_flag(state: &Path) -> Option<PathBuf> {
-    let same = |a: &Path, b: &Path| {
-        a == b
-            || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
-            || matches!((a.parent().map(std::fs::canonicalize), b.parent().map(std::fs::canonicalize), a.file_name() == b.file_name()), (Some(Ok(x)), Some(Ok(y)), true) if x == y)
-    };
-    if same(&Layout::resolve_with(None, None).state, state) {
-        return None;
-    }
-    match (state.file_name(), state.parent()) {
-        (Some(name), Some(root)) if name == "state" => Some(root.to_path_buf()),
-        _ => Some(state.to_path_buf()),
-    }
-}
-
-/// ` --state-dir <flag>` for a command line shown to the owner, or nothing.
-pub fn state_dir_args(state: &Path) -> String {
-    state_dir_flag(state).map_or(String::new(), |flag| {
-        format!(
-            " --state-dir {}",
-            crate::cli_auth::quote(&flag.to_string_lossy())
-        )
-    })
 }
 
 /// A warning when the hub socket would not fit a Unix socket path.
@@ -189,36 +198,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_layout_puts_every_tier_in_one_directory() {
-        let layout = Layout::legacy("/d");
-        assert_eq!(layout.config, layout.state);
-        assert_eq!(layout.state, layout.share);
-        assert_eq!(layout.state_file(), PathBuf::from("/d/state.json"));
-        assert_eq!(layout.ledger_file(), PathBuf::from("/d/ledger.jsonl"));
-        assert_eq!(layout.config_file(), PathBuf::from("/d/config.json"));
+    fn legacy_files_names_the_old_files_only_while_no_new_tier_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::override_root(&dir.path().join("tiers"));
+        assert!(layout.legacy_files(dir.path()).is_empty());
+        for name in ["config.json", "state.json", "ledger.jsonl", "other"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        assert_eq!(
+            layout.legacy_files(dir.path()),
+            ["config.json", "state.json", "ledger.jsonl"]
+        );
+        std::fs::create_dir_all(&layout.share).unwrap();
+        std::fs::write(layout.ledger_file(), "").unwrap();
+        assert!(layout.legacy_files(dir.path()).is_empty());
+        assert_eq!(layout.state_file(), layout.state.join("state.json"));
     }
 
     #[test]
     fn flag_beats_environment_beats_default() {
-        let flag = Layout::resolve_with(Some("/f".into()), Some("/e".into()));
+        let flag = Layout::resolve(Some("/f".into()), Some("/e".into()));
         assert_eq!(flag.state, PathBuf::from("/f/state"));
-        let env = Layout::resolve_with(None, Some("/e".into()));
+        let env = Layout::resolve(None, Some("/e".into()));
         assert_eq!(env.state, PathBuf::from("/e/state"));
         assert_eq!(flag.config, PathBuf::from("/f/config"));
         assert_eq!(flag.share, PathBuf::from("/f/share"));
-        let none = Layout::resolve_with(None, None);
+        let none = Layout::resolve(None, None);
         assert!(
             none.state.is_absolute(),
             "independent of the working directory"
         );
         assert!(none.state.ends_with("drover"));
         assert_eq!(
-            Layout::legacy_dir_with(None, None),
+            Layout::legacy_dir(None, None),
             PathBuf::from(LEGACY_DEFAULT_DIR)
         );
         assert_eq!(
-            Layout::legacy_dir_with(Some("/f".into()), Some("/e".into())),
+            Layout::legacy_dir(Some("/f".into()), Some("/e".into())),
             PathBuf::from("/f")
+        );
+    }
+
+    #[test]
+    fn a_layout_replays_the_selection_it_was_resolved_from() {
+        assert_eq!(Layout::resolve(None, None).state_dir_flag(), None);
+        assert_eq!(Layout::resolve(None, None).state_dir_args(), "");
+        let flag = Layout::resolve(Some("/f".into()), Some("/e".into()));
+        assert_eq!(flag.state_dir_flag(), Some(PathBuf::from("/f")));
+        assert!(flag.state_dir_args().starts_with(" --state-dir "));
+        let env = Layout::resolve(None, Some("/e".into()));
+        assert_eq!(env.state_dir_flag(), Some(PathBuf::from("/e")));
+    }
+
+    #[test]
+    fn a_standalone_state_directory_named_state_is_not_taken_for_a_tier() {
+        let root = tempfile::tempdir().unwrap();
+        let standalone = root.path().join("state");
+        std::fs::create_dir_all(&standalone).unwrap();
+        let layout = Layout::standalone(&standalone);
+        // The old inverse answered the parent (`<root>/state` read as a tier).
+        assert_eq!(
+            layout.state_dir_flag(),
+            Some(std::fs::canonicalize(&standalone).unwrap())
+        );
+        // A real override root still replays as the root, not its `state` tier.
+        let tiers = Layout::resolve(Some(root.path().to_path_buf()), None);
+        assert_eq!(tiers.state, standalone);
+        assert_eq!(
+            tiers.state_dir_flag(),
+            Some(std::fs::canonicalize(root.path()).unwrap())
         );
     }
 

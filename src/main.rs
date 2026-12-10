@@ -210,10 +210,10 @@ async fn main() -> Result<()> {
                 ServiceAction::Stop { state_dir } => (Action::Stop, state_dir),
                 ServiceAction::Status { state_dir } => (Action::Status, state_dir),
             };
-            let dir = drover::paths::Layout::resolve(dir).state;
+            let layout = drover::paths::Layout::resolve(dir, drover::paths::state_dir_env());
             println!(
                 "{}",
-                serde_json::to_string_pretty(&drover::service::execute(&dir, action).await?)?
+                serde_json::to_string_pretty(&drover::service::execute(&layout, action).await?)?
             );
             Ok(())
         }
@@ -228,7 +228,8 @@ async fn main() -> Result<()> {
             drover::planning::valid_id(&request_id)?;
             // Print before I/O so an uncertain response can be reconciled exactly.
             eprintln!("Wayfinder request ID: {request_id}");
-            let dir = drover::paths::Layout::resolve(state_dir).state;
+            let dir =
+                drover::paths::Layout::resolve(state_dir, drover::paths::state_dir_env()).state;
             let reply = daemon::call(
                 &state::socket_path(&dir),
                 &daemon::Request::Wayfinder {
@@ -361,8 +362,8 @@ async fn main() -> Result<()> {
             state_dir,
             no_browser,
         } => {
-            let dir = drover::paths::Layout::resolve(state_dir).state;
-            let url = drover::startup::open(&dir).await?;
+            let layout = drover::paths::Layout::resolve(state_dir, drover::paths::state_dir_env());
+            let url = drover::startup::open(&layout).await?;
             if no_browser || drover::startup::headless() {
                 println!("{}", headless_message(&url)?);
             } else if drover::startup::browser(&url).is_err() {
@@ -411,9 +412,8 @@ async fn main() -> Result<()> {
                     bail!("host {id} is configured twice");
                 }
             }
-            let legacy = drover::paths::Layout::legacy_dir(state_dir.clone());
-            let mut layout = drover::paths::Layout::resolve(state_dir);
-            let found = layout.legacy_files(&legacy);
+            let (mut layout, legacy, found) =
+                drover::paths::Layout::legacy_found(state_dir, drover::paths::state_dir_env());
             if !found.is_empty() {
                 bail!("{}", drover::migrate::detail(&legacy, &found));
             }
@@ -429,16 +429,19 @@ async fn main() -> Result<()> {
                 )?;
             }
             let service =
-                drover::service::hub_installation(&state_dir, service_generation.as_deref())?;
+                drover::service::hub_installation(&layout, service_generation.as_deref())?;
             // The CLI-selected directory is authoritative. A stored destination is
             // migration guidance, never an automatic redirect of durable state.
             let registry = drover::registry::RegistryHandle::open(&layout.registry_file())?;
-            let settings = drover::settings::Settings::open_in(
+            let mut settings = drover::settings::Settings::open_in(
                 &layout.config,
                 &state_dir,
                 flags,
-                registry.as_ref().map(|(handle, parsed)| (handle.clone(), parsed)),
+                registry
+                    .as_ref()
+                    .map(|(handle, parsed)| (handle.clone(), parsed)),
             )?;
+            settings.state_dir_flag = layout.state_dir_flag();
             let config = settings.effective();
             let remotes = config
                 .hosts
@@ -520,7 +523,7 @@ async fn main() -> Result<()> {
                 token,
                 address.port(),
                 tickets,
-                state_dir.clone(),
+                layout.clone(),
                 service_generation,
             );
             tokio::select! {

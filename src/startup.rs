@@ -109,10 +109,12 @@ pub async fn lock_operation(dir: &Path) -> Result<File> {
     bail!("another selected-state startup/service operation is still in progress; retry shortly")
 }
 
-pub async fn open(dir: &Path) -> Result<String> {
-    let dir = directory(dir)?;
+pub async fn open(layout: &crate::paths::Layout) -> Result<String> {
+    let mut layout = layout.clone();
+    layout.state = directory(&layout.state)?;
+    let dir = layout.state.clone();
     let _open_lock = lock_operation(&dir).await?;
-    if let Some(url) = crate::service::open_installed(&dir).await? {
+    if let Some(url) = crate::service::open_installed(&layout).await? {
         return Ok(url);
     }
     if let Ok(url) = crate::browser_login::mint(&dir).await {
@@ -130,7 +132,7 @@ pub async fn open(dir: &Path) -> Result<String> {
             .open(dir.join("hub-startup.log"))?;
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("hub");
-        if let Some(flag) = crate::paths::state_dir_flag(&dir) {
+        if let Some(flag) = layout.state_dir_flag() {
             command.arg("--state-dir").arg(flag);
         }
         command

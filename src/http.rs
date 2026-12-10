@@ -29,7 +29,7 @@ pub struct App {
     cookie_name: String,
     sessions: Mutex<HashSet<String>>,
     tickets: Arc<crate::browser_login::Tickets>,
-    service: Option<(PathBuf, Option<String>)>,
+    service: Option<(crate::paths::Layout, Option<String>)>,
 }
 
 type Shared = Arc<App>;
@@ -57,10 +57,10 @@ pub fn router_with_service(
     token: String,
     port: u16,
     tickets: Arc<crate::browser_login::Tickets>,
-    state_dir: PathBuf,
+    layout: crate::paths::Layout,
     generation: Option<String>,
 ) -> Router {
-    build_router(socket, token, port, tickets, Some((state_dir, generation)))
+    build_router(socket, token, port, tickets, Some((layout, generation)))
 }
 
 fn build_router(
@@ -68,7 +68,7 @@ fn build_router(
     token: String,
     port: u16,
     tickets: Arc<crate::browser_login::Tickets>,
-    service: Option<(PathBuf, Option<String>)>,
+    service: Option<(crate::paths::Layout, Option<String>)>,
 ) -> Router {
     let app: Shared = Arc::new(App {
         socket,
@@ -294,7 +294,7 @@ async fn service_status(
     State(app): State<Shared>,
     Query(query): Query<ServiceStatusQuery>,
 ) -> Response {
-    let Some((dir, generation)) = &app.service else {
+    let Some((layout, generation)) = &app.service else {
         return Json(
             json!({"service":null,"error":"This HTTP instance has no native service context"}),
         )
@@ -304,10 +304,10 @@ async fn service_status(
         let receipt = query
             .request_id
             .as_deref()
-            .map(|id| crate::service::restart_receipt(dir, id))
+            .map(|id| crate::service::restart_receipt(&layout.state, id))
             .transpose()?
             .flatten();
-        let service = crate::service::status(dir, generation.as_deref()).await?;
+        let service = crate::service::status(layout, generation.as_deref()).await?;
         Ok::<_, anyhow::Error>((service, receipt))
     }
     .await;
@@ -327,10 +327,10 @@ async fn restart_service(
     State(app): State<Shared>,
     Json(request): Json<crate::service::RestartRequest>,
 ) -> Response {
-    let Some((dir, Some(generation))) = &app.service else {
+    let Some((layout, Some(generation))) = &app.service else {
         return (StatusCode::CONFLICT,Json(json!({"error":"This hub is not service-managed. Use drover service install/start explicitly."}))).into_response();
     };
-    match crate::service::request_restart(dir, generation, request).await {
+    match crate::service::request_restart(layout, generation, request).await {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(json!({"receipt":receipt}))).into_response(),
         Err(error) => (
             StatusCode::CONFLICT,

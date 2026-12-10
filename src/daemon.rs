@@ -2191,8 +2191,14 @@ impl Hub {
             )
             .await;
             checks.push(crate::doctor::connection_observation(false));
-            let dir = self.settings.lock().unwrap().state_dir.clone();
-            checks.extend(inspect_service_environment(&dir, &self.herdr.bin).await);
+            let layout = {
+                let settings = self.settings.lock().unwrap();
+                crate::paths::Layout::for_state(
+                    settings.state_dir.clone(),
+                    settings.state_dir_flag.clone(),
+                )
+            };
+            checks.extend(inspect_service_environment(&layout, &self.herdr.bin).await);
             bind(checks, host, Some(selected), None)
         };
         let unchanged = self.diagnostic_inputs(host)? == (target.clone(), checkouts)

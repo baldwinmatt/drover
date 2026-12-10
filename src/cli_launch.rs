@@ -19,7 +19,7 @@ struct Confirmation {
 
 pub fn socket(state_dir: Option<PathBuf>, explicit: Option<PathBuf>) -> PathBuf {
     explicit.unwrap_or_else(|| {
-        crate::paths::Layout::resolve(state_dir).socket()
+        crate::paths::Layout::resolve(state_dir, crate::paths::state_dir_env()).socket()
     })
 }
 fn validate_id(id: &str) -> Result<()> {

@@ -615,7 +615,7 @@ pub(crate) fn service_path_check(
     program: &str,
     captured: &str,
     invoking: &str,
-    dir: &Path,
+    layout: &crate::paths::Layout,
 ) -> Check {
     let service = resolve_executable(program, captured);
     let current = resolve_executable(program, invoking);
@@ -638,7 +638,7 @@ pub(crate) fn service_path_check(
         detail,
         "Executable metadata in captured service PATH versus invoking process PATH",
         (outcome != Outcome::Pass)
-            .then(|| format!("drover service status{}", crate::paths::state_dir_args(dir))),
+            .then(|| format!("drover service status{}", layout.state_dir_args())),
     );
     if outcome != Outcome::Pass {
         check.guidance = Some("Inspect this exact installation's captured PATH with the status command. An executable available to another process does not change the service environment. If changing the installation, use the intended environment and preserve this state directory; doctor makes no service changes.".into());
@@ -647,12 +647,15 @@ pub(crate) fn service_path_check(
 }
 /// Filesystem-only comparison. Never starts/queries a native manager, sources
 /// a shell profile, or assumes an interactive login's environment is available.
-pub async fn inspect_service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
-    let dir = dir.to_owned();
+pub async fn inspect_service_environment(
+    layout: &crate::paths::Layout,
+    configured_herdr: &str,
+) -> Vec<Check> {
+    let layout = layout.clone();
     let configured = configured_herdr.to_owned();
     match tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || service_environment(&dir, &configured)),
+        tokio::task::spawn_blocking(move || service_environment(&layout, &configured)),
     )
     .await
     {
@@ -666,7 +669,8 @@ pub async fn inspect_service_environment(dir: &Path, configured_herdr: &str) -> 
         )],
     }
 }
-fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
+fn service_environment(layout: &crate::paths::Layout, configured_herdr: &str) -> Vec<Check> {
+    let dir = layout.state.as_path();
     let canonical = match std::fs::canonicalize(dir) {
         Ok(path) => path,
         Err(error) => {
@@ -680,16 +684,19 @@ fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
         }
     };
     let dir = canonical.as_path();
+    let mut layout = layout.clone();
+    layout.state = canonical.clone();
+    let layout = &layout;
     let mut checks = Vec::new();
-    match crate::service::installation(dir) {
+    match crate::service::installation(layout) {
         Ok(None)=>checks.push(result("service environment",Outcome::Pass,"No native service installation for this state; dependency checks use this execution process PATH","Read-only installation manifest lookup",None)),
-        Err(error)=>checks.push(result("service environment",Outcome::UnableToDetermine,format!("Installation identity could not be verified: {error:#}"),"Validate selected installation metadata and definition bytes",Some(format!("drover service status{}",crate::paths::state_dir_args(dir))))),
+        Err(error)=>checks.push(result("service environment",Outcome::UnableToDetermine,format!("Installation identity could not be verified: {error:#}"),"Validate selected installation metadata and definition bytes",Some(format!("drover service status{}",layout.state_dir_args())))),
         Ok(Some(installed))=>{
             let captured=crate::service::captured_path(&installed);
             let invoking=std::env::var("PATH").unwrap_or_default();
             let selected=crate::service::runtime_herdr(&installed,configured_herdr);
             for program in [selected.as_str(),"claude","codex","opencode"] {
-                checks.push(service_path_check(program,captured,&invoking,dir));
+                checks.push(service_path_check(program,captured,&invoking,layout));
             }
         }
     }
@@ -711,9 +718,10 @@ fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
 /// layout, the configuration and registry files, and a lost `state.json`.
 /// Nothing is created.
 pub fn layout_checks(state_dir: Option<&Path>) -> Vec<Check> {
-    let layout = crate::paths::Layout::resolve(state_dir.map(Path::to_path_buf));
-    let legacy = crate::paths::Layout::legacy_dir(state_dir.map(Path::to_path_buf));
-    let found = layout.legacy_files(&legacy);
+    let (layout, legacy, found) = crate::paths::Layout::legacy_found(
+        state_dir.map(Path::to_path_buf),
+        crate::paths::state_dir_env(),
+    );
     if !found.is_empty() {
         return vec![result(
             "legacy data layout",
@@ -918,8 +926,8 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         .await,
     );
     checks.extend(layout_checks(o.state_dir.as_deref()));
-    let tier = crate::paths::Layout::resolve(o.state_dir.clone()).state;
-    checks.extend(inspect_service_environment(&tier, &o.herdr_bin).await);
+    let layout = crate::paths::Layout::resolve(o.state_dir.clone(), crate::paths::state_dir_env());
+    checks.extend(inspect_service_environment(&layout, &o.herdr_bin).await);
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1173,7 +1181,7 @@ pub struct Fix {
     pub then: Option<Vec<String>>,
     /// State directory to re-probe when the first command fails, to learn
     /// whether the service is still installed.
-    pub recheck: Option<PathBuf>,
+    pub recheck: Option<crate::paths::Layout>,
 }
 impl Fix {
     /// Every command of this fix in run order, as displayed.
@@ -1248,28 +1256,34 @@ fn remote_host(check: &Check) -> Option<String> {
 pub fn plan(checks: &[Check], herdr_bin: &str, home: Option<&Path>) -> Vec<Fix> {
     plan_with(checks, herdr_bin, home, None)
 }
-/// What the service PATH refresh needs: the selected state directory, the
+/// What the service PATH refresh needs: the selected layout, the
 /// drover executable to run, and why it must not run (computed by the caller).
 #[derive(Debug, Clone)]
 pub struct RefreshContext {
-    pub state_dir: PathBuf,
+    pub layout: crate::paths::Layout,
     pub drover: String,
 }
 /// Reads the service state for the PATH refresh. Tests substitute a fake.
 pub trait RefreshProbe {
     /// Why the refresh must not run for this state directory, if so.
-    fn blocker(&self, dir: &Path) -> impl std::future::Future<Output = Option<String>> + Send;
+    fn blocker(
+        &self,
+        layout: &crate::paths::Layout,
+    ) -> impl std::future::Future<Output = Option<String>> + Send;
     /// Whether a service installation still exists for this state directory.
-    fn installed(&self, dir: &Path) -> impl std::future::Future<Output = bool> + Send;
+    fn installed(
+        &self,
+        layout: &crate::paths::Layout,
+    ) -> impl std::future::Future<Output = bool> + Send;
 }
 pub struct SystemProbe;
 impl RefreshProbe for SystemProbe {
-    async fn blocker(&self, dir: &Path) -> Option<String> {
-        crate::service::path_refresh_blocker(dir).await
+    async fn blocker(&self, layout: &crate::paths::Layout) -> Option<String> {
+        crate::service::path_refresh_blocker(layout).await
     }
-    async fn installed(&self, dir: &Path) -> bool {
+    async fn installed(&self, layout: &crate::paths::Layout) -> bool {
         // An installation that cannot be verified is not known to be gone.
-        !matches!(crate::service::installation(dir), Ok(None))
+        !matches!(crate::service::installation(layout), Ok(None))
     }
 }
 /// The check detail that says the invoking PATH resolves the program. One
@@ -1350,7 +1364,7 @@ pub fn plan_with(
         if applies {
             let service = |action: &str| {
                 let mut args = vec!["service".to_string(), action.into()];
-                if let Some(flag) = crate::paths::state_dir_flag(&refresh.state_dir) {
+                if let Some(flag) = refresh.layout.state_dir_flag() {
                     args.push("--state-dir".into());
                     args.push(flag.to_string_lossy().into_owned());
                 }
@@ -1366,7 +1380,7 @@ pub fn plan_with(
                 installed_at: None,
                 blocked: None,
                 then: Some(service("install")),
-                recheck: Some(refresh.state_dir.clone()),
+                recheck: Some(refresh.layout.clone()),
             });
         }
     }
@@ -1537,8 +1551,8 @@ pub async fn execute<R: FixRunner, P: RefreshProbe>(
             continue;
         }
         // Only now, for a fix that will really run, read the service state.
-        if let Some(dir) = &fix.recheck {
-            if let Some(reason) = probe.blocker(dir).await {
+        if let Some(layout) = &fix.recheck {
+            if let Some(reason) = probe.blocker(layout).await {
                 let _ = writeln!(err, "$ {}\n  skipped, {reason}", commands.join("\n$ "));
                 continue;
             }
@@ -1553,7 +1567,7 @@ pub async fn execute<R: FixRunner, P: RefreshProbe>(
             if fix.then.is_some() {
                 // A failed or killed uninstall may still have removed the unit.
                 let gone = match &fix.recheck {
-                    Some(dir) => !probe.installed(dir).await,
+                    Some(layout) => !probe.installed(layout).await,
                     None => false,
                 };
                 if gone {
@@ -1612,9 +1626,8 @@ fn summary(label: &str, checks: &[Check]) -> String {
 /// `--yes` it is printed as skipped; `--dry-run` prints the steps. Doctor
 /// stops nothing: a running hub or an installed service blocks it.
 fn migration_fix(o: &Options, err: &mut dyn std::io::Write) {
-    let layout = crate::paths::Layout::resolve(o.state_dir.clone());
-    let legacy = crate::paths::Layout::legacy_dir(o.state_dir.clone());
-    let found = layout.legacy_files(&legacy);
+    let (layout, legacy, found) =
+        crate::paths::Layout::legacy_found(o.state_dir.clone(), crate::paths::state_dir_env());
     if found.is_empty() {
         return;
     }
@@ -1680,7 +1693,10 @@ pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Wr
     // Its state is read lazily, only when the row is about to run.
     let refresh = match (&o.state_dir, o.fix) {
         (Some(_), true) => Some(RefreshContext {
-            state_dir: crate::paths::Layout::resolve(o.state_dir.clone()).state,
+            layout: crate::paths::Layout::resolve(
+                o.state_dir.clone(),
+                crate::paths::state_dir_env(),
+            ),
             drover: std::env::current_exe()
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned))
@@ -2049,12 +2065,12 @@ mod tests {
             "claude",
             captured.to_str().unwrap(),
             invoking.to_str().unwrap(),
-            dir.path(),
+            &crate::paths::Layout::standalone(dir.path()),
         );
         assert_eq!(warning.outcome, Outcome::Warn);
         let expected = format!(
             "drover service status{}",
-            crate::paths::state_dir_args(dir.path())
+            crate::paths::Layout::standalone(dir.path()).state_dir_args()
         );
         assert_eq!(warning.remedy.as_deref(), Some(expected.as_str()));
         assert!(warning
@@ -2081,7 +2097,7 @@ mod tests {
             "claude",
             captured.to_str().unwrap(),
             captured.to_str().unwrap(),
-            dir.path(),
+            &crate::paths::Layout::standalone(dir.path()),
         );
         assert_eq!(missing.outcome, Outcome::Warn);
         assert!(missing.detail.contains("no verified alternative"));
@@ -2089,7 +2105,7 @@ mod tests {
             "claude",
             invoking.to_str().unwrap(),
             captured.to_str().unwrap(),
-            dir.path(),
+            &crate::paths::Layout::standalone(dir.path()),
         );
         assert_eq!(available.outcome, Outcome::Pass);
         assert_eq!(std::fs::read_to_string(program).unwrap(), "not executed");
@@ -2311,12 +2327,15 @@ mod tests {
         impl RefreshProbe for Probe {
             fn blocker(
                 &self,
-                _: &Path,
+                _: &crate::paths::Layout,
             ) -> impl std::future::Future<Output = Option<String>> + Send {
                 *self.blocker_calls.lock().unwrap() += 1;
                 std::future::ready(self.blocker.clone())
             }
-            fn installed(&self, _: &Path) -> impl std::future::Future<Output = bool> + Send {
+            fn installed(
+                &self,
+                _: &crate::paths::Layout,
+            ) -> impl std::future::Future<Output = bool> + Send {
                 *self.installed_calls.lock().unwrap() += 1;
                 std::future::ready(self.still_installed)
             }
@@ -2789,14 +2808,19 @@ mod tests {
             } else {
                 String::new()
             };
-            let mut c = service_path_check(program, "", &invoking, Path::new("/state dir"));
+            let mut c = service_path_check(
+                program,
+                "",
+                &invoking,
+                &crate::paths::Layout::standalone("/state dir"),
+            );
             assert_eq!(c.outcome, Outcome::Warn);
             c.host = "local".into();
             c
         }
         fn refresh_context() -> RefreshContext {
             RefreshContext {
-                state_dir: PathBuf::from("/state dir"),
+                layout: crate::paths::Layout::standalone("/state dir"),
                 drover: "/bin/drover".into(),
             }
         }

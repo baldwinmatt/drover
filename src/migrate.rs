@@ -94,7 +94,7 @@ fn acquire(legacy: &Path, layout: &Layout) -> Result<std::fs::File, String> {
         )
     })?;
     let canonical = std::fs::canonicalize(legacy).unwrap_or_else(|_| legacy.to_path_buf());
-    match crate::service::installation(&canonical) {
+    match crate::service::installation(&Layout::standalone(&canonical)) {
         Ok(None) => Ok(held),
         Ok(Some(_)) | Err(_) => {
             let flag = |dir: &Path| {
