@@ -8684,24 +8684,6 @@ fn configured_link(
     Link::new(cfg, pinned, saved, save_pin, save_status)
 }
 
-/// Serve on an already-bound listener until the task is dropped.
-pub async fn run(
-    listener: BoundSocket,
-    store: Store,
-    herdr: HerdrClient,
-    mcp: McpSetup,
-    remotes: Vec<RemoteConfig>,
-) -> Result<()> {
-    let dir = mcp
-        .dir
-        .parent()
-        .context("MCP directory has no state parent")?;
-    let mut settings = crate::settings::Settings::open(dir, Default::default())?;
-    settings.active_restart.herdr_bin = herdr.bin.clone();
-    settings.active_restart.herdr_session = herdr.session.clone();
-    run_configured(listener, store, herdr, mcp, remotes, settings).await
-}
-
 pub async fn run_configured(
     listener: BoundSocket,
     store: Store,

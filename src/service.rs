@@ -554,10 +554,10 @@ pub async fn execute(layout: &Layout, action: Action) -> Result<Status> {
             if installed.is_none() {
                 let _hub = crate::startup::lock_hub(&dir)
                     .context("stop the unmanaged hub before installing its service")?;
-                let settings = crate::settings::Settings::open(&dir, Default::default())?;
                 let raw_path =
                     std::env::var("PATH").context("PATH must be UTF-8 for service capture")?;
                 let path = capture_path(&raw_path, &std::env::current_dir()?)?;
+                let (herdr_setting, herdr_executable) = captured_herdr(&layout, &path)?;
                 let manager = Manager::current()?;
                 let label = label(&dir);
                 let value = Installation {
@@ -569,8 +569,8 @@ pub async fn execute(layout: &Layout, action: Action) -> Result<Status> {
                     label,
                     state_dir: dir.clone(),
                     executable: std::fs::canonicalize(std::env::current_exe()?)?,
-                    herdr_setting: settings.effective().restart.herdr_bin.clone(),
-                    herdr_executable: resolve(&settings.effective().restart.herdr_bin, &path),
+                    herdr_setting,
+                    herdr_executable,
                     path,
                     state_dir_flag: layout.state_dir_flag(),
                 };
@@ -776,9 +776,21 @@ pub fn captured_path(value: &Installation) -> &str {
     &value.path
 }
 
+/// The owner's saved settings. The service never writes them; the hub is
+/// their sole writer.
+fn open_settings(layout: &Layout) -> Result<crate::settings::Settings> {
+    crate::settings::Settings::open_in(&layout.config, &layout.state, Default::default(), None)
+}
+/// The Herdr setting an install records, and what it resolves to on `path`.
+fn captured_herdr(layout: &Layout, path: &str) -> Result<(String, Option<PathBuf>)> {
+    let herdr_bin = open_settings(layout)?.effective().restart.herdr_bin;
+    let resolved = resolve(&herdr_bin, path);
+    Ok((herdr_bin, resolved))
+}
+
 pub async fn status(layout: &Layout, current_generation: Option<&str>) -> Result<Status> {
     let dir = &layout.state;
-    let settings = crate::settings::Settings::open(dir, Default::default())?;
+    let settings = open_settings(layout)?;
     let mut view = Status {
         installed: false,
         state: "not_installed".into(),
@@ -945,7 +957,7 @@ async fn validate_restart(
         request.process == crate::process_identity::ProcessIdentity::current()?,
         "hub process changed; reload status instead of repeating restart"
     );
-    validate_restart_settings(&layout.state, request.revision)?;
+    validate_restart_settings(layout, request.revision)?;
     let owner = native(&value).await?;
     ensure!(
         owner.can_restart_process(std::process::id()),
@@ -953,8 +965,9 @@ async fn validate_restart(
     );
     Ok(value)
 }
-fn validate_restart_settings(dir: &Path, revision: u64) -> Result<()> {
-    let settings = crate::settings::Settings::open(dir, Default::default())?;
+fn validate_restart_settings(layout: &Layout, revision: u64) -> Result<()> {
+    let dir = &layout.state;
+    let settings = open_settings(layout)?;
     ensure!(
         settings.document.revision == revision,
         "settings changed; reload before restarting"
@@ -1012,6 +1025,11 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Installation) {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let value = installed_at(&state_dir, Some(state_dir.clone()));
+        (dir, value)
+    }
+    fn installed_at(state_dir: &Path, flag: Option<PathBuf>) -> Installation {
+        let state_dir = state_dir.to_path_buf();
         let manager = Manager::current().unwrap();
         let label = label(&state_dir);
         let suffix = if manager == Manager::Launchd {
@@ -1031,7 +1049,7 @@ mod tests {
             path: "/usr/bin:/bin".into(),
             herdr_setting: "herdr".into(),
             herdr_executable: None,
-            state_dir_flag: Some(state_dir.clone()),
+            state_dir_flag: flag,
         };
         std::fs::write(&value.unit_path, value.render().unwrap()).unwrap();
         write_private(
@@ -1039,7 +1057,75 @@ mod tests {
             &serde_json::to_vec(&value).unwrap(),
         )
         .unwrap();
-        (dir, value)
+        value
+    }
+
+    /// An override root whose `config/config.toml` holds a non-default Herdr
+    /// and session, with a service installed in its state tier.
+    fn override_root_with_saved_settings() -> (tempfile::TempDir, Layout, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let layout = Layout::override_root(&root);
+        std::fs::create_dir_all(&layout.config).unwrap();
+        std::fs::create_dir_all(&layout.state).unwrap();
+        std::fs::set_permissions(&layout.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let herdr = root.join("saved herdr");
+        tool(&herdr);
+        std::fs::write(
+            layout.config.join(crate::settings::CONFIG_TOML),
+            format!(
+                "[restart]\nherdr_bin = {:?}\nherdr_session = \"saved\"\n",
+                herdr.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        installed_at(&layout.state, layout.state_dir_flag());
+        (dir, layout, herdr)
+    }
+
+    #[tokio::test]
+    async fn status_reads_saved_settings_from_the_config_tier() {
+        let (_dir, layout, herdr) = override_root_with_saved_settings();
+        let view = status(&layout, None).await.unwrap();
+        assert!(view.installed);
+        assert_eq!(view.config_path, layout.config.join("config.toml"));
+        assert_eq!(view.configured_herdr, Some(herdr));
+    }
+
+    #[test]
+    fn install_captures_the_herdr_saved_in_the_config_tier() {
+        let (_dir, layout, herdr) = override_root_with_saved_settings();
+        let (setting, executable) = captured_herdr(&layout, "/usr/bin:/bin").unwrap();
+        assert_eq!(setting, herdr.to_str().unwrap());
+        assert_eq!(executable, Some(herdr));
+    }
+
+    // config.toml cannot hold `restart.state_dir` or a revision; only a legacy
+    // config.json in the config tier can, so that is where these live.
+    #[tokio::test]
+    async fn revision_and_saved_state_directory_come_from_the_config_tier() {
+        let (_dir, layout, _) = override_root_with_saved_settings();
+        std::fs::remove_file(layout.config.join(crate::settings::CONFIG_TOML)).unwrap();
+        let mut document = crate::settings::Document {
+            revision: 7,
+            ..Default::default()
+        };
+        document.config.restart.state_dir = Some(layout.state.join("destination"));
+        write_private(
+            &layout.config.join("config.json"),
+            &serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status(&layout, None).await.unwrap().revision, 7);
+        let stale = validate_restart_settings(&layout, 0).unwrap_err();
+        assert!(stale.to_string().contains("settings changed"), "{stale}");
+        let redirect = validate_restart_settings(&layout, 7).unwrap_err();
+        assert!(
+            redirect
+                .to_string()
+                .contains("state directory changes require"),
+            "{redirect}"
+        );
     }
     #[tokio::test]
     async fn path_refresh_blocker_covers_not_installed_free_lock_and_a_foreign_hub() {
@@ -1476,7 +1562,7 @@ mod tests {
             &serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        assert!(validate_restart_settings(&value.state_dir, document.revision).is_err());
+        assert!(validate_restart_settings(&at(&value.state_dir), document.revision).is_err());
         assert_eq!(
             installation(&at(&value.state_dir))
                 .unwrap()

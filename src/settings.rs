@@ -311,7 +311,9 @@ enum Storage {
 pub const ROLLBACK_MARKER: &str = "config-rollback-failed";
 
 impl Settings {
-    /// Open the one-directory layout: `config.json` unless TOML files exist.
+    /// Open the one-directory legacy layout: `config.json` unless TOML files
+    /// exist. Production opens the config tier with `open_in`.
+    #[cfg(test)]
     pub fn open(dir: &Path, flags: Overrides) -> Result<Self> {
         Self::open_with(dir, dir, flags, None, false)
     }
