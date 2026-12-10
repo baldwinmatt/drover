@@ -1160,33 +1160,18 @@ fn allocate_slug(
 }
 
 impl Store {
-    /// Load `state.json` from `path`, or start empty if it does not exist.
+    /// Load `state.json` from `path`, or start empty if it does not exist,
+    /// with the ledger beside it and no registry (the standalone store).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_registry(path, None)
+        Self::open_full(path, None, None)
     }
 
-    /// As [`Store::open`], and when `registry` names an existing file, load
-    /// projects, workstreams and workflows from it instead of `state.json`.
-    /// An invalid registry refuses to open and is never rewritten.
-    pub fn open_with_registry(path: impl Into<PathBuf>, registry: Option<PathBuf>) -> Result<Self> {
-        let loaded = match registry {
-            Some(path) => crate::registry::RegistryHandle::open(&path)?,
-            None => None,
-        };
-        Self::open_with_handle(path, loaded)
-    }
-
-    /// As [`Store::open_with_registry`] with the registry already loaded, so
-    /// settings can share the same file handle.
-    pub fn open_with_handle(
-        path: impl Into<PathBuf>,
-        loaded: Option<(crate::registry::RegistryHandle, crate::registry::Registry)>,
-    ) -> Result<Self> {
-        Self::open_full(path, loaded, None)
-    }
-
-    /// As [`Store::open_with_handle`], with the ledger at `ledger` from the
-    /// start, so the outbox a previous run left is flushed to the right file.
+    /// The one full entry point. When `loaded` holds a registry it owns
+    /// projects, workstreams and workflows instead of `state.json`; a registry
+    /// that omits an entry `state.json` still holds refuses to open and is
+    /// never rewritten. The ledger is at `ledger` from the start (so the
+    /// outbox a previous run left is flushed to the right file), or beside
+    /// `state.json` when `None`.
     pub fn open_full(
         path: impl Into<PathBuf>,
         loaded: Option<(crate::registry::RegistryHandle, crate::registry::Registry)>,
@@ -1201,39 +1186,30 @@ impl Store {
         };
         let registry = match loaded {
             Some((handle, loaded)) => {
-                let registry_path = handle.lock().path.clone();
-                {
-                    let path = &registry_path;
-                    let missing: Vec<&str> = data
-                        .projects
-                        .iter()
-                        .map(|p| p.id.as_str())
-                        .filter(|id| !loaded.projects.iter().any(|p| p.id == *id))
-                        .chain(
-                            data.workstreams
-                                .iter()
-                                .map(|w| w.id.as_str())
-                                .filter(|id| !loaded.workstreams.iter().any(|w| w.id == *id)),
-                        )
-                        .chain(
-                            data.workflows
-                                .iter()
-                                .map(|w| w.id.as_str())
-                                .filter(|id| !loaded.workflows.iter().any(|w| w.id == *id)),
-                        )
-                        .collect();
-                    if !missing.is_empty() {
-                        bail!(
-                            "{} does not list entries that {} still holds: {}. Add them to the registry (or remove the registry) before starting; nothing was changed",
-                            path.display(),
-                            "state.json",
-                            missing.join(", ")
-                        );
-                    }
-                    data.projects = loaded.projects;
-                    data.workstreams = loaded.workstreams;
-                    data.workflows = loaded.workflows;
+                fn missing<'a, T>(
+                    held: &'a [T],
+                    id: impl Fn(&T) -> &str,
+                    listed: &[T],
+                ) -> Vec<&'a str> {
+                    let listed: Vec<&str> = listed.iter().map(&id).collect();
+                    held.iter()
+                        .map(id)
+                        .filter(|held| !listed.contains(held))
+                        .collect()
                 }
+                let mut missing_ids = missing(&data.projects, |p| &p.id, &loaded.projects);
+                missing_ids.extend(missing(&data.workstreams, |w| &w.id, &loaded.workstreams));
+                missing_ids.extend(missing(&data.workflows, |w| &w.id, &loaded.workflows));
+                if !missing_ids.is_empty() {
+                    bail!(
+                        "{} does not list entries that state.json still holds: {}. Add them to the registry (or remove the registry) before starting; nothing was changed",
+                        handle.lock().path.display(),
+                        missing_ids.join(", ")
+                    );
+                }
+                data.projects = loaded.projects;
+                data.workstreams = loaded.workstreams;
+                data.workflows = loaded.workflows;
                 Some(handle)
             }
             None => None,
@@ -1245,7 +1221,7 @@ impl Store {
             durability_warning: None,
             wake_typed_ms: Default::default(),
             committed: data.clone(),
-            history_deleted: std::sync::Arc::new(data.legacy_ledger_deleted.clone()),
+            history_deleted: Default::default(),
             data,
         };
         store.adopt_ledger_deletions();
@@ -1540,9 +1516,13 @@ impl Store {
     /// out of `state.json` into the ledger. The ledger is scanned once.
     fn adopt_ledger_deletions(&mut self) {
         let path = self.ledger_path();
-        let mut hidden = crate::ledger::tombstones(&path).unwrap_or_default();
+        let read = crate::ledger::tombstones(&path);
+        let readable = read.is_ok();
+        let mut hidden = read.unwrap_or_default();
         if !self.data.legacy_ledger_deleted.is_empty() {
-            match crate::ledger::tombstone(&path, &self.data.legacy_ledger_deleted) {
+            // The tombstones just read are the known set: no second read.
+            let known = readable.then_some(&hidden);
+            match crate::ledger::tombstone_unless(&path, &self.data.legacy_ledger_deleted, known) {
                 Ok(()) => {
                     self.data.legacy_ledger_deleted.clear();
                     if let Err(error) = self.write_state() {
@@ -4208,7 +4188,8 @@ mod tests {
     fn registry_store(dir: &Path, text: &str) -> Result<Store> {
         let registry = dir.join("registry.toml");
         std::fs::write(&registry, text).unwrap();
-        Store::open_with_registry(state_path(dir), Some(registry))
+        let loaded = crate::registry::RegistryHandle::open(&registry)?;
+        Store::open_full(state_path(dir), loaded, None)
     }
 
     #[test]

@@ -367,7 +367,9 @@ fn verify(legacy: &Path, layout: &Layout) -> Result<()> {
         &layout.config,
         &layout.state,
         Default::default(),
-        registry.as_ref().map(|(handle, parsed)| (handle.clone(), parsed)),
+        registry
+            .as_ref()
+            .map(|(handle, parsed)| (handle.clone(), parsed)),
     )
     .context("verifying the converted configuration")?;
     if layout.state_file().exists() {
@@ -551,7 +553,7 @@ mod tests {
             .is_empty());
         // A fresh store reads it all back.
         let handle = crate::registry::RegistryHandle::open(&layout.registry_file()).unwrap();
-        let store = crate::state::Store::open_with_handle(layout.state_file(), handle).unwrap();
+        let store = crate::state::Store::open_full(layout.state_file(), handle, None).unwrap();
         assert_eq!(store.data.projects.len(), 1);
         assert_eq!(store.data.workstreams.len(), 1);
     }
