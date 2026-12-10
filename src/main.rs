@@ -456,8 +456,11 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("binding {listen}"))?;
             let token = load_or_create_token(&state::auth_token_path(&state_dir))?;
-            let store = state::Store::open(state::state_path(&state_dir))?
-                .with_ledger_path(layout.ledger_file());
+            let store = state::Store::open_with_registry(
+                state::state_path(&state_dir),
+                Some(layout.registry_file()),
+            )?
+            .with_ledger_path(layout.ledger_file());
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,
                 socket: std::fs::canonicalize(&socket)?,

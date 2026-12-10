@@ -1073,10 +1073,19 @@ fn check_prompt_text(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// The registry file in use and the exact text last read or written.
+struct RegistryFile {
+    path: PathBuf,
+    text: String,
+}
+
 pub struct Store {
     path: PathBuf,
     /// Where `ledger.jsonl` lives; beside `state.json` unless set.
     ledger_override: Option<PathBuf>,
+    /// `registry.toml` when it exists: it then owns projects, workstreams and
+    /// workflows, and `state.json` stops carrying them.
+    registry: Option<RegistryFile>,
     committed: StateData,
     ledger_purge_error: Option<String>,
     /// In memory only: set while the last state write landed but its directory
@@ -1160,6 +1169,13 @@ fn allocate_slug(
 impl Store {
     /// Load `state.json` from `path`, or start empty if it does not exist.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_registry(path, None)
+    }
+
+    /// As [`Store::open`], and when `registry` names an existing file, load
+    /// projects, workstreams and workflows from it instead of `state.json`.
+    /// An invalid registry refuses to open and is never rewritten.
+    pub fn open_with_registry(path: impl Into<PathBuf>, registry: Option<PathBuf>) -> Result<Self> {
         let path = path.into();
         let mut data: StateData = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1167,11 +1183,50 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateData::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        let registry = match registry {
+            Some(path) => match crate::registry::load(&path)? {
+                Some((loaded, text)) => {
+                    let missing: Vec<&str> = data
+                        .projects
+                        .iter()
+                        .map(|p| p.id.as_str())
+                        .filter(|id| !loaded.projects.iter().any(|p| p.id == *id))
+                        .chain(
+                            data.workstreams
+                                .iter()
+                                .map(|w| w.id.as_str())
+                                .filter(|id| !loaded.workstreams.iter().any(|w| w.id == *id)),
+                        )
+                        .chain(
+                            data.workflows
+                                .iter()
+                                .map(|w| w.id.as_str())
+                                .filter(|id| !loaded.workflows.iter().any(|w| w.id == *id)),
+                        )
+                        .collect();
+                    if !missing.is_empty() {
+                        bail!(
+                            "{} does not list entries that {} still holds: {}. Add them to the registry (or remove the registry) before starting; nothing was changed",
+                            path.display(),
+                            "state.json",
+                            missing.join(", ")
+                        );
+                    }
+                    data.projects = loaded.projects;
+                    data.workstreams = loaded.workstreams;
+                    data.workflows = loaded.workflows;
+                    Some(RegistryFile { path, text })
+                }
+                None => None,
+            },
+            None => None,
+        };
         if data.ledger_pending_purges.is_none() && !data.ledger_deleted.is_empty() {
             data.ledger_pending_purges = Some(data.ledger_deleted.clone());
         }
         let mut store = Self {
             path,
+            registry,
             ledger_override: None,
             ledger_purge_error: None,
             durability_warning: None,
@@ -1329,15 +1384,80 @@ impl Store {
         }
     }
     fn write_state(&mut self) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&self.data)?;
-        let replaced =
-            crate::durable::replace(&self.path, &bytes, crate::durable::Temp::Fixed("json.tmp"))?;
+        let mut value = serde_json::to_value(&self.data)?;
+        let mut registry_written = None;
+        let mut registry_sync = None;
+        if let Some(file) = &self.registry {
+            // The registry owns these; state.json keeps only live runtime identity.
+            if let Some(object) = value.as_object_mut() {
+                for key in ["projects", "workstreams", "workflows"] {
+                    object.remove(key);
+                }
+            }
+            let text = crate::registry::render(
+                Some(&file.text),
+                &crate::registry::Registry {
+                    projects: self.data.projects.clone(),
+                    workstreams: self.data.workstreams.clone(),
+                    workflows: self.data.workflows.clone(),
+                },
+            )?;
+            if text != file.text {
+                let on_disk = std::fs::read_to_string(&file.path).unwrap_or_default();
+                if on_disk != file.text {
+                    bail!(
+                        "{} changed while the hub was running; restart the hub to load it. Nothing was saved",
+                        file.path.display()
+                    );
+                }
+                let replaced = crate::durable::replace(
+                    &file.path,
+                    text.as_bytes(),
+                    crate::durable::Temp::Fixed("toml.tmp"),
+                )?;
+                registry_sync = replaced.sync_error().map(|e| format!("{e:#}"));
+                registry_written = Some(text);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&value)?;
+        let replaced = match crate::durable::replace(
+            &self.path,
+            &bytes,
+            crate::durable::Temp::Fixed("json.tmp"),
+        ) {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                // Put the registry back so the two files still agree.
+                if let (Some(file), Some(_)) = (&self.registry, &registry_written) {
+                    if let Err(restore) = crate::durable::replace(
+                        &file.path,
+                        file.text.as_bytes(),
+                        crate::durable::Temp::Fixed("toml.tmp"),
+                    ) {
+                        eprintln!(
+                            "Could not restore {} after a failed state write: {restore:#}",
+                            file.path.display()
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let (Some(file), Some(text)) = (&mut self.registry, registry_written) {
+            file.text = text;
+        }
         // The rename landed, so disk now holds the new state. Rolling memory
         // back would make them disagree: keep the change and report that its
         // durability is unconfirmed until a later write syncs. (Settings and
         // service records instead restore the old file, so they roll back.)
         self.durability_warning = match replaced.sync_error() {
-            None => None,
+            None => registry_sync.map(|error| {
+                let message = format!(
+                    "Durability not confirmed: registry was written but its directory sync failed ({error}); recent changes may not survive a power loss"
+                );
+                eprintln!("{message}");
+                message
+            }),
             Some(error) => {
                 let message = format!(
                     "Durability not confirmed: state {} was written but its directory sync failed ({error:#}); recent changes may not survive a power loss",
@@ -1532,6 +1652,22 @@ impl Store {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Workstream ids that runs refer to but the registry does not hold, with
+    /// how many runs each has. History stays visible under these; nothing is
+    /// deleted or created for them.
+    pub fn unknown_workstreams(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut unknown = std::collections::BTreeMap::new();
+        if self.registry.is_none() {
+            return unknown;
+        }
+        for run in &self.data.runs {
+            if !self.has_workstream(&run.workstream_id) {
+                *unknown.entry(run.workstream_id.clone()).or_default() += 1;
+            }
+        }
+        unknown
     }
 
     pub fn has_workstream(&self, id: &str) -> bool {
@@ -4067,6 +4203,102 @@ mod tests {
             action_id: "a".into(),
             cascade: None,
         })
+    }
+
+    const REGISTRY: &str = "# owner notes\n[[projects]]\nid = \"p1\"\nname = \"Alpha\"   # main\nslug = \"alpha\"\n\n[[workstreams]]\nid = \"w1\"\nproject_id = \"p1\"\nname = \"Work\"\nslug = \"work\"\n";
+
+    fn registry_store(dir: &Path, text: &str) -> Result<Store> {
+        let registry = dir.join("registry.toml");
+        std::fs::write(&registry, text).unwrap();
+        Store::open_with_registry(state_path(dir), Some(registry))
+    }
+
+    #[test]
+    fn a_registry_supplies_projects_and_keeps_them_out_of_state_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = registry_store(dir.path(), REGISTRY).unwrap();
+        assert_eq!(project_order(&store), ["Alpha"]);
+        let second = store.create_project("Beta").unwrap();
+        store.create_workstream(&second.id, "Beta work").unwrap();
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_path(dir.path())).unwrap()).unwrap();
+        for key in ["projects", "workstreams", "workflows"] {
+            assert!(state.get(key).is_none(), "{key} stays in the registry");
+        }
+        let text = std::fs::read_to_string(dir.path().join("registry.toml")).unwrap();
+        assert!(text.starts_with("# owner notes\n[[projects]]"), "{text}");
+        assert!(text.contains("name = \"Alpha\"   # main"), "{text}");
+        assert!(text.contains("Beta work"), "{text}");
+        let reopened = registry_store(dir.path(), &text).unwrap();
+        assert_eq!(project_order(&reopened), ["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn a_registry_that_omits_state_entries_refuses_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy = Store::open(state_path(dir.path())).unwrap();
+        legacy.create_project("Old").unwrap();
+        let error = registry_store(dir.path(), REGISTRY).err().unwrap();
+        assert!(format!("{error:#}").contains("still holds"), "{error:#}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("registry.toml")).unwrap(),
+            REGISTRY
+        );
+    }
+
+    #[test]
+    fn a_hand_edit_made_while_running_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = registry_store(dir.path(), REGISTRY).unwrap();
+        let edited = format!("{REGISTRY}# added by hand\n");
+        std::fs::write(dir.path().join("registry.toml"), &edited).unwrap();
+        assert!(store.set_project_priority("p1", Priority::Now).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("registry.toml")).unwrap(),
+            edited
+        );
+    }
+
+    #[test]
+    fn a_state_json_loss_keeps_the_registry_and_its_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = registry_store(dir.path(), REGISTRY).unwrap();
+        store.set_project_priority("p1", Priority::Now).unwrap();
+        std::fs::remove_file(state_path(dir.path())).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("registry.toml")).unwrap();
+        let reopened = registry_store(dir.path(), &text).unwrap();
+        assert_eq!(reopened.data.projects[0].id, "p1");
+        assert_eq!(reopened.data.projects[0].priority, Priority::Now);
+    }
+
+    #[test]
+    fn a_bad_registry_refuses_to_open_and_is_never_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = "[[projects]]\nid = \"p1\"\nname = \"A\"\n\n[[projects]]\nname = \"B\"\n";
+        let error = registry_store(dir.path(), bad).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("registry.toml:5"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("registry.toml")).unwrap(),
+            bad
+        );
+        assert!(!state_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_run_whose_workstream_is_missing_is_reported_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = registry_store(dir.path(), REGISTRY).unwrap();
+        let run = store.create_run("w1", "claude", "/tmp", "demo").unwrap();
+        assert!(store.unknown_workstreams().is_empty());
+        store
+            .update_run(&run.id, |r| r.workstream_id = "w_gone".into())
+            .unwrap();
+        assert_eq!(store.unknown_workstreams()["w_gone"], 1);
+        assert_eq!(store.data.runs.len(), 1, "history is kept");
+        assert!(store.data.workstreams.iter().all(|w| w.id != "w_gone"));
     }
 
     #[test]

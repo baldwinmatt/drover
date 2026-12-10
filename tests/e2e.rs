@@ -1186,6 +1186,38 @@ fn refuses_non_loopback_listen() {
 }
 
 #[test]
+fn a_bad_registry_refuses_hub_start_and_doctor_names_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad =
+        "[[projects]]\nid = \"p1\"\nname = \"A\"\n\n[[projects]]\nid = \"p1\"\nname = \"B\"\n";
+    let registry = dir.path().join("registry.toml");
+    std::fs::write(&registry, bad).unwrap();
+    let mut hub = Command::new(env!("CARGO_BIN_EXE_drover"));
+    hub.args(["hub", "--state-dir"]).arg(dir.path()).args([
+        "--listen",
+        "127.0.0.1:0",
+        "--herdr-session",
+        "demo",
+        "--herdr-bin",
+        FAKE_HERDR,
+    ]);
+    let stderr = failed_start_stderr(&mut hub, "hub with a duplicate registry id");
+    assert!(stderr.contains("registry.toml:5"), "{stderr}");
+    assert!(stderr.contains("duplicate projects id `p1`"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), bad);
+    let checks = doctor_output(&["--state-dir", dir.path().to_str().unwrap()]);
+    let check = diagnostic(&checks, "registry file");
+    assert_eq!(check["outcome"], "fail", "{check}");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("registry.toml:5"),
+        "{check}"
+    );
+}
+
+#[test]
 fn long_socket_path_gives_clear_error() {
     let dir = tempfile::tempdir().unwrap();
     let long = dir.path().join("x".repeat(120));

@@ -80,6 +80,9 @@ impl Layout {
     pub fn config_file(&self) -> PathBuf {
         self.config.join("config.json")
     }
+    pub fn registry_file(&self) -> PathBuf {
+        self.config.join(crate::registry::FILE_NAME)
+    }
     pub fn ledger_file(&self) -> PathBuf {
         self.share.join("ledger.jsonl")
     }

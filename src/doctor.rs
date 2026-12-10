@@ -710,6 +710,58 @@ fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
     }
     checks
 }
+/// Read-only check of `registry.toml`: it must parse, and every run's workstream
+/// id should be in it. A registry that does not exist is not a finding.
+pub fn registry_checks(dir: &Path) -> Vec<Check> {
+    let layout = crate::paths::Layout::resolve_with(Some(dir.to_path_buf()), None);
+    let path = layout.registry_file();
+    let loaded = match crate::registry::load(&path) {
+        Ok(None) => return Vec::new(),
+        Ok(Some((registry, _))) => registry,
+        Err(error) => {
+            return vec![result(
+                "registry file",
+                Outcome::Fail,
+                format!("{error:#}. The hub will not start until this is fixed; it never rewrites a file it could not parse"),
+                "registry.toml parsed with the hub's startup validation",
+                None,
+            )];
+        }
+    };
+    let known: std::collections::BTreeSet<&str> =
+        loaded.workstreams.iter().map(|w| w.id.as_str()).collect();
+    let unknown: std::collections::BTreeSet<String> = std::fs::read(layout.state_file())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|state| {
+            state.get("runs")?.as_array().map(|runs| {
+                runs.iter()
+                    .filter_map(|run| run.get("workstream_id")?.as_str())
+                    .filter(|id| !known.contains(id))
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if unknown.is_empty() {
+        return vec![check(
+            "registry file",
+            true,
+            format!("{} parsed", path.display()),
+        )];
+    }
+    let ids = unknown.iter().cloned().collect::<Vec<_>>().join(", ");
+    vec![result(
+        "registry unknown workstreams",
+        Outcome::Warn,
+        format!(
+            "Runs refer to workstream ids missing from {}: {ids}. They show as read-only \"unknown workstream\" entries; restore the entry or its id to repair",
+            path.display()
+        ),
+        "Run workstream ids compared with registry.toml",
+        None,
+    )]
+}
 pub(crate) fn connection_observation(remote: bool) -> Check {
     let mut observed = if remote {
         check("SSH spoke connection",true,"Exact configured SSH relay, spoke pin and target verified. Diagnostic copy saved no binding or SSH trust change")
@@ -794,6 +846,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     );
     if let Some(dir) = o.state_dir.as_deref() {
         checks.extend(inspect_service_environment(dir, &o.herdr_bin).await);
+        checks.extend(registry_checks(dir));
     }
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(

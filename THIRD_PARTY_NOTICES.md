@@ -2,7 +2,7 @@
 
 Drover's own code and documentation use Apache-2.0; see LICENSE. The dependencies below retain their upstream terms. This inventory records upstream license expressions verbatim, including conjunctions and alternatives; it does not replace their license or notice texts.
 
-The Cargo inventory is the union of the locked macOS (`aarch64-apple-darwin`) and Linux (`aarch64-unknown-linux-gnu`) dependency metadata, including build and test dependencies, so it is broader than any one binary's linked dependencies. It was generated against Cargo.lock SHA-256 `629cbd9021730069c3c9fcd4e2e96839730b1e857b1fadb7a598f25e600c3093`. Release packaging includes the relevant crates' upstream LICENSE/LICENCE, COPYING, COPYRIGHT, NOTICE and declared license-file contents in its dependency-license directory. Check the archive's manifest for the actual packaged files.
+The Cargo inventory is the union of the locked macOS (`aarch64-apple-darwin`) and Linux (`aarch64-unknown-linux-gnu`) dependency metadata, including build and test dependencies, so it is broader than any one binary's linked dependencies. It was generated against Cargo.lock SHA-256 `465fcac352679440c1d61b962427989a1577d7df13ff24984d23efff7e73838d`. Release packaging includes the relevant crates' upstream LICENSE/LICENCE, COPYING, COPYRIGHT, NOTICE and declared license-file contents in its dependency-license directory. Check the archive's manifest for the actual packaged files.
 
 Herdr, Claude Code, Codex, OpenCode, Google Chrome and Node.js are separately installed tools. They are not redistributed in Drover's binaries or source archive. No third-party image, font or other visual asset is embedded in the tracked Drover tree at this inventory's base.
 
@@ -36,6 +36,7 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [colorchoice](https://crates.io/crates/colorchoice/1.0.5) | 1.0.5 | `MIT OR Apache-2.0` |
 | [deunicode](https://crates.io/crates/deunicode/1.6.2) | 1.6.2 | `BSD-3-Clause` |
 | [displaydoc](https://crates.io/crates/displaydoc/0.2.7) | 0.2.7 | `MIT OR Apache-2.0` |
+| [equivalent](https://crates.io/crates/equivalent/1.0.3) | 1.0.3 | `Apache-2.0 OR MIT` |
 | [errno](https://crates.io/crates/errno/0.3.15) | 0.3.15 | `MIT OR Apache-2.0` |
 | [fallible-iterator](https://crates.io/crates/fallible-iterator/0.3.0) | 0.3.0 | `MIT/Apache-2.0` |
 | [fallible-streaming-iterator](https://crates.io/crates/fallible-streaming-iterator/0.1.9) | 0.1.9 | `MIT/Apache-2.0` |
@@ -48,6 +49,7 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [futures-util](https://crates.io/crates/futures-util/0.3.34) | 0.3.34 | `MIT OR Apache-2.0` |
 | [getrandom](https://crates.io/crates/getrandom/0.2.17) | 0.2.17 | `MIT OR Apache-2.0` |
 | [getrandom](https://crates.io/crates/getrandom/0.4.3) | 0.4.3 | `MIT OR Apache-2.0` |
+| [hashbrown](https://crates.io/crates/hashbrown/0.17.2) | 0.17.2 | `MIT OR Apache-2.0` |
 | [heck](https://crates.io/crates/heck/0.5.0) | 0.5.0 | `MIT OR Apache-2.0` |
 | [http](https://crates.io/crates/http/1.6.0) | 1.6.0 | `MIT OR Apache-2.0` |
 | [http-body](https://crates.io/crates/http-body/1.1.0) | 1.1.0 | `MIT` |
@@ -66,6 +68,7 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [icu_provider](https://crates.io/crates/icu_provider/2.4.0) | 2.4.0 | `Unicode-3.0` |
 | [idna](https://crates.io/crates/idna/1.1.0) | 1.1.0 | `MIT OR Apache-2.0` |
 | [idna_adapter](https://crates.io/crates/idna_adapter/1.2.2) | 1.2.2 | `Apache-2.0 OR MIT` |
+| [indexmap](https://crates.io/crates/indexmap/2.14.2) | 2.14.2 | `Apache-2.0 OR MIT` |
 | [ipnet](https://crates.io/crates/ipnet/2.12.3) | 2.12.3 | `MIT OR Apache-2.0` |
 | [is_terminal_polyfill](https://crates.io/crates/is_terminal_polyfill/1.70.2) | 1.70.2 | `MIT OR Apache-2.0` |
 | [itoa](https://crates.io/crates/itoa/1.0.19) | 1.0.19 | `MIT OR Apache-2.0` |
@@ -115,6 +118,7 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [serde_derive](https://crates.io/crates/serde_derive/1.0.229) | 1.0.229 | `MIT OR Apache-2.0` |
 | [serde_json](https://crates.io/crates/serde_json/1.0.154) | 1.0.154 | `MIT OR Apache-2.0` |
 | [serde_path_to_error](https://crates.io/crates/serde_path_to_error/0.1.20) | 0.1.20 | `MIT OR Apache-2.0` |
+| [serde_spanned](https://crates.io/crates/serde_spanned/1.1.3) | 1.1.3 | `MIT OR Apache-2.0` |
 | [serde_urlencoded](https://crates.io/crates/serde_urlencoded/0.7.1) | 0.7.1 | `MIT/Apache-2.0` |
 | [shlex](https://crates.io/crates/shlex/2.0.1) | 2.0.1 | `MIT OR Apache-2.0` |
 | [signal-hook-registry](https://crates.io/crates/signal-hook-registry/1.4.8) | 1.4.8 | `MIT OR Apache-2.0` |
@@ -135,6 +139,10 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [tokio](https://crates.io/crates/tokio/1.54.1) | 1.54.1 | `MIT` |
 | [tokio-macros](https://crates.io/crates/tokio-macros/2.7.2) | 2.7.2 | `MIT` |
 | [tokio-rustls](https://crates.io/crates/tokio-rustls/0.26.6) | 0.26.6 | `MIT OR Apache-2.0` |
+| [toml_datetime](https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0) | 1.1.3+spec-1.1.0 | `MIT OR Apache-2.0` |
+| [toml_edit](https://crates.io/crates/toml_edit/0.25.21+spec-1.1.0) | 0.25.21+spec-1.1.0 | `MIT OR Apache-2.0` |
+| [toml_parser](https://crates.io/crates/toml_parser/1.1.7+spec-1.1.0) | 1.1.7+spec-1.1.0 | `MIT OR Apache-2.0` |
+| [toml_writer](https://crates.io/crates/toml_writer/1.2.0+spec-1.1.0) | 1.2.0+spec-1.1.0 | `MIT OR Apache-2.0` |
 | [tower](https://crates.io/crates/tower/0.5.3) | 0.5.3 | `MIT` |
 | [tower-http](https://crates.io/crates/tower-http/0.6.11) | 0.6.11 | `MIT` |
 | [tower-layer](https://crates.io/crates/tower-layer/0.3.3) | 0.3.3 | `MIT` |
@@ -151,6 +159,7 @@ Important compound terms are preserved: ring declares `Apache-2.0 AND ISC`; matc
 | [vcpkg](https://crates.io/crates/vcpkg/0.2.15) | 0.2.15 | `MIT/Apache-2.0` |
 | [want](https://crates.io/crates/want/0.3.2) | 0.3.2 | `MIT` |
 | [webpki-roots](https://crates.io/crates/webpki-roots/1.0.12) | 1.0.12 | `CDLA-Permissive-2.0` |
+| [winnow](https://crates.io/crates/winnow/1.0.5) | 1.0.5 | `MIT` |
 | [writeable](https://crates.io/crates/writeable/0.6.4) | 0.6.4 | `Unicode-3.0` |
 | [yoke](https://crates.io/crates/yoke/0.8.4) | 0.8.4 | `Unicode-3.0` |
 | [yoke-derive](https://crates.io/crates/yoke-derive/0.8.4) | 0.8.4 | `Unicode-3.0` |

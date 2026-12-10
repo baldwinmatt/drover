@@ -18,6 +18,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod paths;
 pub mod provenance;
+pub mod registry;
 pub mod spoke;
 pub mod state;
 pub mod verify;

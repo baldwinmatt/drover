@@ -13,3 +13,11 @@ On SSH connections and headless Linux, Drover prints the URL and does not launch
 Manual recovery remains available: run `drover hub --state-dir /short/private/state` in the foreground to see its URL and private login token, or read `<state-dir>/auth-token` privately for an already running hub. Open the normal `/` URL and use the token login form. Stop an unmanaged background hub explicitly using your OS's process controls before running a foreground replacement. Durable data and configuration remain in the selected state directory.
 
 For a long state-directory path, start the hub explicitly with `drover hub --state-dir /long/path --socket /short/hub.sock`. Browser login uses an adjacent socket of the same path length (for this example, `/short/hub.socl`), with its authenticated discovery locator stored privately in the selected state directory. Both Unix socket paths must fit the platform limit (approximately 100 bytes). Subsequent `drover open --state-dir /long/path` reuses it.
+
+## `registry.toml`
+
+If `registry.toml` exists in the owner-data directory (until the tier defaults switch on, the state directory itself), it holds your projects, workstreams and workflows, and `state.json` stops carrying them. Without the file, `state.json` stays authoritative and nothing changes.
+
+The file is hand-editable TOML: `[[projects]]`, `[[workstreams]]` and `[[workflows]]` entries, each with an `id` you write yourself. Entry order is rank order. Drover never generates ids on load. Unknown keys are errors, except the reserved names `jobs`, `web_tunnel` and `ledger_backup`, which are kept untouched. A missing or duplicate `id`, an unknown key or a syntax error refuses hub start with the file, line and reason; the hub never rewrites a file it could not parse, and `drover doctor` reports the same error. The hub reads the file only at startup. When the UI later saves, it edits the file in place, so your comments, ordering and keys it does not own survive.
+
+A run whose workstream id is missing from the registry is kept, not deleted. The overview lists it as a read-only "unknown workstream <id>" placeholder, and `drover doctor` warns. A registry entry with no runs is fine. Deleting `state.json` leaves the registry intact; only live runtime identity (runs, questions, claims, slug tombstones) is lost.

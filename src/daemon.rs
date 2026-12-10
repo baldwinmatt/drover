@@ -582,6 +582,15 @@ impl StaleKind {
     }
 }
 
+/// A run's workstream id that registry.toml does not hold. Never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownWorkstream {
+    pub id: String,
+    pub label: String,
+    pub runs: usize,
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleNotice {
     pub kind: StaleKind,
@@ -748,6 +757,10 @@ pub enum Response {
         projects: Vec<Project>,
         workstreams: Vec<Workstream>,
         workflows: Vec<crate::workflow::Workflow>,
+        /// Read-only placeholders for runs whose workstream id is missing from
+        /// registry.toml: id, display label and run count.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unknown_workstreams: Vec<UnknownWorkstream>,
         #[serde(default)]
         queue_acks: BTreeMap<String, u64>,
         /// Unarchived runs whose target or spoke cannot be verified, by run ID.
@@ -4164,9 +4177,7 @@ impl Hub {
         let _guard = self.interactions.lock().await;
         let run = self.recorded_run(&hello.run_id)?;
         anyhow::ensure!(
-            run.host == LOCAL_HOST
-                && !run.adopted
-                && run.exited_ms.is_none(),
+            run.host == LOCAL_HOST && !run.adopted && run.exited_ms.is_none(),
             "No current launched local native instance"
         );
         let executable = self
@@ -5265,10 +5276,12 @@ impl Hub {
                 .and_then(|id| panes.iter().find(|p| p.pane_id == id));
             let (closed, detail) = match pane {
                 None => (PaneClose::Closed, "The pane was already gone".to_string()),
-                Some(pane) if pane.terminal_id.is_none() || pane.terminal_id != run.terminal_id => (
-                    PaneClose::Failed,
-                    "The pane now holds a different terminal; it was not closed".to_string(),
-                ),
+                Some(pane) if pane.terminal_id.is_none() || pane.terminal_id != run.terminal_id => {
+                    (
+                        PaneClose::Failed,
+                        "The pane now holds a different terminal; it was not closed".to_string(),
+                    )
+                }
                 Some(_) => {
                     match self.store.lock().unwrap().begin_exit_closure(&id) {
                         Ok(true) => {}
@@ -5346,7 +5359,10 @@ impl Hub {
                 .as_deref()
                 .is_none_or(|id| !panes.iter().any(|p| p.pane_id == id));
             let (pane, detail) = if gone {
-                (PaneClose::Closed, "The pane is gone (the close was interrupted)")
+                (
+                    PaneClose::Closed,
+                    "The pane is gone (the close was interrupted)",
+                )
             } else {
                 (
                     PaneClose::Failed,
@@ -7080,6 +7096,16 @@ impl Hub {
                     projects: s.ranked_projects(),
                     workstreams: s.ranked_workstreams(),
                     workflows: s.data.workflows.clone(),
+                    unknown_workstreams: s
+                        .unknown_workstreams()
+                        .into_iter()
+                        .map(|(id, runs)| UnknownWorkstream {
+                            label: format!("unknown workstream {id}"),
+                            id,
+                            runs,
+                            read_only: true,
+                        })
+                        .collect(),
                     queue_acks: s.data.queue_acks.clone(),
                 }
             }
@@ -18518,7 +18544,10 @@ esac
             })
             .unwrap();
         let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
-        assert!(controls.interrupt.reason.contains("Restore this archived run"));
+        assert!(controls
+            .interrupt
+            .reason
+            .contains("Restore this archived run"));
         assert!(
             !controls.exit.reason.contains("Restore this archived run"),
             "{}",
