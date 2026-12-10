@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=process.env.DROVER_BINARY||join(root,'target/debug/drover');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -25,14 +26,14 @@ const check=(label,actual,expected,tolerance=1)=>{const pass=Math.abs(actual-exp
 try {
  const env={...process.env};for(const key of Object.keys(env))if(key.startsWith('FAKE_HERDR_')||key.startsWith('HERDR_')||['DROVER_REAL_HERDR','DROVER_LIVE_HERDR_SESSION','LIVE_HERDR'].includes(key))delete env[key];
  hubLifecycle=await startSyntheticHub({binary,stateDir:state,fixtureRoot:dir,listen:`127.0.0.1:${port}`,env});hub=hubLifecycle.child;
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(url+'/api/session')).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub start failed');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(url+'/api/session')).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub start failed');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  page=await browser.newPage();await page.setViewport({width:1280,height:800});
  page.on('pageerror',error=>errors.push(String(error.stack??error)));
  let entries=Array.from({length:45},(_,i)=>({id:'reading-'+i,at_ms:1700000000000-i,label:'History item '+i,run_ids:[],artifact_ids:[]}));
  await page.setRequestInterception(true);
  page.on('request',guardRequest(errors,async request=>{if(new URL(request.url()).pathname.endsWith('/history'))await request.respond({status:200,contentType:'application/json',body:JSON.stringify({history:{entries,status:'available'}})});else await request.continue();}));
- await page.goto(url);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());
+ await page.goto(url);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());
  const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(JSON.stringify(value));return value;},path,body);
  const project=(await api('/projects',{name:'Reading fixture'})).project.id;
  const ws=(await api('/projects/'+project+'/workstreams',{name:'Reading fixture'})).workstream.id;

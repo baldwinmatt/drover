@@ -10,6 +10,7 @@ import {resolve,dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
+import {authTokenPath} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')),dir=tempDir('drover-maplife-'),checkout=join(dir,'checkout'),session='drover-maplife-'+randomUUID().replaceAll('-','').slice(0,12);
 const childEnv=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('HERDR_')&&!key.startsWith('FAKE_')));
 const herdrBin=join(root,'tests/fixtures/fake-herdr.sh');
@@ -21,13 +22,13 @@ let hub,browser;
 const stop=async p=>{if(!p||p.exitCode!==null||p.signalCode!==null)return;const done=new Promise(r=>p.once('exit',r));p.kill();await done;};
 try {
  hub=spawn(binary,['hub','--state-dir',join(dir,'state'),'--herdr-session',session,'--herdr-bin',herdrBin,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:childEnv});
- for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(join(dir,'state')))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p)),headless:true,args:['--no-sandbox'],env:childEnv});
  const page=await browser.newPage(),errors=[],dialogs=[];let answer=true;
  page.on('pageerror',e=>errors.push(String(e)));
  page.on('dialog',async d=>{dialogs.push(d.message());await (answer?d.accept():d.dismiss());});
  const act=async sel=>{const n=dialogs.length;for(let i=0;i<20&&dialogs.length===n;i++){const seen=new Promise(r=>page.once("dialog",()=>r(true)));await page.$eval(sel,e=>e.click()).catch(()=>{});await Promise.race([seen,new Promise(r=>setTimeout(r,1500,false))]);}assert(dialogs.length>n,"no confirmation for "+sel);};
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(join(dir,'state')),'utf8').trim());await page.waitForSelector('#project-name');
  const api=(p,b)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},p,b);
  const project=(await api('/projects',{name:'Lifecycle demo'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Synthetic work'})).workstream.id;
  await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout}});

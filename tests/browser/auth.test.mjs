@@ -10,21 +10,22 @@ import {join,dirname,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 assert(chrome,'no Chrome found: set CHROME_PATH');
 const dir=mkdtempSync(join(tmpdir(),'drover-auth-ready-'));
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'Saved project'}],workstreams:[{id:'w',project_id:'p',name:'Saved workstream'}]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Saved project'}],workstreams:[{id:'w',project_id:'p',name:'Saved workstream'}]}));
 const port=await new Promise(r=>{const server=net.createServer().listen(0,'127.0.0.1',()=>{const port=server.address().port;server.close(()=>r(port));});});
 const origin=`http://127.0.0.1:${port}`;
 let hub,browser;
 const stop=async()=>{if(hub?.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}};
 const start=async()=>{
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
- for(let i=0;;i++){if(existsSync(join(dir,'auth-token'))&&await new Promise(r=>net.connect(port,'127.0.0.1').on('connect',function(){this.end();r(true);}).on('error',()=>r(false))))return;assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){if(existsSync(authTokenPath(dir))&&await new Promise(r=>net.connect(port,'127.0.0.1').on('connect',function(){this.end();r(true);}).on('error',()=>r(false))))return;assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
 };
 try {
- await start();const token=readFileSync(join(dir,'auth-token'),'utf8').trim();
+ await start();const token=readFileSync(authTokenPath(dir),'utf8').trim();
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox'],userDataDir:join(dir,'chrome')});const page=await browser.newPage();page.setDefaultTimeout(5000);
  const errors=[];page.on('pageerror',e=>errors.push(String(e)));
  let held,sessionFailure,sessionReleased=false,loginPosts=0,loginStatus=null,typingStarted=false;const metrics=[];

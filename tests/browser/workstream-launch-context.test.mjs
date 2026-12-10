@@ -11,6 +11,7 @@ import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
+import {authTokenPath,seedConfig,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const owned=tempDir('ff04-ctx-'),dir=join(owned,'state');mkdirSync(dir);
 const dirA=join(owned,'checkout-a'),dirB=join(owned,'checkout-b'),dirOwner=join(owned,'owner-override');
@@ -19,17 +20,17 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms)),evidence=process.env.DROVER_EVIDENCE_DIR;
 if(evidence)mkdirSync(evidence,{recursive:true});
-writeFileSync(join(dir,'state.json'),JSON.stringify({
+writeFileSync(stateFile(dir),JSON.stringify({
  projects:[{id:'p1',name:'Alpha',checkouts:{local:dirA,linux:'/remote/alpha'}},{id:'p2',name:'Beta',checkouts:{local:dirB,linux:'/remote/beta'}},{id:'p3',name:'Gamma'}],
  workstreams:[{id:'w1',project_id:'p1',name:'Alpha work'},{id:'w2',project_id:'p2',name:'Beta work'},{id:'w3',project_id:'p3',name:'Gamma work'}]}));
-writeFileSync(join(dir,'config.json'),JSON.stringify({revision:0,config:{defaults:{host:'local'},hosts:{linux:{target:'synthetic-linux',herdr_target:{backend:'core',session:'unsupported-remote',socket:null,machine:null}}},restart:{ssh_bin:'/usr/bin/false'}}}));
+seedConfig(dir,{defaults:{host:'local'},hosts:{linux:{target:'synthetic-linux',herdr_target:{backend:'core',session:'unsupported-remote',socket:null,machine:null}}},restart:{ssh_bin:'/usr/bin/false'}});
 let hub,browser,page,lifecycle,originalError;const launchPosts=[];
 try {
  lifecycle=await startSyntheticHub({binary:join(root,'target/debug/drover'),stateDir:dir,fixtureRoot:owned,listen:`127.0.0.1:${port}`});hub=lifecycle.child;
- for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<99&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;i<100;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<99&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();const errors=[];page.setDefaultTimeout(10000);page.on('pageerror',e=>errors.push(String(e)));
  page.on('request',request=>{if(request.method()==='POST'&&/^\/api\/workstreams\/[^/]+\/runs$/.test(new URL(request.url()).pathname))launchPosts.push({path:new URL(request.url()).pathname,body:JSON.parse(request.postData())});});
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());await page.waitForSelector('#top:not([hidden])');
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());await page.waitForSelector('#top:not([hidden])');
  const identity=await page.$eval('#build-identity',e=>e.textContent);assert(identity.length>0,'served binary identity is recorded');
  const field=(ws,key)=>`[data-launch="${ws}"] [data-key="${key}"]`;
  const open=async ws=>{await page.evaluate(id=>go('ws:'+id),ws);await page.waitForSelector(`[data-launch="${ws}"]`);};

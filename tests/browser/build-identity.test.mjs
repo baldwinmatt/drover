@@ -8,6 +8,7 @@ import {join, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const binary=resolve(process.env.DROVER_BINARY || 'target/debug/drover');
 const expected=process.env.EXPECT_BUILD;
 assert(expected,'Set EXPECT_BUILD to the exact binary build label');
@@ -16,7 +17,7 @@ mkdirSync(state);mkdirSync(runtime);
 const git=(...args)=>execFileSync('git',['-C',runtime,...args],{stdio:'ignore'});
 git('init','--quiet');git('config','user.name','Build demo');git('config','user.email','build@example.invalid');
 writeFileSync(join(runtime,'source'),'original');git('add','source');git('commit','--quiet','-m','runtime source');
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Runtime checkout',cwd:runtime}],workstreams:[],runs:[]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Runtime checkout',cwd:runtime}],workstreams:[],runs:[]}));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const origin=`http://127.0.0.1:${port}`;
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -25,12 +26,12 @@ let hub,browser;
 try {
  hub=spawn(binary,['hub','--state-dir',state,'--listen',`127.0.0.1:${port}`,'--herdr-bin',process.env.HERDR_BIN||resolve('tests/fixtures/fake-herdr.sh'),'--herdr-session',process.env.HERDR_SESSION||'demo'],{cwd:runtime,stdio:'ignore'});
  for(let i=0;;i++) {
-  try { if(existsSync(join(state,'auth-token'))&&(await fetch(origin+'/api/session')).ok)break; } catch {}
+  try { if(existsSync(authTokenPath(state))&&(await fetch(origin+'/api/session')).ok)break; } catch {}
   assert(i<100&&hub.exitCode===null,'hub startup');await new Promise(r=>setTimeout(r,100));
  }
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
- await page.goto(origin);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());
+ await page.goto(origin);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());
  await page.waitForSelector('#top:not([hidden])');
  assert.equal(await page.$eval('#build-identity',e=>e.textContent),expected);
  assert.equal(await page.$eval('link[rel="icon"]',e=>e.getAttribute('href')),'/favicon.svg');

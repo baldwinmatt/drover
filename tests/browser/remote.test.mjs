@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import {authTokenPath} from './tiers.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const bin = join(root, 'target/debug/drover');
@@ -41,11 +42,11 @@ const hub = spawn(bin, ['hub', '--state-dir', hubDir, '--herdr-session', 'demo',
 let browser, bridge;
 try {
   for (let i = 0; ; i++) {
-    if (existsSync(join(hubDir, 'auth-token')) && await listening(port)) break;
+    if (existsSync(authTokenPath(hubDir)) && await listening(port)) break;
     assert(i < 100 && hub.exitCode === null, 'hub did not start');
     await sleep(100);
   }
-  const token = readFileSync(join(hubDir, 'auth-token'), 'utf8').trim();
+  const token = readFileSync(authTokenPath(hubDir), 'utf8').trim();
   browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
   const page = await browser.newPage();
   const errors = [];

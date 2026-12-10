@@ -11,6 +11,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=mkdtempSync(join(realpathSync(tmpdir()),'d19-')),state=join(dir,'state'),panes=join(dir,'panes'),outage=join(dir,'outage'),log=join(dir,'calls');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -21,7 +22,7 @@ const targets={normal:['w1:p1','term_a'],adopted:['w1:p1','term_a'],lost:['w1:p2
 const snapshot=(status='idle',terminal)=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>({pane_id,terminal_id:terminal??recorded,agent:'codex',agent_session:'sess-1',agent_status:status}))}));snapshot();
 const setPane=pane=>{const live=JSON.parse(readFileSync(panes,'utf8'));live.panes=live.panes.filter(p=>p.pane_id!==pane.pane_id);live.panes.push(pane);writeFileSync(panes,JSON.stringify(live));};
 const runs=Object.keys(targets).map((id,i)=>({id,workstream_id:'w',cli:'codex',cwd:dir,status:'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:targets[id][0],terminal_id:targets[id][1],agent_session:'sess-1',created_ms:i+1,adopted:id==='adopted',source_request_id:'preserved-claim-'+id}));
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Controls'}],workstreams:[{id:'w',project_id:'p',name:'Controls demo'}],runs}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Controls'}],workstreams:[{id:'w',project_id:'p',name:'Controls demo'}],runs}));
 const bin=join(dir,'bin'),lost=join(dir,'lost'),hold=join(dir,'hold'),wrapper=join(dir,'herdr.py');mkdirSync(bin);
 writeFileSync(join(bin,'codex'),'#!/bin/sh\necho "codex-cli 0.173.0"\n');chmodSync(join(bin,'codex'),0o755);
 writeFileSync(wrapper,`#!/usr/bin/env python3
@@ -48,15 +49,15 @@ let hub,browser,page;const bridges=[],nativeClients=[];
 const nativeBin=join(dir,'native');mkdirSync(nativeBin);
 execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
 const startNative=async(ids,pane='w1:p1')=>{
- const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),join(state,'hub.sock'),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
+ const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
  return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n'))resolve(JSON.parse(line.split('\n')[0]).pid);});});
 };
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
-const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');};
 const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
-const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
-const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(state,'hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
+const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocket(state));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',hubSocket(state),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
 const navigate=async id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
 const click=selector=>activate(page,selector);
 try {
@@ -75,7 +76,7 @@ try {
  } else {
  await mcp('natural',{message:'Synthetic task completed before natural CLI exit',completed:true});
  setPane({pane_id:'w1:p5',terminal_id:'term_natural',agent_status:'unknown'});
- const natural=await exitedSummary('natural');assert(natural.exited_ms,'ordinary summary records natural exit without opening controls');assert.equal(natural.verification.state,'gone');assert.equal(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='natural').exited_ms,natural.exited_ms);
+ const natural=await exitedSummary('natural');assert(natural.exited_ms,'ordinary summary records natural exit without opening controls');assert.equal(natural.verification.state,'gone');assert.equal(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='natural').exited_ms,natural.exited_ms);
   let view=(await controls('normal')).controls;assert(!view.exit.enabled,'tested executable on hub PATH cannot authorize an unverified running process');assert.match(view.exit.reason,/version.*verif/i);
  await mcp('normal',{message:'Version codex-cli 0.173.0'});snapshot();assert(!(await controls('normal')).controls.exit.enabled,'arbitrary tool text is not version proof');
  await startNative(['normal','adopted']);const nativePid=await startNative(['lost','delayed'],'w1:p2');await startNative(['approval'],'w1:p3');await startNative(['lost_interrupt'],'w1:p6');
@@ -95,7 +96,7 @@ try {
  await page.waitForFunction(()=>controlViews.get('normal')?.attempts.some(a=>a.action==='exit'&&a.outcome==='submitted'));rmSync(hold);setPane({pane_id:'w1:p1',terminal_id:'term_a',agent_status:'unknown'});await page.waitForSelector('[data-control-action="exit"][data-control-outcome="confirmed"]');assert.match(dialogs.at(-1),/waits up to 30 seconds for a verified exit, then closes its pane and archives/);await page.waitForSelector('[data-exit-closure="closed"]');assert.match(await page.$eval('[data-exit-closure]',e=>e.innerText),/Pane closed after a verified Exit.*Not archived: .*questions/);assert.match(readFileSync(log,'utf8'),/pane close w1:p1/);for(let i=0;i<100;i++){if((await controls('normal')).controls.exited_ms)break;await pause(50);}
  assert((await exitedControls('normal')).controls.exited_ms);assert.equal((await api('/questions')).questions.find(x=>x.id===q.question.id).status,'waiting');assert.match(await page.$eval('#detail',e=>e.innerText),/Agent exited/);
  await api('/questions/'+q.question.id+'/answer',{answer:'Retained while exited'});assert(!(await rpc({op:'wait_answer',run_id:'normal',question_id:q.question.id,wait_ms:0})).ok);assert(!(await rpc({op:'ack_delivery',run_id:'normal',question_id:q.question.id})).ok);assert.equal((await api('/questions')).questions.find(x=>x.id===q.question.id).status,'answer_saved');
- const data=JSON.parse(readFileSync(join(state,'state.json'),'utf8'));assert.equal(data.runs.find(r=>r.id==='normal').source_request_id,'preserved-claim-normal');
+ const data=JSON.parse(readFileSync(stateFile(state),'utf8'));assert.equal(data.runs.find(r=>r.id==='normal').source_request_id,'preserved-claim-normal');
  // Lost interrupt receipt + restart + verified absence must release cleanup
  // without claiming interrupt delivery or repeating input.
  snapshot('working');writeFileSync(lost,'1');const interrupted=(await controls('lost_interrupt')).controls;assert(interrupted.interrupt.enabled,JSON.stringify(interrupted));
@@ -115,15 +116,15 @@ try {
  assert((await send('lost','lost-once','exit',view.identity)).ok);assert.equal(calls().length,n,'even reconciled request never resends');
  // Native requests survive natural disappearance and are cleared only by a
  // verified continuing idle conversation or a record-only owner dismissal.
- snapshot('blocked');await api('/runs/approval/summary/v1');assert(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending);
- snapshot('idle');await api('/runs/approval/summary/v1');assert(!JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'verified continuing idle clears resolved approval');
- snapshot('blocked');await controls('approval');snapshot('idle','term_replaced');view=(await controls('approval')).controls;assert(!view.exited_ms);assert(JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'unknown identity cannot clear marker');
+ snapshot('blocked');await api('/runs/approval/summary/v1');assert(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending);
+ snapshot('idle');await api('/runs/approval/summary/v1');assert(!JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'verified continuing idle clears resolved approval');
+ snapshot('blocked');await controls('approval');snapshot('idle','term_replaced');view=(await controls('approval')).controls;assert(!view.exited_ms);assert(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'unknown identity cannot clear marker');
  setPane({pane_id:'w1:p3',terminal_id:'term_approval',agent_status:'unknown'});view=(await exitedControls('approval')).controls;assert(view.exited_ms);assert(view.exited_approval_pending);assert(!(await api('/runs/approval/archive',{anyway:true})).ok);
  assert(!(await api('/runs/approval/exited-approval/dismiss',{expected_exited_ms:view.exited_ms+1})).ok,'dismissal bound to exited observation');
  const beforeDismiss=calls().length;await navigate('run:approval');await page.waitForSelector('[data-dismiss-exited-approval="approval"]');await click('[data-dismiss-exited-approval="approval"]');await page.waitForFunction(()=>!controlViews.get('approval')?.exited_approval_pending);assert.equal(calls().length,beforeDismiss,'record dismissal sends no native input');setPane({pane_id:'w1:p3',terminal_id:'term_reused',agent_status:'unknown'});await navigate('run:approval');assert.equal(await page.$('[data-archive-run="approval"]'),null,'reused shell cannot enable archive');assert(!(await api('/runs/approval/archive',{anyway:true})).ok);
  setPane({pane_id:'w1:p3',terminal_id:'term_approval',agent_status:'unknown'});await navigate('run:approval');await page.waitForSelector('[data-archive-run="approval"]');await clickStable(page,'[data-archive-run="approval"]');await page.waitForFunction(()=>D.runs.find(r=>r.id==='approval')?.archived_ms);assert.equal(calls().length,beforeDismiss,'UI archive leaves native shell untouched');
  const deletion=(await api('/deletions/preview',{target:{kind:'run',id:'approval'}}));assert(deletion.ok,JSON.stringify(deletion));assert((await api('/deletions',{expected:deletion.deletion_preview,confirmation:deletion.deletion_preview.confirmation})).ok,'settled exited shell permits native-verified deletion');
- await pause(2200);await assert.rejects(mcp('approval',{message:'late deleted report'}));assert(!JSON.parse(readFileSync(join(state,'state.json'),'utf8')).runs.some(r=>r.id==='approval'),'late MCP metadata/report cannot recreate deleted run');assert.equal(calls().length,beforeDismiss);
+ await pause(2200);await assert.rejects(mcp('approval',{message:'late deleted report'}));assert(!JSON.parse(readFileSync(stateFile(state),'utf8')).runs.some(r=>r.id==='approval'),'late MCP metadata/report cannot recreate deleted run');assert.equal(calls().length,beforeDismiss);
 
  // Real source dispatch proves the authoritative claim survives exit and the
  // attention reminder clears only after a refreshed resolution.

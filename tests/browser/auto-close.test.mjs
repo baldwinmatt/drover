@@ -11,6 +11,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=mkdtempSync(join(realpathSync(tmpdir()),'d27-')),state=join(dir,'state'),panes=join(dir,'panes'),outage=join(dir,'outage'),log=join(dir,'calls');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -21,7 +22,7 @@ const targets={off:['w1:p1','term_off'],keep:['w1:p2','term_keep'],close_now:['w
 const snapshot=(status='idle',terminal)=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>({pane_id,terminal_id:terminal??recorded,agent:'codex',agent_session:'sess-1',agent_status:status}))}));snapshot();
 const setPane=pane=>{const live=JSON.parse(readFileSync(panes,'utf8'));live.panes=live.panes.filter(p=>p.pane_id!==pane.pane_id);live.panes.push(pane);writeFileSync(panes,JSON.stringify(live));};
 const runs=Object.keys(targets).map((id,i)=>({id,workstream_id:id==='off'?'w_poff':id==='disabled_override'?'w_off':'w',cli:'codex',cwd:dir,status:'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:targets[id][0],terminal_id:targets[id][1],agent_session:'sess-1',created_ms:i+1,adopted:id==='adopted'}));
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Auto-close'},{id:'p_off',name:'Default off'},{id:'p_arch',name:'Archived project'}],workstreams:[{id:'w_arch',project_id:'p_arch',name:'Archived project stream'},{id:'w_arch2',project_id:'p',name:'Archived stream'},{id:'w',project_id:'p',name:'Auto-close demo'},{id:'w_off',project_id:'p',name:'Explicit override off'},{id:'w_poff',project_id:'p_off',name:'Default project off'}],runs}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Auto-close'},{id:'p_off',name:'Default off'},{id:'p_arch',name:'Archived project'}],workstreams:[{id:'w_arch',project_id:'p_arch',name:'Archived project stream'},{id:'w_arch2',project_id:'p',name:'Archived stream'},{id:'w',project_id:'p',name:'Auto-close demo'},{id:'w_off',project_id:'p',name:'Explicit override off'},{id:'w_poff',project_id:'p_off',name:'Default project off'}],runs}));
 const raceEnable=join(dir,'race-enable'),raceEntered=join(dir,'race-entered'),raceRelease=join(dir,'race-release');
 const bin=join(dir,'bin'),lost=join(dir,'lost'),hold=join(dir,'hold'),wrapper=join(dir,'herdr.py');mkdirSync(bin);
 writeFileSync(join(bin,'codex'),'#!/bin/sh\necho "codex-cli 0.173.0"\n');chmodSync(join(bin,'codex'),0o755);
@@ -56,15 +57,15 @@ let hub,browser,page;const bridges=[],nativeClients=[];
 const nativeBin=join(dir,'native');mkdirSync(nativeBin);
 execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
 const startNative=async(ids,pane='w1:p1')=>{
- const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),join(state,'hub.sock'),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
+ const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
  return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n'))resolve(JSON.parse(line.split('\n')[0]).pid);});});
 };
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:join(state,'state.json'),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
-const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:stateFile(state),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');};
 const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
-const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
-const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(state,'hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
+const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocket(state));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',hubSocket(state),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
 const navigate=async id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
 const click=selector=>activate(page,selector);
 try {
@@ -99,7 +100,7 @@ try {
  assert((await api('/projects/p/execution',{default_host:'local',checkouts:{local:checkout}})).ok);const registration=await api('/projects/p/maps',{host:'local',path:'map.md',workstream_id:'w'});assert(registration.ok,JSON.stringify(registration));
  const sharedPreview=await api('/source-launches/preview',{request:{kind:'map',map_id:registration.map.id,ticket:1},options:{cli:'codex'}});assert(sharedPreview.ok,JSON.stringify(sharedPreview));
  writeFileSync(shared,'# Shared ticket\nType: build\nStatus: resolved\n\n## Answer\nSynthetic shared result.\n');
- await stop();{const file=join(state,'state.json'),data=JSON.parse(readFileSync(file,'utf8'));for(const r of data.runs)r.source_preview=sharedPreview.source_preview;writeFileSync(file,JSON.stringify(data));}
+ await stop();{const file=stateFile(state),data=JSON.parse(readFileSync(file,'utf8'));for(const r of data.runs)r.source_preview=sharedPreview.source_preview;writeFileSync(file,JSON.stringify(data));}
  await start();await login();
  for(const [id,[pane]] of Object.entries(targets))await startNative([id],pane);
  await complete('off');await complete('disabled_override');await pause(2500);assert.match((await detail('off')).auto_close.reason,/off/);assert.match((await detail('disabled_override')).auto_close.reason,/off/);assert.equal(exitCalls().length,0);

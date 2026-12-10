@@ -10,17 +10,18 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=mkdtempSync(join(realpathSync(tmpdir()),'d21-outcome-')),state=join(dir,'state');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Existing',slug:'existing'}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Existing',slug:'existing'}]}));
 let hub,browser,page;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[],projectPosts=[];page.on('pageerror',error=>errors.push(String(error)));page.on('request',request=>{if(request.method()==='POST'&&new URL(request.url()).pathname==='/api/projects')projectPosts.push(request.postData());});
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());
  await page.evaluate(()=>{window.outcomeAccepted=[];const original=window.fetch.bind(window);window.fetch=async(...args)=>{const response=await original(...args);if(String(args[0])==='/api/projects'&&args[1]?.method==='POST'&&window.loseNextProjectReply){window.loseNextProjectReply=false;window.outcomeAccepted.push((await response.clone().json()).project.id);throw new TypeError('Synthetic reply lost after actual project acceptance');}return response;};});
  const create=async(name,lose=false,slug='')=>{await page.evaluate(({name,lose,slug})=>{window.loseNextProjectReply=lose;drafts['project-name']=name;drafts['project-slug']=slug;$('project-name').value=name;document.querySelector('[data-key="project-slug"]').value=slug;document.querySelector('#project-form').requestSubmit();},{name,lose,slug});};
  const reconnect=async()=>{await page.setOfflineMode(true);await page.waitForFunction(()=>$('connection').dataset.scope==='browser');await page.setOfflineMode(false);await page.waitForFunction(()=>mutationsAvailable()&&$('reconnect-notice').textContent.includes('nothing was resent'));};

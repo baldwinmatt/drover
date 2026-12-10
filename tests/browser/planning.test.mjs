@@ -12,6 +12,7 @@ import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket} from './tiers.mjs';
 const interceptionErrors=[];
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -24,11 +25,11 @@ const panes=join(dir,'panes.json'),log=join(dir,'calls');writeFileSync(panes,JSO
 const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',join(dir,'state'),'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:log,FAKE_HERDR_CLAIM_CHECK:join(checkout,'issues/01-ticket.md')}});
 let browser;const bridges=[];
 try{
- for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(join(dir,'state')))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub did not start');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
  const click=async text=>page.evaluate(t=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);if(!b)throw Error('button missing: '+t);b.click();},text);
  // Project setup sections are collapsed by default; this test works inside them.
-await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(join(dir,'state')),'utf8').trim());await page.waitForSelector('#project-name');
  const focusMapDecision=async selector=>{const disclosure=await page.$eval(selector,e=>{const d=e.closest('details[data-disclosure^="map-record:"]');return d&&!d.open?d.dataset.disclosure:null;});if(disclosure)await clickStable(page,`details[data-disclosure="${disclosure}"] > summary`);
   // A passive render can detach Puppeteer's queried handle before page.focus uses it.
   const focused=await page.evaluate(selector=>{const target=document.querySelector(selector);if(!target?.isConnected||target.disabled)return false;target.focus();return target===document.activeElement;},selector);
@@ -167,7 +168,7 @@ await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.
  await click('Claim and dispatch');await page.waitForSelector('[data-check-source]');assert(dropped);await page.reload();await page.waitForSelector('[data-check-source]');await click('Check accepted run');await waitForRunning();page.off('request',intercept);await page.setRequestInterception(false);
  const runs=(await api('/run-summaries/v1')).runs;assert.equal(runs.length,1);const run=runs[0].id;assert.equal(readFileSync(log,'utf8').match(/tab create/g).length,1);assert.match(readFileSync(join(checkout,'issues/01-ticket.md'),'utf8'),/Status: claimed/);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
  // A structured question from the exact run can be answered and delivered while the map keeps the claim.
- const bridge=spawn(join(root,'target/debug/drover'),['mcp','--socket',join(dir,'state/hub.sock'),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(bridge);let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',d=>{buffer+=d;const line=buffer.split('\n').find(l=>l.includes('"id":1'));if(line)resolve(JSON.parse(line));}));bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Which fixture option?',choices:['blue','green'],wait_seconds:30}}})+'\n');await page.waitForSelector('#questions [data-status="waiting"]');await click('green');assert.match((await reply).result.content[0].text,/green/);bridge.kill();
+ const bridge=spawn(join(root,'target/debug/drover'),['mcp','--socket',hubSocket(join(dir,'state')),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(bridge);let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',d=>{buffer+=d;const line=buffer.split('\n').find(l=>l.includes('"id":1'));if(line)resolve(JSON.parse(line));}));bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Which fixture option?',choices:['blue','green'],wait_seconds:30}}})+'\n');await page.waitForSelector('#questions [data-status="waiting"]');await click('green');assert.match((await reply).result.content[0].text,/green/);bridge.kill();
  // Explicit decisions use project priority, resolve through source and add map context exactly once.
  await clickStable(page, `#workspace-attention .qrow[data-sel="map:${map}"]`);await page.type('[data-map-ticket="5"] [data-map-decision] textarea','Use the fixture choice');
  // A structured no-write stale refusal restores an editable answer and permits a fresh ID.

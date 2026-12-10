@@ -12,6 +12,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import http from 'node:http';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=tempDir('d12-');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const port=await freePort();
@@ -21,14 +22,14 @@ const github=http.createServer((req,res)=>{hits++;res.writeHead(status,{'content
 await new Promise(r=>github.listen(0,'127.0.0.1',r));
 const env={...process.env,DROVER_GITHUB_API_BASE:`http://127.0.0.1:${github.address().port}`};
 delete env.HERDR_SOCKET_PATH;delete env.HERDR_SESSION;delete env.HERDR_MACHINE;delete env.DROVER_GITHUB_TOKENS_FILE;
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'Health demo'}]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Health demo'}]}));
 let hub,browser;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{env,stdio:'ignore'});
- for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert.equal(hub.exitCode,null,'hub startup');await pause(100);}
+ for(let i=0;i<100;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert.equal(hub.exitCode,null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  const page=await browser.newPage(),errors=[];page.setDefaultTimeout(10000);page.on('pageerror',e=>errors.push(String(e)));
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
  await page.waitForSelector('[data-sel="proj:p"]');await activate(page,'#rail [data-sel="proj:p"]');await page.waitForSelector('[data-watch-repository]');
  // Help is static, covers the login field, and offers no token input.
  await activate(page,'[data-panel-group="github-help:p"] > summary');

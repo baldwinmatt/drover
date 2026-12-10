@@ -10,10 +10,11 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import net from 'node:net';
+import {authTokenPath} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover'));
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-source-prompt-')),state=join(dir,'state'),checkout=join(dir,'checkout');
+const dir=mkdtempSync(join(realpathSync(tmpdir()),'dsp-')),state=join(dir,'state'),checkout=join(dir,'checkout');
 mkdirSync(state);mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
 // Strict owned status interface; this fixture never invokes an installed CLI.
 const tools=join(dir,'tools');mkdirSync(tools);writeFileSync(join(tools,'claude'),`#!/bin/sh
@@ -54,7 +55,7 @@ try{
   if(holdStatusReads&&request.method()==='GET'&&path.startsWith('/api/source-launches/')){await request.respond({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic receipt read temporarily unavailable'})});return;}
   await request.continue();
  }));
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());const servedLabel=await page.$eval('#build-identity',e=>e.textContent.trim());if(process.env.DROVER_EXPECTED_BUILD_LABEL)assert.equal(servedLabel,process.env.DROVER_EXPECTED_BUILD_LABEL);
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());const servedLabel=await page.$eval('#build-identity',e=>e.textContent.trim());if(process.env.DROVER_EXPECTED_BUILD_LABEL)assert.equal(servedLabel,process.env.DROVER_EXPECTED_BUILD_LABEL);
  const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(JSON.stringify(value));return value;},path,body);
  const project=(await api('/projects',{name:'Source owner prompt'})).project.id,ws=(await api(`/projects/${project}/workstreams`,{name:'One-time task'})).workstream.id;
  await api(`/projects/${project}/execution`,{default_host:'local',checkouts:{local:checkout}});

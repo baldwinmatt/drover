@@ -11,14 +11,15 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,ledgerFile,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 assert(chrome,'no Chrome found');
 const dir=mkdtempSync(join(tmpdir(),'d37-'));
 const prompt='PRIVATE_LAUNCH_TEXT_'.repeat(100);
 const runs=Array.from({length:56},(_,i)=>({id:'run_'+i,custom_name:i===2?'Old audit':null,workstream_id:'w',cli:'claude',cwd:dir,status:i===0?'unknown':i===1?'running':'failed',detail:'Retained historical run',herdr_session:'demo',pane_id:null,terminal_id:null,no_herdr_launch_attempt:i===55,created_ms:i+1,launch_prompt_outcome:i===0?'delivery_unknown':null,launch:{workstream_id:'w',workflow_id:'wf',workflow_revision:1,workflow_name:'History',host:'local',cwd:dir,cli:'claude',model:null,instructions:prompt,prompt,final_prompt:prompt}}));
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'History',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'All runs',priority:'now'},{id:'old',project_id:'p',name:'Old workstream',priority:'now'}],runs:runs.map(r=>r.id==='run_1'?{...r,workstream_id:'old',pane_id:'w1:p1',terminal_id:'term_1',launch:{...r.launch,workstream_id:'old'}}:r),questions:[]}));
-writeFileSync(join(dir,'ledger.jsonl'),JSON.stringify({id:'old-history-reference',at_ms:Date.now(),kind:'run_launched',actor:'owner',project_id:'p',project_name:'History',workstream_id:'w',workstream_name:'All runs',run_id:'run_3',artifact_id:null,reference:null,outcome:null})+'\n');
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'History',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'All runs',priority:'now'},{id:'old',project_id:'p',name:'Old workstream',priority:'now'}],runs:runs.map(r=>r.id==='run_1'?{...r,workstream_id:'old',pane_id:'w1:p1',terminal_id:'term_1',launch:{...r.launch,workstream_id:'old'}}:r),questions:[]}));
+writeFileSync(ledgerFile(dir),JSON.stringify({id:'old-history-reference',at_ms:Date.now(),kind:'run_launched',actor:'owner',project_id:'p',project_name:'History',workstream_id:'w',workstream_name:'All runs',run_id:'run_3',artifact_id:null,reference:null,outcome:null})+'\n');
 const panes=join(dir,'panes.json');
 const snapshot=ids=>JSON.stringify({result:{panes:ids.map(id=>({pane_id:'w1:p'+id,terminal_id:'term_'+id,workspace_id:'w1',tab_id:'w1:t'+id,agent:'claude'}))}});
 writeFileSync(panes,snapshot([1,2]));
@@ -27,13 +28,13 @@ const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--her
 let browser;
 const outage=join(dir,'outage');
 try {
- for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub failed');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub failed');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),requests=[],errors=[];
  await page.bringToFront();
  page.on('request',r=>requests.push(new URL(r.url()).pathname));page.on('pageerror',e=>errors.push(String(e)));
  const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(value.error);return value;},path,body);
  const observePolling=async()=>{const before=requests.filter(path=>path==='/api/run-summaries/v1').length,deadline=Date.now()+10000;while(Date.now()<deadline){if(requests.filter(path=>path==='/api/run-summaries/v1').length>=before+4)return;await new Promise(resolve=>setTimeout(resolve,100));}assert.fail('visible page did not poll summary pages');};
- await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+ await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
  await page.waitForSelector('[data-run="run_55"]');
  await page.waitForSelector('[data-pane="w1:p2"]');
  assert.equal(await page.$('[data-pane="w1:p1"]'),null,'another workstream already tracks this pane');

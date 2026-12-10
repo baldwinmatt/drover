@@ -10,18 +10,19 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=mkdtempSync(join(realpathSync(tmpdir()),'d21-outcome-')),state=join(dir,'state');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const requestId='control-accepted',identity={host:'local',spoke_id:null,target:null,pane_id:null,terminal_id:null,conversation:null,cli:'claude',cli_version:'synthetic',process:null};
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Receipt lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Retained uncertain control'}],runs:[{id:'control',workstream_id:'w',cli:'claude',cwd:dir,status:'unknown',detail:'Original synthetic control',herdr_session:'demo',created_ms:1,control_actions:[{request_id:requestId,action:'interrupt',identity,method:'synthetic',outcome:'uncertain',at_ms:1,detail:'Durable delivery remains unknown'}]}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Receipt lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Retained uncertain control'}],runs:[{id:'control',workstream_id:'w',cli:'claude',cwd:dir,status:'unknown',detail:'Original synthetic control',herdr_session:'demo',created_ms:1,control_actions:[{request_id:requestId,action:'interrupt',identity,method:'synthetic',outcome:'uncertain',at_ms:1,detail:'Durable delivery remains unknown'}]}]}));
 let hub,browser,page;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[],posts=[];page.on('pageerror',error=>errors.push(String(error)));page.on('request',request=>{if(request.method()==='POST')posts.push(new URL(request.url()).pathname);});
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());await page.waitForNetworkIdle({idleTime:100});const before=posts.length;
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());await page.waitForNetworkIdle({idleTime:100});const before=posts.length;
  const result=await page.evaluate(async requestId=>{
   clearInterval(timer);go('proj:p');trackMutation({id:'unrelated-unknown',path:'/projects',outcome:'unknown'});
   localStorage.setItem('drover.control:control',JSON.stringify({request_id:requestId}));trackMutation({id:requestId,path:'/runs/control/controls',outcome:'unknown'});await loadControls('control');

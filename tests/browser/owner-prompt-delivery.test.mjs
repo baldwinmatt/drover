@@ -12,6 +12,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket,ledgerFile,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=tempDir('owner-prompt-'),state=join(dir,'state'),panes=join(dir,'panes'),fail=join(dir,'fail'),log=join(dir,'calls'),wrapper=join(dir,'herdr.sh');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -19,21 +20,21 @@ const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const snapshot=status=>writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:status}]}));
 snapshot('working');
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Prompts'}],workstreams:[{id:'w',project_id:'p',name:'Prompt demo'}],runs:[{id:'run-a',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:1}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Prompts'}],workstreams:[{id:'w',project_id:'p',name:'Prompt demo'}],runs:[{id:'run-a',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:1}]}));
 // A lost acknowledgment makes the send outcome unknown.
 writeExecutable(wrapper,`#!/bin/sh\nif [ "$3 $4" = "agent prompt" ] && [ -e '${fail}' ]; then echo lost >&2; exit 1; fi\nexec '${join(root,'tests/fixtures/fake-herdr.sh')}' "$@"\n`);
 let hub,browser,page;
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const rpc=op=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const rpc=op=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocket(state));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
 const sent=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(l=>l.includes('agent prompt')):[];
 const states=async()=>(await rpc({op:'owner_prompts',run_id:'run-a'})).owner_prompts.map(p=>p.state);
 const until=async(check,what)=>{for(let i=0;i<150;i++){if(await check())return;await pause(100);}assert.fail('timed out: '+what);};
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:log}});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(20000);
  const errors=[],pageErrors=[];page.on('pageerror',e=>pageErrors.push(String(e)));page.on('dialog',d=>d.accept());
- const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.evaluate(async()=>{await refresh(true);go('run:run-a');});await page.waitForSelector('[data-owner-prompts] textarea');};
+ const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');await page.evaluate(async()=>{await refresh(true);go('run:run-a');});await page.waitForSelector('[data-owner-prompts] textarea');};
  await login();
  const text=selector=>page.$eval(selector,e=>e.textContent);
  const slot=()=>text('[data-owner-send-slot]');
@@ -184,7 +185,7 @@ try {
  // Bodies appear in run detail only, never in the compact summary list.
  const summary=JSON.stringify(await page.evaluate(()=>fetch('/api/run-summaries/v1').then(r=>r.json())));
  assert(!summary.includes('risky instruction')&&!summary.includes('first instruction'),'summaries never carry prompt bodies');
- const ledger=readFileSync(join(state,'ledger.jsonl'),'utf8');
+ const ledger=readFileSync(ledgerFile(state),'utf8');
  assert(ledger.includes('owner_prompt')&&!ledger.includes('risky instruction')&&!ledger.includes('first instruction'),'ledger records transitions and hashes, never bodies');
 
  assert.deepEqual(errors,[]);assert.deepEqual(pageErrors,[]);

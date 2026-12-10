@@ -10,6 +10,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import {uninstallSuccessfulService} from './service-cleanup.mjs';
+import {tierPath,authTokenPath,seedConfig,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=process.env.DROVER_BINARY||join(root,'target/debug/drover');
 const native=process.argv.includes('--native-service'),live=process.argv.includes('--live-herdr');
@@ -24,7 +25,7 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 const session='drover-service24-'+Date.now(),env={...process.env};
 for(const key of Object.keys(env))if(['HERDR_SESSION','HERDR_SOCKET_PATH','HERDR_MACHINE'].includes(key)||key.startsWith('FAKE_HERDR_'))delete env[key];
 const herdr=process.env.HERDR_BINARY||'herdr';
-writeFileSync(join(state,'config.json'),JSON.stringify({revision:0,config:{restart:{listen:'127.0.0.1:0',herdr_bin:live?herdr:join(root,'tests/fixtures/fake-herdr.sh'),herdr_session:session}}}));
+seedConfig(state,{restart:{listen:'127.0.0.1:0',herdr_bin:live?herdr:join(root,'tests/fixtures/fake-herdr.sh'),herdr_session:session}});
 writeFileSync(join(state,'fixture-owner'),'original synthetic browser service fixture\n',{mode:0o600});
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const service=action=>JSON.parse(execFileSync(binary,['service',action,'--state-dir',state],{env,encoding:'utf8',timeout:45000}));
@@ -38,7 +39,7 @@ async function login(){await page.goto(mint());await page.waitForSelector('#proj
 async function settings(){await page.evaluate(()=>go('settings'));await page.waitForSelector('[data-service-panel]');await page.waitForFunction(()=>serviceView&&!serviceLoading);}
 try{
  if(native){nativeArtifacts('preflight');service('install');installed=true;const parity=nativeArtifacts('capture');console.log(JSON.stringify({phase:'before-first-start',...parity,evidence_dir:nativeEvidence}));service('start');await waitService();}
- else {hub=spawn(binary,['hub','--state-dir',state],{env,stdio:'ignore'});for(let i=0;i<150&&!existsSync(join(state,'login-control.json'));i++){assert.equal(hub.exitCode,null);await pause(100);}}
+ else {hub=spawn(binary,['hub','--state-dir',state],{env,stdio:'ignore'});for(let i=0;i<150&&!existsSync(tierPath(state,'state','login-control.json'));i++){assert.equal(hub.exitCode,null);await pause(100);}}
  if(live){assert.equal(process.env.HERDR_ENV,'1');const before=spawnSync(herdr,['--session',session,'pane','list'],{env,encoding:'utf8',timeout:10000});assert(before.status!==0&&before.stderr.includes('server_not_running'),'service must not start Herdr');server=spawn(herdr,['--session',session,'server'],{env,stdio:'ignore'});for(let i=0;i<100;i++){try{const w=JSON.parse(execFileSync(herdr,['--session',session,'workspace','create','--cwd',state,'--label','native-service-demo','--no-focus'],{env,encoding:'utf8',timeout:10000,stdio:['ignore','pipe','ignore']}));ownedPane=w.result.root_pane.pane_id;break;}catch{await pause(100);}}assert(ownedPane);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);page.on('dialog',dialog=>dialog.accept());
  await login();await settings();
@@ -60,7 +61,7 @@ try{
   if(evidence)await page.screenshot({path:join(evidence,'service-native-settings.png'),fullPage:true});
   service('stop');await pause(6000);assert.equal(service('status').pid,null);
   service('uninstall');installed=false;
-  assert(existsSync(join(state,'state.json'))&&existsSync(join(state,'config.json'))&&existsSync(join(state,'auth-token')));
+  assert(existsSync(stateFile(state))&&existsSync(join(state,'config','config.toml'))&&existsSync(authTokenPath(state)));
   if(live){const panes=execFileSync(herdr,['--session',session,'pane','list'],{env,encoding:'utf8',timeout:10000});assert(panes.includes(ownedPane),'uninstall must not stop Herdr or its pane');}
  }else{
   assert.equal(await page.evaluate(()=>serviceView.installed),false);
@@ -148,7 +149,7 @@ ${installCommand}`],{encoding:'utf8'}).trimEnd().split('\n');
  console.log(JSON.stringify({result:'failed',kind:error.name,owned_state:state,native_evidence:nativeEvidence,screenshots:evidence??null}));
 }finally{
  await browser?.close();
- installed=installed||existsSync(join(state,'service.json'));
+ installed=installed||existsSync(tierPath(state,'state','service.json'));
  try{installed=uninstallSuccessfulService(installed,failed,()=>{cleanupAttempted=true;service('uninstall');});}catch{keep=true;console.log(JSON.stringify({cleanup:'needs inspection',owned_state:state,service_still_installed:true}));}
  if(hub?.exitCode===null&&hub.signalCode===null){const exit=new Promise(r=>hub.once('exit',r));hub.kill('SIGTERM');await exit;}
  if(server?.exitCode===null&&server.signalCode===null){try{execFileSync(herdr,['--session',session,'server','stop'],{env,stdio:'ignore',timeout:10000});}finally{await Promise.race([new Promise(r=>server.once('exit',r)),pause(3000)]);if(server.exitCode===null&&server.signalCode===null)server.kill('SIGKILL');}}

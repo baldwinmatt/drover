@@ -10,19 +10,20 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=mkdtempSync(join(realpathSync(tmpdir()),'notice-')),state=join(dir,'state');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 assert(chrome,'no Chrome found');
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Notices',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Stream',priority:'now'}],runs:[],questions:[]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Notices',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Stream',priority:'now'}],runs:[],questions:[]}));
 let hub,browser;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  const page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');
  const read=()=>page.evaluate(()=>({text:$('banner').textContent,hidden:$('banner').hidden,tone:$('banner').dataset.tone??null,hint:$('banner-hint').textContent,hintHidden:$('banner-hint').hidden,hintTone:$('banner-hint').dataset.tone??null,hintInside:!!$('banner').querySelector('#banner-hint'),dismissHidden:$('banner-dismiss').hidden}));
  const show=(...args)=>page.evaluate(a=>banner(...a),args);
  // Prefix table gives the default tone.

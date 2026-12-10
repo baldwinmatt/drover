@@ -11,6 +11,7 @@ import net from 'node:net';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
+import {authTokenPath} from './tiers.mjs';
 const live=process.env.LIVE_HERDR==='1';
 assert(!live||process.env.HERDR_ENV==='1','LIVE_HERDR requires HERDR_ENV=1 inside a Herdr-managed pane');
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')),dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-map28-')),checkout=join(dir,'checkout'),session='drover-map28-'+randomUUID().replaceAll('-','').slice(0,12);
@@ -39,9 +40,9 @@ const stop=async p=>{if(!p||p.exitCode!==null||p.signalCode!==null)return;const 
 try {
  if(live){server=spawn(herdrBin,selector(['server']),{stdio:['ignore','ignore','pipe'],env:childEnv});server.stderr.on('data',data=>{serverStderr=(serverStderr+data).slice(0,8192);});for(let i=0;;i++){try{herdr('api','snapshot');break;}catch(error){probeError=String(error.stderr??error.message).slice(0,4096);}assert(i<100&&server.exitCode===null,'owned Herdr server startup');await new Promise(r=>setTimeout(r,100));}const created=JSON.parse(herdr('workspace','create','--cwd',checkout,'--label','Map 28 synthetic demo','--no-focus')).result;ownedWorkspace=created.workspace.workspace_id;ownedPane=created.root_pane.pane_id;assert(ownedWorkspace&&ownedPane,'workspace creation must return its owned workspace and pane');}
  hub=spawn(binary,['hub','--state-dir',join(dir,'state'),'--herdr-session',session,'--herdr-bin',readOnlyHerdr,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:childEnv});
- for(let i=0;;i++){try{if(existsSync(join(dir,'state/auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(join(dir,'state')))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p)),headless:true,args:['--no-sandbox'],env:childEnv});const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'state/auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(join(dir,'state')),'utf8').trim());await page.waitForSelector('#project-name');
  const api=(p,b)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},p,b);
  if(live)assert((await api('/panes')).panes.some(p=>p.pane_id===ownedPane),'the real owned pane must be observed through the read-only hub');
  const project=(await api('/projects',{name:'Map frontier demo'})).project.id,ws=(await api('/projects/'+project+'/workstreams',{name:'Synthetic work'})).workstream.id;

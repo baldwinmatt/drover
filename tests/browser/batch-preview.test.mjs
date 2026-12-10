@@ -8,10 +8,11 @@ import {setValue} from './actions.mjs';
 import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {authTokenPath} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover'));
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=tempDir('drover-batch-preview-'),state=join(dir,'state'),checkout=join(dir,'checkout');
+const dir=tempDir('dbp-'),state=join(dir,'state'),checkout=join(dir,'checkout');
 mkdirSync(state);mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
 const tools=join(dir,'tools');mkdirSync(tools);writeExecutable(join(tools,'claude'),FAKE_CLAUDE,0o700);
 writeFileSync(join(checkout,'map.md'),'# Synthetic batch map\n\n## Decisions so far\n');
@@ -31,7 +32,7 @@ try{
  let batchRowPosts=0,launchPosts=0,statusReads=0,failStatus=false,holdBatchRow=null;
  const intercept=async request=>{const path=new URL(request.url()).pathname;if(request.method()==='POST'&&path==='/api/source-launches/batch-row'){batchRowPosts++;if(holdBatchRow)await holdBatchRow;}if(request.method()==='POST'&&path==='/api/source-launches')launchPosts++;if(request.method()==='GET'&&path.startsWith('/api/source-launches/')){statusReads++;if(failStatus){await request.respond({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic status outage'})});return;}}try{await request.continue();}catch{}};
  await page.setRequestInterception(true);page.on('request',intercept);
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());
  // The synthetic owner consents to each row's one-use authentication warning when it appears.
  await page.evaluate(()=>{window.authClicks=0;setInterval(()=>{const b=document.querySelector('[data-authentication-anyway]');if(b&&!b.disabled){window.authClicks++;b.click();}},50);});
  const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(JSON.stringify(value));return value;},path,body);

@@ -11,13 +11,14 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=mkdtempSync(join(realpathSync(tmpdir()),'rank-')),state=join(dir,'state');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 assert(chrome,'no Chrome found');
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 // Stored order is the rank. Archived items sit inside the buckets and must not take a rank number.
-writeFileSync(join(state,'state.json'),JSON.stringify({
+writeFileSync(stateFile(state),JSON.stringify({
  projects:[{id:'pn',name:'Alpha',priority:'now'},{id:'pa',name:'Ghost',priority:'now',archive:{at_ms:1,action_id:"a1",cascade:null}},{id:'pn2',name:'Bravo',priority:'now'},{id:'pn3',name:'Charlie',priority:'now'},{id:'pl',name:'Delta',priority:'later'}],
  workstreams:[
   {id:'w1',project_id:'pn',name:'One',priority:'now'},{id:'wg',project_id:'pn',name:'Gone',priority:'now',archive:{at_ms:1,action_id:"a1",cascade:null}},{id:'w2',project_id:'pn',name:'Two',priority:'now'},{id:'w3',project_id:'pn',name:'Three',priority:'now'},
@@ -26,13 +27,13 @@ writeFileSync(join(state,'state.json'),JSON.stringify({
 let hub,browser;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  const page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[],moves=[];
  page.on('pageerror',e=>errors.push(String(e)));
  page.on('request',r=>{if(r.method()==='POST'&&/\/move$/.test(r.url()))moves.push(new URL(r.url()).pathname.replace('/api/','')+' '+r.postData());});
  await page.setViewport({width:1400,height:900});
- const token=readFileSync(join(state,'auth-token'),'utf8').trim();
+ const token=readFileSync(authTokenPath(state),'utf8').trim();
  const open=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,token);await page.waitForSelector('#rail .desktop-tree .row.proj');await page.evaluate(()=>{clearInterval(timer);});await page.waitForFunction(()=>refreshing===0);};
  await open();
  const projOrder=()=>page.$$eval('#rail .desktop-tree .row.proj',els=>els.map(e=>e.dataset.sel.slice(5)));

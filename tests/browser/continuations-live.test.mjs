@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import {authTokenPath,hubSocket,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const uuid=process.env.DROVER_RESUME_LIVE_UUID,cwd=process.env.DROVER_RESUME_LIVE_CWD;
 assert.equal(process.env.HERDR_ENV,'1');assert(uuid&&cwd,'Provide an explicitly owned persisted local-only conversation UUID and its canonical cwd');assert.equal(realpathSync(cwd),cwd);
@@ -38,18 +39,18 @@ if args[2:4]==['pane','run']:
  sys.exit(result.returncode)
 os.execv(${JSON.stringify(herdr)},[${JSON.stringify(herdr)}]+args)
 `);chmodSync(adapter,0o700);
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Owned production Resume'}],workstreams:[{id:'w',project_id:'p',name:'No model prompt'}],runs:[]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Owned production Resume'}],workstreams:[{id:'w',project_id:'p',name:'No model prompt'}],runs:[]}));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 let server,hub,cookie,origin,resumed;const result={session,dir,uuid,cwd,modelWorkPrompt:false};
 const stopHub=async()=>{if(hub&&hub.exitCode===null&&hub.signalCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const startHub=async()=>{hub=spawn(binary,['hub','--state-dir',state,'--herdr-session',session,'--herdr-bin',adapter,'--listen',`127.0.0.1:${port}`],{env,stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}const r=await fetch(`http://127.0.0.1:${port}/api/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:readFileSync(join(state,'auth-token'),'utf8').trim()})});assert(r.ok);cookie=r.headers.get('set-cookie').split(';')[0];};
+const startHub=async()=>{hub=spawn(binary,['hub','--state-dir',state,'--herdr-session',session,'--herdr-bin',adapter,'--listen',`127.0.0.1:${port}`],{env,stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}const r=await fetch(`http://127.0.0.1:${port}/api/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:readFileSync(authTokenPath(state),'utf8').trim()})});assert(r.ok);cookie=r.headers.get('set-cookie').split(';')[0];};
 const api=async(path,body,allowRefusal=false)=>{const r=await fetch(`http://127.0.0.1:${port}/api`+path,{method:body===undefined?'GET':'POST',headers:{cookie:cookie??'','Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const value=await r.json();if(!allowRefusal)assert(r.ok&&value.ok!==false,path+': '+JSON.stringify(value));return value;};
 try{
  server=spawn(herdr,['--session',session,'server'],{env,stdio:'ignore'});for(let i=0;;i++){try{native('api','snapshot');break;}catch{}assert(i<100);await pause(100);}native('workspace','create','--cwd',cwd,'--label','Owned production Resume','--no-focus');
  await startHub();const launched=await api('/workstreams/w/runs',{cwd,cli:'claude',host:'local'});const id=launched.run.id;let controls;
  for(let i=0;;i++){const run=(await api('/runs/'+id+'/detail/v1')).run;const read=await api('/runs/'+id+'/controls',undefined,true);if(read.ok&&read.controls.exit.enabled&&run.native_session){origin=run;controls=read.controls;break;}assert(!run.awaiting_owner,'Never answer trust or approval');assert(i<250,'no verified original native proof');await pause(200);}
  assert.equal(origin.agent_session,uuid);assert.equal((await api('/runs/'+id+'/continuations')).continuation.resume.enabled,false,'a live original cannot be resumed');
- const rpc=op=>new Promise((resolve,reject)=>{const s=net.connect(join(state,'hub.sock'));let b='';s.on('connect',()=>s.write(JSON.stringify(op)+'\n'));s.on('data',d=>{b+=d;if(b.includes('\n')){s.end();resolve(JSON.parse(b.split('\n')[0]));}});s.on('error',reject);});
+ const rpc=op=>new Promise((resolve,reject)=>{const s=net.connect(hubSocket(state));let b='';s.on('connect',()=>s.write(JSON.stringify(op)+'\n'));s.on('data',d=>{b+=d;if(b.includes('\n')){s.end();resolve(JSON.parse(b.split('\n')[0]));}});s.on('error',reject);});
  assert((await rpc({op:'report_status',run_id:id,message:'Synthetic prior completion marker; no model task',completed:true})).ok);
  const q=await rpc({op:'ask_question',run_id:id,text:'Owned preserved question',choices:[]});assert(q.ok);
  controls=(await api('/runs/'+id+'/controls')).controls;assert(controls.exit.enabled);await api('/runs/'+id+'/controls',{request_id:'owned-exit-'+randomUUID(),action:'exit',expected:controls.identity});

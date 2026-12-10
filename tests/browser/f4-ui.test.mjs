@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,ledgerFile,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 assert(chrome,'no Chrome found');
@@ -21,17 +22,17 @@ const base=(i,extra={})=>({id:'run_'+i,workstream_id:'w',cli:'claude',cwd:dir,st
 // run awaiting a trust dialog whose pane cannot be verified.
 const runs=Array.from({length:130},(_,i)=>base(i,i>=120&&i<125?{completed_ms:i+100}:i>=125&&i<128?{archived_ms:i+100,completed_ms:i+100}:{}));
 runs.push(base(130,{status:'launching',awaiting_owner:'trust_folder',completed_ms:500,workstream_id:'w2',detail:'Trust dialog'}));
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'History',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'All runs',priority:'now'},{id:'w2',project_id:'p',name:'Trust',priority:'now'}],runs,questions:[]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'History',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'All runs',priority:'now'},{id:'w2',project_id:'p',name:'Trust',priority:'now'}],runs,questions:[]}));
 // History entries that reference runs far outside the first page.
 const ledger=Array.from({length:6},(_,i)=>JSON.stringify({id:'ref-'+i,at_ms:Date.now()-i,kind:'run_launched',actor:'owner',project_id:'p',project_name:'History',workstream_id:'w',workstream_name:'All runs',run_id:'run_'+i,artifact_id:null,reference:null,outcome:null})).join('\n')+'\n';
-writeFileSync(join(dir,'ledger.jsonl'),ledger);
+writeFileSync(ledgerFile(dir),ledger);
 const panes=join(dir,'panes.json');
 writeFileSync(panes,JSON.stringify({result:{panes:[]}}));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes}});
 let browser;
 try {
- for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub failed');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub failed');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  const page=await browser.newPage(),requests=[],errors=[];
  await page.bringToFront();
@@ -57,7 +58,7 @@ try {
   window.__banners=[];
   addEventListener('DOMContentLoaded',()=>new MutationObserver(()=>window.__banners.push(document.querySelector('#banner').textContent)).observe(document.querySelector('#banner'),{childList:true,characterData:true,subtree:true}));
  });
- await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+ await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
  await page.waitForSelector('[data-run="run_129"]');
 
  // #7: every group lists newest first.

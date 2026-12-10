@@ -14,6 +14,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=tempDir('r12-'),state=join(dir,'state'),log=join(dir,'calls'),bin=join(dir,'herdr');mkdirSync(state);
 writeExecutable(bin,`#!/bin/sh
@@ -30,13 +31,13 @@ const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const target=session=>({backend:'tui',session});
 const run=(id,ws,session)=>({id,workstream_id:ws,cli:'claude',cwd:'/tmp',status:'running',detail:'Fixture',herdr_session:session,herdr_target:target(session),pane_id:'w1:p1',terminal_id:'t-demo',created_ms:1});
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Stale project'}],workstreams:[{id:'w',project_id:'p',name:'Stale workstream'}],runs:[run('stale','w','drover-demo'),{...run('stale2','w','drover-demo'),terminal_id:'t-two'}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Stale project'}],workstreams:[{id:'w',project_id:'p',name:'Stale workstream'}],runs:[run('stale','w','drover-demo'),{...run('stale2','w','drover-demo'),terminal_id:'t-two'}]}));
 let hub,browser,page;
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','default','--herdr-bin',bin,'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
-const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','default','--herdr-bin',bin,'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');};
 const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json().catch(()=>({}))};},path,body);
-const rpc=op=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();try{resolve(JSON.parse(buffer))}catch(e){reject(e)}}});socket.on('error',reject);});
+const rpc=op=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocket(state));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();try{resolve(JSON.parse(buffer))}catch(e){reject(e)}}});socket.on('error',reject);});
 const navigate=id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
 const calls=()=>readFileSync(log,'utf8').split('\n').filter(Boolean);
 try {

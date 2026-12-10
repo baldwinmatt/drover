@@ -12,12 +12,13 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const interceptionErrors=[];
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const owned=mkdtempSync(join(realpathSync(tmpdir()),'pass-b-polish-')),dir=join(owned,'state');mkdirSync(dir);
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'Polish',default_host:'local',checkouts:{local:dir}}],workstreams:[{id:'wa',project_id:'p',name:'Work A'},{id:'wb',project_id:'p',name:'Work B'}],workflows:[{id:'f',project_id:'p',revision:1,name:'Template',instructions:'Read only'}]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Polish',default_host:'local',checkouts:{local:dir}}],workstreams:[{id:'wa',project_id:'p',name:'Work A'},{id:'wb',project_id:'p',name:'Work B'}],workflows:[{id:'f',project_id:'p',revision:1,name:'Template',instructions:'Read only'}]}));
 const lifecycle=await startSyntheticHub({binary:join(root,'target/debug/drover'),stateDir:dir,fixtureRoot:owned,listen:`127.0.0.1:${port}`}),hub=lifecycle.child;
 let browser,a,originalError;
 async function preserveFailure(error,phase) {
@@ -25,9 +26,9 @@ async function preserveFailure(error,phase) {
  catch(captureError){console.error('Failure evidence capture failed: '+String(captureError));}
 }
 try {
- for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});a=await browser.newPage();const errors=[];a.on('pageerror',e=>errors.push(String(e)));const observedRequests=[];a.on('request',request=>observedRequests.push(request.url()));
- await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await loginWhenReady(a,readFileSync(join(dir,'auth-token'),'utf8').trim());await a.waitForSelector('[data-workflow-preview]');
+ await a.goto(`http://127.0.0.1:${port}/#ws:wa`);await loginWhenReady(a,readFileSync(authTokenPath(dir),'utf8').trim());await a.waitForSelector('[data-workflow-preview]');
  await a.evaluate(()=>clearInterval(timer));
  const set=(selector,value)=>setValue(a,selector,value);
  const preview=async(text)=>{await set('[aria-label="Task prompt"]',text);await activate(a,'[data-workflow-preview] button');await a.waitForSelector('[data-preview]');};

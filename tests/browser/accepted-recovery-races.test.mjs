@@ -10,18 +10,19 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=mkdtempSync(join(realpathSync(tmpdir()),'d21-outcome-')),state=join(dir,'state');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const outage=join(dir,'native-outage');
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Accepted recovery races',default_host:'local',checkouts:{local:dir}}],workstreams:[{id:'w',project_id:'p',name:'Workflow fixture'}],workflows:[{id:'f',project_id:'p',revision:1,name:'Frozen fixture',instructions:'',cli:'claude',host:'local'}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Accepted recovery races',default_host:'local',checkouts:{local:dir}}],workstreams:[{id:'w',project_id:'p',name:'Workflow fixture'}],workflows:[{id:'f',project_id:'p',revision:1,name:'Frozen fixture',instructions:'',cli:'claude',host:'local'}]}));
 let hub,browser,page;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_OUTAGE:outage}});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[],launchPosts=[],deletionPosts=[],acceptedRuns=[];page.on('pageerror',error=>errors.push(String(error)));page.on('request',request=>{if(request.method()==='POST'&&new URL(request.url()).pathname==='/api/deletions')deletionPosts.push(request.postData());if(request.method()==='POST'&&new URL(request.url()).pathname.endsWith('/workflow-runs'))launchPosts.push(JSON.parse(request.postData()));});
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());await page.evaluate(()=>{clearInterval(timer);trackMutation({id:'unrelated-unknown',path:'/projects',outcome:'unknown'});});
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());await page.evaluate(()=>{clearInterval(timer);trackMutation({id:'unrelated-unknown',path:'/projects',outcome:'unknown'});});
  for(const mode of ['manual','automatic','success'])for(const failure of (mode==='success'?['success']:['transport','body','http'])){
   rmSync(outage,{force:true});await page.evaluate(async()=>{clearInterval(timer);await refresh(true);go('ws:w');});await page.waitForNetworkIdle({idleTime:100});
   const preview=await page.evaluate(async()=>{const options={workflow_id:'f',prompt:'Original synthetic task'},result=await post('/workstreams/w/preview',options);return {request_id:crypto.randomUUID(),origin_id:'w',workstream_id:'w',options,expected:result.preview};});assert(preview.expected);

@@ -11,6 +11,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),bin=join(root,'target/debug/drover');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=realpathSync(mkdtempSync(join(tmpdir(),'d15-context-'))),checkout=join(dir,'checkout'),socket=join(dir,'spoke.sock'),hubDir=join(dir,'hub');
@@ -23,8 +24,8 @@ const startSpoke=async(label,session='demo')=>{const state=join(dir,label);mkdir
 try {
  const a=await startSpoke('spoke-a');
  hub=spawn(bin,['hub','--state-dir',hubDir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`,'--host','linux=fakehost','--ssh-bin',join(root,'tests/fixtures/fake-ssh.sh'),'--remote-drover',bin,'--spoke-socket',socket],{stdio:'ignore'});children.push(hub);
- for(let i=0;;i++){try{if(existsSync(join(hubDir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
- browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.setDefaultTimeout(20000);page.on('pageerror',e=>errors.push(String(e)));await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(hubDir,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(hubDir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.setDefaultTimeout(20000);page.on('pageerror',e=>errors.push(String(e)));await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(hubDir),'utf8').trim());await page.waitForSelector('#project-name');
  const api=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},path,body);
  const waitHost=async(state,id)=>{for(let i=0;;i++){const h=(await api('/hosts')).hosts.find(h=>h.id==='linux');if(h?.state===state&&(!id||h.spoke_id===id))return h;assert(i<150,'host observation '+state);await pause(100);}};
  await waitHost('connected',a.id);
@@ -32,7 +33,7 @@ try {
  await api('/projects/'+project+'/execution',{default_host:'local',checkouts:{local:checkout,linux:checkout}});
  const old=(await api('/projects/'+project+'/maps',{host:'linux',path:'.scratch/effort/map.md',workstream_id:ws})).map;assert.equal(old.source.spoke_id,a.id);
  const run=(await api('/workstreams/'+ws+'/runs',{cwd:checkout,cli:'claude',host:'local'})).run;for(let i=0;;i++){const r=(await api('/run-summaries/v1')).runs.find(r=>r.id===run.id);if(r.pane_id)break;assert(i<100&&r.status!=='failed');await pause(100);}
- bridge=spawn(bin,['mcp','--socket',join(hubDir,'hub.sock'),'--run',run.id],{stdio:['pipe','pipe','inherit']});children.push(bridge);let buffer='',next=1;const pending=new Map();bridge.stdout.on('data',d=>{buffer+=d;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const reply=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);pending.get(reply.id)?.(reply);pending.delete(reply.id);}});
+ bridge=spawn(bin,['mcp','--socket',hubSocket(hubDir),'--run',run.id],{stdio:['pipe','pipe','inherit']});children.push(bridge);let buffer='',next=1;const pending=new Map();bridge.stdout.on('data',d=>{buffer+=d;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const reply=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);pending.get(reply.id)?.(reply);pending.delete(reply.id);}});
  const report=(id,title)=>new Promise((resolve,reject)=>{const request=next++,timer=setTimeout(()=>reject(Error('MCP report timeout')),20000);pending.set(request,msg=>{clearTimeout(timer);if(msg.result?.isError)reject(Error(JSON.stringify(msg)));else resolve(msg);});bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:request,method:'tools/call',params:{name:'drover_report_artifact',arguments:{report_id:id,title,type:'map',group:'doc',reference:{kind:'file',host:'linux',path:mapPath}}}})+'\n');});
  await stop(a.child);const b=await startSpoke('spoke-b');assert.notEqual(a.id,b.id);await waitHost('identity_mismatch',b.id);await api('/hosts/linux/rebind',{spoke_id:b.id});await waitHost('connected',b.id);
  // A real report inspected by spoke B must never link the old A map.

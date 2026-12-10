@@ -12,6 +12,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const interceptionErrors=[];
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -19,11 +20,11 @@ const dir=mkdtempSync(join(tmpdir(),'d22-ui-'));const outagePath=join(dir,'host-
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const run=(id,ws,extra={})=>({id,workstream_id:ws,cli:'claude',cwd:dir,status:'unknown',detail:'Synthetic run',herdr_session:'demo',pane_id:null,terminal_id:null,created_ms:1,...extra});
 const question=(id,r,ms,status='waiting')=>({id,run_id:r,text:id,choices:[],asked_ms:ms,status,...(status==='answer_saved'?{answer:'saved',answered_ms:ms+1}:{})});
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p',name:'Priority demo',priority:'parked',default_host:'local',checkouts:{local:dir}},{id:'p2',name:'Other project',priority:'later'}],workstreams:[{id:'wnow',project_id:'p',name:'Now work',priority:'now'},{id:'wnext',project_id:'p',name:'Next work',priority:'next'},{id:'wpark',project_id:'p',name:'Parked work',priority:'parked'},{id:'wbnow',project_id:'p2',name:'Other now',priority:'now'}],runs:[run('rnow','wnow'),run('rnext','wnext'),run('rpark','wpark'),run('runcertain','wnow',{attention_since_ms:100,launch_prompt_outcome:'delivery_unknown'}),run('rfailed','wnow',{status:'failed'}),run('rforeign','wnow',{herdr_session:'other-session'})],questions:[question('qnow','rnow',200),question('qnext','rnext',300),question('qsaved','rnext',50,'answer_saved'),question('qpark','rpark',400)]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Priority demo',priority:'parked',default_host:'local',checkouts:{local:dir}},{id:'p2',name:'Other project',priority:'later'}],workstreams:[{id:'wnow',project_id:'p',name:'Now work',priority:'now'},{id:'wnext',project_id:'p',name:'Next work',priority:'next'},{id:'wpark',project_id:'p',name:'Parked work',priority:'parked'},{id:'wbnow',project_id:'p2',name:'Other now',priority:'now'}],runs:[run('rnow','wnow'),run('rnext','wnext'),run('rpark','wpark'),run('runcertain','wnow',{attention_since_ms:100,launch_prompt_outcome:'delivery_unknown'}),run('rfailed','wnow',{status:'failed'}),run('rforeign','wnow',{herdr_session:'other-session'})],questions:[question('qnow','rnow',200),question('qnext','rnext',300),question('qsaved','rnext',50,'answer_saved'),question('qpark','rpark',400)]}));
 const hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_OUTAGE:outagePath}});
 let browser;
 try{
- for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage();const click=selector=>activate(page,selector);const errors=[];page.on('pageerror',e=>errors.push(String(e)));
  let delayPreview=false, loseConfirmation=false, dropConfirmation=false;
  const heldPreviews=[],confirmationAttempts=[],postedRequests=[];let lostRun=null,droppedRequest=null;
@@ -43,7 +44,7 @@ try{
  const releasePreview=async()=>{const held=heldPreviews.shift();const response=page.waitForResponse(r=>r.url()===held.request.url());await held.request.respond({status:held.status,contentType:'application/json',body:held.body});await response;await page.evaluate(()=>refresh(true));};
  const waitHeld=async()=>{const deadline=Date.now()+10000;while(!heldPreviews.length){assert(Date.now()<deadline);await new Promise(r=>setTimeout(r,10));}};
  // Project setup sections are collapsed by default; this test works inside them.
-await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
+await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
  const queue=()=>page.evaluate(()=>queue().map(n=>n.id));
  assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext']);assert.equal(await page.evaluate(()=>allNeeds().filter(n=>!admitted(n)).length),1);
  // Project priority does not override the questions' workstream priority.

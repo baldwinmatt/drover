@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in real native-manager acceptance; never part of cargo test.
 
-Run only in a coordinated native window. Creates a new private state and owns
+Run only in a coordinated native window. Creates a new private override root (config/, state/, share/) and owns
 only its derived unit. --keep-enabled is for an isolated Linux PAM/login test;
 it leaves that fixture stopped/enabled and prints its exact cleanup arguments.
 No Herdr or agent server is started or stopped by this fixture.
@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 import uuid
 import traceback
-from native_service_artifacts import preflight, capture
+from native_service_artifacts import preflight, capture, state_tier, config_file
 
 
 def port():
@@ -37,7 +37,7 @@ def finish_fixture(state, evidence, cli, installed, preserve, failed):
     cleanup_attempted = False
     # Failure is an inspection boundary: retain its first evidence and native
     # resources. Cleanup requires a separate, coordinated scope afterward.
-    installed = installed or (state / 'service.json').exists()
+    installed = installed or (state_tier(state) / 'service.json').exists()
     if installed and not preserve and not failed:
         try:
             cleanup_attempted = True
@@ -82,11 +82,12 @@ def main():
     os.chmod(state, 0o700)
     (state / 'fixture-owner').write_text('original synthetic service fixture\n')
     configured_port = port()
-    config = {'revision': 0, 'config': {'restart': {
-        'listen': f'127.0.0.1:{configured_port}', 'herdr_bin': str(herdr),
-        'herdr_session': 'drover-service-fixture-' + uuid.uuid4().hex}}}
-    (state / 'config.json').write_text(json.dumps(config))
-    os.chmod(state / 'config.json', 0o600)
+    # config.toml in the config tier holds how the hub connects; JSON strings are valid TOML basic strings.
+    config = config_file(state)
+    config.parent.mkdir(mode=0o700)
+    config.write_text('[restart]\nlisten = %s\nherdr_bin = %s\nherdr_session = %s\n' % tuple(json.dumps(v) for v in (
+        f'127.0.0.1:{configured_port}', str(herdr), 'drover-service-fixture-' + uuid.uuid4().hex)))
+    os.chmod(config, 0o600)
     installed = False
     preserve = False
     failed = False
@@ -163,7 +164,7 @@ def main():
     try:
         status = cli('install')
         installed = True
-        assert status['installed'] and status['state_dir'] == str(state)
+        assert status['installed'] and status['state_dir'] == str(state_tier(state))
         unit = Path(status['unit_path'])
         parity = capture(state, binary, source, evidence)
         print(json.dumps({'phase': 'before-first-start', **parity, 'evidence_dir': str(evidence)}), flush=True)
@@ -181,7 +182,7 @@ def main():
                 assert error.code == 401
         assert api('/service')['service']['can_restart']
         project = api('/projects', {'name': 'Original service acceptance project'})['project']
-        token_hash = hashlib.sha256((state / 'auth-token').read_bytes()).hexdigest()
+        token_hash = hashlib.sha256((state_tier(state) / 'auth-token').read_bytes()).hexdigest()
         assert cli('status')['pid'] == first['pid'], 'open must reuse the installed service'
         # Signal the exact manager job, not an unverified/reused OS PID.
         if status['manager'] == 'launchd':
@@ -195,7 +196,7 @@ def main():
         recovery_seconds = round(time.monotonic() - crash_at, 3)
         login()
         assert any(p['id'] == project['id'] for p in api('/overview')['projects'])
-        assert hashlib.sha256((state / 'auth-token').read_bytes()).hexdigest() == token_hash
+        assert hashlib.sha256((state_tier(state) / 'auth-token').read_bytes()).hexdigest() == token_hash
         cli('stop')
         wait_state('stopped')
         time.sleep(6)
@@ -203,7 +204,7 @@ def main():
         login()  # open must start the same installed service, never an unmanaged hub.
         wait_state('running')
         assert api('/service')['service']['can_restart']
-        missing = str(state / 'missing-herdr')
+        missing = str(state_tier(state) / 'missing-herdr')
         active = restart_with(lambda c: c['restart'].update(herdr_bin=missing))
         assert active['active_restart']['herdr_bin'] == missing
         assert not active['pending_restart']
@@ -215,7 +216,7 @@ def main():
         assert not active['pending_restart']
         cli('stop')
         wait_state('stopped')
-        paths = ['state.json', 'config.json', 'auth-token', 'fixture-owner']
+        paths = ['state/state.json', 'config/config.toml', 'state/auth-token', 'fixture-owner']
         before = {name: (state / name).read_bytes() for name in paths}
         if args.keep_enabled:
             preserve = True
@@ -229,7 +230,7 @@ def main():
         else:
             cli('uninstall')
             installed = False
-            assert not unit.exists() and not (state / 'service.json').exists()
+            assert not unit.exists() and not (state_tier(state) / 'service.json').exists()
             assert {name: (state / name).read_bytes() for name in paths} == before
             print(json.dumps({'result': 'passed', 'platform': os.uname().sysname,
                               'native_manager': status['manager'], 'state_dir': str(state),

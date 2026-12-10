@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
+import {tierPath,authTokenPath,seedConfig} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=process.env.DROVER_BINARY||join(root,'target/debug/drover');
 const dir=mkdtempSync(join(realpathSync(tmpdir()),'d23-'));
@@ -18,13 +19,13 @@ const session=`drover-open-${Date.now()}`,env={...process.env};
 for(const key of ['HERDR_SOCKET_PATH','HERDR_SESSION','HERDR_MACHINE'])delete env[key];
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
-writeFileSync(join(dir,'config.json'),JSON.stringify({config:{restart:{listen:'127.0.0.1:0',herdr_bin:live?'herdr':join(root,'tests/fixtures/fake-herdr.sh'),herdr_session:session}}}));
+seedConfig(dir,{restart:{listen:'127.0.0.1:0',herdr_bin:live?'herdr':join(root,'tests/fixtures/fake-herdr.sh'),herdr_session:session}});
 let hub,browser,server,base,ownedPane;
 const stop=async()=>{if(hub?.exitCode===null&&hub.signalCode===null){const exit=new Promise(r=>hub.once('exit',r));hub.kill('SIGTERM');await exit;}};
 const start=async()=>{
  hub=spawn(binary,['hub','--state-dir',dir],{env,stdio:'ignore'});
  for(let i=0;i<100;i++){
-  if(existsSync(join(dir,'login-control.json'))){const result=spawnSync(binary,['open','--state-dir',dir,'--no-browser'],{env,encoding:'utf8',timeout:2000});if(result.status===0){const url=result.stdout.split('\n').find(l=>l.startsWith('http://'));base=new URL(url).origin;return;}}
+  if(existsSync(tierPath(dir,'state','login-control.json'))){const result=spawnSync(binary,['open','--state-dir',dir,'--no-browser'],{env,encoding:'utf8',timeout:2000});if(result.status===0){const url=result.stdout.split('\n').find(l=>l.startsWith('http://'));base=new URL(url).origin;return;}}
   assert.equal(hub.exitCode,null,'hub startup');await pause(100);
  }throw Error('hub startup timeout');
 };
@@ -46,7 +47,7 @@ try{
  const pending=mint();await stop();await start();await clean.goto(pending.replace(new URL(pending).origin,base));assert.equal((await clean.evaluate(async()=>await(await fetch('/api/session')).json())).authenticated,false);
  if(expiry){const expired=mint();console.log('Waiting for actual 60-second ticket expiry');await pause(31000);console.log('Expiry check remains active');await pause(30000);await clean.goto(expired);assert.equal((await clean.evaluate(async()=>await(await fetch('/api/session')).json())).authenticated,false);}
  // Existing manual login is still usable after ticket rejection.
- await clean.goto(base);await clean.evaluate(async(token)=>{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});if(!r.ok)throw Error('manual login failed');},readFileSync(join(dir,'auth-token'),'utf8').trim());
+ await clean.goto(base);await clean.evaluate(async(token)=>{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});if(!r.ok)throw Error('manual login failed');},readFileSync(authTokenPath(dir),'utf8').trim());
  assert.equal((await clean.evaluate(async()=>await(await fetch('/api/session')).json())).authenticated,true);
  console.log(JSON.stringify({result:'passed',browser:await browser.version(),mode:live?'actual isolated Herdr + Chrome':'synthetic Herdr + Chrome',expiry,checks:['CLI-minted ticket','HttpOnly SameSite Strict','URL redirect','new ticket repeat login','replay refusal','restart invalidation','manual login recovery',...(live?['no Herdr auto-start','owned native pane visible']:[])]}));
 }finally{await browser?.close();await stop();if(server?.exitCode===null&&server.signalCode===null){try{execFileSync('herdr',['--session',session,'server','stop'],{env,stdio:'ignore',timeout:10000});}finally{await Promise.race([new Promise(r=>server.once('exit',r)),pause(3000)]);if(server.exitCode===null&&server.signalCode===null)server.kill('SIGKILL');}}rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});}

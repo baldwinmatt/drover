@@ -12,20 +12,21 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const live=process.argv.includes('--live-herdr'),dir=mkdtempSync(join(tmpdir(),'d12-names-')),session='drover-names-'+Date.now();
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const historical={workstream_id:'w1',workflow_id:'f1',workflow_revision:1,workflow_name:'Original',host:'local',cwd:dir,cli:'claude',model:null,instructions:'Original instructions',prompt:'Original task',final_prompt:'Original instructions\n\nOriginal task'};
-writeFileSync(join(dir,'state.json'),JSON.stringify({projects:[{id:'p1',name:'Café'},{id:'p2',name:'Café'}],workstreams:[{id:'w1',project_id:'p1',name:'Task'}],runs:[{id:'r1',workstream_id:'w1',cli:'claude',cwd:dir,status:'failed',detail:'Synthetic historical run',herdr_session:session,pane_id:null,terminal_id:null,created_ms:1,launch:historical}]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p1',name:'Café'},{id:'p2',name:'Café'}],workstreams:[{id:'w1',project_id:'p1',name:'Task'}],runs:[{id:'r1',workstream_id:'w1',cli:'claude',cwd:dir,status:'failed',detail:'Synthetic historical run',herdr_session:session,pane_id:null,terminal_id:null,created_ms:1,launch:historical}]}));
 let hub,browser,server;
 const stop=async()=>{if(hub?.exitCode===null){const killer=setTimeout(()=>hub.kill('SIGKILL'),3000);const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;clearTimeout(killer);}};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session',live?session:'demo',...(live?[]:['--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh')]),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session',live?session:'demo',...(live?[]:['--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh')]),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
 try {
  if(live){server=spawn('herdr',['--session',session,'server'],{stdio:'ignore'});for(let i=0;;i++){try{execFileSync('herdr',['--session',session,'api','snapshot'],{stdio:'ignore'});break;}catch{}assert(i<100,'isolated Herdr startup');await pause(100);}console.log(execFileSync('herdr',['--version'],{encoding:'utf8'}).trim());}
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[];page.setDefaultTimeout(10000);page.on('pageerror',e=>errors.push(String(e)));
- const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+ const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());await page.waitForSelector('#project-name');};
  await login();
  if(live) await page.waitForFunction(()=>D.hosts.find(h=>h.id==='local')?.state==='connected'&&!D.panes.error,{polling:100});
  console.log(await browser.version());

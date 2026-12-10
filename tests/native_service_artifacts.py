@@ -3,6 +3,9 @@
 
 Never installs, starts, stops, or signals a job. Captures only generated service
 metadata/definition, never state.json, auth tokens, browser tickets or logs.
+
+`--state-dir` is the override root holding config/, state/ and share/; the
+service lives in its state/ tier (src/paths.rs), which also names the label.
 """
 import argparse
 import hashlib
@@ -21,12 +24,21 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def identity(state):
-    state = state.resolve()
+def state_tier(root):
+    return root / 'state'
+
+
+def config_file(root):
+    return root / 'config' / 'config.toml'
+
+
+def identity(root):
+    """The override root, uid, manager, label and unit; the label hashes the state tier."""
+    state = root.resolve()
     uid = os.geteuid()
     manager = 'launchd' if os.uname().sysname == 'Darwin' else 'systemd'
     assert os.uname().sysname in ('Darwin', 'Linux') and uid != 0
-    label = 'org.drover.hub.' + digest(f'{uid}:{state}'.encode())[:32]
+    label = 'org.drover.hub.' + digest(f'{uid}:{state_tier(state)}'.encode())[:32]
     home = Path(os.environ['HOME'])
     assert home.is_absolute()
     if manager == 'launchd':
@@ -61,7 +73,7 @@ def preflight(state, binary, source, evidence=None, state_created=False):
         metadata = state.lstat()
         assert stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == uid
         assert stat.S_IMODE(metadata.st_mode) == 0o700
-    assert not os.path.lexists(unit) and not os.path.lexists(state / 'service.json')
+    assert not os.path.lexists(unit) and not os.path.lexists(state_tier(state) / 'service.json')
     if manager == 'launchd':
         probe = subprocess.run(['/bin/launchctl', 'print', f'gui/{uid}/{label}'], capture_output=True, timeout=8)
         # The measured missing-service diagnostic also identifies the GUI domain.
@@ -99,16 +111,17 @@ def capture(state, binary, source, evidence):
     proof = json.loads(owned_file(evidence / 'preinstall.json'))
     assert proof['binary_sha256'] == digest(binary.read_bytes())
     assert proof['service_source_sha256'] == digest(source.read_bytes())
-    manifest_bytes = owned_file(state / 'service.json')
+    manifest_bytes = owned_file(state_tier(state) / 'service.json')
     manifest = json.loads(manifest_bytes)
     assert set(manifest) == {'version', 'generation', 'uid', 'manager', 'label', 'unit_path', 'state_dir', 'executable', 'path', 'herdr_setting', 'herdr_executable'}
     assert manifest['version'] == 1 and manifest['uid'] == uid and manifest['manager'] == manager
-    assert manifest['label'] == label and manifest['unit_path'] == str(unit) and manifest['state_dir'] == str(state)
+    assert manifest['label'] == label and manifest['unit_path'] == str(unit) and manifest['state_dir'] == str(state_tier(state))
     assert manifest['executable'] == str(binary.resolve(strict=True))
     assert re.fullmatch('[0-9a-f]{32}', manifest['generation'])
     captured_path = ':'.join(str(Path(p).absolute()) for p in os.environ['PATH'].split(':'))
     assert manifest['path'] == captured_path
-    setting = json.loads((state / 'config.json').read_text())['config']['restart']['herdr_bin']
+    # The fixture writes `herdr_bin = "<json string>"` itself; a line match avoids tomllib, absent before Python 3.11 on the guest.
+    setting = json.loads(re.search(r'^herdr_bin = (".*")$', config_file(state).read_text(), re.M).group(1))
     resolved_herdr = Path(setting) if '/' in setting else Path(shutil.which(setting, path=captured_path) or '/missing-herdr')
     assert manifest['herdr_setting'] == setting and manifest['herdr_executable'] == str(resolved_herdr.resolve(strict=True))
     # Expand the *current production source's exact format literal*, not a
@@ -121,13 +134,13 @@ def capture(state, binary, source, evidence):
     environment = [('PATH', manifest['path']), ('DROVER_SERVICE_HERDR', manifest['herdr_executable']), ('DROVER_SERVICE_HERDR_SETTING', setting)]
     if manager == 'launchd':
         escape = lambda value: html.escape(value, quote=True).replace('&#x27;', '&apos;')
-        values = [escape(label), escape(manifest['executable']), ''.join('<string>' + escape(v) + '</string>' for v in args), escape(str(state)), ''.join('<key>' + escape(k) + '</key><string>' + escape(v) + '</string>' for k, v in environment), escape(str(state / 'service.stdout.log')), escape(str(state / 'service.stderr.log'))]
+        values = [escape(label), escape(manifest['executable']), ''.join('<string>' + escape(v) + '</string>' for v in args), escape(str(state_tier(state))), ''.join('<key>' + escape(k) + '</key><string>' + escape(v) + '</string>' for k, v in environment), escape(str(state_tier(state) / 'service.stdout.log')), escape(str(state_tier(state) / 'service.stderr.log'))]
     else:
         def quote(value):
             return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
         # WorkingDirectory is a scalar: preserve raw path characters, escape
         # specifiers only, and protect its final whitespace/backslash with /.
-        directory = str(state).replace('%', '%%') + '/.'
+        directory = str(state_tier(state)).replace('%', '%%') + '/.'
         values = [label, ' '.join(quote(v.replace('$', '$$')) for v in args), directory, ''.join('Environment=' + quote(k + '=' + v) + '\n' for k, v in environment)]
     expected = template.format(*values).encode()
     actual = owned_file(unit)

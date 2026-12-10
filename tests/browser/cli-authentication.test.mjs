@@ -11,6 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),owned=mkdtempSync(join(realpathSync(tmpdir()),'d26-')),state=join(owned,'state'),tools=join(owned,'tools'),home=join(owned,'home'),mode=join(owned,'mode'),calls=join(owned,'calls');
 for(const p of [state,tools,home])mkdirSync(p,{mode:0o700});
 writeFileSync(mode,'signed-out');
@@ -40,7 +41,7 @@ const previous={workstream_id:'w',cli:'claude',cwd:owned,status:'running',detail
 // already reaped no-op child, and its image metadata names our strict status stub.
 const ended=spawnSync('/usr/bin/true',[]);assert.equal(ended.status,0);const image=statSync(join(tools,'claude'),{bigint:true}),times=n=>[Number(n/1000000000n),Number(n%1000000000n)];
 const native={identity:{host:'local',spoke_id:null,target,pane_id:previous.pane_id,terminal_id:previous.terminal_id,conversation,cli:'claude',cli_version:'2.1.336 (Claude Code)',process:{pid:ended.pid,parent:process.pid,started:[0,0],group:ended.pid,terminal:0,executable:join(tools,'claude'),uid:process.getuid(),image:{device:Number(image.dev),inode:Number(image.ino),address:1,modified:times(image.mtimeNs),changed:times(image.ctimeNs),size:Number(image.size)}}}};
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Auth project',cwd:owned}],workstreams:[{id:'w',project_id:'p',name:'Auth work',priority:'now'}],runs:[{...previous,id:'auth-old-again'},{...previous,id:'auth-old-resume',native_session:native}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Auth project',cwd:owned}],workstreams:[{id:'w',project_id:'p',name:'Auth work',priority:'now'}],runs:[{...previous,id:'auth-old-again'},{...previous,id:'auth-old-resume',native_session:native}]}));
 const binary=process.env.DROVER_BINARY??join(root,'target/debug/drover'),chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));assert(chrome);
 const port=await new Promise(resolve=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const n=s.address().port;s.close(()=>resolve(n));});}),origin=`http://127.0.0.1:${port}`;
 const env={...process.env,HOME:home,PATH:tools+':/usr/bin:/bin'};for(const k of ['HERDR_SESSION','HERDR_SOCKET_PATH','HERDR_MACHINE','OPENAI_API_KEY','CODEX_API_KEY','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN'])delete env[k];
@@ -54,13 +55,13 @@ const captureDesktopThemes=async(name,selectors)=>{
 };
 try {
  lifecycle=await startSyntheticHub({binary:resolve(binary),stateDir:state,fixtureRoot:owned,listen:`127.0.0.1:${port}`,env});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(origin+'/api/session')).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'owned hub startup');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(origin+'/api/session')).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'owned hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(String(e)));await page.setRequestInterception(true);
  page.on('request',guardRequest(errors,async request=>{if(request.method()==='POST')writes.push(new URL(request.url()).pathname);if(new URL(request.url()).pathname==='/api/authentication/confirm'&&request.method()==='POST'){
   confirmations.push(JSON.parse(request.postData()).confirmation_id);
   if(dropConfirmation){dropConfirmation=false;const response=await fetch(request.url(),{method:'POST',headers:request.headers(),body:request.postData()});assert(response.ok);await response.json();return request.abort('failed');}
  }await request.continue();}));
- await page.goto(origin+'/#ws:w');await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('[data-launch="w"]');const servedLabel=await page.$eval('#build-identity',e=>e.textContent.trim());if(process.env.DROVER_EXPECTED_BUILD_LABEL)assert.equal(servedLabel,process.env.DROVER_EXPECTED_BUILD_LABEL);
+ await page.goto(origin+'/#ws:w');await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('[data-launch="w"]');const servedLabel=await page.$eval('#build-identity',e=>e.textContent.trim());if(process.env.DROVER_EXPECTED_BUILD_LABEL)assert.equal(servedLabel,process.env.DROVER_EXPECTED_BUILD_LABEL);
  await page.evaluate(async cwd=>{await post('/projects/p/execution',{default_host:'local',checkouts:{local:cwd}});await refresh(true);},owned);
  const waitForRefusal=async id=>{const receipt=await page.evaluate(id=>api('/authentication/confirm/'+encodeURIComponent(id)),id);assert.equal(receipt.result?.ok,false);assert.match(receipt.result.error,/changed|preview/i);await page.waitForFunction(()=>/changed|preview/i.test(document.querySelector('#banner')?.innerText??''));assert.match(await page.$eval('#banner',e=>e.innerText),/changed|preview/i);};
  const recheckFromSettings=async label=>{await page.evaluate(()=>go('settings:hub'));await page.waitForSelector('[data-authentication-check]');await activate(page,'[data-authentication-check]');await page.waitForFunction(label=>document.querySelector('[data-authentication-cli="claude"]')?.innerText.includes(label),{},label);await page.evaluate(()=>go('ws:w'));await page.waitForSelector('[data-launch="w"]');};

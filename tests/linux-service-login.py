@@ -141,7 +141,7 @@ print(json.dumps({'active':props.get('ActiveState'),'pid':props.get('MainPID'),'
         fresh = '''import hashlib,http.cookiejar,json,os,subprocess,time,urllib.request
 from pathlib import Path
 assert os.getuid()==1001
-state=Path(STATE);binary=BINARY
+state=Path(STATE);tier=state/'state';binary=BINARY
 def cli(action):return json.loads(subprocess.check_output([binary,'service',action,'--state-dir',str(state)],text=True,timeout=30))
 assert subprocess.check_output(['loginctl','show-user','1001','--property=Linger','--value'],text=True).strip()=='no'
 deadline=time.monotonic()+25
@@ -152,10 +152,11 @@ while True:
  time.sleep(.2)
 assert Path('/run/user/1001/bus').is_socket()
 pid=status['pid'];unit=Path(status['unit_path'])
-listen=json.loads((state/'config.json').read_text())['config']['restart']['listen']
+import re
+listen=json.loads(re.search(r'^listen = (".*")$',(state/'config'/'config.toml').read_text(),re.M).group(1))
 base='http://'+listen
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-token=(state/'auth-token').read_text().strip()
+token=(tier/'auth-token').read_text().strip()
 for _ in range(50):
  try:
   opener.open(urllib.request.Request(base+'/api/login',data=json.dumps({'token':token}).encode(),headers={'Content-Type':'application/json'}),timeout=2).read();break
@@ -167,7 +168,7 @@ projects=json.loads(opener.open(base+'/api/overview',timeout=5).read())['project
 assert any(p['id']==PROJECT for p in projects)
 cli('stop')
 assert cli('status')['pid'] is None
-names=['state.json','config.json','auth-token','fixture-owner']
+names=['state/state.json','config/config.toml','state/auth-token','fixture-owner']
 before={name:(state/name).read_bytes() for name in names}
 result=cli('uninstall')
 assert not result['installed'] and not unit.exists()
@@ -178,7 +179,7 @@ print(json.dumps({'result':'passed','kind':'actual systemd user service and fres
         outcome = json.loads(ssh(test, fresh, timeout=90))
         assert outcome['result'] == 'passed'
         print(json.dumps({'phase': 'fresh-login-and-uninstall', 'observation': outcome, 'revision': args.revision, 'binary_sha256': binary_hash}), flush=True)
-        cleanup = "import shutil;from pathlib import Path;state=Path(" + repr(state) + ");stage=Path(" + repr(stage) + ");assert (stage/'owner').read_text()==" + repr(marker) + ";assert not (state/'service.json').exists();assert (state/'fixture-owner').read_text()=='original synthetic service fixture\\n';shutil.rmtree(state);shutil.rmtree(stage)"
+        cleanup = "import shutil;from pathlib import Path;state=Path(" + repr(state) + ");stage=Path(" + repr(stage) + ");assert (stage/'owner').read_text()==" + repr(marker) + ";assert not (state/'state'/'service.json').exists();assert (state/'fixture-owner').read_text()=='original synthetic service fixture\\n';shutil.rmtree(state);shutil.rmtree(stage)"
         ssh(test, cleanup)
         cleaned = True
     finally:

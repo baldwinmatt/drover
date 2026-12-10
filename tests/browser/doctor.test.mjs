@@ -12,6 +12,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,seedConfig} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),state=mkdtempSync(join(realpathSync(tmpdir()),'d25-'));
 const binary=process.env.DROVER_BINARY??join(root,'target/debug/drover');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -38,7 +39,7 @@ case "$1" in
 esac
 exec '${fake}' "$@"
 `,{mode:0o700});chmodSync(herdr,0o700);
-writeFileSync(join(state,'config.json'),JSON.stringify({revision:0,config:{hosts:{offline:{target:'d25-synthetic-unreachable',herdr_target:{backend:'tui',session:'remote-demo',socket:null,machine:null}}},restart:{ssh_bin:'/usr/bin/false'}}}));
+seedConfig(state,{hosts:{offline:{target:'d25-synthetic-unreachable',herdr_target:{backend:'tui',session:'remote-demo',socket:null,machine:null}}},restart:{ssh_bin:'/usr/bin/false'}});
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
 let hub,browser,server,failed=false;
@@ -51,9 +52,9 @@ try {
   assert(workspace?.result?.root_pane,'owned empty workspace is ready');
  }
  hub=spawn(binary,['hub','--state-dir',state,'--herdr-session',session,'--herdr-bin',live?'herdr':herdr,'--listen',`127.0.0.1:${port}`],{env,stdio:'ignore'});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'owned hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'owned hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});const page=await browser.newPage(),errors=[],requests=[];page.setDefaultTimeout(25000);page.on('pageerror',e=>errors.push(String(e)));page.on('request',r=>requests.push({url:r.url(),method:r.method()}));
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');
  await activate(page,'[data-sel="settings:hub"]');await page.waitForSelector('[data-doctor-panel]');
  await setValue(page,'[data-key="settings:default-instructions"]','Retained diagnostics draft');
  const count=()=>requests.filter(r=>r.url.endsWith('/api/diagnostics/local')).length;

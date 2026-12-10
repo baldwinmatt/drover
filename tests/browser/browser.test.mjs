@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket} from './tiers.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const chrome = [process.env.CHROME_PATH,
@@ -31,11 +32,11 @@ const hub = spawn(join(root, 'target/debug/drover'), ['hub', '--state-dir', dir,
 let browser;
 try {
   for (let i = 0; ; i++) {
-    if (existsSync(join(dir, 'auth-token')) && await new Promise(r => net.connect(port, '127.0.0.1').on('connect', function () { this.end(); r(true); }).on('error', () => r(false)))) break;
+    if (existsSync(authTokenPath(dir)) && await new Promise(r => net.connect(port, '127.0.0.1').on('connect', function () { this.end(); r(true); }).on('error', () => r(false)))) break;
     assert(i < 100 && hub.exitCode === null, 'hub did not start');
     await new Promise(r => setTimeout(r, 100));
   }
-  const token = readFileSync(join(dir, 'auth-token'), 'utf8').trim();
+  const token = readFileSync(authTokenPath(dir), 'utf8').trim();
   browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox'] });
   const page = await browser.newPage();
   const errors = [];
@@ -132,7 +133,7 @@ try {
   assert.match(head, /feat[\s\S]*claude[\s\S]*Claude Code is ready/);
 
   // The agent's run-scoped MCP server asks a question; it reaches Needs you and the owner answers it.
-  const mcp = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', join(dir, 'hub.sock'), '--run', runId], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const mcp = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', hubSocket(dir), '--run', runId], { stdio: ['pipe', 'pipe', 'inherit'] });
   const reply = new Promise(res => { let buf = ''; mcp.stdout.on('data', d => { buf += d; if (buf.includes('\n')) res(JSON.parse(buf.split('\n')[0])); }); });
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question: 'Which color?', choices: ['red', 'blue'] } } }) + '\n');
   await page.waitForSelector('#workspace-attention .qrow', { visible: true, timeout: 15000 });
@@ -152,7 +153,7 @@ try {
 
   // Typing a free-text answer keeps focus when another question arrives.
   const ask = (id, question) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'drover_ask_question', arguments: { question, wait_seconds: 1 } } });
-  const mcp2 = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', join(dir, 'hub.sock'), '--run', runId], { stdio: ['pipe', 'ignore', 'inherit'] });
+  const mcp2 = spawn(join(root, 'target/debug/drover'), ['mcp', '--socket', hubSocket(dir), '--run', runId], { stdio: ['pipe', 'ignore', 'inherit'] });
   mcp2.stdin.write(JSON.stringify(ask(1, 'Name the branch?')) + '\n');
   const field = '#questions [data-status="waiting"] input';
   await page.waitForSelector(field, { visible: true, timeout: 15000 });

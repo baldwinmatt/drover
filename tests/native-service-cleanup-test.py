@@ -18,7 +18,10 @@ def records(folder):
     state, evidence, unit = folder / 'dv24-service-synthetic', folder / 'evidence', folder / 'unit.plist'
     state.mkdir()
     evidence.mkdir()
-    for name in ['state.json', 'config.json', 'service.json', 'fixture-owner']:
+    # The fixture root holds the config/ and state/ tiers; the service lives in state/.
+    (state / 'config').mkdir()
+    (state / 'state').mkdir()
+    for name in ['state/state.json', 'config/config.toml', 'state/service.json', 'fixture-owner']:
         (state / name).write_bytes(('synthetic ' + name).encode())
     unit.write_bytes(b'synthetic native definition')
     (evidence / 'owner.json').write_bytes(b'synthetic evidence marker')
@@ -46,7 +49,7 @@ class FixtureCleanupTests(unittest.TestCase):
                 def uninstall(action):
                     self.assertEqual(action, 'uninstall')
                     unit.unlink()
-                    (state / 'service.json').unlink()
+                    (state / 'state' / 'service.json').unlink()
                 cli = Mock(side_effect=uninstall)
                 output = self.finish(state, evidence, cli, installed_flag, failed=True)
                 cli.assert_not_called()
@@ -62,7 +65,7 @@ class FixtureCleanupTests(unittest.TestCase):
             def uninstall(action):
                 self.assertEqual(action, 'uninstall')
                 unit.unlink()
-                (state / 'service.json').unlink()
+                (state / 'state' / 'service.json').unlink()
             cli = Mock(side_effect=uninstall)
             self.finish(state, evidence, cli, True)
             cli.assert_called_once_with('uninstall')
@@ -74,7 +77,7 @@ class FixtureCleanupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='dv24-cleanup-host-') as name:
             state, evidence, unit = records(Path(name))
             unit.unlink()
-            (state / 'service.json').unlink()
+            (state / 'state' / 'service.json').unlink()
             cli = Mock()
             self.finish(state, evidence, cli, False)
             cli.assert_not_called()
@@ -99,7 +102,7 @@ class FixtureCleanupTests(unittest.TestCase):
             cli = Mock(side_effect=error)
             self.finish(state, evidence, cli, True)
             cli.assert_called_once_with('uninstall')
-            self.assertTrue(state.exists() and unit.exists() and (state / 'service.json').exists())
+            self.assertTrue(state.exists() and unit.exists() and (state / 'state' / 'service.json').exists())
             failure = json.loads((evidence / 'cleanup-failure.json').read_text())
             self.assertEqual(failure['service_failure'], error.service_failure)
 

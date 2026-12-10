@@ -12,6 +12,7 @@ import {join, resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const chrome = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium'].find(p => p && existsSync(p));
 assert(chrome, 'Chrome required');
@@ -28,7 +29,7 @@ const stop = async () => { if (hub && hub.exitCode === null && hub.signalCode ==
 async function start(session) {
   hub = spawn(join(root, 'target/debug/drover'), ['hub', '--state-dir', dir, '--herdr-session', session, '--herdr-bin', herdr, '--listen', `127.0.0.1:${port}`], {stdio:'ignore'});
   for (let i=0;i<100;i++) {
-    if (existsSync(join(dir,'auth-token')) && await new Promise(r => net.connect(port,'127.0.0.1').on('connect',function(){this.end();r(true);}).on('error',()=>r(false)))) return;
+    if (existsSync(authTokenPath(dir)) && await new Promise(r => net.connect(port,'127.0.0.1').on('connect',function(){this.end();r(true);}).on('error',()=>r(false)))) return;
     assert.equal(hub.exitCode,null,'hub exited'); await pause(100);
   }
   throw Error('hub unavailable');
@@ -39,7 +40,7 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(10000);
   await page.goto(base);
-  await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+  await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
   const api = (path,body) => page.evaluate(async ({path,body}) => {
     const response = await fetch('/api'+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
     return {status:response.status,body:await response.json()};
@@ -76,7 +77,7 @@ try {
   await stop();
   await start('target-replacement-does-not-exist');
   await page.reload();
-  await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+  await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
   const runs = (await api('/run-summaries/v1')).body.runs;
   const pinned = runs.find(r=>r.id===id);
   assert.equal(pinned.herdr_target.session,selected,'restart must preserve the old run target');
@@ -86,13 +87,13 @@ try {
   console.log('changed target refused');
   // Core is representable and visible, but never routed into the TUI adapter.
   await stop();
-  const statePath=join(dir,'state.json'), data=JSON.parse(readFileSync(statePath,'utf8'));
+  const statePath=stateFile(dir), data=JSON.parse(readFileSync(statePath,'utf8'));
   data.local_herdr_target={backend:'core',session:'core-demo',socket:'/tmp/core-demo.sock',machine:null};
   data.runs.find(r=>r.id===id).herdr_target={...data.local_herdr_target};
   writeFileSync(statePath,JSON.stringify(data));
   await start(selected);
   await page.reload();
-  await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim());
+  await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
   const refused=await api(`/workstreams/${ws.id}/runs`,{cli,cwd:root,host:'local'});
   assert.notEqual(refused.status,200);
   assert.match(JSON.stringify(refused.body),/Core.*unsupported/i);

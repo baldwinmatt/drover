@@ -1,4 +1,5 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
+import {tierPath,authTokenPath} from './tiers.mjs';
 assert(process.env.DROVER_REAL_HERDR!=='1'&&!process.env.HERDR_BIN&&process.env.DROVER_NATIVE_SERVICE_TEST!=='1'&&!process.argv.some(value=>/^--(?:live|native)(?:-|$)/.test(value)),'Wayfinder command fixture requires its owned synthetic authentication tools');
 installSyntheticAuthentication();
 // Real CLI + hub + Chrome; synthetic Markdown, Herdr and MCP worker only.
@@ -15,7 +16,7 @@ import assert from 'node:assert/strict';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover'));
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-command33-')),checkout=join(dir,'checkout'),state=join(dir,'state'),panes=join(dir,'panes.json'),log=join(dir,'calls');
+const dir=mkdtempSync(join(realpathSync(tmpdir()),'dc33-')),checkout=join(dir,'checkout'),state=join(dir,'state'),panes=join(dir,'panes.json'),log=join(dir,'calls');
 mkdirSync(join(checkout,'issues'),{recursive:true});
 writeFileSync(join(checkout,'map.md'),'# Command browser fixture\n\n## Decisions so far\n');
 for(const [n,extra] of [[1,''],[2,'Blocked by: 1\n'],[3,'Owner decision: yes\n']])writeFileSync(join(checkout,`issues/0${n}-work.md`),`# Work ${n}\nType: build\nStatus: open\n${extra}\n## Demo\nSynthetic work only.\n`);
@@ -32,10 +33,10 @@ const confirmation=(id,admit=false)=>ownerCommand(['launch-confirmation',id,'--s
 let hub,browser,bridge,answerTimer;
 try{
  hub=spawn(binary,['hub','--state-dir',state,'--herdr-session','command33-fixture','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{env:{...env,FAKE_HERDR_ALLOW_SESSION:'command33-fixture',FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:log,FAKE_HERDR_CLAIM_CHECK:join(checkout,'issues/01-work.md')},stdio:'ignore'});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'fixture hub startup');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'fixture hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  const page=await browser.newPage(),errors=[];page.on('pageerror',error=>errors.push(String(error)));
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');
  const api=async(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const result=await response.json();if(!response.ok)throw Error(JSON.stringify(result));return result;},path,body);
  const project=(await api('/projects',{name:'Command fixture'})).project.id;
  const ws=(await api(`/projects/${project}/workstreams`,{name:'Command worker'})).workstream.id;
@@ -54,7 +55,7 @@ try{
  assert(existsSync(join(checkout,'issues/01-work.md.observed')));
  assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
  // Start only the run-scoped bridge written by this dispatch; no agent CLI.
- const config=JSON.parse(readFileSync(join(state,`mcp/${run}.json`),'utf8')).mcpServers.drover;
+ const config=JSON.parse(readFileSync(tierPath(state,"state",`mcp/${run}.json`),'utf8')).mcpServers.drover;
  bridge=spawn(config.command,config.args,{env,stdio:['pipe','pipe','inherit']});
  let buffer='';const reply=new Promise(resolve=>bridge.stdout.on('data',data=>{buffer+=data;const line=buffer.split('\n').find(line=>line.includes('"id":1'));if(line)resolve(JSON.parse(line));}));
  bridge.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_ask_question',arguments:{question:'Choose command fixture direction',choices:['blue','green'],wait_seconds:30}}})+'\n');

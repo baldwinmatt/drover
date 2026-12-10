@@ -11,6 +11,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
+import {authTokenPath,stateFile} from './tiers.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=realpathSync(mkdtempSync(join(tmpdir(),'drover-desktop-'))),state=join(dir,'state'),checkout=join(dir,'checkout');
@@ -21,7 +22,7 @@ writeFileSync(join(checkout,'issues/02-done.md'),'# Previous work\nType: build\n
 writeFileSync(join(checkout,'issues/03-blocked.md'),'# Verify desktop\nType: build\nStatus: open\nBlocked by: 01\n');
 const run=(id,workstream_id)=>({id,workstream_id,cli:'claude',cwd:checkout,status:'failed',detail:'Synthetic retained run',herdr_session:'demo',pane_id:null,terminal_id:null,created_ms:1});
 const questions=[{id:'desktop-q1',run_id:'run-a',batch_id:'desktop-batch',text:'Which layout?',choices:['Compact','Roomy'],recommendation:'Compact',status:'waiting',asked_ms:1},{id:'desktop-q2',run_id:'run-a',batch_id:'desktop-batch',text:'Any review notes?',choices:[],status:'waiting',asked_ms:2}];
-writeFileSync(join(state,'state.json'),JSON.stringify({
+writeFileSync(stateFile(state),JSON.stringify({
  projects:[{id:'pa',name:'Atlas',slug:'atlas',priority:'now',default_host:'local',checkouts:{local:checkout}},{id:'pb',name:'Beacon',slug:'beacon',priority:'next'}],
  workstreams:[{id:'wa',project_id:'pa',name:'Implementation',slug:'implementation',priority:'now'},{id:'wb',project_id:'pb',name:'Research',slug:'research',priority:'next'}],
  runs:[run('run-a','wa'),run('run-b','wb')],questions,
@@ -40,11 +41,11 @@ const toggled=(selector,open)=>page.$eval(selector,(e,open)=>new Promise(resolve
 const capture=async name=>{if(evidence)await page.screenshot({path:join(evidence,name+'.png')});};
 try {
  lifecycle=await startSyntheticHub({binary:join(root,'target/debug/drover'),stateDir:state,fixtureRoot:dir,listen:`127.0.0.1:${port}`});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(origin+'/api/session')).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'synthetic hub startup');await new Promise(r=>setTimeout(r,100));}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(origin+'/api/session')).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'synthetic hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,userDataDir:join(dir,'chrome'),args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(10000);await page.setViewport({width:1512,height:1050,deviceScaleFactor:1});
  page.on('pageerror',error=>errors.push(String(error.stack??error)));
  await page.setRequestInterception(true);page.on('request',guardRequest(errors,async request=>{const url=request.url();if(!url.startsWith('data:')&&new URL(url).origin!==origin){errors.push('Unexpected external request');await request.abort();return;}await request.continue();}));
- await page.goto(origin+'/#ws:wa');await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('.workspace-grid');
+ await page.goto(origin+'/#ws:wa');await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('.workspace-grid');
  // The page's own two-second poll renders in between the steps below and, on a loaded machine, lands between a programmatic change and its check. Every refresh here is explicit, so stop the poll and drain the read in flight. Deliberately not covered: focus and open-state survival is checked across `refresh(true)`, not across a poll-driven render.
  await page.evaluate(()=>clearInterval(timer));await page.waitForFunction(()=>refreshing===0);
  const map=(await api('/projects/pa/maps',{host:'local',path:'map.md',workstream_id:'wa'})).map.id;

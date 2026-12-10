@@ -11,6 +11,7 @@ import {mkdirSync,readFileSync,writeFileSync,existsSync,rmSync,unlinkSync,symlin
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=tempDir('d23-mv-');
@@ -69,7 +70,7 @@ const remoteDocs=join(work,'remote-docs');mkdirSync(remoteDocs);writeFileSync(jo
 const spoke=spawn(bin,['spoke','--state-dir',spokeDir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh')],{stdio:'ignore',env:{...process.env,HOME:home,DROVER_MARKVIEW_BIN:markview}});
 let hubEnv={};
 const port=await freePort();let hub,browser;const opened=[];
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`,'--host','linux=fakehost','--ssh-bin',wrapper,'--remote-drover',bin,'--spoke-socket',join(spokeDir,'spoke.sock')],{stdio:'ignore',env:{...process.env,HOME:home,DROVER_MARKVIEW_BIN:markview,...hubEnv}});for(let i=0;i<100;i++){try{if(existsSync(join(dir,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)return;}catch{}assert(hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}throw Error('hub did not start');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`,'--host','linux=fakehost','--ssh-bin',wrapper,'--remote-drover',bin,'--spoke-socket',join(spokeDir,'spoke.sock')],{stdio:'ignore',env:{...process.env,HOME:home,DROVER_MARKVIEW_BIN:markview,...hubEnv}});for(let i=0;i<100;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)return;}catch{}assert(hub.exitCode===null);await new Promise(r=>setTimeout(r,100));}throw Error('hub did not start');};
 const stopHub=async()=>{if(hub?.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}};
 let session,page;
 try{
@@ -79,12 +80,12 @@ try{
  const select=selector=>page.evaluate(sel=>{const element=document.querySelector(sel);if(!element)throw Error('missing element '+sel);element.click();},selector);
  const api=(path,body)=>page.evaluate(async(path,body)=>{const r=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const v=await r.json();if(!r.ok)throw Error(v.error);return v;},path,body);
  // Project setup sections are collapsed by default; this test works inside them.
-await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}/`);await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#project-name');
+await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}/`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#project-name');
  const project=(await api('/projects',{name:'Markview demo'})).project.id;
  const file=(await api('/artifacts/attach',{scope:{kind:'project',id:project},reference:{kind:'file',host:'local',path:join(docs,'design.md')},group:'doc',title:'Design doc'})).artifact.id;
  const folder=(await api('/artifacts/attach',{scope:{kind:'project',id:project},reference:{kind:'file',host:'local',path:docs},group:'doc',title:'Docs folder'})).artifact.id;
  const url=(await api('/artifacts/attach',{scope:{kind:'project',id:project},reference:{kind:'url',url:'https://docs.example.test/x.md'},group:'link',title:'Web doc'})).artifact.id;
- await page.reload();await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');
+ await page.reload();await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');
  await page.waitForSelector(`[data-artifact="${file}"]`);
  // Existing URL links stay; file titles become Markview links.
  assert.equal(await page.$eval(`[data-artifact="${url}"] summary a`,a=>a.getAttribute('href')),'https://docs.example.test/x.md');
@@ -142,7 +143,7 @@ await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.
  await select(`${card} [data-stop-markview]`);await page.waitForFunction(c=>!document.querySelector(c+' [data-markview-session]'),{timeout:15000,polling:100},card);
  // Declared on the hub: the hub starts the forward and records it; no command to run.
  await stopHub();hubEnv={DROVER_BROWSER_ON_HUB:'1',DROVER_TEST_REMOTE_SHARES_LOOPBACK:'1'};await start();
- await page.bringToFront();await page.reload();await loginWhenReady(page,readFileSync(join(dir,'auth-token'),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');await page.evaluate(()=>refresh(true));await page.waitForSelector(card);await waitUp();
+ await page.bringToFront();await page.reload();await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim(),{submit:()=>select('#login-form button')});await page.waitForSelector('#rail .proj');await select('#rail .proj');await page.evaluate(()=>refresh(true));await page.waitForSelector(card);await waitUp();
  await select(`${card} button[data-markview-open]`);
  await page.waitForSelector(`${card} [data-markview-forward="running"]`,{timeout:30000});
  assert.equal(readFileSync(forwardLog,'utf8').trim().split('\n').length,1);
@@ -160,10 +161,10 @@ await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.
  console.log(`markview sessions browser test passed (${real?'REAL markview binary':'SYNTHETIC markview stand-in'}): title link, new tab, reuse, collection, stop session, missing-source banner, remote ssh -L command, hub forward, read-only port mismatch`);
 }finally{
  // Ask the hub to stop what this run started first: it verifies start time and argv itself.
- try{if(hub?.exitCode===null&&page){const recorded=JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).artifact_data?.markview?.sessions??[];for(const s of recorded)await page.evaluate(async id=>{await fetch('/api/markview/'+id+'/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});},s.id).catch(()=>{});}}catch{}
+ try{if(hub?.exitCode===null&&page){const recorded=JSON.parse(readFileSync(stateFile(dir),'utf8')).artifact_data?.markview?.sessions??[];for(const s of recorded)await page.evaluate(async id=>{await fetch('/api/markview/'+id+'/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});},s.id).catch(()=>{});}}catch{}
  await browser?.close();await stopHub();if(spoke.exitCode===null)spoke.kill();
  // Sessions outlive the hub by design; stop only ones this run started, and only after
  // their command line proves it is our Markview on the recorded port and target.
- try{const data=JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).artifact_data?.markview?.sessions??[];for(const s of data){try{const args=execFileSync('ps',['-ww','-o','args=','-p',String(s.pid)]).toString();if(args.includes(markview)&&args.includes(`--port ${s.port}`)&&args.includes(docs))process.kill(s.pid,'SIGTERM');}catch{}}}catch{}
+ try{const data=JSON.parse(readFileSync(stateFile(dir),'utf8')).artifact_data?.markview?.sessions??[];for(const s of data){try{const args=execFileSync('ps',['-ww','-o','args=','-p',String(s.pid)]).toString();if(args.includes(markview)&&args.includes(`--port ${s.port}`)&&args.includes(docs))process.kill(s.pid,'SIGTERM');}catch{}}}catch{}
  rmSync(dir,{recursive:true,force:true});rmSync(work,{recursive:true,force:true});
 }

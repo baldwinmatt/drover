@@ -9,10 +9,11 @@ import {freePort,tempDir,writeExecutable,FAKE_CLAUDE} from './fixture.mjs';
 import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {authTokenPath} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover'));
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=tempDir('drover-bulk-dispatch-'),state=join(dir,'state'),checkout=join(dir,'checkout');
+const dir=tempDir('dbd-'),state=join(dir,'state'),checkout=join(dir,'checkout');
 mkdirSync(state);mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
 const tools=join(dir,'tools');mkdirSync(tools);writeExecutable(join(tools,'claude'),FAKE_CLAUDE,0o700);
 writeFileSync(join(checkout,'map.md'),'# Synthetic bulk map\n\n## Decisions so far\n');
@@ -28,7 +29,7 @@ let lifecycle,browser,page,complete=false;const errors=[],checks=[];
 try{
  lifecycle=await startSyntheticHub({binary,stateDir:state,fixtureRoot:dir,listen:`127.0.0.1:${port}`,env:{...env,FAKE_HERDR_PANES:panes,FAKE_HERDR_LOG:calls}});
  for(let i=0;;i++){try{if((await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'fixture hub startup');await new Promise(r=>setTimeout(r,100));}
- const token=readFileSync(join(state,'auth-token'),'utf8').trim();
+ const token=readFileSync(authTokenPath(state),'utf8').trim();
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});
  // Test hooks live outside the product: request interception and a response-dropping fetch wrapper.
  const hooks={abortRow:null,unauthorizedRow:null,holdRow:null,launchPosts:{},rowPosts:{}};

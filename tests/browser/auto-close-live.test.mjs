@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,hubSocket,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=mkdtempSync(join(realpathSync(tmpdir()),'d27-native-')),state=join(dir,'state');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -19,7 +20,7 @@ const session=process.env.DROVER_CONTROL_LIVE_SESSION;
 assert(session,'Pass an explicitly created owned test session');assert.equal(process.env.HERDR_ENV,'1');
 // Use an already trusted checkout. The test never answers native trust/approval.
 const cwd=process.env.DROVER_CONTROL_LIVE_CWD||root;
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Native controls'}],workstreams:[{id:'w',project_id:'p',name:'Owned native demo'}],runs:[]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Native controls'}],workstreams:[{id:'w',project_id:'p',name:'Owned native demo'}],runs:[]}));
 // The owner may configure unrelated MCP subprocesses. Keep them out of this
 // proof demo rather than weakening the production foreground uniqueness rule.
 // This adapter forwards to actual Herdr and adds only Claude's verified startup
@@ -36,10 +37,10 @@ os.execv(${JSON.stringify(herdr)},[${JSON.stringify(herdr)}]+args)
 let native,agent;
 let hub,browser,page;
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session',session,'--herdr-bin',adapter,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:process.env});for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
-const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session',session,'--herdr-bin',adapter,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:process.env});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');};
 const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
-const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(join(state,'hub.sock'));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
+const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocket(state));let buffer='';socket.on('connect',()=>socket.write(JSON.stringify(op)+'\n'));socket.on('data',d=>{buffer+=d;if(buffer.includes('\n')){socket.end();resolve(JSON.parse(buffer.split('\n')[0]));}});socket.on('error',reject);});
 const navigate=async id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
 const click=selector=>activate(page,selector);
 try {

@@ -10,18 +10,19 @@ import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {authTokenPath,stateFile} from './tiers.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),dir=mkdtempSync(join(realpathSync(tmpdir()),'d21-')),state=join(dir,'state'),panes=join(dir,'panes'),outage=join(dir,'outage');mkdirSync(state);
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-writeFileSync(join(state,'state.json'),JSON.stringify({projects:[{id:'p',name:'Connection fixture',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Recovery fixture',priority:'now'}],runs:[{id:'r',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Synthetic live agent',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term-a',agent_session:'session-a',created_ms:1},{id:'stopped',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Synthetic exited agent',herdr_session:'demo',pane_id:'w1:p2',terminal_id:'term-b',agent_session:'session-b',created_ms:1,exited_ms:2}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Connection fixture',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Recovery fixture',priority:'now'}],runs:[{id:'r',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Synthetic live agent',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term-a',agent_session:'session-a',created_ms:1},{id:'stopped',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Synthetic exited agent',herdr_session:'demo',pane_id:'w1:p2',terminal_id:'term-b',agent_session:'session-b',created_ms:1,exited_ms:2}]}));
 writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term-a',agent:'claude',agent_session:'session-a',agent_status:'idle'}]}));
 let hub,browser,page;
 try {
  hub=spawn(process.env.DROVER_BINARY??join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage}});
- for(let i=0;;i++){try{if(existsSync(join(state,'auth-token'))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
+ for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[],posts=[];page.on('pageerror',e=>errors.push(String(e)));page.on('request',r=>{if(r.method()==='POST')posts.push(r.url());});
- await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(join(state,'auth-token'),'utf8').trim());await page.waitForSelector('#project-name');await page.evaluate(()=>go('proj:p'));
+ await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');await page.evaluate(()=>go('proj:p'));
  await page.waitForFunction(()=>mutationsAvailable());
  await page.evaluate(()=>go('run:r'));await page.waitForFunction(()=>runObservations.has('r'));
  const nativeObservation=await page.evaluate(()=>runObservations.get('r'));
