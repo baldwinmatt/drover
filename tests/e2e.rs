@@ -2559,15 +2559,15 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     assert_eq!(st, 400);
     assert!(v["error"].as_str().unwrap().contains("refused"), "{v}");
 
-    // Same terminal but a different agent conversation: also reused.
+    // Same terminal and CLI but a different agent conversation: still reused
+    // with no controls, but focusable (ADR 0006). Showing a pane sends no input.
     write_pane_snapshot(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
-    assert_eq!(
-        run_view(&h2, &cookie2, &id)["verification"]["state"],
-        "reused"
-    );
+    let rv = run_view(&h2, &cookie2, &id);
+    assert_eq!(rv["verification"]["state"], "reused");
+    assert_eq!(rv["verification"]["controls"], serde_json::json!([]));
     assert_eq!(
         post(&h2, &cookie2, &format!("/api/runs/{id}/focus"), "").0,
-        400
+        200
     );
 
     // The agent left the pane: unverified. The pane vanished: gone.
@@ -2589,7 +2589,11 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
         .unwrap()
         .matches("agent focus")
         .count();
-    assert_eq!(before, after, "a refused focus must not reach Herdr");
+    assert_eq!(
+        before + 1,
+        after,
+        "only the focusable same-terminal pane reaches Herdr; refused focuses must not"
+    );
 
     // Once the old pane is reused, the new occupant can be adopted as its own run.
     write_pane_snapshot(&panes, snapshot("term_other", "sess-9", "claude")).unwrap();
