@@ -11,7 +11,7 @@ A durable grouping for related development work.
 A unit of activity within one project, such as a feature or investigation. A workstream can contain multiple agent runs.
 
 **Agent run**  
-Drover's durable record of an agent launched or adopted into a workstream. A run can continue across verified resumes.
+Drover's record of an agent launched or adopted into a workstream. Its history (id, workstream, kind, status changes) is durable in the ledger; its live identity (native session, pane, terminal, working directory, launch spec, host) is machine state and may be lost. A run can continue across verified resumes.
 
 **Priority**  
 An owner-set rank (now, next, later, parked) on a workstream or project that orders the attention queue. Items below next stay out of the queue.
@@ -60,7 +60,7 @@ Takes one attention item out of the queue without clearing its cause. The item l
 A machine where agent runs execute: the hub's own machine (host `local`) or a remote machine managed through a spoke over SSH.
 
 **Ledger**  
-The append-only `ledger.jsonl` history of owner-visible events. It feeds history and recovery; `state.json` remains authoritative for current work.
+The append-only `ledger.jsonl` history of owner-visible events. It feeds history and recovery, and with the registry it is the durable record; `state.json` remains authoritative for current work but is disposable.
 
 **Owner data**  
 The files the owner authors or the settings dialog edits: connection configuration, behaviour settings and the registry. Losing them loses the owner's choices.
