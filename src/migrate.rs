@@ -76,24 +76,26 @@ fn retired_name(legacy: &Path, date: &str) -> String {
     format!("{name}.migrated-{date}")
 }
 
-/// Why the migration must not run now, if so: a hub holding the legacy lock,
-/// or a service still installed under the legacy directory's label.
+/// Why the migration must not run now, if so. A preview: it takes the lock
+/// and releases it again, so only [`migrate`] keeps a hub out.
 pub fn blocker(legacy: &Path, layout: &Layout) -> Option<String> {
-    let lock = legacy.join(crate::state::HUB_LOCK);
-    if lock.exists() {
-        match crate::startup::lock_hub(legacy) {
-            Ok(held) => drop(held),
-            Err(error) => {
-                return Some(format!(
-                    "a hub holds the legacy lock in {}: {error:#}. Stop it, then run this again",
-                    legacy.display()
-                ))
-            }
-        }
-    }
+    acquire(legacy, layout).err()
+}
+
+/// Take the legacy hub lock, creating `hub.lock` when the directory has never
+/// run a hub, then check the service. Fails with the reason the migration must
+/// not run: a hub holds the lock, or a service is still installed under the
+/// legacy directory's label. The caller holds the returned lock until done.
+fn acquire(legacy: &Path, layout: &Layout) -> Result<std::fs::File, String> {
+    let held = crate::startup::lock_hub(legacy).map_err(|error| {
+        format!(
+            "a hub holds the legacy lock in {}: {error:#}. Stop it, then run this again",
+            legacy.display()
+        )
+    })?;
     let canonical = std::fs::canonicalize(legacy).unwrap_or_else(|_| legacy.to_path_buf());
     match crate::service::installation(&canonical) {
-        Ok(None) => None,
+        Ok(None) => Ok(held),
         Ok(Some(_)) | Err(_) => {
             let flag = |dir: &Path| {
                 format!(
@@ -106,7 +108,7 @@ pub fn blocker(legacy: &Path, layout: &Layout) -> Option<String> {
             } else {
                 String::new()
             };
-            Some(format!(
+            Err(format!(
                 "a native service is installed under the legacy label. Doctor never stops anything; stop and remove it first, then reinstall it after the migration:\n  drover service uninstall{}\n  drover service install{}",
                 flag(legacy),
                 new_flag
@@ -182,9 +184,17 @@ impl Created {
     }
 }
 
-fn is_runtime(name: &str) -> bool {
+/// An earlier backup beside or inside an override root, or its pointer. These
+/// are never migrated, and a later retire leaves them where they are.
+fn is_backup(legacy: &Path, name: &str) -> bool {
+    let stem = retired_name(legacy, "");
+    name == "MIGRATED.txt" || name.starts_with(&stem)
+}
+
+fn is_runtime(legacy: &Path, name: &str) -> bool {
     // Sockets and locks are recreated by the hub; temp files are leftovers.
     !(CONVERTED.contains(&name)
+        || is_backup(legacy, name)
         || name.ends_with(".sock")
         || name.ends_with(".lock")
         || name.ends_with(".tmp"))
@@ -193,11 +203,29 @@ fn is_runtime(name: &str) -> bool {
 /// Run the migration. `date` names the retired directory. Returns the
 /// directory the legacy files were retired to.
 pub fn migrate(legacy: &Path, layout: &Layout, date: &str) -> Result<PathBuf> {
-    let present = layout.legacy_files(legacy);
-    ensure!(!present.is_empty(), "no legacy layout to migrate");
-    if let Some(reason) = blocker(legacy, layout) {
-        bail!("{reason}");
-    }
+    migrate_with(legacy, layout, date, &mut || {})
+}
+
+/// `migrate`, calling `before_retire` after verification and before the
+/// retire step (a test seam for what is held at that point).
+fn migrate_with(
+    legacy: &Path,
+    layout: &Layout,
+    date: &str,
+    before_retire: &mut dyn FnMut(),
+) -> Result<PathBuf> {
+    ensure!(
+        !layout.legacy_files(legacy).is_empty(),
+        "no legacy layout to migrate"
+    );
+    // Held through convert, verify and retire (the flock follows the open file
+    // across the directory rename), so no hub starts mid-migration.
+    let _lock = acquire(legacy, layout).map_err(anyhow::Error::msg)?;
+    // Re-check under the lock: the layout may have changed since the look above.
+    ensure!(
+        !layout.legacy_files(legacy).is_empty(),
+        "no legacy layout to migrate"
+    );
     let mut created = Created::default();
     match convert(legacy, layout, &mut created).and_then(|()| verify(legacy, layout)) {
         Ok(()) => {}
@@ -206,6 +234,7 @@ pub fn migrate(legacy: &Path, layout: &Layout, date: &str) -> Result<PathBuf> {
             return Err(error.context("migration failed; the new tiers were cleaned up and the legacy files are untouched"));
         }
     }
+    before_retire();
     // The last step: retire the legacy files. Everything above only copied.
     match retire(legacy, layout, date) {
         Ok(retired) => Ok(retired),
@@ -305,7 +334,7 @@ fn convert(legacy: &Path, layout: &Layout, created: &mut Created) -> Result<()> 
         {
             continue;
         }
-        if is_runtime(&name) {
+        if is_runtime(legacy, &name) {
             created.copy_tree(&entry.path(), &layout.state.join(&name))?;
         }
     }
@@ -359,7 +388,8 @@ fn verify(legacy: &Path, layout: &Layout) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let copied = layout.state.join(&name);
-        if is_runtime(&name) && entry.path().is_file() {
+        // Not `Path::is_file`, which follows links that `copy_tree` skipped.
+        if is_runtime(legacy, &name) && entry.file_type()?.is_file() {
             ensure!(
                 std::fs::metadata(&copied)?.len() == entry.metadata()?.len(),
                 "{} was not copied completely",
@@ -407,7 +437,8 @@ fn retire(legacy: &Path, layout: &Layout, date: &str) -> Result<PathBuf> {
             for entry in std::fs::read_dir(legacy)? {
                 let entry = entry?;
                 let from = entry.path();
-                if from == target
+                if is_backup(legacy, &entry.file_name().to_string_lossy())
+                    || from == target
                     || [&layout.config, &layout.state, &layout.share]
                         .iter()
                         .any(|tier| **tier == from)
@@ -540,11 +571,22 @@ mod tests {
         seed(&legacy);
         // A config.json that cannot be converted fails after the tiers exist.
         std::fs::write(legacy.join("config.json"), "{ not json").unwrap();
-        let before = std::fs::read_dir(&legacy).unwrap().count();
+        // Taking the hub lock may create an empty hub.lock; that is not a
+        // legacy file and the hub recreates it anyway.
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&legacy)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != crate::state::HUB_LOCK)
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names();
         let error = migrate(&legacy, &layout, "2026-12-10").unwrap_err();
         assert!(format!("{error:#}").contains("untouched"), "{error:#}");
         assert!(!layout.config.exists() && !layout.state.exists() && !layout.share.exists());
-        assert_eq!(std::fs::read_dir(&legacy).unwrap().count(), before);
+        assert_eq!(names(), before);
         assert!(legacy.join("state.json").is_file());
     }
 
@@ -573,5 +615,66 @@ mod tests {
         assert!(!legacy.join("state.json").exists());
         assert!(layout.state_file().is_file());
         assert!(layout.legacy_files(&legacy).is_empty());
+    }
+
+    #[test]
+    fn a_symlink_in_the_legacy_directory_is_skipped_not_fatal() {
+        let (root, legacy, layout) = legacy_dir();
+        seed(&legacy);
+        // A linked auth token is not copied (links are not state a new hub can
+        // reuse), so the hub regenerates it; the migration must still succeed.
+        std::fs::remove_file(legacy.join("auth-token")).unwrap();
+        let target = root.path().join("real-token");
+        std::fs::write(&target, "linked\n").unwrap();
+        std::os::unix::fs::symlink(&target, legacy.join("auth-token")).unwrap();
+        let retired = migrate(&legacy, &layout, "2026-12-10").unwrap();
+        assert!(!layout.state.join("auth-token").exists());
+        assert!(retired.join("auth-token").exists(), "kept in the backup");
+        assert!(layout.state_file().is_file());
+    }
+
+    #[test]
+    fn earlier_backups_and_the_pointer_in_an_override_root_are_not_migrated_or_nested() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().to_path_buf();
+        let layout = Layout::override_root(&legacy);
+        seed(&legacy);
+        let name = legacy.file_name().unwrap().to_string_lossy().into_owned();
+        let old = legacy.join(format!("{name}.migrated-2026-12-01"));
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("state.json"), "{}").unwrap();
+        std::fs::write(legacy.join("MIGRATED.txt"), "old pointer").unwrap();
+        let retired = migrate(&legacy, &layout, "2026-12-10").unwrap();
+        assert!(!layout.state.join("MIGRATED.txt").exists());
+        assert!(!layout.state.join(old.file_name().unwrap()).exists());
+        assert!(old.join("state.json").is_file(), "the old backup stays put");
+        assert!(
+            !retired.join(old.file_name().unwrap()).exists(),
+            "not nested"
+        );
+        assert_eq!(
+            std::fs::read_to_string(legacy.join("MIGRATED.txt")).unwrap(),
+            "old pointer"
+        );
+        assert!(retired.join("MIGRATED.txt").is_file());
+    }
+
+    #[test]
+    fn the_hub_lock_is_held_from_the_check_through_the_retire_and_taken_when_absent() {
+        let (_root, legacy, layout) = legacy_dir();
+        seed(&legacy);
+        assert!(!legacy.join(crate::state::HUB_LOCK).exists());
+        let mut checked = false;
+        let retired = migrate_with(&legacy, &layout, "2026-12-10", &mut || {
+            checked = true;
+            assert!(
+                crate::startup::lock_hub(&legacy).is_err(),
+                "a hub could start between verify and retire"
+            );
+        })
+        .unwrap();
+        assert!(checked);
+        // Released on return: the lock file moved with the retired directory.
+        crate::startup::lock_hub(&retired).unwrap();
     }
 }
