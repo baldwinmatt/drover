@@ -318,7 +318,7 @@ impl Settings {
         config_dir: &Path,
         state_dir: &Path,
         flags: Overrides,
-        registry: Option<crate::registry::RegistryHandle>,
+        registry: Option<(crate::registry::RegistryHandle, &crate::registry::Registry)>,
     ) -> Result<Self> {
         Self::open_with(config_dir, state_dir, flags, registry, true)
     }
@@ -328,7 +328,7 @@ impl Settings {
         config_dir: &Path,
         state_dir: &Path,
         flags: Overrides,
-        registry: Option<crate::registry::RegistryHandle>,
+        registry: Option<(crate::registry::RegistryHandle, &crate::registry::Registry)>,
         prefer_toml: bool,
     ) -> Result<Self> {
         let config_toml = config_dir.join(CONFIG_TOML);
@@ -344,11 +344,10 @@ impl Settings {
             if let Some(text) = read_text(&settings_toml)? {
                 config.defaults = parse_settings_toml(&settings_toml, &text)?;
             }
-            if let Some(handle) = &registry {
-                let file = handle.lock();
-                let parsed = crate::registry::parse(&file.path, &file.text)?;
-                config.project_auto_close = parsed.project_auto_close;
-                config.workstream_auto_close = parsed.workstream_auto_close;
+            // The registry was parsed once by the caller; reuse its maps.
+            if let Some((_, parsed)) = &registry {
+                config.project_auto_close = parsed.project_auto_close.clone();
+                config.workstream_auto_close = parsed.workstream_auto_close.clone();
             }
             (
                 Document {
@@ -358,7 +357,7 @@ impl Settings {
                 Storage::Toml {
                     config: config_toml,
                     settings: settings_toml,
-                    registry,
+                    registry: registry.map(|(handle, _)| handle),
                 },
             )
         } else {
@@ -599,7 +598,10 @@ fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result
 }
 
 fn parse_config_toml(path: &Path, text: &str, config: &mut Config) -> Result<()> {
-    let parsed: ConfigIn = parse_toml(path, text)?;
+    let document = toml_edit::Document::parse(text)
+        .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))?;
+    let parsed: ConfigIn = serde::Deserialize::deserialize(toml_edit::de::Deserializer::from(document.clone()))
+        .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))?;
     // Reserved names (`jobs`, `web_tunnel`, `ledger_backup`) are read so they are accepted; they have no effect yet.
     let _ = (&parsed.jobs, &parsed.web_tunnel, &parsed.ledger_backup);
     config.local_target = parsed.local_target;
@@ -613,9 +615,7 @@ fn parse_config_toml(path: &Path, text: &str, config: &mut Config) -> Result<()>
         spoke_socket: parsed.restart.spoke_socket,
         state_dir: None,
     };
-    let document = toml_edit::Document::parse(text).ok();
-    let spans: Vec<_> = document
-        .as_ref()
+    let spans: Vec<_> = Some(&document)
         .and_then(|d| d.get("hosts")?.as_array_of_tables())
         .map(|tables| tables.iter().map(|t| t.span()).collect())
         .unwrap_or_default();
@@ -932,7 +932,7 @@ mod tests {
     }
     fn open_toml(dir: &Path) -> Result<Settings> {
         let registry = crate::registry::RegistryHandle::open(&dir.join("registry.toml"))?;
-        Settings::open_in(dir, dir, Default::default(), registry.map(|(h, _)| h))
+        Settings::open_in(dir, dir, Default::default(), registry.as_ref().map(|(h, r)| (h.clone(), r)))
     }
 
     #[test]

@@ -367,7 +367,7 @@ fn verify(legacy: &Path, layout: &Layout) -> Result<()> {
         &layout.config,
         &layout.state,
         Default::default(),
-        registry.as_ref().map(|(handle, _)| handle.clone()),
+        registry.as_ref().map(|(handle, parsed)| (handle.clone(), parsed)),
     )
     .context("verifying the converted configuration")?;
     if layout.state_file().exists() {

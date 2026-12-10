@@ -815,8 +815,10 @@ pub fn config_checks(layout: &crate::paths::Layout) -> Vec<Check> {
     }
     let registry = crate::registry::RegistryHandle::open(&layout.registry_file())
         .ok()
-        .flatten()
-        .map(|(handle, _)| handle);
+        .flatten();
+    let registry = registry
+        .as_ref()
+        .map(|(handle, parsed)| (handle.clone(), parsed));
     match crate::settings::Settings::open_in(&layout.config, &layout.state, Default::default(), registry) {
         Ok(_) => checks.push(check(
             "configuration files",

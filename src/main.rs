@@ -437,7 +437,7 @@ async fn main() -> Result<()> {
                 &layout.config,
                 &state_dir,
                 flags,
-                registry.as_ref().map(|(handle, _)| handle.clone()),
+                registry.as_ref().map(|(handle, parsed)| (handle.clone(), parsed)),
             )?;
             let config = settings.effective();
             let remotes = config
