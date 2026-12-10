@@ -51,6 +51,8 @@ pub struct Status {
     pub label: Option<String>,
     pub unit_path: Option<PathBuf>,
     pub state_dir: PathBuf,
+    /// The `--state-dir` value that selects `state_dir`, none for the default tiers.
+    pub state_dir_flag: Option<PathBuf>,
     pub config_path: PathBuf,
     pub executable: Option<PathBuf>,
     pub captured_path: Option<String>,
@@ -768,6 +770,7 @@ pub async fn status(dir: &Path, current_generation: Option<&str>) -> Result<Stat
         label: None,
         unit_path: None,
         state_dir: dir.into(),
+        state_dir_flag: crate::paths::state_dir_flag(dir),
         config_path: dir.join("config.json"),
         executable: None,
         captured_path: None,
