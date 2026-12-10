@@ -696,6 +696,15 @@ fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
             }
         }
     }
+    if let Some(warning) = crate::paths::socket_length_warning(&crate::state::socket_path(dir)) {
+        checks.push(result(
+            "hub socket path length",
+            Outcome::Warn,
+            warning,
+            "State directory path length against the Unix socket limit",
+            None,
+        ));
+    }
     for c in &mut checks {
         c.context = "selected native hub service environment".into();
     }

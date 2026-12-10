@@ -1075,6 +1075,8 @@ fn check_prompt_text(content: &str) -> Result<()> {
 
 pub struct Store {
     path: PathBuf,
+    /// Where `ledger.jsonl` lives; beside `state.json` unless set.
+    ledger_override: Option<PathBuf>,
     committed: StateData,
     ledger_purge_error: Option<String>,
     /// In memory only: set while the last state write landed but its directory
@@ -1170,6 +1172,7 @@ impl Store {
         }
         let mut store = Self {
             path,
+            ledger_override: None,
             ledger_purge_error: None,
             durability_warning: None,
             wake_typed_ms: Default::default(),
@@ -1414,7 +1417,14 @@ impl Store {
         }
     }
     pub fn ledger_path(&self) -> PathBuf {
-        self.path.with_file_name("ledger.jsonl")
+        self.ledger_override
+            .clone()
+            .unwrap_or_else(|| self.path.with_file_name("ledger.jsonl"))
+    }
+    /// Keep the ledger at `path` instead of beside `state.json`.
+    pub fn with_ledger_path(mut self, path: PathBuf) -> Self {
+        self.ledger_override = Some(path);
+        self
     }
     pub fn ledger_events(&self) -> Result<Vec<crate::ledger::LedgerEvent>> {
         Ok(self.ledger_read()?.events)

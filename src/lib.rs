@@ -16,6 +16,7 @@ pub mod http;
 pub mod ledger;
 pub mod lifecycle;
 pub mod mcp;
+pub mod paths;
 pub mod provenance;
 pub mod spoke;
 pub mod state;

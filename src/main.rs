@@ -210,7 +210,7 @@ async fn main() -> Result<()> {
                 ServiceAction::Stop { state_dir } => (Action::Stop, state_dir),
                 ServiceAction::Status { state_dir } => (Action::Status, state_dir),
             };
-            let dir = dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
+            let dir = drover::paths::Layout::resolve(dir).state;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&drover::service::execute(&dir, action).await?)?
@@ -228,9 +228,7 @@ async fn main() -> Result<()> {
             drover::planning::valid_id(&request_id)?;
             // Print before I/O so an uncertain response can be reconciled exactly.
             eprintln!("Wayfinder request ID: {request_id}");
-            let dir = state_dir
-                .or_else(|| std::env::var_os("DROVER_STATE_DIR").map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("./drover-data"));
+            let dir = drover::paths::Layout::resolve(state_dir).state;
             let reply = daemon::call(
                 &state::socket_path(&dir),
                 &daemon::Request::Wayfinder {
@@ -363,7 +361,7 @@ async fn main() -> Result<()> {
             state_dir,
             no_browser,
         } => {
-            let dir = state_dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
+            let dir = drover::paths::Layout::resolve(state_dir).state;
             let url = drover::startup::open(&dir).await?;
             if no_browser || drover::startup::headless() {
                 println!("{}", headless_message(&url)?);
@@ -413,8 +411,13 @@ async fn main() -> Result<()> {
                     bail!("host {id} is configured twice");
                 }
             }
-            let state_dir = state_dir.unwrap_or_else(|| PathBuf::from("./drover-data"));
-            let state_dir = drover::startup::directory(&state_dir)?;
+            let mut layout = drover::paths::Layout::resolve(state_dir);
+            let state_dir = drover::startup::directory(&layout.state)?;
+            // Derive every path from the directory the hub actually locks.
+            if layout.share == layout.state {
+                layout.share = state_dir.clone();
+            }
+            layout.state = state_dir.clone();
             let _state_lock = drover::startup::lock_hub(&state_dir)?;
             let service =
                 drover::service::hub_installation(&state_dir, service_generation.as_deref())?;
@@ -453,7 +456,8 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("binding {listen}"))?;
             let token = load_or_create_token(&state::auth_token_path(&state_dir))?;
-            let store = state::Store::open(state::state_path(&state_dir))?;
+            let store = state::Store::open(state::state_path(&state_dir))?
+                .with_ledger_path(layout.ledger_file());
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,
                 socket: std::fs::canonicalize(&socket)?,
