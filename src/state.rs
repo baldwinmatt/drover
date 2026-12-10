@@ -1248,11 +1248,7 @@ impl Store {
             history_deleted: std::sync::Arc::new(data.legacy_ledger_deleted.clone()),
             data,
         };
-        // Read-only here: legacy deletions move into the ledger once its final
-        // path is known (`with_ledger_path`).
-        let mut hidden = crate::ledger::tombstones(&store.ledger_path()).unwrap_or_default();
-        hidden.extend(store.data.legacy_ledger_deleted.iter().cloned());
-        store.history_deleted = std::sync::Arc::new(hidden);
+        store.adopt_ledger_deletions();
         store.flush_ledger();
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = store.migrate_slugs();
@@ -1523,15 +1519,8 @@ impl Store {
             .clone()
             .unwrap_or_else(|| self.path.with_file_name("ledger.jsonl"))
     }
-    /// Keep the ledger at `path` instead of beside `state.json`. Deletions an
-    /// older `state.json` recorded become ledger tombstones here, once.
-    pub fn with_ledger_path(mut self, path: PathBuf) -> Self {
-        self.ledger_override = Some(path);
-        self.adopt_ledger_deletions();
-        self
-    }
     /// Load the ledger's tombstones, and move any legacy `ledger_deleted` ids
-    /// out of `state.json` into the ledger.
+    /// out of `state.json` into the ledger. The ledger is scanned once.
     fn adopt_ledger_deletions(&mut self) {
         let path = self.ledger_path();
         let mut hidden = crate::ledger::tombstones(&path).unwrap_or_default();

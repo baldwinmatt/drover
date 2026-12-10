@@ -475,8 +475,7 @@ async fn main() -> Result<()> {
                 state::state_path(&state_dir),
                 registry,
                 Some(layout.ledger_file()),
-            )?
-            .with_ledger_path(layout.ledger_file());
+            )?;
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,
                 socket: std::fs::canonicalize(&socket)?,

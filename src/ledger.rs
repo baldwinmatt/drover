@@ -1204,6 +1204,8 @@ pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
 }
 
 pub(crate) fn read_with_count(path: &Path) -> Result<LedgerRead> {
+    #[cfg(test)]
+    SCANS.with(|n| n.set(n.get() + 1));
     match open_existing(path)? {
         Some(mut file) => read_visible(&mut file),
         None => Ok(LedgerRead::default()),
@@ -1358,6 +1360,12 @@ pub(crate) fn tombstone_unless<'a>(
     crate::sync_parent(path)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Full ledger scans made by `read_with_count` on this thread.
+    pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The ids the ledger at `path` has tombstoned.
 pub(crate) fn tombstones(path: &Path) -> Result<BTreeSet<String>> {
     read_with_count(path).map(|read| read.deleted)
@@ -1495,9 +1503,10 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
         json["ledger_deleted"] = serde_json::json!([id]);
         std::fs::write(&state, serde_json::to_vec(&json).unwrap()).unwrap();
-        let s = Store::open(&state).unwrap();
-        let ledger = s.ledger_path();
-        let s = s.with_ledger_path(ledger.clone());
+        let ledger = dir.path().join("ledger.jsonl");
+        SCANS.with(|n| n.set(0));
+        let s = Store::open_full(&state, None, Some(ledger.clone())).unwrap();
+        assert_eq!(SCANS.with(|n| n.get()), 1, "startup scans the ledger once");
         assert!(s.ledger_events().unwrap().is_empty());
         assert!(tombstones(&ledger).unwrap().contains(&id));
         let rewritten: serde_json::Value =
