@@ -282,7 +282,10 @@ mod tests {
         let r = verify(&run(), &[cleared.clone()], "s");
         assert_eq!(r.state, VerificationState::Reused);
         assert!(r.focusable, "showing a pane sends no input");
-        assert!(r.controls.is_empty(), "no control may act on a new conversation");
+        assert!(
+            r.controls.is_empty(),
+            "no control may act on a new conversation"
+        );
         // A different terminal, a different CLI or a missing pane is never focusable.
         let mut other_terminal = cleared.clone();
         other_terminal.terminal_id = Some("term_b".into());

@@ -246,9 +246,7 @@ impl VersionProof {
             "Native controls have not been live-verified on this operating system"
         );
         ensure!(
-            run.host == crate::state::LOCAL_HOST
-                && !run.adopted
-                && run.exited_ms.is_none(),
+            run.host == crate::state::LOCAL_HOST && !run.adopted && run.exited_ms.is_none(),
             "No current launched local native instance"
         );
         ensure!(
@@ -306,9 +304,7 @@ impl VersionProof {
             "Native conversation, terminal or target changed"
         );
         ensure!(
-            run.host == crate::state::LOCAL_HOST
-                && !run.adopted
-                && run.exited_ms.is_none(),
+            run.host == crate::state::LOCAL_HOST && !run.adopted && run.exited_ms.is_none(),
             "No current launched local native instance"
         );
         process.ensure_foreground(&self.bridge_executable)
@@ -1047,8 +1043,7 @@ mod tests {
             capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
         );
         assert!(
-            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "linux")
-                .enabled
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "linux").enabled
         );
         assert!(
             !capability_on_platform(&run, Some(&pane), None, Action::Exit, "macos").enabled,
@@ -1060,8 +1055,7 @@ mod tests {
         );
         run.host = "remote".into();
         assert!(
-            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos")
-                .enabled
+            !capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos").enabled
         );
     }
     #[test]
@@ -1087,7 +1081,10 @@ mod tests {
         assert!(run.exit_unconfirmed(1_001 + EXIT_WAIT_MS));
         attempt.outcome = Outcome::Confirmed;
         run.control_actions = vec![attempt.clone()];
-        assert!(!run.exit_unconfirmed(999_999), "a verified exit is confirmed");
+        assert!(
+            !run.exit_unconfirmed(999_999),
+            "a verified exit is confirmed"
+        );
         attempt.outcome = Outcome::NotSent;
         run.control_actions = vec![attempt];
         assert!(!run.exit_unconfirmed(999_999), "nothing was sent");
