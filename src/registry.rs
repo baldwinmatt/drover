@@ -148,6 +148,115 @@ pub(crate) fn failure(
     }
 }
 
+/// One table of the document as its record. Spans are relative to the single
+/// table, so a failure reports the entry's line in the whole file.
+fn record<R: serde::de::DeserializeOwned>(
+    path: &Path,
+    text: &str,
+    table: &toml_edit::Table,
+) -> Result<R> {
+    let one = table.to_string();
+    toml_edit::de::from_str(&one).map_err(|e| {
+        let inner = e.span().map_or(0, |s| line_of(&one, s.start));
+        let base = table.span().map_or(0, |s| line_of(text, s.start));
+        anyhow::anyhow!("{}:{}: {}", path.display(), base + inner, e.message())
+    })
+}
+
+impl From<ProjectRecord> for Project {
+    fn from(r: ProjectRecord) -> Self {
+        Project {
+            archive: r.archive,
+            default_host: r.default_host,
+            checkouts: r.checkouts,
+            id: r.id,
+            name: r.name,
+            slug: r.slug,
+            created_ms: r.created,
+            priority: r.priority,
+        }
+    }
+}
+impl From<&Project> for ProjectRecord {
+    fn from(p: &Project) -> Self {
+        ProjectRecord {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            slug: p.slug.clone(),
+            priority: p.priority,
+            archive: p.archive.clone(),
+            default_host: p.default_host.clone(),
+            checkouts: p.checkouts.clone(),
+            created: p.created_ms,
+            auto_close: None,
+        }
+    }
+}
+impl From<WorkstreamRecord> for Workstream {
+    fn from(r: WorkstreamRecord) -> Self {
+        Workstream {
+            archive: r.archive,
+            id: r.id,
+            project_id: r.project_id,
+            name: r.name,
+            slug: r.slug,
+            created_ms: r.created,
+            priority: r.priority,
+        }
+    }
+}
+impl From<&Workstream> for WorkstreamRecord {
+    fn from(w: &Workstream) -> Self {
+        WorkstreamRecord {
+            id: w.id.clone(),
+            project_id: w.project_id.clone(),
+            name: w.name.clone(),
+            slug: w.slug.clone(),
+            priority: w.priority,
+            archive: w.archive.clone(),
+            created: w.created_ms,
+            auto_close: None,
+        }
+    }
+}
+impl From<WorkflowRecord> for Workflow {
+    fn from(r: WorkflowRecord) -> Self {
+        Workflow {
+            id: r.id,
+            project_id: r.project_id,
+            revision: r.revision,
+            fields: WorkflowFields {
+                agent_kind: r.agent_kind,
+                name: r.name,
+                instructions: r.instructions,
+                cli: r.cli,
+                model: r.model,
+                host: r.host,
+            },
+        }
+    }
+}
+impl From<&Workflow> for WorkflowRecord {
+    fn from(w: &Workflow) -> Self {
+        WorkflowRecord {
+            id: w.id.clone(),
+            project_id: w.project_id.clone(),
+            revision: w.revision,
+            name: w.fields.name.clone(),
+            agent_kind: w.fields.agent_kind,
+            cli: w.fields.cli.clone(),
+            model: w.fields.model.clone(),
+            host: w.fields.host.clone(),
+            instructions: w.fields.instructions.clone(),
+        }
+    }
+}
+
+/// Each entry as the table `render` merges into the document.
+fn tables<'a, T: 'a, R: Serialize + From<&'a T>>(entries: &'a [T]) -> Result<Vec<Table>> {
+    entries.iter().map(|e| record_table(&R::from(e))).collect()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Calls to `parse` on this thread.
@@ -182,89 +291,44 @@ pub fn parse(path: &Path, text: &str) -> Result<Registry> {
         };
         for table in tables.iter() {
             let span = table.span();
-            match table.get("id") {
-                None => {
-                    return Err(failure(
-                        path,
-                        text,
-                        span,
-                        &format!("a `{name}` entry has no `id`; ids are never generated"),
-                    ))
-                }
-                Some(id) => {
-                    let Some(id) = id.as_str().filter(|id| !id.trim().is_empty()) else {
-                        return Err(failure(
-                            path,
-                            text,
-                            id.span(),
-                            "`id` must be a non-empty string",
-                        ));
-                    };
-                    if !seen.insert((name, id.to_string())) {
-                        return Err(failure(
-                            path,
-                            text,
-                            span,
-                            &format!("duplicate {name} id `{id}`"),
-                        ));
-                    }
-                }
+            let id = table.get("id").ok_or_else(|| {
+                failure(
+                    path,
+                    text,
+                    span.clone(),
+                    &format!("a `{name}` entry has no `id`; ids are never generated"),
+                )
+            })?;
+            let id = id
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| failure(path, text, id.span(), "`id` must be a non-empty string"))?;
+            if !seen.insert((name, id.to_string())) {
+                return Err(failure(
+                    path,
+                    text,
+                    span,
+                    &format!("duplicate {name} id `{id}`"),
+                ));
             }
-            let one = table.to_string();
-            let reason = |e: toml_edit::de::Error| {
-                // Spans are relative to the single table; report the entry's line.
-                let inner = e.span().map_or(0, |s| line_of(&one, s.start));
-                let base = span.as_ref().map_or(0, |s| line_of(text, s.start));
-                anyhow::anyhow!("{}:{}: {}", path.display(), base + inner, e.message())
-            };
             match name {
                 "projects" => {
-                    let r: ProjectRecord = toml_edit::de::from_str(&one).map_err(reason)?;
+                    let r: ProjectRecord = record(path, text, table)?;
                     if let Some(on) = r.auto_close {
                         registry.project_auto_close.insert(r.id.clone(), on);
                     }
-                    registry.projects.push(Project {
-                        archive: r.archive,
-                        default_host: r.default_host,
-                        checkouts: r.checkouts,
-                        id: r.id,
-                        name: r.name,
-                        slug: r.slug,
-                        created_ms: r.created,
-                        priority: r.priority,
-                    });
+                    registry.projects.push(r.into());
                 }
                 "workstreams" => {
-                    let r: WorkstreamRecord = toml_edit::de::from_str(&one).map_err(reason)?;
+                    let r: WorkstreamRecord = record(path, text, table)?;
                     if let Some(on) = r.auto_close {
                         registry.workstream_auto_close.insert(r.id.clone(), on);
                     }
-                    registry.workstreams.push(Workstream {
-                        archive: r.archive,
-                        id: r.id,
-                        project_id: r.project_id,
-                        name: r.name,
-                        slug: r.slug,
-                        created_ms: r.created,
-                        priority: r.priority,
-                    });
+                    registry.workstreams.push(r.into());
                 }
-                _ => {
-                    let r: WorkflowRecord = toml_edit::de::from_str(&one).map_err(reason)?;
-                    registry.workflows.push(Workflow {
-                        id: r.id,
-                        project_id: r.project_id,
-                        revision: r.revision,
-                        fields: WorkflowFields {
-                            agent_kind: r.agent_kind,
-                            name: r.name,
-                            instructions: r.instructions,
-                            cli: r.cli,
-                            model: r.model,
-                            host: r.host,
-                        },
-                    });
-                }
+                _ => registry
+                    .workflows
+                    .push(record::<WorkflowRecord>(path, text, table)?.into()),
             }
         }
     }
@@ -350,68 +414,12 @@ pub fn render(existing: Option<&str>, registry: &Registry) -> Result<String> {
         .unwrap_or("")
         .parse()
         .context("registry.toml does not parse")?;
-    let sections: [(&str, Vec<Table>); 3] = [
-        (
-            "projects",
-            registry
-                .projects
-                .iter()
-                .map(|p| {
-                    record_table(&ProjectRecord {
-                        id: p.id.clone(),
-                        name: p.name.clone(),
-                        slug: p.slug.clone(),
-                        priority: p.priority,
-                        archive: p.archive.clone(),
-                        default_host: p.default_host.clone(),
-                        checkouts: p.checkouts.clone(),
-                        created: p.created_ms,
-                        auto_close: None,
-                    })
-                })
-                .collect::<Result<_>>()?,
-        ),
-        (
-            "workstreams",
-            registry
-                .workstreams
-                .iter()
-                .map(|w| {
-                    record_table(&WorkstreamRecord {
-                        id: w.id.clone(),
-                        project_id: w.project_id.clone(),
-                        name: w.name.clone(),
-                        slug: w.slug.clone(),
-                        priority: w.priority,
-                        archive: w.archive.clone(),
-                        created: w.created_ms,
-                        auto_close: None,
-                    })
-                })
-                .collect::<Result<_>>()?,
-        ),
-        (
-            "workflows",
-            registry
-                .workflows
-                .iter()
-                .map(|w| {
-                    record_table(&WorkflowRecord {
-                        id: w.id.clone(),
-                        project_id: w.project_id.clone(),
-                        revision: w.revision,
-                        name: w.fields.name.clone(),
-                        agent_kind: w.fields.agent_kind,
-                        cli: w.fields.cli.clone(),
-                        model: w.fields.model.clone(),
-                        host: w.fields.host.clone(),
-                        instructions: w.fields.instructions.clone(),
-                    })
-                })
-                .collect::<Result<_>>()?,
-        ),
+    let sections: [Vec<Table>; 3] = [
+        tables::<_, ProjectRecord>(&registry.projects)?,
+        tables::<_, WorkstreamRecord>(&registry.workstreams)?,
+        tables::<_, WorkflowRecord>(&registry.workflows)?,
     ];
-    for ((name, owned), (_, wanted)) in SECTIONS.iter().zip(sections) {
+    for ((name, owned), wanted) in SECTIONS.iter().zip(sections) {
         if wanted.is_empty() && document.get(name).is_none() {
             continue;
         }
