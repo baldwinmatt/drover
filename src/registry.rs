@@ -487,6 +487,31 @@ pub fn set_auto_close(
     Ok(document.to_string())
 }
 
+/// Create `path` for a hub that starts without a registry: it takes the
+/// projects, workstreams and workflows an existing `state.json` holds (none on
+/// a fresh install), so that from now on they live in owner data and not in
+/// disposable machine state. An unreadable `state.json` imports nothing; the
+/// store reports it when it opens.
+pub fn create_initial(path: &Path, state_path: &Path) -> Result<()> {
+    let mut registry = Registry::default();
+    if let Some(map) = std::fs::read(state_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    {
+        let list = |key: &str| map.get(key).cloned().unwrap_or(serde_json::json!([]));
+        registry.projects = serde_json::from_value(list("projects")).unwrap_or_default();
+        registry.workstreams = serde_json::from_value(list("workstreams")).unwrap_or_default();
+        registry.workflows = serde_json::from_value(list("workflows")).unwrap_or_default();
+    }
+    let text = render(None, &registry)?;
+    crate::durable::replace(
+        path,
+        text.as_bytes(),
+        crate::durable::Temp::Fixed("toml.tmp"),
+    )?
+    .require_synced()
+}
+
 /// The registry file shared by the store (entries) and settings (auto-close):
 /// the path and the exact text last read or written.
 #[derive(Clone)]

@@ -52,3 +52,6 @@ Implemented fix: `herdr integration install <cli>` for a failed `<cli> session i
 stdout is the JSON array of the re-check, with no new fields (without any fix having run, it is the first observation). Progress, commands, results and a Before/After totals summary go to stderr. Exit status is nonzero if and only if the final result still has a Fail or Unable to determine check; Warn and Pass exit zero.
 
 With `--host X`, `--fix` still runs the fixes for Local's own checks. Fixes for the remote host are only printed as bound `ssh` commands, never run, followed by "remote fixes not performed". The remote Herdr executable in those commands is the default `herdr`. `--host local` is refused with `--fix` because remote rows could not be told apart from this machine's.
+
+
+Implemented fix: the data-layout migration (ADR 0008). A `legacy data layout` Fail check offers `drover doctor --fix --yes`; it is the one doctor fix that changes durable data, so it needs `--yes`, honours `--dry-run`, and is skipped with a reason while a hub holds the legacy lock or a service is installed. Doctor also warns when `state.json` is missing but the registry or ledger exist (machine state lost; running work is re-adopted).

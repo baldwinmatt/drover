@@ -1182,6 +1182,16 @@ impl Store {
         path: impl Into<PathBuf>,
         loaded: Option<(crate::registry::RegistryHandle, crate::registry::Registry)>,
     ) -> Result<Self> {
+        Self::open_full(path, loaded, None)
+    }
+
+    /// As [`Store::open_with_handle`], with the ledger at `ledger` from the
+    /// start, so the outbox a previous run left is flushed to the right file.
+    pub fn open_full(
+        path: impl Into<PathBuf>,
+        loaded: Option<(crate::registry::RegistryHandle, crate::registry::Registry)>,
+        ledger: Option<PathBuf>,
+    ) -> Result<Self> {
         let path = path.into();
         let mut data: StateData = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1231,7 +1241,7 @@ impl Store {
         let mut store = Self {
             path,
             registry,
-            ledger_override: None,
+            ledger_override: ledger,
             durability_warning: None,
             wake_typed_ms: Default::default(),
             committed: data.clone(),

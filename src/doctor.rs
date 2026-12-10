@@ -2,7 +2,10 @@
 //! Checks never run a fix or a `Check::remedy`. The only fixes will be the explicit
 //! `drover doctor --fix`, specified by ADR 0004 (docs/adr/0004-doctor-may-run-fixes-only-under-explicit-fix.md),
 //! which runs from a hard-coded table, never from `remedy`; plain `drover doctor`,
-//! `GET /api/diagnostics` and Settings stay read-only.
+//! `GET /api/diagnostics` and Settings stay read-only. ADR 0008
+//! (docs/adr/0008-doctor-migrates-the-legacy-layout.md) adds one narrow exception: with
+//! `--fix --yes`, doctor migrates a legacy one-directory layout, creating the tier
+//! directories and writing owner data.
 use crate::{
     daemon,
     herdr::HerdrClient,
@@ -277,7 +280,7 @@ fn ssh_command(remote: &str, command: &str) -> String {
 pub(crate) fn remote_version_remedy(remote: &str, program: &str) -> String {
     ssh_command(remote, &format!("{} --version", shell_quote(program)))
 }
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 fn stored_target_check(name: impl Into<String>, value: Option<&serde_json::Value>) -> Check {
@@ -636,12 +639,8 @@ pub(crate) fn service_path_check(
         outcome,
         detail,
         "Executable metadata in captured service PATH versus invoking process PATH",
-        (outcome != Outcome::Pass).then(|| {
-            format!(
-                "drover service status --state-dir {}",
-                shell_quote(&dir.to_string_lossy())
-            )
-        }),
+        (outcome != Outcome::Pass)
+            .then(|| format!("drover service status{}", crate::paths::state_dir_args(dir))),
     );
     if outcome != Outcome::Pass {
         check.guidance = Some("Inspect this exact installation's captured PATH with the status command. An executable available to another process does not change the service environment. If changing the installation, use the intended environment and preserve this state directory; doctor makes no service changes.".into());
@@ -686,7 +685,7 @@ fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
     let mut checks = Vec::new();
     match crate::service::installation(dir) {
         Ok(None)=>checks.push(result("service environment",Outcome::Pass,"No native service installation for this state; dependency checks use this execution process PATH","Read-only installation manifest lookup",None)),
-        Err(error)=>checks.push(result("service environment",Outcome::UnableToDetermine,format!("Installation identity could not be verified: {error:#}"),"Validate selected installation metadata and definition bytes",Some(format!("drover service status --state-dir {}",shell_quote(&dir.to_string_lossy()))))),
+        Err(error)=>checks.push(result("service environment",Outcome::UnableToDetermine,format!("Installation identity could not be verified: {error:#}"),"Validate selected installation metadata and definition bytes",Some(format!("drover service status{}",crate::paths::state_dir_args(dir))))),
         Ok(Some(installed))=>{
             let captured=crate::service::captured_path(&installed);
             let invoking=std::env::var("PATH").unwrap_or_default();
@@ -710,10 +709,44 @@ fn service_environment(dir: &Path, configured_herdr: &str) -> Vec<Check> {
     }
     checks
 }
+/// Read-only checks of where Drover keeps its files: a legacy one-directory
+/// layout, the configuration and registry files, and a lost `state.json`.
+/// Nothing is created.
+pub fn layout_checks(state_dir: Option<&Path>) -> Vec<Check> {
+    let layout = crate::paths::Layout::resolve(state_dir.map(Path::to_path_buf));
+    let legacy = crate::paths::Layout::legacy_dir(state_dir.map(Path::to_path_buf));
+    let found = layout.legacy_files(&legacy);
+    if !found.is_empty() {
+        return vec![result(
+            "legacy data layout",
+            Outcome::Fail,
+            crate::migrate::detail(&legacy, &found),
+            "config.json, state.json or ledger.jsonl directly in the legacy directory, with no new-tier file",
+            Some("drover doctor --fix --yes".into()),
+        )];
+    }
+    let mut checks = registry_checks(&layout);
+    checks.extend(config_checks(&layout));
+    if !layout.state_file().exists()
+        && (layout.registry_file().exists() || layout.ledger_file().exists())
+    {
+        checks.push(result(
+            "machine state",
+            Outcome::Warn,
+            format!(
+                "{} is missing. Drover starts without it. Run history, slugs, hosts and checkouts are intact (ledger and registry), but open questions, continuation receipts, map claims and live run identity (sessions, panes) are lost: runs show as history only, and a map ticket whose claim was lost can be claimed again",
+                layout.state_file().display()
+            ),
+            "state.json existence against the registry and ledger",
+            None,
+        ));
+    }
+    checks
+}
+
 /// Read-only check of `registry.toml`: it must parse, and every run's workstream
 /// id should be in it. A registry that does not exist is not a finding.
-pub fn registry_checks(dir: &Path) -> Vec<Check> {
-    let layout = crate::paths::Layout::resolve_with(Some(dir.to_path_buf()), None);
+pub fn registry_checks(layout: &crate::paths::Layout) -> Vec<Check> {
     let path = layout.registry_file();
     let loaded = match crate::registry::load(&path) {
         Ok(None) => return Vec::new(),
@@ -765,8 +798,7 @@ pub fn registry_checks(dir: &Path) -> Vec<Check> {
 /// Read-only check of `config.toml` and `settings.toml` with the hub's startup
 /// validation, and of a leftover failed-rollback marker. Files that do not
 /// exist are not a finding: missing means built-in defaults.
-pub fn config_checks(dir: &Path) -> Vec<Check> {
-    let layout = crate::paths::Layout::resolve_with(Some(dir.to_path_buf()), None);
+pub fn config_checks(layout: &crate::paths::Layout) -> Vec<Check> {
     let mut checks = Vec::new();
     let marker = layout.state.join(crate::settings::ROLLBACK_MARKER);
     if let Ok(detail) = std::fs::read_to_string(&marker) {
@@ -885,11 +917,9 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         )
         .await,
     );
-    if let Some(dir) = o.state_dir.as_deref() {
-        checks.extend(inspect_service_environment(dir, &o.herdr_bin).await);
-        checks.extend(registry_checks(dir));
-        checks.extend(config_checks(dir));
-    }
+    checks.extend(layout_checks(o.state_dir.as_deref()));
+    let tier = crate::paths::Layout::resolve(o.state_dir.clone()).state;
+    checks.extend(inspect_service_environment(&tier, &o.herdr_bin).await);
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1319,12 +1349,12 @@ pub fn plan_with(
         });
         if applies {
             let service = |action: &str| {
-                vec![
-                    "service".into(),
-                    action.into(),
-                    "--state-dir".into(),
-                    refresh.state_dir.to_string_lossy().into_owned(),
-                ]
+                let mut args = vec!["service".to_string(), action.into()];
+                if let Some(flag) = crate::paths::state_dir_flag(&refresh.state_dir) {
+                    args.push("--state-dir".into());
+                    args.push(flag.to_string_lossy().into_owned());
+                }
+                args
             };
             fixes.push(Fix {
                 stage: Stage::PathRefresh,
@@ -1578,14 +1608,79 @@ fn summary(label: &str, checks: &[Check]) -> String {
 /// The doctor entry point. Without `--fix` this is exactly one read-only
 /// observation. With it: observe, run the table's fixes, re-observe, and
 /// return the re-check (the stdout array; no new fields).
+/// The migration row of the fix table (ADR 0008). Confirm-class: without
+/// `--yes` it is printed as skipped; `--dry-run` prints the steps. Doctor
+/// stops nothing: a running hub or an installed service blocks it.
+fn migration_fix(o: &Options, err: &mut dyn std::io::Write) {
+    let layout = crate::paths::Layout::resolve(o.state_dir.clone());
+    let legacy = crate::paths::Layout::legacy_dir(o.state_dir.clone());
+    let found = layout.legacy_files(&legacy);
+    if found.is_empty() {
+        return;
+    }
+    let steps = crate::migrate::steps(&legacy, &layout, &found);
+    let heading = "drover doctor --fix --yes (migrate the legacy layout)";
+    if o.dry_run {
+        for step in &steps {
+            let _ = writeln!(err, "would run: {step}");
+        }
+        return;
+    }
+    if !o.yes {
+        let _ = writeln!(err, "$ {heading}\n  skipped, needs --yes");
+        return;
+    }
+    let _ = writeln!(err, "$ {heading}");
+    for step in &steps {
+        let _ = writeln!(err, "  {step}");
+    }
+    if let Some(reason) = crate::migrate::blocker(&legacy, &layout) {
+        let _ = writeln!(err, "  skipped, {reason}");
+        return;
+    }
+    match crate::migrate::migrate(&legacy, &layout, &today()) {
+        Ok(retired) => {
+            let _ = writeln!(
+                err,
+                "  migrated; the legacy files are kept at {} (never deleted)",
+                retired.display()
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(err, "  FAILED: {error:#}");
+        }
+    }
+}
+
+/// Today's UTC date as `YYYY-MM-DD`.
+fn today() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400) as i64;
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Write) -> Vec<Check> {
     let observe = o.clone();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     // The refresh row exists only for an explicit --fix with a state directory.
     // Its state is read lazily, only when the row is about to run.
     let refresh = match (&o.state_dir, o.fix) {
-        (Some(dir), true) => Some(RefreshContext {
-            state_dir: dir.clone(),
+        (Some(_), true) => Some(RefreshContext {
+            state_dir: crate::paths::Layout::resolve(o.state_dir.clone()).state,
             drover: std::env::current_exe()
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned))
@@ -1593,6 +1688,9 @@ pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Wr
         }),
         _ => None,
     };
+    if o.fix {
+        migration_fix(&o, err);
+    }
     fix_run(
         &o,
         || diagnose(observe.clone()),
@@ -1955,8 +2053,8 @@ mod tests {
         );
         assert_eq!(warning.outcome, Outcome::Warn);
         let expected = format!(
-            "drover service status --state-dir {}",
-            shell_quote(&dir.path().to_string_lossy())
+            "drover service status{}",
+            crate::paths::state_dir_args(dir.path())
         );
         assert_eq!(warning.remedy.as_deref(), Some(expected.as_str()));
         assert!(warning

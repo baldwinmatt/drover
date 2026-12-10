@@ -96,7 +96,7 @@ PYLABEL
   case "$FAKE_HERDR_WS_CREATE" in
     fail) echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;
     # Refused before any effect, and the state directory can no longer be saved.
-    fail_blocksave) mkdir -p "$(dirname "$FAKE_HERDR_WORKSPACES")/state.json.tmp"; echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;
+    fail_blocksave) mkdir -p "$(dirname "$FAKE_HERDR_WORKSPACES")/state/state.json.tmp"; echo '{"error":{"code":"invalid_params","message":"workspace refused"}}' >&2; exit 1;;
     # A non-zero exit that proves nothing about whether the workspace exists.
     error_nothing) echo '{"error":{"code":"internal","message":"server hiccup"}}' >&2; exit 1;;
     error_after) python3 "$(dirname "$0")/fake-herdr-workspaces.py" create "$label" >/dev/null; echo '{"error":{"code":"internal","message":"server hiccup"}}' >&2; exit 1;;

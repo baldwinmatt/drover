@@ -259,14 +259,13 @@ impl Installation {
     fn render(&self) -> Result<String> {
         let binary = text(&self.executable)?;
         let dir = text(&self.state_dir)?;
-        let args = [
-            binary,
-            "hub",
-            "--state-dir",
-            dir,
-            "--service-generation",
-            &self.generation,
-        ];
+        let flag = crate::paths::state_dir_flag(&self.state_dir);
+        let flag = flag.as_deref().map(text).transpose()?;
+        let mut args = vec![binary, "hub"];
+        if let Some(flag) = flag {
+            args.extend(["--state-dir", flag]);
+        }
+        args.extend(["--service-generation", &self.generation]);
         let captured_herdr = self
             .herdr_executable
             .as_deref()
@@ -732,8 +731,7 @@ pub async fn open_installed(dir: &Path) -> Result<Option<String>> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let selected = text(dir)?.replace('\'', "'\\''");
-    bail!("selected service did not expose authenticated login; run drover service status --state-dir '{selected}' and inspect native user-manager logs. No unmanaged hub was started")
+    bail!("selected service did not expose authenticated login; run drover service status{} and inspect native user-manager logs. No unmanaged hub was started", crate::paths::state_dir_args(dir))
 }
 
 pub fn hub_installation(dir: &Path, generation: Option<&str>) -> Result<Option<Installation>> {

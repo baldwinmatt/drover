@@ -184,8 +184,9 @@ fn fixture(port: u16) -> tempfile::TempDir {
     document.config.restart.herdr_bin = "/usr/bin/false".into();
     // A pending directory is guidance, never a redirection on startup.
     document.config.restart.state_dir = Some(dir.path().join("pending-migration"));
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
     std::fs::write(
-        dir.path().join("config.json"),
+        dir.path().join("config").join("config.json"),
         serde_json::to_vec(&document).unwrap(),
     )
     .unwrap();
@@ -219,10 +220,11 @@ async fn concurrent_open_starts_once_reuses_effective_config_and_restart_invalid
     use std::os::unix::fs::PermissionsExt;
     let dir = fixture(0);
     let (a, b, c) = tokio::join!(open(dir.path()), open(dir.path()), open(dir.path()));
-    let peer =
-        tokio::net::UnixStream::connect(drover::browser_login::control_socket(dir.path()).unwrap())
-            .await
-            .unwrap();
+    let peer = tokio::net::UnixStream::connect(
+        drover::browser_login::control_socket(&dir.path().join("state")).unwrap(),
+    )
+    .await
+    .unwrap();
     let guard = HubProcess(peer.peer_cred().unwrap().pid().unwrap());
     let urls = [login_url(&a), login_url(&b), login_url(&c)];
     let client = reqwest::Client::builder()
@@ -239,7 +241,7 @@ async fn concurrent_open_starts_once_reuses_effective_config_and_restart_invalid
     assert_eq!(addresses.len(), 1);
     assert!(!dir.path().join("pending-migration").exists());
     assert_eq!(
-        std::fs::metadata(dir.path().join("auth-token"))
+        std::fs::metadata(dir.path().join("state").join("auth-token"))
             .unwrap()
             .permissions()
             .mode()
@@ -247,16 +249,18 @@ async fn concurrent_open_starts_once_reuses_effective_config_and_restart_invalid
         0o600
     );
     assert_eq!(
-        std::fs::metadata(drover::browser_login::control_socket(dir.path()).unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
+        std::fs::metadata(
+            drover::browser_login::control_socket(&dir.path().join("state")).unwrap()
+        )
+        .unwrap()
+        .permissions()
+        .mode()
             & 0o777,
         0o600
     );
     let unused = login_url(&open(dir.path()).await);
     let base = unused.split("/login?").next().unwrap();
-    let manual = client.post(format!("{base}/api/login")).json(&serde_json::json!({"token": std::fs::read_to_string(dir.path().join("auth-token")).unwrap().trim()})).send().await.unwrap();
+    let manual = client.post(format!("{base}/api/login")).json(&serde_json::json!({"token": std::fs::read_to_string(dir.path().join("state").join("auth-token")).unwrap().trim()})).send().await.unwrap();
     let cookie = manual.headers()["set-cookie"]
         .to_str()
         .unwrap()
@@ -281,7 +285,7 @@ async fn concurrent_open_starts_once_reuses_effective_config_and_restart_invalid
     drop(guard);
     for _ in 0..100 {
         if tokio::net::UnixStream::connect(
-            drover::browser_login::control_socket(dir.path()).unwrap(),
+            drover::browser_login::control_socket(&dir.path().join("state")).unwrap(),
         )
         .await
         .is_err()
@@ -291,10 +295,11 @@ async fn concurrent_open_starts_once_reuses_effective_config_and_restart_invalid
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let next = login_url(&open(dir.path()).await);
-    let peer =
-        tokio::net::UnixStream::connect(drover::browser_login::control_socket(dir.path()).unwrap())
-            .await
-            .unwrap();
+    let peer = tokio::net::UnixStream::connect(
+        drover::browser_login::control_socket(&dir.path().join("state")).unwrap(),
+    )
+    .await
+    .unwrap();
     let _guard = HubProcess(peer.peer_cred().unwrap().pid().unwrap());
     let old_ticket = unused.split("ticket=").nth(1).unwrap();
     let new_base = next.split("/login?").next().unwrap();
@@ -305,19 +310,22 @@ async fn concurrent_open_starts_once_reuses_effective_config_and_restart_invalid
         .unwrap();
     assert!(!rejected.headers().contains_key("set-cookie"));
     assert!(String::from_utf8_lossy(&a.stdout).contains("ssh -N -L"));
-    assert!(!std::fs::read_to_string(dir.path().join("hub-startup.log"))
-        .unwrap()
-        .contains("ticket="));
+    assert!(
+        !std::fs::read_to_string(dir.path().join("state").join("hub-startup.log"))
+            .unwrap()
+            .contains("ticket=")
+    );
 }
 
 #[tokio::test]
 async fn occupied_port_is_an_error_and_foreign_hub_is_not_selected() {
     let dir = fixture(0);
     let first = login_url(&open(dir.path()).await);
-    let peer =
-        tokio::net::UnixStream::connect(drover::browser_login::control_socket(dir.path()).unwrap())
-            .await
-            .unwrap();
+    let peer = tokio::net::UnixStream::connect(
+        drover::browser_login::control_socket(&dir.path().join("state")).unwrap(),
+    )
+    .await
+    .unwrap();
     let _guard = HubProcess(peer.peer_cred().unwrap().pid().unwrap());
     let port = url::Url::parse(&first).unwrap().port().unwrap();
     let other = fixture(port);
@@ -333,10 +341,11 @@ async fn ssh_does_not_launch_a_browser_and_launcher_failure_prints_url() {
     use std::os::unix::fs::PermissionsExt;
     let dir = fixture(0);
     let first = login_url(&open(dir.path()).await);
-    let peer =
-        tokio::net::UnixStream::connect(drover::browser_login::control_socket(dir.path()).unwrap())
-            .await
-            .unwrap();
+    let peer = tokio::net::UnixStream::connect(
+        drover::browser_login::control_socket(&dir.path().join("state")).unwrap(),
+    )
+    .await
+    .unwrap();
     let _guard = HubProcess(peer.peer_cred().unwrap().pid().unwrap());
     let executables = dir.path().join("bin");
     std::fs::create_dir(&executables).unwrap();
@@ -398,7 +407,12 @@ async fn explicit_near_limit_socket_supports_long_state_directory_and_other_cwd(
     let fixture = fixture(0);
     let dir = fixture.path().join("selected-state-directory-".repeat(5));
     std::fs::create_dir(&dir).unwrap();
-    std::fs::copy(fixture.path().join("config.json"), dir.join("config.json")).unwrap();
+    std::fs::create_dir(dir.join("config")).unwrap();
+    std::fs::copy(
+        fixture.path().join("config").join("config.json"),
+        dir.join("config").join("config.json"),
+    )
+    .unwrap();
     let canonical = std::fs::canonicalize(fixture.path()).unwrap();
     let filename = "s".repeat(99 - canonical.as_os_str().len() - 1);
     let socket = canonical.join(filename);
@@ -418,9 +432,10 @@ async fn explicit_near_limit_socket_supports_long_state_directory_and_other_cwd(
         .spawn()
         .unwrap();
     let selected = std::fs::canonicalize(&dir).unwrap();
+    let state_tier = selected.join("state");
     let mut ready = false;
     for _ in 0..100 {
-        if drover::browser_login::mint(&selected).await.is_ok() {
+        if drover::browser_login::mint(&state_tier).await.is_ok() {
             ready = true;
             break;
         }
@@ -441,7 +456,7 @@ async fn explicit_near_limit_socket_supports_long_state_directory_and_other_cwd(
         .unwrap();
     assert!(login_url(&output).contains("/login?ticket="));
     assert_eq!(
-        drover::browser_login::control_socket(&selected).unwrap(),
+        drover::browser_login::control_socket(&state_tier).unwrap(),
         control
     );
     hub.kill().await.unwrap();
@@ -451,10 +466,11 @@ async fn explicit_near_limit_socket_supports_long_state_directory_and_other_cwd(
 #[tokio::test]
 async fn selected_live_older_hub_without_login_control_is_not_replaced() {
     let fixture = fixture(0);
-    let dir = drover::startup::directory(fixture.path()).unwrap();
+    let root = drover::startup::directory(fixture.path()).unwrap();
+    let dir = drover::startup::directory(&root.join("state")).unwrap();
     let _older_hub_lock = drover::startup::lock_hub(&dir).unwrap();
     let _older_daemon = drover::daemon::bind(&dir.join("hub.sock")).unwrap();
-    let output = open(&dir).await;
+    let output = open(&root).await;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("predates drover open"));
     assert!(

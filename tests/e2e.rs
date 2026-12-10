@@ -288,10 +288,7 @@ fn hub_and_spoke_survive_descriptor_exhaustion_and_accept_after_resources_return
             (spoke.socket.clone(), &mut spoke.child)
         } else {
             hub = Some(start_with(dir.path(), "demo", &env));
-            (
-                dir.path().join("hub.sock"),
-                &mut hub.as_mut().unwrap().child,
-            )
+            (hub_socket(dir.path()), &mut hub.as_mut().unwrap().child)
         };
         let mut connections = Vec::new();
         for _ in 0..80 {
@@ -400,6 +397,38 @@ fn a_partially_written_mcp_config_is_not_ready() {
     assert!(!mcp_config_ready(&config), "a partial config is not ready");
     std::fs::write(&config, "{\"mcpServers\":{}}").unwrap();
     assert!(mcp_config_ready(&config));
+}
+
+/// Each helper returns a path in the hub's tier layout under `root`, creating
+/// the tier directory so tests can write there directly.
+fn tier_file(root: &std::path::Path, tier: &str, name: &str) -> std::path::PathBuf {
+    let dir = root.join(tier);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+fn state_file(root: &std::path::Path) -> std::path::PathBuf {
+    tier_file(root, "state", "state.json")
+}
+fn hub_socket(root: &std::path::Path) -> std::path::PathBuf {
+    tier_file(root, "state", "hub.sock")
+}
+fn ledger_file(root: &std::path::Path) -> std::path::PathBuf {
+    tier_file(root, "share", "ledger.jsonl")
+}
+fn registry_file(root: &std::path::Path) -> std::path::PathBuf {
+    tier_file(root, "config", "registry.toml")
+}
+/// A store on the tier layout, as the hub opens it.
+fn open_store(root: &std::path::Path) -> drover::state::Store {
+    let registry = drover::registry::RegistryHandle::open(&registry_file(root)).unwrap();
+    drover::state::Store::open_full(state_file(root), registry, Some(ledger_file(root))).unwrap()
+}
+/// The id of the first project in the hub's registry.
+fn first_project_id(root: &std::path::Path) -> serde_json::Value {
+    let (registry, _) = drover::registry::load(&registry_file(root))
+        .unwrap()
+        .unwrap();
+    serde_json::json!(registry.projects[0].id)
 }
 
 fn start(dir: &std::path::Path, session: &str) -> Hub {
@@ -1190,7 +1219,8 @@ fn a_bad_registry_refuses_hub_start_and_doctor_names_the_line() {
     let dir = tempfile::tempdir().unwrap();
     let bad =
         "[[projects]]\nid = \"p1\"\nname = \"A\"\n\n[[projects]]\nid = \"p1\"\nname = \"B\"\n";
-    let registry = dir.path().join("registry.toml");
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    let registry = registry_file(dir.path());
     std::fs::write(&registry, bad).unwrap();
     let mut hub = Command::new(env!("CARGO_BIN_EXE_drover"));
     hub.args(["hub", "--state-dir"]).arg(dir.path()).args([
@@ -1221,7 +1251,8 @@ fn a_bad_registry_refuses_hub_start_and_doctor_names_the_line() {
 fn a_bad_config_toml_refuses_hub_start_and_doctor_names_the_line() {
     let dir = tempfile::tempdir().unwrap();
     let bad = "[restart]\nherdr_session = \"x\"\ncolour = 1\n";
-    let config = dir.path().join("config.toml");
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    let config = dir.path().join("config").join("config.toml");
     std::fs::write(&config, bad).unwrap();
     let mut hub = Command::new(env!("CARGO_BIN_EXE_drover"));
     hub.args(["hub", "--state-dir"]).arg(dir.path()).args([
@@ -1242,6 +1273,227 @@ fn a_bad_config_toml_refuses_hub_start_and_doctor_names_the_line() {
     );
 }
 
+/// A one-directory install: state, ledger and config directly in `root`.
+fn legacy_install(root: &std::path::Path) -> String {
+    let mut store = drover::state::Store::open(root.join("state.json")).unwrap();
+    let project = store.create_project("Legacy project").unwrap();
+    store.create_workstream(&project.id, "Legacy work").unwrap();
+    let mut document = drover::settings::Document::default();
+    document.config.defaults.agent_kind = drover::state::AgentKind::Research;
+    std::fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    project.id
+}
+
+fn doctor_fix(root: &std::path::Path, extra: &[&str]) -> (bool, String, serde_json::Value) {
+    let authentication = synthetic_authentication();
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--herdr-bin",
+            FAKE_HERDR,
+            "--herdr-session",
+            "demo",
+            "--state-dir",
+        ])
+        .arg(root)
+        .env(
+            "PATH",
+            synthetic_authentication_path(authentication.path(), &[]),
+        )
+        .args(extra)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[test]
+fn the_hub_refuses_a_legacy_layout_and_names_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    legacy_install(dir.path());
+    let before = std::fs::read(dir.path().join("state.json")).unwrap();
+    let mut hub = Command::new(env!("CARGO_BIN_EXE_drover"));
+    hub.args(["hub", "--state-dir"]).arg(dir.path()).args([
+        "--listen",
+        "127.0.0.1:0",
+        "--herdr-bin",
+        FAKE_HERDR,
+    ]);
+    let stderr = failed_start_stderr(&mut hub, "hub on a legacy layout");
+    assert!(stderr.contains("drover doctor --fix --yes"), "{stderr}");
+    assert_eq!(
+        std::fs::read(dir.path().join("state.json")).unwrap(),
+        before
+    );
+    assert!(!dir.path().join("state").exists(), "nothing was created");
+}
+
+#[test]
+fn doctor_migrates_the_legacy_layout_only_with_yes_and_then_the_hub_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = legacy_install(dir.path());
+    let root = dir.path();
+    // Plain doctor reports it and creates nothing.
+    let (ok, _, checks) = doctor_fix(root, &[]);
+    assert!(!ok);
+    let found = diagnostic(&checks, "legacy data layout");
+    assert_eq!(found["outcome"], "fail", "{found}");
+    assert!(found["detail"]
+        .as_str()
+        .unwrap()
+        .contains("doctor --fix --yes"));
+    assert!(!root.join("config").exists());
+    // Without --yes it is skipped; with --dry-run it prints the steps.
+    let (_, stderr, _) = doctor_fix(root, &["--fix"]);
+    assert!(stderr.contains("skipped, needs --yes"), "{stderr}");
+    assert!(!root.join("config").exists());
+    let (_, stderr, _) = doctor_fix(root, &["--fix", "--yes", "--dry-run"]);
+    assert!(stderr.contains("would run: create "), "{stderr}");
+    assert!(stderr.contains("would run: retire "), "{stderr}");
+    assert!(!root.join("config").exists() && root.join("state.json").exists());
+    // --fix --yes migrates and the re-check is clean.
+    let (ok, stderr, checks) = doctor_fix(root, &["--fix", "--yes"]);
+    assert!(
+        stderr.contains("migrated; the legacy files are kept at"),
+        "{stderr}"
+    );
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["check"] != "legacy data layout"),
+        "{checks}"
+    );
+    let _ = ok;
+    let registry = std::fs::read_to_string(registry_file(root)).unwrap();
+    assert!(registry.contains("Legacy project"), "{registry}");
+    assert!(root.join("config/settings.toml").is_file());
+    assert!(state_file(root).is_file());
+    assert!(ledger_file(root).is_file());
+    assert!(!root.join("state.json").exists(), "retired, not deleted");
+    let retired: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains(".migrated-"))
+        .collect();
+    assert_eq!(retired.len(), 1);
+    assert!(retired[0].join("MIGRATED.txt").is_file());
+    assert!(retired[0].join("state.json").is_file(), "the backup stays");
+    // A rerun does nothing.
+    let (_, stderr, _) = doctor_fix(root, &["--fix", "--yes"]);
+    assert!(!stderr.contains("migrated"), "{stderr}");
+    // The hub starts on the new tiers and sees the migrated project.
+    let h = start(root, "demo");
+    let cookie = login(&h);
+    let overview = get(&h, &cookie, "/api/overview");
+    assert_eq!(overview["projects"][0]["id"], project);
+    assert_eq!(overview["projects"][0]["name"], "Legacy project");
+}
+
+#[test]
+fn xdg_variables_and_the_override_root_select_the_tiers() {
+    // Short paths: the default tier holds the hub socket.
+    let short = || {
+        tempfile::Builder::new()
+            .prefix("dx")
+            .tempdir_in("/tmp")
+            .unwrap()
+    };
+    let home = short();
+    let xdg = short();
+    let run = |envs: &[(&str, &std::path::Path)], args: &[&str]| {
+        let authentication = synthetic_authentication();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+        command
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env(
+                "PATH",
+                synthetic_authentication_path(authentication.path(), &[]),
+            )
+            .env("FAKE_HERDR_WORKSPACES", home.path().join("workspaces.json"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("DROVER_STATE_DIR");
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command
+            .args(["hub"])
+            .args(args)
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--herdr-session",
+                "demo",
+                "--herdr-bin",
+                FAKE_HERDR,
+            ])
+            .stdout(Stdio::piped());
+        let mut child = ChildGuard(command.spawn().unwrap());
+        let mut banner = std::io::BufReader::new(child.stdout.take().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let line = read_line_with_timeout(
+                &mut banner,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .unwrap_or_else(|e| panic!("hub banner for {envs:?} {args:?}: {e}"));
+            if line.trim().starts_with("login token:") {
+                return;
+            }
+        }
+    };
+    // No flag and no variables: ~/.config, ~/.local/state, ~/.local/share.
+    run(&[], &[]);
+    assert!(home.path().join(".config/drover/registry.toml").is_file());
+    assert!(
+        home.path().join(".local/state/drover/state.json").is_file()
+            || home.path().join(".local/state/drover/auth-token").is_file()
+    );
+    assert!(
+        !home.path().join("drover-data").exists(),
+        "never the working directory"
+    );
+    // XDG variables relocate each tier.
+    run(
+        &[
+            ("XDG_CONFIG_HOME", &xdg.path().join("c")),
+            ("XDG_STATE_HOME", &xdg.path().join("s")),
+            ("XDG_DATA_HOME", &xdg.path().join("d")),
+        ],
+        &[],
+    );
+    assert!(xdg.path().join("c/drover/registry.toml").is_file());
+    assert!(xdg.path().join("s/drover/auth-token").is_file());
+    assert!(xdg.path().join("d/drover").is_dir());
+    // An override root beats the variables and holds all three tiers.
+    let root = short();
+    run(
+        &[("XDG_CONFIG_HOME", &xdg.path().join("other"))],
+        &["--state-dir", root.path().to_str().unwrap()],
+    );
+    assert!(root.path().join("config/registry.toml").is_file());
+    assert!(root.path().join("state/auth-token").is_file());
+    assert!(root.path().join("share").is_dir());
+    assert!(!xdg.path().join("other").exists());
+    // DROVER_STATE_DIR is the same override root.
+    let env_root = short();
+    run(&[("DROVER_STATE_DIR", env_root.path())], &[]);
+    assert!(env_root.path().join("config/registry.toml").is_file());
+}
+
 #[test]
 fn long_socket_path_gives_clear_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -1250,7 +1502,7 @@ fn long_socket_path_gives_clear_error() {
         .args(["hub", "--state-dir"])
         .arg(dir.path())
         .args(["--herdr-session", "demo", "--socket"])
-        .arg(long.join("hub.sock"))
+        .arg(hub_socket(&long))
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1263,7 +1515,7 @@ fn daemon_line_limit_is_per_line_not_per_connection() {
     use std::os::unix::net::UnixStream;
     let dir = tempfile::tempdir().unwrap();
     let _h = start(dir.path(), "demo");
-    let mut s = UnixStream::connect(dir.path().join("hub.sock")).unwrap();
+    let mut s = UnixStream::connect(hub_socket(dir.path())).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());
     // Send well over 1 MiB in total across many small requests on one connection.
@@ -1286,7 +1538,7 @@ fn daemon_line_limit_is_per_line_not_per_connection() {
 fn daemon_replies_after_client_half_closes() {
     let dir = tempfile::tempdir().unwrap();
     let _hub = start(dir.path(), "demo");
-    let mut stream = std::os::unix::net::UnixStream::connect(dir.path().join("hub.sock")).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(hub_socket(dir.path())).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -1622,7 +1874,7 @@ fn local_tabs_carry_the_friendly_run_name_and_two_same_cli_runs_stay_distinct() 
     let unique: std::collections::BTreeSet<_> = labels.iter().collect();
     assert_eq!(unique.len(), 4, "every tab label is distinct: {labels:?}");
     // The hub recorded the label it used, for finding an unconfirmed create.
-    let state = json(&std::fs::read_to_string(dir.path().join("state.json")).unwrap());
+    let state = json(&std::fs::read_to_string(state_file(dir.path())).unwrap());
     let recorded = state["runs"]
         .as_array()
         .unwrap()
@@ -1679,7 +1931,7 @@ fn a_failed_label_save_refuses_the_launch_before_any_tab_create() {
     assert_eq!(count(&log, "tab create"), 0);
     assert_eq!(count(&log, "agent start"), 0);
     // The refused run keeps no label that was never durably recorded.
-    let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+    let state = json(&std::fs::read_to_string(state_file(&hub_dir)).unwrap());
     let recorded = state["runs"]
         .as_array()
         .unwrap()
@@ -1695,7 +1947,7 @@ fn a_local_unknown_continuation_is_reconciled_by_its_recorded_label_after_a_rena
     let hub_dir = dir.path().join("hub");
     let panes = dir.path().join("panes.json");
     std::fs::create_dir_all(&hub_dir).unwrap();
-    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let mut store = open_store(&hub_dir);
     let project = store.create_project("P").unwrap();
     let ws = store.create_workstream(&project.id, "W").unwrap();
     let settings = drover::workflow::EffectiveLaunch {
@@ -1806,7 +2058,7 @@ fn a_failed_resume_label_save_leaves_the_stopped_run_as_one_that_started() {
     let session = "123e4567-e89b-12d3-a456-426614174000";
     let id = {
         std::fs::create_dir_all(&hub_dir).unwrap();
-        let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+        let mut store = open_store(&hub_dir);
         let project = store.create_project("P").unwrap();
         let ws = store.create_workstream(&project.id, "W").unwrap();
         let settings = drover::workflow::EffectiveLaunch {
@@ -1889,14 +2141,14 @@ fn a_failed_resume_label_save_leaves_the_stopped_run_as_one_that_started() {
     assert_eq!(st, 200, "{v}");
     // A refused resume is recorded Failed, then the stopped run is restored.
     wait_until("the refused resume to settle", || {
-        let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+        let state = json(&std::fs::read_to_string(state_file(&hub_dir)).unwrap());
         !armed.exists()
             && state["runs"][0]["status"] == "running"
             && state["runs"][0]["detail"]
                 .as_str()
                 .is_some_and(|d| d.contains("could not be saved"))
     });
-    let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+    let state = json(&std::fs::read_to_string(state_file(&hub_dir)).unwrap());
     let run = &state["runs"][0];
     let stored: drover::state::Run = serde_json::from_value(run.clone()).unwrap();
     // The refused resume does not prove the agent never started: its earlier
@@ -1984,7 +2236,7 @@ fn remote_tab_reconciliation_uses_the_recorded_run_cli_label() {
 
     // Seed an existing non-Claude run without expanding supported remote launches.
     let hub_dir = r._dir.path().join("hub");
-    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let mut store = open_store(&hub_dir);
     store
         .update_run(id, |run| {
             run.cli = "codex".into();
@@ -2032,7 +2284,7 @@ fn remote_tab_reconciliation_uses_the_recorded_label_after_the_run_is_renamed() 
     r.hub.child.wait().unwrap();
 
     let hub_dir = r._dir.path().join("hub");
-    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let mut store = open_store(&hub_dir);
     let recorded = store
         .data
         .runs
@@ -2083,7 +2335,7 @@ fn remote_tab_reconciliation_of_a_resume_uses_the_recorded_resume_label() {
     // The latest create was a resume: its tab carries the resume label, not the
     // launch label, and only that one is in Herdr.
     let hub_dir = r._dir.path().join("hub");
-    let mut store = drover::state::Store::open(hub_dir.join("state.json")).unwrap();
+    let mut store = open_store(&hub_dir);
     let before = store
         .data
         .runs
@@ -2376,7 +2628,7 @@ fn adopt_refuses_a_non_claude_agent() {
 fn late_mcp_cancel_preserves_answer_acknowledgment() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let socket = dir.path().join("hub.sock");
+    let socket = hub_socket(dir.path());
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let accept = || {
@@ -2612,7 +2864,7 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
 
     // The agent is started with this run's MCP config, pre-approving only Drover's tools.
     let calls = std::fs::read_to_string(&log).unwrap();
-    let cfg_path = dir.path().canonicalize().unwrap().join("mcp");
+    let cfg_path = dir.path().canonicalize().unwrap().join("state/mcp");
     let cfg = cfg_path.join(format!("{run_id}.json"));
     assert!(
         calls.contains(&format!("--mcp-config {}", cfg.display())),
@@ -2730,7 +2982,7 @@ fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
         .path()
         .canonicalize()
         .unwrap()
-        .join(format!("mcp/{run_id}.json"));
+        .join(format!("state/mcp/{run_id}.json"));
     let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
 
     // The live wait ends with no answer; the question stays open.
@@ -2783,7 +3035,7 @@ fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
         .path()
         .canonicalize()
         .unwrap()
-        .join(format!("mcp/{other}.json"));
+        .join(format!("state/mcp/{other}.json"));
     let mut mcp2 = McpClient::from_config(cfg2.to_str().unwrap());
     let (err, text) = mcp2.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
     assert!(err && text.contains("has no question"), "{text}");
@@ -2994,7 +3246,7 @@ fn an_oversized_launch_command_is_refused_before_any_herdr_launch_call() {
         state.push("d".repeat(100));
     }
     std::fs::create_dir_all(&state).unwrap();
-    let socket = dir.path().join("hub.sock");
+    let socket = hub_socket(dir.path());
     let h = start_args(
         &state,
         "demo",
@@ -3264,7 +3516,7 @@ fn a_cancelled_ask_leaves_the_saved_answer_undelivered_and_retrievable() {
         .path()
         .canonicalize()
         .unwrap()
-        .join(format!("mcp/{run_id}.json"));
+        .join(format!("state/mcp/{run_id}.json"));
     let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
 
     // Ask with a long wait, then cancel the call as the CLI does on Esc.
@@ -3305,7 +3557,7 @@ fn overview_lists_projects_by_priority_then_stored_position() {
     let dir = tempfile::tempdir().unwrap();
     // Older state has no rank data and keeps its file order within a bucket.
     std::fs::write(
-        dir.path().join("state.json"),
+        state_file(dir.path()),
         r#"{"projects":[{"id":"p_a","name":"A"},{"id":"p_b","name":"B"},{"id":"p_c","name":"C"}],"workstreams":[]}"#,
     )
     .unwrap();
@@ -3345,7 +3597,7 @@ fn overview_lists_projects_by_priority_then_stored_position() {
 fn move_endpoints_reorder_within_a_bucket_validate_and_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.path().join("state.json"),
+        state_file(dir.path()),
         r#"{"projects":[{"id":"p_a","name":"A"},{"id":"p_b","name":"B"}],"workstreams":[{"id":"w_1","project_id":"p_a","name":"w1"},{"id":"w_2","project_id":"p_a","name":"w2"}]}"#,
     )
     .unwrap();
@@ -3447,7 +3699,7 @@ fn move_endpoints_reorder_within_a_bucket_validate_and_survive_restart() {
 fn priorities_default_validate_and_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     // State written before priority existed must still load.
-    std::fs::write(dir.path().join("state.json"), r#"{"projects":[{"id":"p_old","name":"Old"}],"workstreams":[{"id":"w_old","project_id":"p_old","name":"Old work"}]}"#).unwrap();
+    std::fs::write(state_file(dir.path()), r#"{"projects":[{"id":"p_old","name":"Old"}],"workstreams":[{"id":"w_old","project_id":"p_old","name":"Old work"}]}"#).unwrap();
     let mut h = start(dir.path(), "demo");
     let cookie = login(&h);
     let host = format!("127.0.0.1:{}", h.port);
@@ -3562,7 +3814,7 @@ fn status_artifact_syntax_is_preflighted_before_any_report_is_saved() {
     drover::mcp::launch_args(
         &configs,
         std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
-        &dir.path().join("hub.sock"),
+        &hub_socket(dir.path()),
         run,
     )
     .unwrap();
@@ -3714,8 +3966,7 @@ fn all_cli_adapters_launch_report_and_answer_with_scoped_mcp() {
             let expected: Vec<String> = vec![
                 "mcp".into(),
                 "--socket".into(),
-                dir.path()
-                    .join("hub.sock")
+                hub_socket(dir.path())
                     .canonicalize()
                     .unwrap()
                     .to_str()
@@ -3894,7 +4145,7 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
     drover::mcp::launch_args(
         &cfgdir,
         std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
-        &dir.path().join("hub.sock"),
+        &hub_socket(dir.path()),
         id,
     )
     .unwrap();
@@ -4039,7 +4290,7 @@ fn startup_mcp_pins_session_before_readiness_and_missing_observation_does_not_cl
     drover::mcp::launch_args(
         &cfgdir,
         std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
-        &dir.path().join("hub.sock"),
+        &hub_socket(dir.path()),
         id,
     )
     .unwrap();
@@ -4132,7 +4383,7 @@ fn restarting_on_another_named_herdr_server_refuses_wake_and_controls_for_old_ru
     drover::mcp::launch_args(
         &cfgdir,
         std::path::Path::new(env!("CARGO_BIN_EXE_drover")),
-        &dir.path().join("hub.sock"),
+        &hub_socket(dir.path()),
         id,
     )
     .unwrap();
@@ -4338,7 +4589,7 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
 fn owner_can_acknowledge_exact_uncertain_inputs_without_resending_or_claiming_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     let w = store.create_workstream(&p.id, "W").unwrap();
     let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
@@ -4398,7 +4649,7 @@ fn owner_can_acknowledge_exact_uncertain_inputs_without_resending_or_claiming_de
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     drop(h);
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     assert_eq!(
         serde_json::to_value(&store.data.runs[0]).unwrap()["delivery_acknowledgements"],
         serde_json::json!(["initial_task", "trust:request-a"])
@@ -4434,7 +4685,7 @@ fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
     let log = dir.path().join("calls");
     let panes = dir.path().join("panes");
     write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":"first-conversation","agent_status":"idle"}]}).to_string()).unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     let ws = store.create_workstream(&p.id, "W").unwrap();
     store
@@ -4511,7 +4762,7 @@ fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
 }
 
 fn background_state(dir: &std::path::Path) -> serde_json::Value {
-    std::fs::read(dir.join("state.json"))
+    std::fs::read(state_file(dir))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(serde_json::json!({}))
@@ -4523,7 +4774,7 @@ fn background_local_observation_ages_native_requests_before_any_owner_poll() {
     let panes_path = dir.path().join("panes.json");
     let mut panes = serde_json::json!({"panes":[{"pane_id":"p1","terminal_id":"t1","agent":"claude","agent_session":"s1","agent_status":"working"},{"pane_id":"p2","terminal_id":"t2","agent":"claude","agent_session":"s2","agent_status":"working"}]});
     write_pane_snapshot(&panes_path, panes.to_string()).unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     let w = store.create_workstream(&p.id, "W").unwrap();
     let mut ids = Vec::new();
@@ -4624,7 +4875,7 @@ fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
     let dir = tempfile::tempdir().unwrap();
     let outage_path = dir.path().join("outage");
     std::fs::write(&outage_path, "offline").unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     let ws = store.create_workstream(&p.id, "W").unwrap();
     let current = store
@@ -4998,7 +5249,7 @@ fn get(h: &Hub, cookie: &str, path: &str) -> serde_json::Value {
 fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_health() {
     use drover::ledger::LedgerEvent;
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("History project").unwrap();
     let ws = store.create_workstream(&project.id, "History").unwrap();
     let other = store.create_workstream(&project.id, "Other").unwrap();
@@ -5021,7 +5272,7 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
         outcome: Some("PRIVATE_QUESTION_AND_ANSWER".into()),
         push: None,
     };
-    let ledger = dir.path().join("ledger.jsonl");
+    let ledger = ledger_file(dir.path());
     let entries = [
         entry("asked", &ws.id, "question_asked", 1),
         entry("report1", &ws.id, "status_reported", 2),
@@ -5133,7 +5384,7 @@ fn fifo_ledger_keeps_owner_controls_and_restart_responsive_without_losing_events
         r#"{"name":"Owner controls"}"#,
     );
     let id = ws["workstream"]["id"].as_str().unwrap();
-    let ledger = dir.path().join("ledger.jsonl");
+    let ledger = ledger_file(dir.path());
     std::fs::remove_file(&ledger).unwrap();
     assert!(Command::new("mkfifo")
         .arg(&ledger)
@@ -5152,7 +5403,7 @@ fn fifo_ledger_keeps_owner_controls_and_restart_responsive_without_losing_events
         "now"
     );
     let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(state_file(dir.path())).unwrap()).unwrap();
     assert!(state["ledger_outbox"]
         .as_array()
         .unwrap()
@@ -5779,7 +6030,7 @@ fn a_different_spoke_at_the_same_target_is_refused_until_the_owner_rebinds() {
     assert_eq!(host_view(&r.hub, &r.cookie, "linux")["affected_runs"], 0);
 
     // The binding is saved with the hub's state.
-    let state = std::fs::read_to_string(r._dir.path().join("hub/state.json")).unwrap();
+    let state = std::fs::read_to_string(r._dir.path().join("hub/state/state.json")).unwrap();
     let state = json(&state);
     let host = state["hosts"]
         .as_array()
@@ -5941,7 +6192,7 @@ fn deletion_retires_remote_capabilities_after_durable_commit_and_reconciles_lost
     );
     assert_eq!(status, 200, "{body}");
     let preview = body["deletion_preview"].clone();
-    let hub_state = r._dir.path().join("hub/state.json");
+    let hub_state = r._dir.path().join("hub/state/state.json");
     let before = json(&std::fs::read_to_string(&hub_state).unwrap());
     // A failed hub save must preserve both the run and its remote capability.
     let fail = hub_state.with_extension("json.tmp");
@@ -6155,7 +6406,7 @@ fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
     // than one MiB of saved answers and unacknowledged events must cross the
     // same real hub/spoke protocol without exceeding any individual frame.
     let remote_path = base.join("spoke/agent-state.json");
-    let hub_path = base.join("hub/state.json");
+    let hub_path = base.join("hub/state/state.json");
     let mut remote = json(&std::fs::read_to_string(&remote_path).unwrap());
     let mut hub = json(&std::fs::read_to_string(&hub_path).unwrap());
     let template = remote["questions"][0].clone();
@@ -6879,7 +7130,7 @@ fn wayfinder_command_dispatches_once_and_routes_questions_to_that_run() {
     let mut mcp = McpClient::from_config(
         state
             .path()
-            .join(format!("mcp/{id}.json"))
+            .join(format!("state/mcp/{id}.json"))
             .to_str()
             .unwrap(),
     );
@@ -7580,7 +7831,7 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
         let (p, w) = planning_project(&h, &c, &root, "linux");
         let map = register_synthetic_map(&h, &c, &p, &w, "linux");
         let expected = map_preview(&h, &c, &map, 1);
-        let tmp = hub_dir.join("state.json.tmp");
+        let tmp = hub_dir.join("state").join("state.json.tmp");
         std::fs::write(
             &trigger,
             if lose_reply {
@@ -9102,7 +9353,7 @@ fn doctor_reports_missing_dependencies_checkouts_and_mcp_connections_without_wri
 #[test]
 fn recover_cli_needs_only_surviving_ledger_and_never_creates_daemon_state() {
     let dir = tempfile::tempdir().unwrap();
-    let ledger = dir.path().join("ledger.jsonl");
+    let ledger = ledger_file(dir.path());
     let record = serde_json::json!({"id":"synthetic","at_ms":1,"kind":"artifact_reported","actor":"agent","project_id":"p","project_name":"Synthetic project","workstream_id":"w","workstream_name":"Released work","run_id":"run","artifact_id":"a","reference":"https://example.org/published-plan","outcome":null});
     std::fs::write(&ledger, format!("{record}\n{{torn-tail")).unwrap();
     let before = std::fs::read(&ledger).unwrap();
@@ -9376,7 +9627,7 @@ fn doctor_hub_connectivity_does_not_depend_on_herdr_snapshot_latency() {
     )
     .unwrap();
     std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     let w = store.create_workstream(&p.id, "W").unwrap();
     let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
@@ -9386,7 +9637,7 @@ fn doctor_hub_connectivity_does_not_depend_on_herdr_snapshot_latency() {
     drop(store);
     let _hub = start_bin(dir.path(), "demo", slow.to_str().unwrap(), &[]);
     let start = Instant::now();
-    let checks = doctor_output(&["--socket", dir.path().join("hub.sock").to_str().unwrap()]);
+    let checks = doctor_output(&["--socket", hub_socket(dir.path()).to_str().unwrap()]);
     assert_eq!(
         diagnostic(&checks, "MCP hub socket")["ok"],
         true,
@@ -9414,7 +9665,7 @@ fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
     std::fs::create_dir(&failed_cwd).unwrap();
     let (_, failed) = launch(&h, &cookie, &ws, failed_cwd.to_str().unwrap());
     assert_eq!(failed["run"]["status"], "failed");
-    let socket = dir.path().join("hub.sock");
+    let socket = hub_socket(dir.path());
     let failed_checks = doctor_output(&[
         "--socket",
         socket.to_str().unwrap(),
@@ -9435,7 +9686,7 @@ fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
         diagnostic(&doctor_output(&args), "MCP run report evidence")["ok"],
         false
     );
-    let cfg = dir.path().join("mcp").join(format!("{run}.json"));
+    let cfg = dir.path().join("state/mcp").join(format!("{run}.json"));
     let mut bridge = McpClient::from_config(cfg.to_str().unwrap());
     assert!(
         !bridge
@@ -9459,7 +9710,7 @@ fn doctor_distinguishes_mcp_prerequisites_from_run_scoped_report_evidence() {
 fn doctor_displays_stored_core_and_pinned_tui_targets_separately_from_its_probe() {
     use drover::herdr::{HerdrBackend, HerdrTarget};
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("Target diagnostics").unwrap();
     let ws = store.create_workstream(&project.id, "Runs").unwrap();
     let core = store
@@ -9493,7 +9744,7 @@ fn doctor_displays_stored_core_and_pinned_tui_targets_separately_from_its_probe(
         .unwrap();
     drop(store);
     let _hub = start(dir.path(), "demo");
-    let socket = dir.path().join("hub.sock");
+    let socket = hub_socket(dir.path());
     let inspect = |run: Option<&str>| {
         let authentication = synthetic_authentication();
         let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
@@ -9900,7 +10151,7 @@ fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_ident
         let log = dir.path().join("calls");
         let panes = dir.path().join("panes");
         write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":observed,"agent_status":"idle"}]}).to_string()).unwrap();
-        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let mut store = Store::open(state_file(dir.path())).unwrap();
         let p = store.create_project("P").unwrap();
         let ws = store.create_workstream(&p.id, "W").unwrap();
         store
@@ -10071,8 +10322,8 @@ fn second_hub_refusal_does_not_mutate_a_live_launch() {
     assert_eq!(status, 200);
     assert_eq!(run["run"]["status"], "launching");
     wait_until("launching tab", || count(&log, "tab create") == 1);
-    let state = std::fs::read(dir.path().join("state.json")).unwrap();
-    let ledger = std::fs::read(dir.path().join("ledger.jsonl")).unwrap();
+    let state = std::fs::read(state_file(dir.path())).unwrap();
+    let ledger = std::fs::read(ledger_file(dir.path())).unwrap();
     let mut second = Command::new(env!("CARGO_BIN_EXE_drover"));
     second
         .args(["hub", "--state-dir"])
@@ -10089,11 +10340,8 @@ fn second_hub_refusal_does_not_mutate_a_live_launch() {
         ]);
     let stderr = failed_start_stderr(&mut second, "second hub with a different socket");
     assert!(stderr.contains("a hub daemon is already using"), "{stderr}");
-    assert_eq!(std::fs::read(dir.path().join("state.json")).unwrap(), state);
-    assert_eq!(
-        std::fs::read(dir.path().join("ledger.jsonl")).unwrap(),
-        ledger
-    );
+    assert_eq!(std::fs::read(state_file(dir.path())).unwrap(), state);
+    assert_eq!(std::fs::read(ledger_file(dir.path())).unwrap(), ledger);
 }
 
 #[test]
@@ -10105,7 +10353,7 @@ fn state_files_are_private_under_umask_022() {
     let c = login(&h);
     workstream(&h, &c);
     assert_eq!(
-        std::fs::metadata(dir.join("state.json"))
+        std::fs::metadata(state_file(&dir))
             .unwrap()
             .permissions()
             .mode()
@@ -10147,7 +10395,7 @@ fn stalled_workflow_checkout_does_not_block_live_owner_requests() {
     std::fs::create_dir(&checkout).unwrap();
     let state = dir.path().join("hub");
     std::fs::create_dir(&state).unwrap();
-    let mut store = drover::state::Store::open(state.join("state.json")).unwrap();
+    let mut store = open_store(&state);
     let p = store.create_project("P").unwrap();
     let w = store.create_workstream(&p.id, "W").unwrap();
     store
@@ -10501,7 +10749,7 @@ fn one_github_sync_has_a_deadline_and_retains_watch_diagnostics() {
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     for repo in ["example/a", "example/b"] {
         store.watch_repository(&p.id, repo, "owner", true).unwrap();
@@ -10558,7 +10806,7 @@ fn loopback_github_fixtures_bypass_ambient_proxies() {
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("P").unwrap();
     store
         .watch_repository(&p.id, "example/repo", "owner", true)
@@ -10647,7 +10895,7 @@ fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
     let secret = "RAW_BODY_SECRET";
     let body = format!(r#"{{"message":"{secret}"}}"#);
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("P").unwrap();
     drop(store);
     let h = start_with(
@@ -10825,7 +11073,7 @@ fn wait_for_health(h: &Hub, cookie: &str, code: &str) -> serde_json::Value {
 fn adding_a_watch_never_waits_for_a_slow_github() {
     let (base, _hits) = counting_github(2500, "404 Not Found");
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("P").unwrap();
     drop(store);
     let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
@@ -10855,7 +11103,7 @@ fn adding_a_watch_never_waits_for_a_slow_github() {
 fn repeat_adds_and_quick_refreshes_do_not_hammer_github() {
     let (base, hits) = counting_github(0, "404 Not Found");
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("P").unwrap();
     drop(store);
     let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
@@ -10890,7 +11138,7 @@ fn github_configuration_failures_are_visible_on_every_watch() {
     std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
     let state = dir.path().join("hub");
     std::fs::create_dir(&state).unwrap();
-    let mut store = drover::state::Store::open(state.join("state.json")).unwrap();
+    let mut store = open_store(&state);
     let p = store.create_project("P").unwrap();
     for repo in ["example/a", "example/b"] {
         store.watch_repository(&p.id, repo, "owner", true).unwrap();
@@ -10960,19 +11208,15 @@ fn state_and_ledger_sync_parent_directories() {
 #[test]
 fn unrelated_saves_never_touch_the_ledger_after_a_deletion() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state.json");
-    let mut store = drover::state::Store::open(&path).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("P").unwrap();
     let event = store.ledger_events().unwrap().remove(0);
     store.delete_ledger_event(&event.id).unwrap();
-    let ledger = std::fs::read(dir.path().join("ledger.jsonl")).unwrap();
+    let ledger = std::fs::read(ledger_file(dir.path())).unwrap();
     store
         .configure_project(&project.id, None, Default::default())
         .unwrap();
-    assert_eq!(
-        std::fs::read(dir.path().join("ledger.jsonl")).unwrap(),
-        ledger
-    );
+    assert_eq!(std::fs::read(ledger_file(dir.path())).unwrap(), ledger);
 }
 
 #[test]
@@ -10981,7 +11225,7 @@ fn malformed_ledger_count_is_exposed_to_api_and_recovery() {
     let state = dir.path().join("hub");
     let hub = start(&state, "demo");
     let cookie = login(&hub);
-    let ledger = state.join("ledger.jsonl");
+    let ledger = ledger_file(&state);
     std::fs::write(&ledger, b"broken record\n").unwrap();
     assert_eq!(get(&hub, &cookie, "/api/ledger")["skipped_records"], 1);
     let recovered = Command::new(env!("CARGO_BIN_EXE_drover"))
@@ -11019,7 +11263,7 @@ fn a_deletion_survives_losing_state_json_and_recover_honours_it() {
         .unwrap()
         .is_empty());
     // Delete hides; the ledger keeps the text and only grows.
-    let ledger = std::fs::read_to_string(state.join("ledger.jsonl")).unwrap();
+    let ledger = std::fs::read_to_string(ledger_file(&state)).unwrap();
     assert!(ledger.contains("Hidden project"), "{ledger}");
     assert!(
         ledger.contains(&format!("\"deleted\":\"{id}\"")),
@@ -11027,7 +11271,7 @@ fn a_deletion_survives_losing_state_json_and_recover_honours_it() {
     );
     h.child.kill().unwrap();
     h.child.wait().unwrap();
-    std::fs::remove_file(state.join("state.json")).unwrap();
+    std::fs::remove_file(state_file(&state)).unwrap();
     h = start(&state, "demo");
     let c = login(&h);
     assert!(get(&h, &c, "/api/ledger")["events"]
@@ -11037,7 +11281,7 @@ fn a_deletion_survives_losing_state_json_and_recover_honours_it() {
     assert_eq!(get(&h, &c, "/api/ledger")["skipped_records"], 0);
     let recovered = Command::new(env!("CARGO_BIN_EXE_drover"))
         .args(["recover", "--ledger"])
-        .arg(state.join("ledger.jsonl"))
+        .arg(ledger_file(&state))
         .output()
         .unwrap();
     assert!(recovered.status.success());
@@ -11049,7 +11293,7 @@ fn adopting_an_unknown_local_launch_recovers_its_live_pane() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("hub");
     std::fs::create_dir(&state).unwrap();
-    let mut store = drover::state::Store::open(state.join("state.json")).unwrap();
+    let mut store = open_store(&state);
     let p = store.create_project("P").unwrap();
     let w = store.create_workstream(&p.id, "W").unwrap();
     let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
@@ -11198,7 +11442,7 @@ fn a_real_directory_sync_failure_keeps_the_priority_change_and_reports_unconfirm
 #[test]
 fn run_summary_pages_exclude_launch_payloads_and_details_are_on_demand() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("Summaries").unwrap();
     let w = store
         .create_workstream(&p.id, "All history retained")
@@ -11294,7 +11538,7 @@ fn run_observations_belong_to_native_detail_snapshots_not_cursor_request_clocks(
     let dir = tempfile::tempdir().unwrap();
     let panes = dir.path().join("panes.json");
     std::fs::write(&panes, snapshot("term_a", "sess-1", "claude")).unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("Observation snapshots").unwrap();
     let workstream = store
         .create_workstream(&project.id, "Cursor observations")
@@ -11383,7 +11627,7 @@ fn run_observations_belong_to_native_detail_snapshots_not_cursor_request_clocks(
 #[test]
 fn run_summary_cursor_keeps_membership_and_order_while_runs_are_added_and_renamed() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("Pages").unwrap();
     let w = store.create_workstream(&p.id, "Complete history").unwrap();
     let mut expected = Vec::new();
@@ -11425,7 +11669,7 @@ fn run_summary_cursor_keeps_membership_and_order_while_runs_are_added_and_rename
         &[
             "mcp".into(),
             "--socket".into(),
-            dir.path().join("hub.sock").to_string_lossy().into_owned(),
+            hub_socket(dir.path()).to_string_lossy().into_owned(),
             "--run".into(),
             expected[3].clone(),
         ],
@@ -11521,7 +11765,7 @@ fn run_summary_cursor_keeps_membership_and_order_while_runs_are_added_and_rename
 #[test]
 fn run_summary_attention_includes_old_uncertain_runs_outside_the_recent_page() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("Queue").unwrap();
     let w = store.create_workstream(&p.id, "Old attention").unwrap();
     let old = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
@@ -11555,7 +11799,7 @@ fn run_summary_attention_includes_old_uncertain_runs_outside_the_recent_page() {
 #[test]
 fn run_summary_workstream_page_can_open_old_history_without_paging_other_workstreams() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("Scopes").unwrap();
     let old_ws = store.create_workstream(&p.id, "Old").unwrap();
     let recent_ws = store.create_workstream(&p.id, "Recent").unwrap();
@@ -11583,7 +11827,7 @@ fn run_summary_workstream_page_can_open_old_history_without_paging_other_workstr
 #[test]
 fn run_summary_search_finds_readable_names_beyond_the_recent_page() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("Search").unwrap();
     let w = store.create_workstream(&p.id, "History").unwrap();
     let old = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
@@ -11608,7 +11852,7 @@ fn run_summary_search_finds_readable_names_beyond_the_recent_page() {
 #[test]
 fn search_cursor_rejects_a_rename_that_changes_membership() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let project = store.create_project("Project").unwrap();
     let ws = store.create_workstream(&project.id, "Runs").unwrap();
     let mut ids = Vec::new();
@@ -11656,7 +11900,7 @@ fn search_cursor_rejects_a_rename_that_changes_membership() {
 #[test]
 fn run_summary_attention_keeps_old_local_outage_runs_and_excludes_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = drover::state::Store::open(dir.path().join("state.json")).unwrap();
+    let mut store = open_store(dir.path());
     let p = store.create_project("Outage").unwrap();
     let w = store
         .create_workstream(&p.id, "Retained affected runs")
@@ -12040,7 +12284,7 @@ mod settings_targets {
     use drover::herdr::{HerdrBackend, HerdrTarget};
 
     fn fixture(dir: &std::path::Path, legacy_core: bool) -> (String, String, serde_json::Value) {
-        let path = dir.join("state.json");
+        let path = state_file(dir);
         let mut store = drover::state::Store::open(&path).unwrap();
         let project = store.create_project("Recorded project").unwrap();
         let workstream = store
@@ -12115,7 +12359,7 @@ mod settings_targets {
             200
         );
         let durable: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(state_file(dir.path())).unwrap()).unwrap();
         assert_eq!(durable["local_herdr_target"]["backend"], "core");
         automatic(&save(&h, &cookie, |c| {
             c["local_target"] = serde_json::Value::Null;
@@ -12183,7 +12427,7 @@ fn mcp_batch_answers_notes_subset_and_idempotent_http_save() {
         .path()
         .canonicalize()
         .unwrap()
-        .join(format!("mcp/{run}.json"));
+        .join(format!("state/mcp/{run}.json"));
     let mut mcp = McpClient::from_config(config.to_str().unwrap());
     let request = serde_json::json!({"request_id":"batch-one","questions":[{"text":"First?","choices":["a","b"],"recommendation":"a"},{"text":"Second?"}]});
     let (error, text) = mcp.tool("drover_ask_question_batch", request.clone());
@@ -12271,7 +12515,7 @@ fn source_worker_context_reaches_real_bridge_for_each_local_cli_without_task_rew
     let mut run: drover::state::Run = serde_json::from_value(value["run"].clone()).unwrap();
     let task = run.launch.as_ref().unwrap().final_prompt.clone();
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_drover"));
-    let socket = state.path().join("hub.sock");
+    let socket = hub_socket(state.path());
     for cli in ["claude", "codex", "opencode"] {
         run.cli = cli.into();
         let directory = state.path().join(cli);
@@ -12349,7 +12593,7 @@ fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
         "pane_id":"w1:p1","terminal_id":"t-demo","created_ms":1})
     };
     std::fs::write(
-        dir.path().join("state.json"),
+        state_file(dir.path()),
         serde_json::json!({"projects":[{"id":"p","name":"P"}],"workstreams":[{"id":"w","project_id":"p","name":"W"}],
         "runs":[run("stale"),run("stale2")]})
         .to_string(),
@@ -12405,7 +12649,7 @@ fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["ok"], true, "{body}");
-    let state = json(&std::fs::read_to_string(dir.path().join("state.json")).unwrap());
+    let state = json(&std::fs::read_to_string(state_file(dir.path())).unwrap());
     assert!(state["unverified_archives"]["stale"].is_object(), "{state}");
     assert!(
         state["unverified_archives"]["stale2"].is_object(),
@@ -12422,7 +12666,7 @@ mod owner_prompts {
     use std::os::unix::net::UnixStream;
 
     fn op(dir: &std::path::Path, request: serde_json::Value) -> serde_json::Value {
-        let mut stream = UnixStream::connect(dir.join("hub.sock")).unwrap();
+        let mut stream = UnixStream::connect(hub_socket(dir)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
@@ -12474,7 +12718,7 @@ mod owner_prompts {
         };
         write_panes("working");
         std::fs::write(
-            dir.path().join("state.json"),
+            state_file(dir.path()),
             serde_json::json!({
                 "projects":[{"id":"p","name":"P"}],
                 "workstreams":[{"id":"w","project_id":"p","name":"W"}],
@@ -12539,7 +12783,7 @@ mod owner_prompts {
         );
         let summary = op(dir.path(), serde_json::json!({"op":"run_summaries_v1"}));
         assert!(!summary.to_string().contains("first prompt"), "{summary}");
-        let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
+        let ledger = std::fs::read_to_string(ledger_file(dir.path())).unwrap();
         assert!(
             !ledger.contains("first prompt") && ledger.contains("owner_prompt"),
             "{ledger}"
@@ -12560,7 +12804,7 @@ mod owner_prompts {
         };
         write_panes("working");
         std::fs::write(
-            dir.path().join("state.json"),
+            state_file(dir.path()),
             serde_json::json!({
                 "projects":[{"id":"p","name":"P"}],
                 "workstreams":[{"id":"w","project_id":"p","name":"W"}],
@@ -12622,7 +12866,7 @@ mod owner_prompts {
             serde_json::json!({"op":"edit_owner_prompt","run_id":"run-a","request_id":"req-1","content":"too late"}),
         );
         assert_eq!(late["ok"], false, "{late}");
-        let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl")).unwrap();
+        let ledger = std::fs::read_to_string(ledger_file(dir.path())).unwrap();
         assert!(!ledger.contains("EDITED_TEXT"), "{ledger}");
     }
 
@@ -12636,7 +12880,7 @@ mod owner_prompts {
         )
         .unwrap();
         std::fs::write(
-            dir.path().join("state.json"),
+            state_file(dir.path()),
             serde_json::json!({
                 "projects":[{"id":"p","name":"P"}],
                 "workstreams":[{"id":"w","project_id":"p","name":"W"}],
@@ -12921,7 +13165,7 @@ impl MarkviewFixture {
 }
 
 fn markview_pid(state_dir: &std::path::Path, id: &serde_json::Value) -> u64 {
-    let state = json(&std::fs::read_to_string(state_dir.join("state.json")).unwrap());
+    let state = json(&std::fs::read_to_string(state_file(state_dir)).unwrap());
     state["artifact_data"]["markview"]["sessions"]
         .as_array()
         .unwrap()
@@ -12936,7 +13180,7 @@ fn markview_pid(state_dir: &std::path::Path, id: &serde_json::Value) -> u64 {
 struct SessionReaper(std::path::PathBuf);
 impl Drop for SessionReaper {
     fn drop(&mut self) {
-        let Ok(text) = std::fs::read_to_string(self.0.join("state.json")) else {
+        let Ok(text) = std::fs::read_to_string(state_file(&self.0)) else {
             return;
         };
         let state = json(&text);
@@ -13782,7 +14026,7 @@ mod remote_owner_prompts {
     use std::os::unix::net::UnixStream;
 
     fn op(dir: &std::path::Path, request: serde_json::Value) -> serde_json::Value {
-        let mut stream = UnixStream::connect(dir.join("hub.sock")).unwrap();
+        let mut stream = UnixStream::connect(hub_socket(dir)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
@@ -13820,7 +14064,7 @@ mod remote_owner_prompts {
         fn restart_with_queue(&mut self, prompts: &[(&str, &str)]) {
             self.r.hub.child.kill().unwrap();
             self.r.hub.child.wait().unwrap();
-            let path = self.hub_dir().join("state.json");
+            let path = state_file(&self.hub_dir());
             let mut state = json(&std::fs::read_to_string(&path).unwrap());
             let now = 1_000u64;
             state["deliveries"] = prompts
@@ -13964,8 +14208,7 @@ mod remote_owner_prompts {
         let journal =
             std::fs::read_to_string(rig.r._dir.path().join("spoke/journal.json")).unwrap();
         assert!(!journal.contains("first remote prompt"));
-        let ledger =
-            std::fs::read_to_string(rig.hub_dir().join("ledger.jsonl")).unwrap_or_default();
+        let ledger = std::fs::read_to_string(ledger_file(&rig.hub_dir())).unwrap_or_default();
         assert!(!ledger.contains("first remote prompt"));
     }
 
@@ -14400,7 +14643,7 @@ fn marker_of(label: &str) -> String {
 }
 
 fn state_json(dir: &std::path::Path) -> serde_json::Value {
-    serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap()
+    serde_json::from_str(&std::fs::read_to_string(state_file(dir)).unwrap()).unwrap()
 }
 
 fn stop(mut h: Hub) {
@@ -14621,7 +14864,7 @@ fn a_deleted_workspace_is_recreated_rebound_and_recorded() {
         after["workspace_id"]
     );
     wait_until("workspace_recreated ledger entry", || {
-        std::fs::read_to_string(dir.path().join("ledger.jsonl"))
+        std::fs::read_to_string(ledger_file(dir.path()))
             .unwrap_or_default()
             .contains("workspace_recreated")
     });
@@ -14669,7 +14912,7 @@ fn a_journalled_create_is_found_by_its_marker_after_a_restart() {
     stop(h);
     // The hub died after journalling and after Herdr created the workspace.
     let mut state = state_json(dir.path());
-    let project_id = state["projects"][0]["id"].clone();
+    let project_id = first_project_id(dir.path());
     state["herdr_workspace_intents"] = serde_json::json!([{
         "project_id": project_id,
         "workstream_id": ws,
@@ -14680,11 +14923,7 @@ fn a_journalled_create_is_found_by_its_marker_after_a_restart() {
         "started_ms": 1,
         "outcome_unknown": true
     }]);
-    std::fs::write(
-        dir.path().join("state.json"),
-        serde_json::to_vec(&state).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(state_file(dir.path()), serde_json::to_vec(&state).unwrap()).unwrap();
     set_fake_workspaces(
         dir.path(),
         &[
@@ -14716,7 +14955,7 @@ fn an_unmatched_unknown_create_is_not_retried_until_it_settles() {
     let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
     stop(h);
     let mut state = state_json(dir.path());
-    let project_id = state["projects"][0]["id"].clone();
+    let project_id = first_project_id(dir.path());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -14731,11 +14970,7 @@ fn an_unmatched_unknown_create_is_not_retried_until_it_settles() {
         "started_ms": now,
         "outcome_unknown": true
     }]);
-    std::fs::write(
-        dir.path().join("state.json"),
-        serde_json::to_vec(&state).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(state_file(dir.path()), serde_json::to_vec(&state).unwrap()).unwrap();
     let h = start_with(dir.path(), "demo", &env);
     let cookie = login(&h);
     let (_, run) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
@@ -14874,7 +15109,10 @@ fn seed_workspace_intent(
     outcome_unknown: bool,
 ) {
     let mut state = state_json(dir);
-    let project_id = state["projects"][0]["id"].clone();
+    let (registry, _) = drover::registry::load(&registry_file(dir))
+        .unwrap()
+        .unwrap();
+    let project_id = serde_json::json!(registry.projects[0].id);
     state["herdr_workspace_intents"] = serde_json::json!([{
         "project_id": project_id,
         "workstream_id": workstream,
@@ -14885,7 +15123,7 @@ fn seed_workspace_intent(
         "started_ms": started_ms,
         "outcome_unknown": outcome_unknown
     }]);
-    std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::write(state_file(dir), serde_json::to_vec(&state).unwrap()).unwrap();
 }
 
 fn now_millis() -> u64 {
@@ -15223,7 +15461,7 @@ impl MarkviewRemote {
 struct RemoteSessionReaper(std::path::PathBuf);
 impl Drop for RemoteSessionReaper {
     fn drop(&mut self) {
-        let Ok(text) = std::fs::read_to_string(self.0.join("state.json")) else {
+        let Ok(text) = std::fs::read_to_string(state_file(&self.0)) else {
             return;
         };
         for session in json(&text)["artifact_data"]["markview"]["sessions"]
@@ -15250,7 +15488,7 @@ fn process_listing(pid: u64) -> String {
     markview_args(pid)
 }
 fn recorded_session(hub_dir: &std::path::Path, id: &str) -> drover::artifacts::MarkviewSession {
-    let state = json(&std::fs::read_to_string(hub_dir.join("state.json")).unwrap());
+    let state = json(&std::fs::read_to_string(state_file(hub_dir)).unwrap());
     let session = state["artifact_data"]["markview"]["sessions"]
         .as_array()
         .unwrap()
@@ -15856,7 +16094,7 @@ fn a_deleted_remote_workspace_is_recreated_rebound_and_recorded() {
         remote_workspaces(&r)[0]["workspace_id"]
     );
     wait_until("workspace_recreated ledger entry", || {
-        std::fs::read_to_string(hub_state.join("ledger.jsonl"))
+        std::fs::read_to_string(ledger_file(&hub_state))
             .unwrap_or_default()
             .contains("workspace_recreated")
     });

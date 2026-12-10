@@ -411,17 +411,23 @@ async fn main() -> Result<()> {
                     bail!("host {id} is configured twice");
                 }
             }
+            let legacy = drover::paths::Layout::legacy_dir(state_dir.clone());
             let mut layout = drover::paths::Layout::resolve(state_dir);
+            let found = layout.legacy_files(&legacy);
+            if !found.is_empty() {
+                bail!("{}", drover::migrate::detail(&legacy, &found));
+            }
             let state_dir = drover::startup::directory(&layout.state)?;
-            // Derive every path from the directory the hub actually locks.
-            if layout.config == layout.state {
-                layout.config = state_dir.clone();
-            }
-            if layout.share == layout.state {
-                layout.share = state_dir.clone();
-            }
+            layout.config = drover::startup::directory(&layout.config)?;
+            layout.share = drover::startup::directory(&layout.share)?;
             layout.state = state_dir.clone();
             let _state_lock = drover::startup::lock_hub(&state_dir)?;
+            if !layout.registry_file().exists() {
+                drover::registry::create_initial(
+                    &layout.registry_file(),
+                    &state::state_path(&state_dir),
+                )?;
+            }
             let service =
                 drover::service::hub_installation(&state_dir, service_generation.as_deref())?;
             // The CLI-selected directory is authoritative. A stored destination is
@@ -465,8 +471,12 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("binding {listen}"))?;
             let token = load_or_create_token(&state::auth_token_path(&state_dir))?;
-            let store = state::Store::open_with_handle(state::state_path(&state_dir), registry)?
-                .with_ledger_path(layout.ledger_file());
+            let store = state::Store::open_full(
+                state::state_path(&state_dir),
+                registry,
+                Some(layout.ledger_file()),
+            )?
+            .with_ledger_path(layout.ledger_file());
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,
                 socket: std::fs::canonicalize(&socket)?,

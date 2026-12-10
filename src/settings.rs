@@ -308,8 +308,9 @@ enum Storage {
 pub const ROLLBACK_MARKER: &str = "config-rollback-failed";
 
 impl Settings {
+    /// Open the one-directory layout: `config.json` unless TOML files exist.
     pub fn open(dir: &Path, flags: Overrides) -> Result<Self> {
-        Self::open_in(dir, dir, flags, None)
+        Self::open_with(dir, dir, flags, None, false)
     }
     /// Open configuration from `config_dir` (owner data). Files are read only
     /// here; the hub is their sole writer afterwards.
@@ -319,10 +320,22 @@ impl Settings {
         flags: Overrides,
         registry: Option<crate::registry::RegistryHandle>,
     ) -> Result<Self> {
+        Self::open_with(config_dir, state_dir, flags, registry, true)
+    }
+    /// With `prefer_toml`, a config directory with no `config.json` uses the
+    /// TOML files (a fresh install); otherwise `config.json` stays in use.
+    fn open_with(
+        config_dir: &Path,
+        state_dir: &Path,
+        flags: Overrides,
+        registry: Option<crate::registry::RegistryHandle>,
+        prefer_toml: bool,
+    ) -> Result<Self> {
         let config_toml = config_dir.join(CONFIG_TOML);
         let settings_toml = config_dir.join(SETTINGS_TOML);
-        let toml = config_toml.exists() || settings_toml.exists();
         let path = config_dir.join("config.json");
+        let toml =
+            config_toml.exists() || settings_toml.exists() || (prefer_toml && !path.exists());
         let (document, storage) = if toml {
             let mut config = Config::default();
             if let Some(text) = read_text(&config_toml)? {
@@ -678,7 +691,7 @@ fn section(
     Ok(())
 }
 
-fn render_config_toml(existing: &str, config: &Config) -> Result<String> {
+pub(crate) fn render_config_toml(existing: &str, config: &Config) -> Result<String> {
     let mut document: toml_edit::DocumentMut =
         existing.parse().context("config.toml does not parse")?;
     let out = ConfigOut {
@@ -750,7 +763,7 @@ fn render_config_toml(existing: &str, config: &Config) -> Result<String> {
     Ok(document.to_string())
 }
 
-fn render_settings_toml(existing: &str, defaults: &LaunchDefaults) -> Result<String> {
+pub(crate) fn render_settings_toml(existing: &str, defaults: &LaunchDefaults) -> Result<String> {
     let mut document: toml_edit::DocumentMut =
         existing.parse().context("settings.toml does not parse")?;
     let wanted = toml_edit::ser::to_document(&SettingsOut { defaults })?.into_table();

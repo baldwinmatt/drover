@@ -1,14 +1,13 @@
 //! Where Drover keeps its files: one resolver for every command.
 //!
 //! Three tiers (see the XDG map): owner data (`config`), machine state
-//! (`state`) and durable history (`share`). Until the doctor migration ships,
-//! the default layout is still the legacy one-directory layout, where all
-//! three tiers are the same directory. [`Layout::tiered`] resolves the XDG
-//! tiers and is switched on by the migration slice.
+//! (`state`) and durable history (`share`). The default layout is the XDG tiers; `--state-dir` / `DROVER_STATE_DIR`
+//! select one override root holding `config/`, `state/` and `share/`. The
+//! one-directory legacy layout is only read to detect and migrate it.
 
 use std::path::{Path, PathBuf};
 
-/// Directory used when no override is given (legacy one-directory layout).
+/// Where a pre-tier install keeps everything when no override is given.
 pub const LEGACY_DEFAULT_DIR: &str = "./drover-data";
 /// Environment override for the root directory.
 pub const STATE_DIR_ENV: &str = "DROVER_STATE_DIR";
@@ -61,17 +60,51 @@ impl Layout {
         }
     }
 
-    /// The layout a command uses. `flag` beats `DROVER_STATE_DIR`. Until the
-    /// migration slice, the default and the override both stay legacy.
+    /// The layout a command uses. `flag` beats `DROVER_STATE_DIR`; either one
+    /// is an override root holding `config/`, `state/` and `share/`. With
+    /// neither, the XDG tiers under the home directory (never the working
+    /// directory, never `~/Library`).
     pub fn resolve(flag: Option<PathBuf>) -> Self {
         Self::resolve_with(flag, std::env::var_os(STATE_DIR_ENV).map(PathBuf::from))
     }
 
     pub fn resolve_with(flag: Option<PathBuf>, env: Option<PathBuf>) -> Self {
-        Self::legacy(
-            flag.or(env)
-                .unwrap_or_else(|| PathBuf::from(LEGACY_DEFAULT_DIR)),
-        )
+        match flag.or(env) {
+            Some(root) => Self::override_root(&root),
+            None => Self::tiered(&home_dir(), |name| {
+                std::env::var_os(name).map(PathBuf::from)
+            }),
+        }
+    }
+
+    /// The directory a pre-tier install keeps everything in: the override root
+    /// when one is given, else `./drover-data`.
+    pub fn legacy_dir(flag: Option<PathBuf>) -> PathBuf {
+        Self::legacy_dir_with(flag, std::env::var_os(STATE_DIR_ENV).map(PathBuf::from))
+    }
+
+    pub fn legacy_dir_with(flag: Option<PathBuf>, env: Option<PathBuf>) -> PathBuf {
+        flag.or(env)
+            .unwrap_or_else(|| PathBuf::from(LEGACY_DEFAULT_DIR))
+    }
+
+    /// Legacy files sitting directly in `dir` while no new-tier file exists:
+    /// the layout the hub refuses and `drover doctor --fix --yes` migrates.
+    pub fn legacy_files(&self, dir: &Path) -> Vec<&'static str> {
+        let new_tier = [
+            self.config.join(crate::settings::CONFIG_TOML),
+            self.config.join(crate::settings::SETTINGS_TOML),
+            self.registry_file(),
+            self.state_file(),
+            self.ledger_file(),
+        ];
+        if new_tier.iter().any(|path| path.exists()) {
+            return Vec::new();
+        }
+        ["config.json", "state.json", "ledger.jsonl"]
+            .into_iter()
+            .filter(|name| dir.join(name).is_file())
+            .collect()
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -89,6 +122,55 @@ impl Layout {
     pub fn socket(&self) -> PathBuf {
         crate::state::socket_path(&self.state)
     }
+}
+
+/// The home directory: `HOME` when it is absolute, else the passwd entry.
+fn home_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if home.is_absolute() {
+            return home;
+        }
+    }
+    // SAFETY: getpwuid returns null or a pointer valid until the next call.
+    unsafe {
+        let entry = libc::getpwuid(libc::geteuid());
+        if !entry.is_null() && !(*entry).pw_dir.is_null() {
+            let dir = std::ffi::CStr::from_ptr((*entry).pw_dir).to_owned();
+            let bytes = dir.into_bytes();
+            return PathBuf::from(
+                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes),
+            );
+        }
+    }
+    PathBuf::from("/")
+}
+
+/// The `--state-dir` value that selects `state` as the state tier: none when it
+/// is the default tier, the override root when it is `<root>/state`, and the
+/// directory itself otherwise (a standalone state directory, as in tests).
+pub fn state_dir_flag(state: &Path) -> Option<PathBuf> {
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+            || matches!((a.parent().map(std::fs::canonicalize), b.parent().map(std::fs::canonicalize), a.file_name() == b.file_name()), (Some(Ok(x)), Some(Ok(y)), true) if x == y)
+    };
+    if same(&Layout::resolve_with(None, None).state, state) {
+        return None;
+    }
+    match (state.file_name(), state.parent()) {
+        (Some(name), Some(root)) if name == "state" => Some(root.to_path_buf()),
+        _ => Some(state.to_path_buf()),
+    }
+}
+
+/// ` --state-dir <flag>` for a command line shown to the owner, or nothing.
+pub fn state_dir_args(state: &Path) -> String {
+    state_dir_flag(state).map_or(String::new(), |flag| {
+        format!(
+            " --state-dir {}",
+            crate::doctor::shell_quote(&flag.to_string_lossy())
+        )
+    })
 }
 
 /// A warning when the hub socket would not fit a Unix socket path.
@@ -119,11 +201,25 @@ mod tests {
     #[test]
     fn flag_beats_environment_beats_default() {
         let flag = Layout::resolve_with(Some("/f".into()), Some("/e".into()));
-        assert_eq!(flag.state, PathBuf::from("/f"));
+        assert_eq!(flag.state, PathBuf::from("/f/state"));
         let env = Layout::resolve_with(None, Some("/e".into()));
-        assert_eq!(env.state, PathBuf::from("/e"));
+        assert_eq!(env.state, PathBuf::from("/e/state"));
+        assert_eq!(flag.config, PathBuf::from("/f/config"));
+        assert_eq!(flag.share, PathBuf::from("/f/share"));
         let none = Layout::resolve_with(None, None);
-        assert_eq!(none.state, PathBuf::from(LEGACY_DEFAULT_DIR));
+        assert!(
+            none.state.is_absolute(),
+            "independent of the working directory"
+        );
+        assert!(none.state.ends_with("drover"));
+        assert_eq!(
+            Layout::legacy_dir_with(None, None),
+            PathBuf::from(LEGACY_DEFAULT_DIR)
+        );
+        assert_eq!(
+            Layout::legacy_dir_with(Some("/f".into()), Some("/e".into())),
+            PathBuf::from("/f")
+        );
     }
 
     #[test]

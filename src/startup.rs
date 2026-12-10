@@ -129,10 +129,11 @@ pub async fn open(dir: &Path) -> Result<String> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("hub-startup.log"))?;
         let mut command = Command::new(std::env::current_exe()?);
+        command.arg("hub");
+        if let Some(flag) = crate::paths::state_dir_flag(&dir) {
+            command.arg("--state-dir").arg(flag);
+        }
         command
-            .arg("hub")
-            .arg("--state-dir")
-            .arg(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log);

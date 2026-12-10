@@ -130,6 +130,8 @@ Proof: the label and identity step is **real** on macOS aarch64 (a local run of 
 
 ## Backing up and deleting history
 
-Back up the owner-data directory (`config.toml`, `settings.toml`, `registry.toml`; until the tier defaults switch on this is the state directory) and the durable-history directory (`ledger.jsonl`). The machine-state directory (`state.json`, sockets, locks, tokens) is optional: Drover starts without it and loses only live runtime identity. Drover has no backup hook; copy the files yourself.
+Back up the owner-data directory (`config.toml`, `settings.toml`, `registry.toml`) and the durable-history directory (`ledger.jsonl`). The machine-state directory (`state.json`, sockets, locks, tokens) is optional: Drover starts without it and loses only live runtime identity. Drover has no backup hook; copy the files yourself.
 
 The ledger is append-only and Drover never rewrites it. Deleting a history entry appends a tombstone, so the entry stays hidden even after `state.json` is lost, and `drover recover --ledger` leaves it out of its outline. The deleted entry's text is still in `ledger.jsonl`: delete hides, it never erases. A `ledger_deleted` list in an older `state.json` is converted to tombstones the first time the hub opens its ledger.
+
+When upgrading across the one-directory to three-tier change, back up all three tiers (and the old directory) as one timestamped, owner-only (0700) directory first, then run `drover doctor --fix --yes` once. The `upgrade-drover` script lives outside this repository and has to be updated separately to do both.
