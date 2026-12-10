@@ -597,7 +597,15 @@ fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result
         .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TOML documents `parse_config_toml` parsed on this thread.
+    static CONFIG_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn parse_config_toml(path: &Path, text: &str, config: &mut Config) -> Result<()> {
+    #[cfg(test)]
+    CONFIG_PARSES.with(|n| n.set(n.get() + 1));
     let document = toml_edit::Document::parse(text)
         .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))?;
     let parsed: ConfigIn = serde::Deserialize::deserialize(toml_edit::de::Deserializer::from(document.clone()))
@@ -998,6 +1006,38 @@ mod tests {
         let dir = toml_dir("[restart]\nlisten = \"0.0.0.0:1\"\n", None, None);
         let error = format!("{:#}", open_toml(dir.path()).unwrap_err());
         assert!(error.contains("loopback"), "{error}");
+    }
+
+    #[test]
+    fn startup_parses_registry_and_config_once_each() {
+        let registry = "[[projects]]\nid = \"p1\"\nname = \"A\"\nauto_close = true\n";
+        let dir = toml_dir(
+            "[restart]\nherdr_session = \"mine\"\n\n[[hosts]]\nid = \"linux\"\ntarget = \"me@box\"\n",
+            Some("[defaults]\ncli = \"claude\"\n"),
+            Some(registry),
+        );
+        crate::registry::PARSES.with(|n| n.set(0));
+        CONFIG_PARSES.with(|n| n.set(0));
+        let settings = open_toml(dir.path()).unwrap();
+        assert_eq!(crate::registry::PARSES.with(|n| n.get()), 1);
+        assert_eq!(CONFIG_PARSES.with(|n| n.get()), 1);
+        assert!(settings.document.config.project_auto_close["p1"]);
+        assert_eq!(settings.document.config.hosts["linux"].target, "me@box");
+    }
+
+    #[test]
+    fn config_toml_errors_keep_their_file_line_and_reason_text() {
+        let cases = [
+            ("[restart]\nherdr_bin = \"herdr\"\ncolour = 1\n", ":3: unknown field `colour`, expected one of `listen`, `herdr_bin`, `herdr_session`, `ssh_bin`, `remote_drover`, `spoke_socket`"),
+            ("[restart\nherdr_bin = 1\n", ":1: unclosed table, expected `]`"),
+            ("[restart]\nherdr_bin = 3\n", ":2: invalid type: integer `3`, expected a string"),
+        ];
+        for (text, expected) in cases {
+            let dir = toml_dir(text, None, None);
+            let error = format!("{:#}", open_toml(dir.path()).unwrap_err());
+            let file = dir.path().join(CONFIG_TOML);
+            assert_eq!(error, format!("{}{expected}", file.display()));
+        }
     }
 
     #[test]

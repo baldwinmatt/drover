@@ -148,8 +148,16 @@ pub(crate) fn failure(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls to `parse` on this thread.
+    pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Parse `text`. Every failure names the file and, where known, the line.
 pub fn parse(path: &Path, text: &str) -> Result<Registry> {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let document =
         toml_edit::Document::parse(text).map_err(|e| failure(path, text, e.span(), e.message()))?;
     let root = document.as_table();

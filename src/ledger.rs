@@ -40,6 +40,8 @@ pub struct Tombstone {
 }
 /// The deleted event id, if `line` is a tombstone record.
 pub(crate) fn tombstone_of(line: &[u8]) -> Option<String> {
+    #[cfg(test)]
+    TOMBSTONE_PARSES.with(|n| n.set(n.get() + 1));
     serde_json::from_slice::<Tombstone>(line)
         .ok()
         .map(|t| t.deleted)
@@ -1362,6 +1364,8 @@ pub(crate) fn tombstone_unless<'a>(
 
 #[cfg(test)]
 thread_local! {
+    /// Lines tried as a tombstone by `tombstone_of` on this thread.
+    pub(crate) static TOMBSTONE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Full ledger scans made by `read_with_count` on this thread.
     pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1489,6 +1493,115 @@ mod tests {
         assert!(after.starts_with(&before));
         assert!(!after.contains(&b'x'));
         assert!(tombstones(&path).unwrap().contains("e4"));
+    }
+
+    #[test]
+    fn each_event_line_is_parsed_once_and_only_other_lines_try_a_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        for name in ["One", "Two", "Three", "Four"] {
+            s.create_project(name).unwrap();
+        }
+        let path = s.ledger_path();
+        let events = s.ledger_events().unwrap();
+        assert!(events.len() >= 4);
+        let gone = events[0].id.clone();
+        tombstone(&path, [&gone]).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"not JSON\n").unwrap();
+        drop(f);
+        TOMBSTONE_PARSES.with(|n| n.set(0));
+        let read = read_with_count(&path).unwrap();
+        // Only the tombstone line and the bad line are tried as a tombstone;
+        // none of the event lines is.
+        assert_eq!(TOMBSTONE_PARSES.with(|n| n.get()), 2);
+        assert!(read.deleted.contains(&gone));
+        assert_eq!(read.events.len(), events.len() - 1);
+        assert_eq!(read.skipped_records, 1);
+    }
+
+    #[test]
+    fn a_torn_tail_still_stops_the_read_without_a_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        s.create_project("One").unwrap();
+        let path = s.ledger_path();
+        let count = s.ledger_events().unwrap().len();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"id\":\"torn")
+            .unwrap();
+        TOMBSTONE_PARSES.with(|n| n.set(0));
+        let read = read_with_count(&path).unwrap();
+        assert_eq!(TOMBSTONE_PARSES.with(|n| n.get()), 1, "only the torn line");
+        assert_eq!(read.events.len(), count);
+        assert_eq!(read.skipped_records, 0);
+        assert!(read.deleted.is_empty());
+    }
+
+    #[test]
+    fn a_tombstone_that_appends_nothing_does_not_sync_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let id = "e1".to_string();
+        tombstone(&path, [&id]).unwrap();
+        let once = std::fs::read(&path).unwrap();
+        let known = BTreeSet::from([id.clone()]);
+        {
+            // A directory sync would fail; none is attempted when nothing is
+            // appended, whether `known` came from the caller or the file.
+            let _fault = crate::DirectorySyncFault::inject(libc::EIO);
+            tombstone(&path, [&id]).unwrap();
+            tombstone_unless(&path, [&id], Some(&known)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), once);
+            // A delete that does append still syncs, and reports the failure.
+            assert!(tombstone_unless(&path, [&"e2".to_string()], Some(&known)).is_err());
+            assert!(tombstone(&path, [&"e3".to_string()]).is_err());
+        }
+        tombstone(&path, [&"e4".to_string()]).unwrap();
+        assert!(tombstones(&path).unwrap().contains("e4"));
+    }
+
+    #[test]
+    fn plain_open_adopts_legacy_deletions_once_and_open_full_scans_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut s = Store::open(&state).unwrap();
+        s.create_project("Old").unwrap();
+        let id = s.ledger_events().unwrap()[0].id.clone();
+        drop(s);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        json["ledger_deleted"] = serde_json::json!([id]);
+        std::fs::write(&state, serde_json::to_vec(&json).unwrap()).unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        SCANS.with(|n| n.set(0));
+        let s = Store::open(&state).unwrap();
+        assert_eq!(SCANS.with(|n| n.get()), 1, "plain open scans once");
+        assert!(s.ledger_events().unwrap().is_empty());
+        drop(s);
+        let tombstone_lines = |path: &Path| {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains("\"deleted\""))
+                .count()
+        };
+        assert_eq!(tombstone_lines(&ledger), 1);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(rewritten.get("ledger_deleted").is_none());
+        // Reopening adopts nothing further.
+        SCANS.with(|n| n.set(0));
+        let s = Store::open(&state).unwrap();
+        assert_eq!(SCANS.with(|n| n.get()), 1);
+        assert!(s.ledger_events().unwrap().is_empty());
+        assert_eq!(tombstone_lines(&ledger), 1);
     }
 
     #[test]

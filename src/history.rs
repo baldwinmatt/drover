@@ -728,6 +728,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tombstone_is_not_an_incomplete_read_but_a_bad_line_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let line = serde_json::to_string(&event("kept", "run_adopted", 1)).unwrap();
+        let gone = serde_json::to_string(&event("gone", "run_adopted", 2)).unwrap();
+        let tombstone = serde_json::to_string(&crate::ledger::Tombstone {
+            deleted: "gone".into(),
+            at_ms: 3,
+        })
+        .unwrap();
+        std::fs::write(&path, format!("{line}\n{gone}\n{tombstone}\n")).unwrap();
+        let deleted = BTreeSet::from(["gone".to_string()]);
+        let history = read(&path, &deleted, "p", "w");
+        assert_eq!(history.status, HistoryStatus::Ready);
+        assert_eq!(history.entries.len(), 1);
+        std::fs::write(&path, format!("{line}\n{tombstone}\nnot json\n")).unwrap();
+        let history = read(&path, &deleted, "p", "w");
+        assert_eq!(history.status, HistoryStatus::Incomplete);
+        assert_eq!(history.entries.len(), 1);
+    }
+
+    #[test]
     fn missing_corrupt_partial_and_nonregular_history_are_explicit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.jsonl");
