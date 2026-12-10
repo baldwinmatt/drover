@@ -62,6 +62,15 @@ A machine where agent runs execute: the hub's own machine (host `local`) or a re
 **Ledger**  
 The append-only `ledger.jsonl` history of owner-visible events. It feeds history and recovery; `state.json` remains authoritative for current work.
 
+**Owner data**  
+The files the owner authors or the settings dialog edits: connection configuration, behaviour settings and the registry. Losing them loses the owner's choices.
+
+**Registry**  
+The owner's organisation of work: projects, workstreams and workflows, kept apart from the machine's record of current events.
+
+**Machine state**  
+What Drover remembers about current events on one machine. It can be deleted and rebuilt, at the cost of current work records.
+
 **Frontier**  
 The open, unblocked, unclaimed decision tickets on a map.
 
