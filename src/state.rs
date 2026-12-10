@@ -1576,7 +1576,11 @@ impl Store {
                 || crate::ledger::contains(&self.ledger_path(), id)?,
             "unknown ledger event {id}"
         );
-        crate::ledger::tombstone(&self.ledger_path(), [&id.to_string()])?;
+        crate::ledger::tombstone_unless(
+            &self.ledger_path(),
+            [&id.to_string()],
+            Some(&self.history_deleted),
+        )?;
         std::sync::Arc::make_mut(&mut self.history_deleted).insert(id.into());
         Ok(())
     }

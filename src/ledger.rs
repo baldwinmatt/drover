@@ -1210,11 +1210,21 @@ pub(crate) fn read_with_count(path: &Path) -> Result<LedgerRead> {
     }
 }
 
-fn find_record(file: &mut std::fs::File, matches: impl Fn(&str) -> bool) -> Result<bool> {
-    let mut reader = BufReader::new(file);
+pub(crate) fn contains(path: &Path, id: &str) -> Result<bool> {
+    let Some(mut file) = open_existing(path)? else {
+        return Ok(false);
+    };
+    // A plain id appears verbatim in its record, so lines without those bytes
+    // skip the JSON parse. Ids that JSON would escape are always parsed.
+    let plain = id
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
+    let needle = id.as_bytes();
+    let mut reader = BufReader::new(&mut file);
     let mut line = vec![];
     while reader.read_until(b'\n', &mut line)? != 0 {
-        if serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| matches(&e.id)) {
+        let may_match = !plain || line.windows(needle.len().max(1)).any(|w| w == needle);
+        if may_match && serde_json::from_slice::<LedgerEvent>(&line).is_ok_and(|e| e.id == id) {
             return Ok(true);
         }
         line.clear();
@@ -1222,25 +1232,42 @@ fn find_record(file: &mut std::fs::File, matches: impl Fn(&str) -> bool) -> Resu
     Ok(false)
 }
 
-pub(crate) fn contains(path: &Path, id: &str) -> Result<bool> {
-    match open_existing(path)? {
-        Some(mut file) => find_record(&mut file, |candidate| candidate == id),
-        None => Ok(false),
-    }
-}
-
+/// Make the file end on a record boundary. Reads only the final line, found by
+/// scanning backwards from the end, and syncs only if it changed the file.
 fn repair_tail(file: &mut std::fs::File) -> Result<()> {
-    file.rewind()?;
-    let mut bytes = vec![];
-    file.read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.ends_with(b"\n") {
+    use std::io::{Seek, SeekFrom};
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 {
         return Ok(());
     }
-    let begin = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    if serde_json::from_slice::<LedgerEvent>(&bytes[begin..]).is_ok() {
+    let mut last = [0u8];
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    // Scan backwards in chunks for the newline that precedes the torn line.
+    let mut begin = 0u64;
+    let mut end = len;
+    let mut chunk = vec![0u8; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let n = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk[..n])?;
+        if let Some(i) = chunk[..n].iter().rposition(|b| *b == b'\n') {
+            begin = start + i as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    let mut tail = vec![0u8; (len - begin) as usize];
+    file.seek(SeekFrom::Start(begin))?;
+    file.read_exact(&mut tail)?;
+    if serde_json::from_slice::<LedgerEvent>(&tail).is_ok() {
         file.write_all(b"\n")?;
     } else {
-        file.set_len(begin as u64)?;
+        file.set_len(begin)?;
     }
     file.sync_all()?;
     Ok(())
@@ -1283,14 +1310,36 @@ pub fn flush(path: &Path, pending: &[LedgerEvent]) -> Result<()> {
 /// Append a tombstone for each id not already tombstoned. Never rewrites the
 /// ledger: the file only grows. Returns once the records are on disk.
 pub(crate) fn tombstone<'a>(path: &Path, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    tombstone_unless(path, ids, None)
+}
+
+/// As `tombstone`, but when the caller already holds the ledger's tombstones in
+/// `known`, trust them instead of re-reading the file. A stale `known` can only
+/// cause a duplicate tombstone, which readers treat as idempotent. When every
+/// id is already tombstoned nothing is appended and nothing is synced; whenever
+/// a line is appended the file and its directory are synced as before.
+pub(crate) fn tombstone_unless<'a>(
+    path: &Path,
+    ids: impl IntoIterator<Item = &'a String>,
+    known: Option<&BTreeSet<String>>,
+) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
     let mut file = regular(options, path)?;
     still_authoritative(&file, path)?;
     repair_tail(&mut file)?;
-    let mut known = read_open(&mut file)?.deleted;
+    let on_disk;
+    let known = match known {
+        Some(known) => known,
+        None => {
+            on_disk = read_open(&mut file)?.deleted;
+            &on_disk
+        }
+    };
+    let mut added = BTreeSet::new();
+    let mut appended = false;
     for id in ids {
-        if !known.insert(id.clone()) {
+        if known.contains(id) || !added.insert(id.clone()) {
             continue;
         }
         let mut line = serde_json::to_vec(&Tombstone {
@@ -1299,6 +1348,10 @@ pub(crate) fn tombstone<'a>(path: &Path, ids: impl IntoIterator<Item = &'a Strin
         })?;
         line.push(b'\n');
         file.write_all(&line)?;
+        appended = true;
+    }
+    if !appended {
+        return Ok(());
     }
     file.sync_all()?;
     still_authoritative(&file, path)?;
@@ -1399,6 +1452,35 @@ mod tests {
         let mut again = reopened;
         again.delete_ledger_event(&id).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn tombstoning_known_ids_appends_nothing_and_a_torn_tail_is_repaired_from_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let id = "e1".to_string();
+        tombstone(&path, [&id]).unwrap();
+        let once = std::fs::read(&path).unwrap();
+        tombstone(&path, [&id]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), once);
+        let known = BTreeSet::from([id.clone(), "e2".to_string()]);
+        tombstone_unless(&path, [&id, &"e2".to_string()], Some(&known)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), once);
+        tombstone_unless(&path, [&"e3".to_string()], Some(&known)).unwrap();
+        assert!(tombstones(&path).unwrap().contains("e3"));
+        // A torn record longer than one scan chunk is truncated, earlier lines kept.
+        let before = std::fs::read(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&vec![b'x'; 20_000]).unwrap();
+        drop(f);
+        tombstone(&path, [&"e4".to_string()]).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(&before));
+        assert!(!after.contains(&b'x'));
+        assert!(tombstones(&path).unwrap().contains("e4"));
     }
 
     #[test]
