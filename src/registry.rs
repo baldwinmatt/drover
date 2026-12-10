@@ -326,10 +326,18 @@ pub(crate) fn id_of(table: &Table) -> Option<String> {
     table.get("id")?.as_str().map(str::to_string)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `render` ran on this thread, for tests of the skip.
+    pub(crate) static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The text of `existing` with `registry` applied. Entries are matched by id;
 /// each keeps its comments and any keys Drover does not own. Order follows
 /// `registry`. With no existing text, a fresh file is produced.
 pub fn render(existing: Option<&str>, registry: &Registry) -> Result<String> {
+    #[cfg(test)]
+    RENDERS.with(|n| n.set(n.get() + 1));
     let mut document: DocumentMut = existing
         .unwrap_or("")
         .parse()

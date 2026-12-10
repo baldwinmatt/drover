@@ -803,13 +803,13 @@ pub struct StateData {
     legacy_ledger_deleted: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub host_outages: std::collections::BTreeMap<String, HostOutage>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<crate::workflow::Workflow>,
     #[serde(default)]
     pub runs: Vec<Run>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Project>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workstreams: Vec<Workstream>,
     #[serde(default)]
     pub questions: Vec<Question>,
@@ -1398,26 +1398,44 @@ impl Store {
         }
     }
     fn write_state(&mut self) -> Result<()> {
-        let mut value = serde_json::to_value(&self.data)?;
         let mut registry_written = None;
         let mut registry_sync = None;
         let mut guard = self.registry.as_ref().map(|handle| handle.lock());
+        // The registry owns these; state.json keeps only live runtime identity.
+        // Moved out for the one serialization and straight back.
+        let held = guard.is_some().then(|| {
+            (
+                std::mem::take(&mut self.data.projects),
+                std::mem::take(&mut self.data.workstreams),
+                std::mem::take(&mut self.data.workflows),
+            )
+        });
+        let bytes = serde_json::to_vec_pretty(&self.data);
+        if let Some((projects, workstreams, workflows)) = held {
+            self.data.projects = projects;
+            self.data.workstreams = workstreams;
+            self.data.workflows = workflows;
+        }
+        let bytes = bytes?;
         if let Some(file) = guard.as_deref() {
-            // The registry owns these; state.json keeps only live runtime identity.
-            if let Some(object) = value.as_object_mut() {
-                for key in ["projects", "workstreams", "workflows"] {
-                    object.remove(key);
-                }
-            }
-            let text = crate::registry::render(
-                Some(&file.text),
-                &crate::registry::Registry {
-                    projects: self.data.projects.clone(),
-                    workstreams: self.data.workstreams.clone(),
-                    workflows: self.data.workflows.clone(),
-                    ..Default::default()
-                },
-            )?;
+            // Run-status saves and acks leave the registry's entries as loaded
+            // or last written: skip the clone and the render.
+            let registry_changed = self.data.projects != self.committed.projects
+                || self.data.workstreams != self.committed.workstreams
+                || self.data.workflows != self.committed.workflows;
+            let text = if registry_changed {
+                crate::registry::render(
+                    Some(&file.text),
+                    &crate::registry::Registry {
+                        projects: self.data.projects.clone(),
+                        workstreams: self.data.workstreams.clone(),
+                        workflows: self.data.workflows.clone(),
+                        ..Default::default()
+                    },
+                )?
+            } else {
+                file.text.clone()
+            };
             if text != file.text {
                 let on_disk = std::fs::read_to_string(&file.path).unwrap_or_default();
                 if on_disk != file.text {
@@ -1435,7 +1453,6 @@ impl Store {
                 registry_written = Some(text);
             }
         }
-        let bytes = serde_json::to_vec_pretty(&value)?;
         let replaced = match crate::durable::replace(
             &self.path,
             &bytes,
@@ -4212,6 +4229,23 @@ mod tests {
         assert!(text.contains("Beta work"), "{text}");
         let reopened = registry_store(dir.path(), &text).unwrap();
         assert_eq!(project_order(&reopened), ["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn a_save_that_leaves_the_registry_entries_alone_does_not_render_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = registry_store(dir.path(), REGISTRY).unwrap();
+        let run = store.create_run("w1", "claude", "/tmp", "s").unwrap();
+        let renders = || crate::registry::RENDERS.with(|n| n.get());
+        let before = renders();
+        store
+            .update_run(&run.id, |r| r.detail = "working".into())
+            .unwrap();
+        assert_eq!(renders(), before, "a run save skips the registry render");
+        store.set_project_priority("p1", Priority::Now).unwrap();
+        assert!(renders() > before, "a registry change still renders");
+        let text = std::fs::read_to_string(dir.path().join("registry.toml")).unwrap();
+        assert!(text.contains("priority"), "{text}");
     }
 
     #[test]
