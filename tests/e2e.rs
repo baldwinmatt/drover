@@ -1218,6 +1218,31 @@ fn a_bad_registry_refuses_hub_start_and_doctor_names_the_line() {
 }
 
 #[test]
+fn a_bad_config_toml_refuses_hub_start_and_doctor_names_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = "[restart]\nherdr_session = \"x\"\ncolour = 1\n";
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, bad).unwrap();
+    let mut hub = Command::new(env!("CARGO_BIN_EXE_drover"));
+    hub.args(["hub", "--state-dir"]).arg(dir.path()).args([
+        "--listen",
+        "127.0.0.1:0",
+        "--herdr-bin",
+        FAKE_HERDR,
+    ]);
+    let stderr = failed_start_stderr(&mut hub, "hub with an unknown config key");
+    assert!(stderr.contains("config.toml:3"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), bad);
+    let checks = doctor_output(&["--state-dir", dir.path().to_str().unwrap()]);
+    let check = diagnostic(&checks, "configuration files");
+    assert_eq!(check["outcome"], "fail", "{check}");
+    assert!(
+        check["detail"].as_str().unwrap().contains("config.toml:3"),
+        "{check}"
+    );
+}
+
+#[test]
 fn long_socket_path_gives_clear_error() {
     let dir = tempfile::tempdir().unwrap();
     let long = dir.path().join("x".repeat(120));

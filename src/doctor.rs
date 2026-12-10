@@ -762,6 +762,47 @@ pub fn registry_checks(dir: &Path) -> Vec<Check> {
         None,
     )]
 }
+/// Read-only check of `config.toml` and `settings.toml` with the hub's startup
+/// validation, and of a leftover failed-rollback marker. Files that do not
+/// exist are not a finding: missing means built-in defaults.
+pub fn config_checks(dir: &Path) -> Vec<Check> {
+    let layout = crate::paths::Layout::resolve_with(Some(dir.to_path_buf()), None);
+    let mut checks = Vec::new();
+    let marker = layout.state.join(crate::settings::ROLLBACK_MARKER);
+    if let Ok(detail) = std::fs::read_to_string(&marker) {
+        checks.push(result(
+            "configuration rollback",
+            Outcome::Warn,
+            format!("{} Compare config.toml, settings.toml and registry.toml with what you expect, then delete {} to clear this", detail.trim(), marker.display()),
+            "Marker left by a settings save whose rollback failed",
+            None,
+        ));
+    }
+    let toml = layout.config.join(crate::settings::CONFIG_TOML).exists()
+        || layout.config.join(crate::settings::SETTINGS_TOML).exists();
+    if !toml {
+        return checks;
+    }
+    let registry = crate::registry::RegistryHandle::open(&layout.registry_file())
+        .ok()
+        .flatten()
+        .map(|(handle, _)| handle);
+    match crate::settings::Settings::open_in(&layout.config, &layout.state, Default::default(), registry) {
+        Ok(_) => checks.push(check(
+            "configuration files",
+            true,
+            "config.toml and settings.toml parsed and validated",
+        )),
+        Err(error) => checks.push(result(
+            "configuration files",
+            Outcome::Fail,
+            format!("{error:#}. The hub will not start until this is fixed; it never rewrites a file it could not parse"),
+            "config.toml and settings.toml parsed with the hub's startup validation",
+            None,
+        )),
+    }
+    checks
+}
 pub(crate) fn connection_observation(remote: bool) -> Check {
     let mut observed = if remote {
         check("SSH spoke connection",true,"Exact configured SSH relay, spoke pin and target verified. Diagnostic copy saved no binding or SSH trust change")
@@ -847,6 +888,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     if let Some(dir) = o.state_dir.as_deref() {
         checks.extend(inspect_service_environment(dir, &o.herdr_bin).await);
         checks.extend(registry_checks(dir));
+        checks.extend(config_checks(dir));
     }
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(

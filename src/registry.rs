@@ -25,6 +25,9 @@ pub struct Registry {
     pub projects: Vec<Project>,
     pub workstreams: Vec<Workstream>,
     pub workflows: Vec<Workflow>,
+    /// Auto-close preferences written on the entries, by id. Settings owns them.
+    pub project_auto_close: BTreeMap<String, bool>,
+    pub workstream_auto_close: BTreeMap<String, bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,8 +47,6 @@ struct ProjectRecord {
     checkouts: BTreeMap<String, String>,
     #[serde(default)]
     created: u64,
-    /// Read so the key is accepted; the value is not used until settings move here.
-    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     auto_close: Option<bool>,
 }
@@ -64,8 +65,6 @@ struct WorkstreamRecord {
     archive: Option<crate::lifecycle::Archive>,
     #[serde(default)]
     created: u64,
-    /// Read so the key is accepted; the value is not used until settings move here.
-    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     auto_close: Option<bool>,
 }
@@ -133,11 +132,11 @@ const SECTIONS: [(&str, &[&str]); 3] = [
     ),
 ];
 
-fn line_of(text: &str, offset: usize) -> usize {
+pub(crate) fn line_of(text: &str, offset: usize) -> usize {
     text[..offset.min(text.len())].matches('\n').count() + 1
 }
 
-fn failure(
+pub(crate) fn failure(
     path: &Path,
     text: &str,
     span: Option<std::ops::Range<usize>>,
@@ -213,6 +212,9 @@ pub fn parse(path: &Path, text: &str) -> Result<Registry> {
             match name {
                 "projects" => {
                     let r: ProjectRecord = toml_edit::de::from_str(&one).map_err(reason)?;
+                    if let Some(on) = r.auto_close {
+                        registry.project_auto_close.insert(r.id.clone(), on);
+                    }
                     registry.projects.push(Project {
                         archive: r.archive,
                         default_host: r.default_host,
@@ -226,6 +228,9 @@ pub fn parse(path: &Path, text: &str) -> Result<Registry> {
                 }
                 "workstreams" => {
                     let r: WorkstreamRecord = toml_edit::de::from_str(&one).map_err(reason)?;
+                    if let Some(on) = r.auto_close {
+                        registry.workstream_auto_close.insert(r.id.clone(), on);
+                    }
                     registry.workstreams.push(Workstream {
                         archive: r.archive,
                         id: r.id,
@@ -269,16 +274,23 @@ pub fn load(path: &Path) -> Result<Option<(Registry, String)>> {
     Ok(Some((registry, text)))
 }
 
-fn record_table<T: Serialize>(record: &T) -> Result<Table> {
+pub(crate) fn record_table<T: Serialize>(record: &T) -> Result<Table> {
     Ok(toml_edit::ser::to_document(record)?.into_table())
 }
 
-fn bare(value: &Value) -> String {
+pub(crate) fn bare(value: &Value) -> String {
     value.clone().decorated("", "").to_string()
 }
 
 /// Make `table` hold `wanted`'s values for the keys Drover owns, in place.
-fn merge_table(table: &mut Table, wanted: &Table, owned: &[&str]) {
+/// A key missing from a hand-written table is not added back when `wanted`
+/// holds its default (`defaults` is `(key, value text)` pairs).
+pub(crate) fn merge_table(
+    table: &mut Table,
+    wanted: &Table,
+    owned: &[&str],
+    defaults: &[(&str, &str)],
+) {
     for key in owned {
         match (wanted.get(key), table.get(key)) {
             (Some(new), Some(old)) => {
@@ -293,14 +305,11 @@ fn merge_table(table: &mut Table, wanted: &Table, owned: &[&str]) {
                     table.insert(key, new.clone());
                 }
             }
-            // A hand-written entry may leave defaults out; do not add them back.
             (Some(new), None) => {
-                let default = new.as_value().map(bare).is_some_and(|v| {
-                    matches!(
-                        (*key, v.as_str()),
-                        ("slug", "\"\"") | ("priority", "\"next\"") | ("created", "0")
-                    )
-                });
+                let default = new
+                    .as_value()
+                    .map(bare)
+                    .is_some_and(|v| defaults.contains(&(*key, v.as_str())));
                 if !default {
                     table.insert(key, new.clone());
                 }
@@ -313,7 +322,7 @@ fn merge_table(table: &mut Table, wanted: &Table, owned: &[&str]) {
     }
 }
 
-fn id_of(table: &Table) -> Option<String> {
+pub(crate) fn id_of(table: &Table) -> Option<String> {
     table.get("id")?.as_str().map(str::to_string)
 }
 
@@ -390,36 +399,129 @@ pub fn render(existing: Option<&str>, registry: &Registry) -> Result<String> {
         if wanted.is_empty() && document.get(name).is_none() {
             continue;
         }
-        let mut old: BTreeMap<String, Table> = BTreeMap::new();
-        if let Some(existing) = document
-            .get_mut(name)
-            .and_then(Item::as_array_of_tables_mut)
-        {
-            while !existing.is_empty() {
-                let table = existing.remove(0);
-                if let Some(id) = id_of(&table) {
-                    old.insert(id, table);
-                }
+        rebuild_array(&mut document, name, wanted, owned, REGISTRY_DEFAULTS)?;
+    }
+    Ok(document.to_string())
+}
+
+const REGISTRY_DEFAULTS: &[(&str, &str)] =
+    &[("slug", "\"\""), ("priority", "\"next\""), ("created", "0")];
+
+/// Replace the array of tables `name` with `wanted`, matched by `id`. Each
+/// existing entry keeps its comments and unowned keys; order follows `wanted`.
+pub(crate) fn rebuild_array(
+    document: &mut DocumentMut,
+    name: &str,
+    wanted: Vec<Table>,
+    owned: &[&str],
+    defaults: &[(&str, &str)],
+) -> Result<()> {
+    let mut old: BTreeMap<String, Table> = BTreeMap::new();
+    if let Some(existing) = document
+        .get_mut(name)
+        .and_then(Item::as_array_of_tables_mut)
+    {
+        while !existing.is_empty() {
+            let table = existing.remove(0);
+            if let Some(id) = id_of(&table) {
+                old.insert(id, table);
             }
-        } else if document.get(name).is_some() {
-            bail!("`{name}` is not an array of tables");
-        } else {
-            document.insert(name, Item::ArrayOfTables(Default::default()));
         }
-        let rebuilt = document
+    } else if document.get(name).is_some() {
+        bail!("`{name}` is not an array of tables");
+    } else {
+        document.insert(name, Item::ArrayOfTables(Default::default()));
+    }
+    let rebuilt = document
+        .get_mut(name)
+        .and_then(Item::as_array_of_tables_mut)
+        .context("section vanished")?;
+    for new in wanted {
+        let id = id_of(&new).context("a record has no id")?;
+        let mut table = old.remove(&id).unwrap_or_default();
+        merge_table(&mut table, &new, owned, defaults);
+        // Parsed tables keep their old document position; emit in our order.
+        table.set_position(None);
+        rebuilt.push(table);
+    }
+    Ok(())
+}
+
+/// `text` with `auto_close` set on the entries named in the maps and removed
+/// from every other entry. Nothing else in the file changes.
+pub fn set_auto_close(
+    text: &str,
+    projects: &BTreeMap<String, bool>,
+    workstreams: &BTreeMap<String, bool>,
+) -> Result<String> {
+    let mut document: DocumentMut = text.parse().context("registry.toml does not parse")?;
+    for (name, wanted) in [("projects", projects), ("workstreams", workstreams)] {
+        let Some(tables) = document
             .get_mut(name)
             .and_then(Item::as_array_of_tables_mut)
-            .context("registry section vanished")?;
-        for new in wanted {
-            let id = id_of(&new).context("a registry record has no id")?;
-            let mut table = old.remove(&id).unwrap_or_default();
-            merge_table(&mut table, &new, owned);
-            // Parsed tables keep their old document position; emit in our order.
-            table.set_position(None);
-            rebuilt.push(table);
+        else {
+            continue;
+        };
+        for table in tables.iter_mut() {
+            let wanted = id_of(table).and_then(|id| wanted.get(&id).copied());
+            match (wanted, table.get("auto_close").and_then(Item::as_bool)) {
+                (Some(new), Some(old)) if new == old => {}
+                (Some(new), Some(_)) => {
+                    let decor = table["auto_close"].as_value().map(|v| v.decor().clone());
+                    let mut value = Value::from(new);
+                    if let Some(decor) = decor {
+                        *value.decor_mut() = decor;
+                    }
+                    table.insert("auto_close", Item::Value(value));
+                }
+                (Some(new), None) => {
+                    table.insert("auto_close", toml_edit::value(new));
+                }
+                (None, Some(_)) => {
+                    table.remove("auto_close");
+                }
+                (None, None) => {}
+            }
         }
     }
     Ok(document.to_string())
+}
+
+/// The registry file shared by the store (entries) and settings (auto-close):
+/// the path and the exact text last read or written.
+#[derive(Clone)]
+pub struct RegistryHandle(std::sync::Arc<std::sync::Mutex<RegistryFile>>);
+
+impl std::fmt::Debug for RegistryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegistryHandle")
+    }
+}
+
+pub struct RegistryFile {
+    pub path: std::path::PathBuf,
+    pub text: String,
+}
+
+impl RegistryHandle {
+    /// Load `path` if it exists. A file that does not parse is an error.
+    pub fn open(path: &Path) -> Result<Option<(Self, Registry)>> {
+        Ok(load(path)?.map(|(registry, text)| {
+            let file = RegistryFile {
+                path: path.to_path_buf(),
+                text,
+            };
+            (
+                Self(std::sync::Arc::new(std::sync::Mutex::new(file))),
+                registry,
+            )
+        }))
+    }
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, RegistryFile> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[cfg(test)]

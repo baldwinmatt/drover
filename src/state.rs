@@ -1073,19 +1073,13 @@ fn check_prompt_text(content: &str) -> Result<()> {
     Ok(())
 }
 
-/// The registry file in use and the exact text last read or written.
-struct RegistryFile {
-    path: PathBuf,
-    text: String,
-}
-
 pub struct Store {
     path: PathBuf,
     /// Where `ledger.jsonl` lives; beside `state.json` unless set.
     ledger_override: Option<PathBuf>,
     /// `registry.toml` when it exists: it then owns projects, workstreams and
     /// workflows, and `state.json` stops carrying them.
-    registry: Option<RegistryFile>,
+    registry: Option<crate::registry::RegistryHandle>,
     committed: StateData,
     ledger_purge_error: Option<String>,
     /// In memory only: set while the last state write landed but its directory
@@ -1176,6 +1170,19 @@ impl Store {
     /// projects, workstreams and workflows from it instead of `state.json`.
     /// An invalid registry refuses to open and is never rewritten.
     pub fn open_with_registry(path: impl Into<PathBuf>, registry: Option<PathBuf>) -> Result<Self> {
+        let loaded = match registry {
+            Some(path) => crate::registry::RegistryHandle::open(&path)?,
+            None => None,
+        };
+        Self::open_with_handle(path, loaded)
+    }
+
+    /// As [`Store::open_with_registry`] with the registry already loaded, so
+    /// settings can share the same file handle.
+    pub fn open_with_handle(
+        path: impl Into<PathBuf>,
+        loaded: Option<(crate::registry::RegistryHandle, crate::registry::Registry)>,
+    ) -> Result<Self> {
         let path = path.into();
         let mut data: StateData = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1183,9 +1190,11 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateData::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let registry = match registry {
-            Some(path) => match crate::registry::load(&path)? {
-                Some((loaded, text)) => {
+        let registry = match loaded {
+            Some((handle, loaded)) => {
+                let registry_path = handle.lock().path.clone();
+                {
+                    let path = &registry_path;
                     let missing: Vec<&str> = data
                         .projects
                         .iter()
@@ -1215,10 +1224,9 @@ impl Store {
                     data.projects = loaded.projects;
                     data.workstreams = loaded.workstreams;
                     data.workflows = loaded.workflows;
-                    Some(RegistryFile { path, text })
                 }
-                None => None,
-            },
+                Some(handle)
+            }
             None => None,
         };
         if data.ledger_pending_purges.is_none() && !data.ledger_deleted.is_empty() {
@@ -1387,7 +1395,8 @@ impl Store {
         let mut value = serde_json::to_value(&self.data)?;
         let mut registry_written = None;
         let mut registry_sync = None;
-        if let Some(file) = &self.registry {
+        let mut guard = self.registry.as_ref().map(|handle| handle.lock());
+        if let Some(file) = guard.as_deref() {
             // The registry owns these; state.json keeps only live runtime identity.
             if let Some(object) = value.as_object_mut() {
                 for key in ["projects", "workstreams", "workflows"] {
@@ -1400,6 +1409,7 @@ impl Store {
                     projects: self.data.projects.clone(),
                     workstreams: self.data.workstreams.clone(),
                     workflows: self.data.workflows.clone(),
+                    ..Default::default()
                 },
             )?;
             if text != file.text {
@@ -1428,7 +1438,7 @@ impl Store {
             Ok(replaced) => replaced,
             Err(error) => {
                 // Put the registry back so the two files still agree.
-                if let (Some(file), Some(_)) = (&self.registry, &registry_written) {
+                if let (Some(file), Some(_)) = (guard.as_deref(), &registry_written) {
                     if let Err(restore) = crate::durable::replace(
                         &file.path,
                         file.text.as_bytes(),
@@ -1443,7 +1453,7 @@ impl Store {
                 return Err(error);
             }
         };
-        if let (Some(file), Some(text)) = (&mut self.registry, registry_written) {
+        if let (Some(file), Some(text)) = (guard.as_deref_mut(), registry_written) {
             file.text = text;
         }
         // The rename landed, so disk now holds the new state. Rolling memory

@@ -15,3 +15,15 @@ The current CLI-selected state directory is authoritative. A proposed migration 
 Project auto-close preferences default to off; workstreams inherit unless explicitly overridden. These are eligibility preferences, never an implicit archive or delete. Deleted-scope preferences are ignored and omitted from Settings, and the next successful settings save removes those orphan entries. Deleting state does not claim an atomic transaction across both state and configuration files.
 
 Settings runs [structured host diagnostics](diagnostics.md) for Local or a selected configured host, with separate Pass/Fail/Warn/Unable totals, exact target/context, observation age and explicit Re-check. CLI diagnostics remain available through `drover doctor --socket <hub-socket>`, using the daemon socket printed at startup; `--state-dir` explicitly includes service environment metadata. No credentials are read or changed by saving settings.
+
+## TOML files
+
+When `config.toml` or `settings.toml` exists beside `state.json` (the owner-data directory), Drover reads those instead of `config.json`; without either, `config.json` keeps working.
+
+- `config.toml` holds how Drover connects: `[[hosts]]` (`id`, `target`, optional `herdr_target`), `local_target` with `local_target_selected`, and `[restart]` (`listen`, `herdr_bin`, `herdr_session`, `ssh_bin`, `remote_drover`, `spoke_socket`). `restart.state_dir` no longer exists.
+- `settings.toml` holds how it behaves: `[defaults]` (`agent_kind`, `cli`, `model`, `instructions`, `host`). The settings dialog edits this file.
+- Auto-close preferences are stored as `auto_close = true|false` on the project or workstream entry in `registry.toml`, so deleting the scope deletes its preference.
+- A missing file means built-in defaults. Unknown keys are errors, except the reserved names `jobs`, `web_tunnel` and `ledger_backup`, which are accepted and preserved untouched.
+- Files are read only at startup. A parse or validation error refuses start with the file, line and reason (`drover doctor` runs the same check). No file stores a revision: the hub keeps one in-memory revision for all files, set at load and bumped per save, and a stale dialog is refused until you reload.
+- Saves rewrite only the files that changed, each atomically (temp file, fsync, rename, fsync of the directory), in the order `settings.toml`, `registry.toml`, `config.toml`, editing in place so your comments and ordering survive. If a later write fails, the earlier files are restored to their prior bytes and the save reports failure. If that restore also fails, the hub keeps its old in-memory settings, reports it, and leaves a `config-rollback-failed` marker in the state directory that `drover doctor` flags. There is no cross-file transaction: check the files if you see that warning.
+- Hand edits made while the hub runs are not loaded until restart, and a save refuses to overwrite a changed `registry.toml`.

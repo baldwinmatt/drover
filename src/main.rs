@@ -414,6 +414,9 @@ async fn main() -> Result<()> {
             let mut layout = drover::paths::Layout::resolve(state_dir);
             let state_dir = drover::startup::directory(&layout.state)?;
             // Derive every path from the directory the hub actually locks.
+            if layout.config == layout.state {
+                layout.config = state_dir.clone();
+            }
             if layout.share == layout.state {
                 layout.share = state_dir.clone();
             }
@@ -423,7 +426,13 @@ async fn main() -> Result<()> {
                 drover::service::hub_installation(&state_dir, service_generation.as_deref())?;
             // The CLI-selected directory is authoritative. A stored destination is
             // migration guidance, never an automatic redirect of durable state.
-            let settings = drover::settings::Settings::open(&state_dir, flags)?;
+            let registry = drover::registry::RegistryHandle::open(&layout.registry_file())?;
+            let settings = drover::settings::Settings::open_in(
+                &layout.config,
+                &state_dir,
+                flags,
+                registry.as_ref().map(|(handle, _)| handle.clone()),
+            )?;
             let config = settings.effective();
             let remotes = config
                 .hosts
@@ -456,11 +465,8 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("binding {listen}"))?;
             let token = load_or_create_token(&state::auth_token_path(&state_dir))?;
-            let store = state::Store::open_with_registry(
-                state::state_path(&state_dir),
-                Some(layout.registry_file()),
-            )?
-            .with_ledger_path(layout.ledger_file());
+            let store = state::Store::open_with_handle(state::state_path(&state_dir), registry)?
+                .with_ledger_path(layout.ledger_file());
             let mcp = daemon::McpSetup {
                 exe: std::env::current_exe().context("finding the drover executable")?,
                 socket: std::fs::canonicalize(&socket)?,

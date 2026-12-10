@@ -283,29 +283,91 @@ pub struct View {
 }
 #[derive(Debug)]
 pub struct Settings {
+    /// `config.json` in the legacy layout; unused when `storage` is TOML.
     pub path: PathBuf,
+    storage: Storage,
     pub document: Document,
     pub flags: Overrides,
     pub active_restart: Restart,
     pub state_dir: PathBuf,
 }
+/// Where the owner's configuration is stored.
+#[derive(Debug)]
+enum Storage {
+    /// One `config.json` holding everything (the legacy layout).
+    Json,
+    /// `config.toml` and `settings.toml`, with auto-close preferences on the
+    /// registry's entries. Chosen when either TOML file exists.
+    Toml {
+        config: PathBuf,
+        settings: PathBuf,
+        registry: Option<crate::registry::RegistryHandle>,
+    },
+}
+/// Marker left in the state directory when a failed save could not be undone.
+pub const ROLLBACK_MARKER: &str = "config-rollback-failed";
+
 impl Settings {
     pub fn open(dir: &Path, flags: Overrides) -> Result<Self> {
-        let path = dir.join("config.json");
-        let document = match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice::<Document>(&bytes).context("reading config.json")?
+        Self::open_in(dir, dir, flags, None)
+    }
+    /// Open configuration from `config_dir` (owner data). Files are read only
+    /// here; the hub is their sole writer afterwards.
+    pub fn open_in(
+        config_dir: &Path,
+        state_dir: &Path,
+        flags: Overrides,
+        registry: Option<crate::registry::RegistryHandle>,
+    ) -> Result<Self> {
+        let config_toml = config_dir.join(CONFIG_TOML);
+        let settings_toml = config_dir.join(SETTINGS_TOML);
+        let toml = config_toml.exists() || settings_toml.exists();
+        let path = config_dir.join("config.json");
+        let (document, storage) = if toml {
+            let mut config = Config::default();
+            if let Some(text) = read_text(&config_toml)? {
+                parse_config_toml(&config_toml, &text, &mut config)?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Document::default(),
-            Err(e) => return Err(e.into()),
+            if let Some(text) = read_text(&settings_toml)? {
+                config.defaults = parse_settings_toml(&settings_toml, &text)?;
+            }
+            if let Some(handle) = &registry {
+                let file = handle.lock();
+                let parsed = crate::registry::parse(&file.path, &file.text)?;
+                config.project_auto_close = parsed.project_auto_close;
+                config.workstream_auto_close = parsed.workstream_auto_close;
+            }
+            (
+                Document {
+                    revision: 0,
+                    config,
+                },
+                Storage::Toml {
+                    config: config_toml,
+                    settings: settings_toml,
+                    registry,
+                },
+            )
+        } else {
+            let document = match std::fs::read(&path) {
+                Ok(bytes) => {
+                    serde_json::from_slice::<Document>(&bytes).context("reading config.json")?
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Document::default(),
+                Err(e) => return Err(e.into()),
+            };
+            (document, Storage::Json)
         };
-        let active = flags.validate(&document.config)?;
+        let active = flags
+            .validate(&document.config)
+            .context("invalid configuration")?;
         Ok(Self {
             path,
+            storage,
             document,
             flags,
             active_restart: active.restart,
-            state_dir: dir.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
         })
     }
     pub fn effective(&self) -> Config {
@@ -390,7 +452,10 @@ impl Settings {
                 .context("settings revision exhausted")?,
             config,
         };
-        write(&self.path, &next)?;
+        match &self.storage {
+            Storage::Json => write(&self.path, &next)?,
+            Storage::Toml { .. } => self.write_toml(&next.config)?,
+        }
         self.document = next;
         Ok(())
     }
@@ -437,9 +502,525 @@ fn write(path: &Path, value: &Document) -> Result<()> {
     Ok(())
 }
 
+pub const CONFIG_TOML: &str = "config.toml";
+pub const SETTINGS_TOML: &str = "settings.toml";
+
+fn read_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostToml {
+    id: String,
+    target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    herdr_target: Option<HerdrTarget>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RestartToml {
+    listen: SocketAddr,
+    herdr_bin: String,
+    herdr_session: String,
+    ssh_bin: String,
+    remote_drover: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spoke_socket: Option<String>,
+}
+impl Default for RestartToml {
+    fn default() -> Self {
+        Restart::default().into()
+    }
+}
+impl From<Restart> for RestartToml {
+    fn from(r: Restart) -> Self {
+        Self {
+            listen: r.listen,
+            herdr_bin: r.herdr_bin,
+            herdr_session: r.herdr_session,
+            ssh_bin: r.ssh_bin,
+            remote_drover: r.remote_drover,
+            spoke_socket: r.spoke_socket,
+        }
+    }
+}
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ConfigIn {
+    local_target: Option<HerdrTarget>,
+    local_target_selected: bool,
+    hosts: Vec<HostToml>,
+    restart: RestartToml,
+    jobs: Option<serde::de::IgnoredAny>,
+    web_tunnel: Option<serde::de::IgnoredAny>,
+    ledger_backup: Option<serde::de::IgnoredAny>,
+}
+#[derive(Serialize)]
+struct ConfigOut {
+    local_target_selected: bool,
+    local_target: Option<HerdrTarget>,
+    restart: RestartToml,
+    hosts: Vec<HostToml>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SettingsIn {
+    defaults: LaunchDefaults,
+    jobs: Option<serde::de::IgnoredAny>,
+    web_tunnel: Option<serde::de::IgnoredAny>,
+    ledger_backup: Option<serde::de::IgnoredAny>,
+}
+#[derive(Serialize)]
+struct SettingsOut<'a> {
+    defaults: &'a LaunchDefaults,
+}
+
+fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T> {
+    toml_edit::de::from_str(text)
+        .map_err(|e| crate::registry::failure(path, text, e.span(), e.message()))
+}
+
+fn parse_config_toml(path: &Path, text: &str, config: &mut Config) -> Result<()> {
+    let parsed: ConfigIn = parse_toml(path, text)?;
+    // Reserved names (`jobs`, `web_tunnel`, `ledger_backup`) are read so they are accepted; they have no effect yet.
+    let _ = (&parsed.jobs, &parsed.web_tunnel, &parsed.ledger_backup);
+    config.local_target = parsed.local_target;
+    config.local_target_selected = parsed.local_target_selected;
+    config.restart = Restart {
+        listen: parsed.restart.listen,
+        herdr_bin: parsed.restart.herdr_bin,
+        herdr_session: parsed.restart.herdr_session,
+        ssh_bin: parsed.restart.ssh_bin,
+        remote_drover: parsed.restart.remote_drover,
+        spoke_socket: parsed.restart.spoke_socket,
+        state_dir: None,
+    };
+    let document = toml_edit::Document::parse(text).ok();
+    let spans: Vec<_> = document
+        .as_ref()
+        .and_then(|d| d.get("hosts")?.as_array_of_tables())
+        .map(|tables| tables.iter().map(|t| t.span()).collect())
+        .unwrap_or_default();
+    for (index, host) in parsed.hosts.into_iter().enumerate() {
+        let span = spans.get(index).cloned().flatten();
+        ensure_host_id(path, text, span.clone(), &host.id)?;
+        if config
+            .hosts
+            .insert(
+                host.id.clone(),
+                Host {
+                    target: host.target,
+                    herdr_target: host.herdr_target,
+                },
+            )
+            .is_some()
+        {
+            return Err(crate::registry::failure(
+                path,
+                text,
+                span,
+                &format!("duplicate host id `{}`", host.id),
+            ));
+        }
+    }
+    Ok(())
+}
+fn ensure_host_id(
+    path: &Path,
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+    id: &str,
+) -> Result<()> {
+    if id.trim().is_empty() {
+        return Err(crate::registry::failure(
+            path,
+            text,
+            span,
+            "a host has an empty `id`",
+        ));
+    }
+    Ok(())
+}
+fn parse_settings_toml(path: &Path, text: &str) -> Result<LaunchDefaults> {
+    let parsed: SettingsIn = parse_toml(path, text)?;
+    let _ = (&parsed.jobs, &parsed.web_tunnel, &parsed.ledger_backup);
+    Ok(parsed.defaults)
+}
+
+fn section(
+    document: &mut toml_edit::DocumentMut,
+    key: &str,
+    wanted: Option<toml_edit::Table>,
+    owned: &[&str],
+    defaults: &[(&str, &str)],
+) -> Result<()> {
+    let Some(wanted) = wanted else {
+        document.remove(key);
+        return Ok(());
+    };
+    let existed = document.get(key).is_some();
+    let mut table = match document.get(key) {
+        Some(item) => item
+            .as_table()
+            .cloned()
+            .with_context(|| format!("`{key}` must be a table"))?,
+        None => toml_edit::Table::new(),
+    };
+    crate::registry::merge_table(&mut table, &wanted, owned, defaults);
+    if existed || !table.is_empty() {
+        document.insert(key, toml_edit::Item::Table(table));
+    }
+    Ok(())
+}
+
+fn render_config_toml(existing: &str, config: &Config) -> Result<String> {
+    let mut document: toml_edit::DocumentMut =
+        existing.parse().context("config.toml does not parse")?;
+    let out = ConfigOut {
+        local_target_selected: config.local_target_selected,
+        local_target: config.local_target.clone(),
+        restart: config.restart.clone().into(),
+        hosts: config
+            .hosts
+            .iter()
+            .map(|(id, host)| HostToml {
+                id: id.clone(),
+                target: host.target.clone(),
+                herdr_target: host.herdr_target.clone(),
+            })
+            .collect(),
+    };
+    let wanted = toml_edit::ser::to_document(&out)?.into_table();
+    crate::registry::merge_table(
+        document.as_table_mut(),
+        &wanted,
+        &["local_target_selected"],
+        &[("local_target_selected", "false")],
+    );
+    let table_of = |key: &str| wanted.get(key).and_then(|i| i.clone().into_table().ok());
+    section(
+        &mut document,
+        "local_target",
+        table_of("local_target"),
+        &["backend", "session", "socket", "machine"],
+        &[],
+    )?;
+    let restart_defaults = toml_edit::ser::to_document(&RestartToml::default())?.into_table();
+    let defaults: Vec<(String, String)> = restart_defaults
+        .iter()
+        .filter_map(|(k, v)| Some((k.to_string(), crate::registry::bare(v.as_value()?))))
+        .collect();
+    let defaults: Vec<(&str, &str)> = defaults
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    section(
+        &mut document,
+        "restart",
+        table_of("restart"),
+        &[
+            "listen",
+            "herdr_bin",
+            "herdr_session",
+            "ssh_bin",
+            "remote_drover",
+            "spoke_socket",
+        ],
+        &defaults,
+    )?;
+    let hosts = wanted
+        .get("hosts")
+        .and_then(|i| i.clone().into_array_of_tables().ok())
+        .map(|t| t.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if !hosts.is_empty() || document.get("hosts").is_some() {
+        crate::registry::rebuild_array(
+            &mut document,
+            "hosts",
+            hosts,
+            &["id", "target", "herdr_target"],
+            &[],
+        )?;
+    }
+    Ok(document.to_string())
+}
+
+fn render_settings_toml(existing: &str, defaults: &LaunchDefaults) -> Result<String> {
+    let mut document: toml_edit::DocumentMut =
+        existing.parse().context("settings.toml does not parse")?;
+    let wanted = toml_edit::ser::to_document(&SettingsOut { defaults })?.into_table();
+    let base = toml_edit::ser::to_document(&SettingsOut {
+        defaults: &LaunchDefaults::default(),
+    })?
+    .into_table();
+    let base: Vec<(String, String)> = base
+        .get("defaults")
+        .and_then(|i| i.clone().into_table().ok())
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| Some((k.to_string(), crate::registry::bare(v.as_value()?))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let base: Vec<(&str, &str)> = base.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    section(
+        &mut document,
+        "defaults",
+        wanted
+            .get("defaults")
+            .and_then(|i| i.clone().into_table().ok()),
+        &["agent_kind", "cli", "model", "instructions", "host"],
+        &base,
+    )?;
+    Ok(document.to_string())
+}
+
+impl Settings {
+    /// Save `config` to the TOML files: only changed files are rewritten, each
+    /// atomically, in the order settings, registry, config. A later failure
+    /// restores the earlier files' prior bytes. No cross-file transaction is
+    /// claimed: if a restore fails too, a marker is left for doctor and the
+    /// in-memory settings stay as they were.
+    fn write_toml(&self, config: &Config) -> Result<()> {
+        let Storage::Toml {
+            config: config_path,
+            settings: settings_path,
+            registry,
+        } = &self.storage
+        else {
+            unreachable!("write_toml needs TOML storage");
+        };
+        struct Step {
+            path: PathBuf,
+            prior: Option<Vec<u8>>,
+            next: String,
+        }
+        let mut steps: Vec<Step> = Vec::new();
+        fn plan(
+            steps: &mut Vec<Step>,
+            path: &Path,
+            render: &dyn Fn(&str) -> Result<String>,
+        ) -> Result<()> {
+            let prior = read_text(path)?;
+            let next = render(prior.as_deref().unwrap_or(""))?;
+            let empty_new = prior.is_none() && next.trim().is_empty();
+            if !empty_new && prior.as_deref() != Some(next.as_str()) {
+                steps.push(Step {
+                    path: path.to_path_buf(),
+                    prior: prior.map(String::into_bytes),
+                    next,
+                });
+            }
+            Ok(())
+        }
+        plan(&mut steps, settings_path, &|text| {
+            render_settings_toml(text, &config.defaults)
+        })?;
+        let mut registry_text = None;
+        match registry {
+            Some(handle) => {
+                let file = handle.lock();
+                let on_disk = std::fs::read_to_string(&file.path).unwrap_or_default();
+                ensure!(
+                    on_disk == file.text,
+                    "{} changed while the hub was running; restart the hub to load it. Nothing was saved",
+                    file.path.display()
+                );
+                let next = crate::registry::set_auto_close(
+                    &file.text,
+                    &config.project_auto_close,
+                    &config.workstream_auto_close,
+                )?;
+                if next != file.text {
+                    steps.push(Step {
+                        path: file.path.clone(),
+                        prior: Some(file.text.clone().into_bytes()),
+                        next: next.clone(),
+                    });
+                    registry_text = Some(next);
+                }
+            }
+            None => ensure!(
+                config.project_auto_close.is_empty() && config.workstream_auto_close.is_empty(),
+                "auto-close preferences are stored in registry.toml, which does not exist"
+            ),
+        }
+        plan(&mut steps, config_path, &|text| {
+            render_config_toml(text, config)
+        })?;
+        let mut written: Vec<usize> = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let landed = crate::durable::replace(
+                &step.path,
+                step.next.as_bytes(),
+                crate::durable::Temp::Fixed("toml.tmp"),
+            )
+            .and_then(|replaced| replaced.require_synced());
+            if let Err(error) = landed {
+                // The failing step may have landed before its sync failed.
+                written.push(index);
+                let mut failed = Vec::new();
+                for &done in written.iter().rev() {
+                    let step = &steps[done];
+                    let restored = match &step.prior {
+                        Some(bytes) => crate::durable::replace(
+                            &step.path,
+                            bytes,
+                            crate::durable::Temp::Fixed("toml.tmp"),
+                        )
+                        .and_then(|r| r.require_synced()),
+                        None => std::fs::remove_file(&step.path)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|()| crate::sync_parent(&step.path)),
+                    };
+                    if let Err(restore) = restored {
+                        failed.push(format!("{}: {restore:#}", step.path.display()));
+                    }
+                }
+                if !failed.is_empty() {
+                    let detail = failed.join("; ");
+                    let _ = std::fs::write(
+                        self.state_dir.join(ROLLBACK_MARKER),
+                        format!("A settings save failed and could not be undone: {detail}\n"),
+                    );
+                    return Err(error.context(format!(
+                        "settings save failed and rollback failed ({detail}); the configuration files may disagree, restart the hub and run drover doctor"
+                    )));
+                }
+                return Err(error);
+            }
+            written.push(index);
+        }
+        if let (Some(text), Some(handle)) = (registry_text, registry) {
+            handle.lock().text = text;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn toml_dir(config: &str, settings: Option<&str>, registry: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_TOML), config).unwrap();
+        if let Some(text) = settings {
+            std::fs::write(dir.path().join(SETTINGS_TOML), text).unwrap();
+        }
+        if let Some(text) = registry {
+            std::fs::write(dir.path().join("registry.toml"), text).unwrap();
+        }
+        dir
+    }
+    fn open_toml(dir: &Path) -> Result<Settings> {
+        let registry = crate::registry::RegistryHandle::open(&dir.join("registry.toml"))?;
+        Settings::open_in(dir, dir, Default::default(), registry.map(|(h, _)| h))
+    }
+
+    #[test]
+    fn toml_files_load_and_a_save_keeps_comments_and_reserved_names() {
+        let dir = toml_dir(
+            "# how I connect\n[restart]\nherdr_session = \"mine\"   # session\n\n[jobs]\nnightly = true\n\n[[hosts]]\nid = \"linux\"\ntarget = \"me@box\"\n",
+            Some("[defaults]\ncli = \"claude\"\n"),
+            None,
+        );
+        let mut settings = open_toml(dir.path()).unwrap();
+        assert_eq!(settings.document.config.restart.herdr_session, "mine");
+        assert_eq!(settings.document.config.hosts["linux"].target, "me@box");
+        let mut config = settings.document.config.clone();
+        config.defaults.agent_kind = AgentKind::Research;
+        config.hosts.get_mut("linux").unwrap().target = "me@other".into();
+        settings.save(0, config).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(CONFIG_TOML)).unwrap();
+        assert!(saved.starts_with("# how I connect"), "{saved}");
+        assert!(
+            saved.contains("herdr_session = \"mine\"   # session"),
+            "{saved}"
+        );
+        assert!(saved.contains("[jobs]\nnightly = true"), "{saved}");
+        assert!(saved.contains("target = \"me@other\""), "{saved}");
+        let defaults = std::fs::read_to_string(dir.path().join(SETTINGS_TOML)).unwrap();
+        assert!(defaults.contains("agent_kind = \"research\""), "{defaults}");
+        let again = open_toml(dir.path()).unwrap();
+        assert_eq!(
+            again.document.config.defaults.agent_kind,
+            AgentKind::Research
+        );
+        assert!(!dir.path().join("config.json").exists());
+    }
+
+    #[test]
+    fn a_missing_toml_means_defaults_and_bad_files_name_file_and_line() {
+        let dir = toml_dir("", None, None);
+        std::fs::remove_file(dir.path().join(CONFIG_TOML)).unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_TOML),
+            "[defaults]\ncli = \"claude\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            open_toml(dir.path()).unwrap().document.config.restart,
+            Restart::default()
+        );
+        for (text, needle) in [
+            (
+                "[restart]\nherdr_bin = \"herdr\"\ncolour = 1\n",
+                "config.toml:3",
+            ),
+            ("[restart]\nstate_dir = \"/x\"\n", "config.toml:2"),
+            (
+                "[[hosts]]\nid = \"a\"\ntarget = \"t\"\n\n[[hosts]]\nid = \"a\"\ntarget = \"u\"\n",
+                "config.toml:5",
+            ),
+        ] {
+            let dir = toml_dir(text, None, None);
+            let error = format!("{:#}", open_toml(dir.path()).unwrap_err());
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        let dir = toml_dir("[restart]\nlisten = \"0.0.0.0:1\"\n", None, None);
+        let error = format!("{:#}", open_toml(dir.path()).unwrap_err());
+        assert!(error.contains("loopback"), "{error}");
+    }
+
+    #[test]
+    fn auto_close_lives_on_registry_entries_and_a_failed_save_restores_earlier_files() {
+        let registry = "[[projects]]\nid = \"p1\"\nname = \"A\"\nauto_close = true  # keep\n";
+        let dir = toml_dir("", Some("[defaults]\ncli = \"claude\"\n"), Some(registry));
+        let mut settings = open_toml(dir.path()).unwrap();
+        assert!(settings.document.config.project_auto_close["p1"]);
+        let before_settings = std::fs::read(dir.path().join(SETTINGS_TOML)).unwrap();
+        let mut config = settings.document.config.clone();
+        config.project_auto_close.insert("p1".into(), false);
+        config.defaults.agent_kind = AgentKind::Review;
+        config.restart.herdr_session = "new".into();
+        // Make the last file (config.toml) fail after the first two landed.
+        std::fs::create_dir(dir.path().join("config.toml.tmp")).unwrap();
+        assert!(settings.save(0, config.clone()).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join(SETTINGS_TOML)).unwrap(),
+            before_settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("registry.toml")).unwrap(),
+            registry
+        );
+        assert_eq!(settings.document.revision, 0, "memory keeps the old state");
+        std::fs::remove_dir(dir.path().join("config.toml.tmp")).unwrap();
+        settings.save(0, config).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("registry.toml")).unwrap();
+        assert!(saved.contains("auto_close = false  # keep"), "{saved}");
+        assert_eq!(settings.document.revision, 1);
+        assert!(
+            settings.save(0, Config::default()).is_err(),
+            "stale revision"
+        );
+    }
+
     #[test]
     fn flags_merge_hosts_and_override_defaults_without_rewriting_stored_values() {
         let dir = tempfile::tempdir().unwrap();
