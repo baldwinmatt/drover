@@ -181,10 +181,19 @@ try {
   // A relative directory is refused with a visible message and no new run.
   await clickStable(page, '#detail .crumb a[data-sel^="ws:"]');
   await page.waitForSelector(cwdInput, { visible: true });
-  await page.$eval(cwdInput, i => { i.value = ''; });
-  await page.type(cwdInput, 'relative/dir');
-  await click('Launch agent');
-  await page.waitForFunction(() => /Launch refused: working directory must be an absolute path/.test(document.getElementById('banner').innerText));
+  // A poll re-render can wipe the typed value before the click; set it and launch again until the refusal shows.
+  for (let attempt = 0; ; attempt++) {
+    await page.$eval(cwdInput, i => { i.value = ''; });
+    await page.type(cwdInput, 'relative/dir');
+    await click('Launch agent');
+    try {
+      await page.waitForFunction(() => /Launch refused: working directory must be an absolute path/.test(document.getElementById('banner').innerText), { timeout: 5000 });
+      break;
+    } catch (error) {
+      if (attempt >= 5) throw error;
+      await page.waitForSelector(cwdInput, { visible: true });
+    }
+  }
   assert.equal(await runCount(), 1);
 
   // Adopt the already running Claude pane: the run shows verified controls.
