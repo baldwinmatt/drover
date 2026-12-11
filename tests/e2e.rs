@@ -11120,7 +11120,14 @@ fn repeat_adds_and_quick_refreshes_do_not_hammer_github() {
         assert_eq!(post(&h, &cookie, &path, remove).0, 200);
     }
     assert_eq!(post(&h, &cookie, &path, add).0, 200);
-    std::thread::sleep(Duration::from_millis(1500));
+    // The request is made in the background; a loaded runner can take well over a second.
+    let waited = Instant::now();
+    while hits.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && waited.elapsed() < Duration::from_secs(15)
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         hits.load(std::sync::atomic::Ordering::SeqCst),
         1,
