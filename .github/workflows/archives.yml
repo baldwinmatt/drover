@@ -30,7 +30,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Fetch dependencies for the offline build
         run: cargo fetch --locked
@@ -53,7 +53,7 @@ jobs:
             echo "Highest glibc symbol version: $max"
             test "$(printf '%s\n2.35\n' "$max" | sort -V | tail -1)" = 2.35
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: drover-${{ matrix.target }}
           path: ${{ runner.temp }}/candidate/
