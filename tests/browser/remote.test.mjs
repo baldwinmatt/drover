@@ -25,6 +25,16 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const freePort = () => new Promise(res => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
 });
+// Retry an assertion until it holds: the UI re-renders on a 2s poll and CI runners are slow.
+const eventually = async (check, timeout = 20000) => {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    try { return await check(); } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await sleep(100);
+    }
+  }
+};
 const listening = (port) => new Promise(r => net.connect(port, '127.0.0.1').on('connect', function () { this.end(); r(true); }).on('error', () => r(false)));
 
 const dir = mkdtempSync(join(tmpdir(), 'drover-remote-'));
@@ -61,8 +71,8 @@ try {
   await page.waitForFunction(() => /Connected/.test(document.querySelector('#rail [data-sel="host:linux"]').innerText), { timeout: 15000 });
   await clickStable(page, '#rail [data-sel="host:linux"]');
   await page.waitForSelector('#detail [data-host-state="connected"]', { visible: true });
-  assert.match(await page.$eval('#detail', e => e.innerText), /fakehost[\s\S]*Connected[\s\S]*spoke_/);
-  assert.match(await page.$eval('#workspace-attention', e => e.innerText), /Nothing needs your attention/);
+  await eventually(async () => assert.match(await page.$eval('#detail', e => e.innerText), /fakehost[\s\S]*Connected[\s\S]*spoke_/));
+  await eventually(async () => assert.match(await page.$eval('#workspace-attention', e => e.innerText), /Nothing needs your attention/));
 
   // Launch on the remote host from a workstream.
   await clickStable(page, '[data-add-project]');
@@ -70,9 +80,14 @@ try {
   await clickStable(page, '#project-form button');
   await page.waitForSelector('#rail [data-sel^="proj:"]', { visible: true });
   await clickStable(page, '#rail [data-sel^="proj:"]');
-  await page.type('input[placeholder="New workstream name"]', 'feat');
-  await clickStable(page, '[data-newws] button');
-  await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true });
+  // A poll re-render can drop typed text before the click lands; type again until the workstream exists.
+  await eventually(async () => {
+    const input = await page.waitForSelector('input[placeholder="New workstream name"]', { visible: true, timeout: 2000 });
+    await input.click({ clickCount: 3 });
+    await input.type('feat');
+    await clickStable(page, '[data-newws] button');
+    await page.waitForSelector('#rail [data-sel^="ws:"]', { visible: true, timeout: 3000 });
+  }, 60000);
   await clickStable(page, '#rail [data-sel^="ws:"]');
   await page.waitForSelector('select[data-key="host"]', { visible: true });
   await page.select('select[data-key="host"]', 'linux');
@@ -82,7 +97,7 @@ try {
   const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
   await clickStable(page, `#detail .item[data-run="${runId}"]`);
   await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
-  assert.match(await page.$eval('#detail', e => e.innerText), /host linux/);
+  await eventually(async () => assert.match(await page.$eval('#detail', e => e.innerText), /host linux/));
   await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
 
   // Cut the link: one warning with the number of affected runs; the run keeps its state, controls off.
@@ -93,7 +108,7 @@ try {
   assert.match(await page.$eval('#workspace-attention .qrow', e => e.innerText), /Host linux unreachable · 1 run affected/);
   await page.waitForSelector('#detail [data-status="running"]');
   assert.equal((await page.$$('#detail [data-focus]')).length, 0, 'controls must be off');
-  assert.match(await page.$eval('#detail', e => e.innerText), /Not checked/);
+  await eventually(async () => assert.match(await page.$eval('#detail', e => e.innerText), /Not checked/));
 
   // The agent retains reports and questions on the spoke while the link is down.
   const config=JSON.parse(readFileSync(join(spokeDir,'mcp',runId+'.json'),'utf8')).mcpServers.drover;
@@ -108,12 +123,12 @@ try {
   // Opening the warning shows the host with Dismiss. Dismissing clears it for this outage.
   await page.evaluate(()=>document.querySelector('#workspace-attention .qrow').scrollIntoView({block:'nearest'}));await clickStable(page, '#workspace-attention .qrow');
   await page.waitForSelector('#detail [data-dismiss-host]', { visible: true });
-  assert.match(await page.$eval('#detail', e => e.innerText), /1 run on this host keeps the last known state with controls off/);
+  await eventually(async () => assert.match(await page.$eval('#detail', e => e.innerText), /1 run on this host keeps the last known state with controls off/));
   await click('Dismiss warning');
   await page.waitForFunction(() => !document.querySelector('#workspace-attention .qrow'), { timeout: 15000 });
   await sleep(2500);
   assert.equal((await page.$$('#workspace-attention .qrow')).length, 0, 'a dismissed warning must not return during the same outage');
-  assert.match(await page.$eval('#rail [data-sel="host:linux"]', e => e.innerText), /Unreachable/);
+  await eventually(async () => assert.match(await page.$eval('#rail [data-sel="host:linux"]', e => e.innerText), /Unreachable/));
 
   // The launch form will not offer an unreachable host.
   await clickStable(page, '#rail [data-sel^="ws:"]');
