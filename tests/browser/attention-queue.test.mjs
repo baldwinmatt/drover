@@ -29,6 +29,8 @@ try {
  const api=async(path,body)=>{const r=await fetch(`http://127.0.0.1:${port}/api${path}`,{method:body?'POST':'GET',headers:{'content-type':'application/json',cookie},body:body?JSON.stringify(body):undefined});return r.json();};
  const cookie=(await page.cookies()).map(c=>c.name+'='+c.value).join('; ');
  const run=(id,extra)=>({id,workstream_id:'w',cli:'claude',cwd:'/tmp',status:'running',created_ms:1,agent_kind:'none',verification:{state:'verified'},...extra});
+ // The UI's 2s refresh overwrites the synthetic D below; stop it so slow runners cannot race the assertions.
+ await page.evaluate(()=>{clearInterval(timer);});
  const setup=runs=>page.evaluate(rs=>{D={...D,questions:[],hosts:[],queueAcks:{},runs:rs,artifact_data:{attention:[]},panes:{}};workspaceAttention();},runs);
  // A reported success is a Finished item, FYI blue, with its own clears line.
  await setup([run('done',{completed_ms:5,completion_outcome:'succeeded'})]);
