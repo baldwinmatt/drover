@@ -10,7 +10,25 @@ Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane 
 
 ## Questions
 
-Questions: a launched run gets its own MCP server (`drover mcp`, configured for its CLI at launch) with `drover_report_status` (with an optional `completion_outcome` argument, see [Auto-close](auto-close.md)), `drover_ask_question`, `drover_ask_question_batch`, `drover_get_question_batch`, `drover_get_answer`, `drover_report_artifact` and `drover_report_push` (the artifact and push tools are described in [Artifacts](artifacts.md); the batch tools in [Question batches](question-batches.md)). A question shows under **Agent questions** as *Waiting for owner*; answering saves it (*Answer saved*) and completes the agent's live wait, and *Delivered* appears once the tool result went out. If the wait ended first, Drover prompts the verified idle instance of the recorded conversation to retrieve the saved answer by question ID. A submitted wake is not delivery confirmation. Missing session identity, reused panes, active agents and outages leave the answer saved. The durable wake outcome prevents automatic repeat input after an uncertain reply or restart. Adopted panes have no MCP server.
+A launched run gets its own MCP server (`drover mcp`, configured for its CLI at launch). An adopted pane has no MCP server.
+
+How a question is answered:
+
+1. The question shows under **Agent questions** as *Waiting for owner*.
+2. Answering saves it (*Answer saved*) and completes the agent's live wait. *Delivered* appears once the tool result went out.
+3. If the wait ended first, Drover prompts the verified idle instance of the recorded conversation to retrieve the saved answer by question ID.
+
+A submitted wake is not delivery confirmation: **Delivered** means the MCP answer result was written. Missing session identity, reused panes, active agents and outages leave the answer saved. The durable wake outcome prevents automatic repeat input after an uncertain reply or restart.
+
+### For agents: the MCP tools
+
+| Tool | Use | Details |
+| --- | --- | --- |
+| `drover_report_status` | Report progress and completion; optional `completion_outcome` | [Auto-close](auto-close.md) |
+| `drover_ask_question` | Ask the owner one question | above |
+| `drover_ask_question_batch`, `drover_get_question_batch` | Ask several structured questions and read the answers | [Question batches](question-batches.md) |
+| `drover_get_answer` | Retrieve a saved answer by question ID | above |
+| `drover_report_artifact`, `drover_report_push` | Report documents, PRs, links and pushes | [Artifacts](artifacts.md) |
 
 ## Trust dialog
 

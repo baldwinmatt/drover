@@ -25,46 +25,13 @@ Native MCP metadata observed without model work prompts: Claude `claude-code` / 
 
 The local checks used isolated named Herdr sessions and separately installed upstream CLIs. Codex was observed working with its native “esc to interrupt” indicator and idle after Escape. All three local `/exit` commands returned to the same shell without closing the pane. Claude’s resumed usage-limit menu was detected as blocked; it was not answered. That test tab was closed during cleanup, and no automatic continuation was left running. No claim is made that pasting `! sleep 30` through Herdr selects a token-free shell mode.
 
-The opt-in native browser test launches an actual Claude run through Drover into an explicitly owned Herdr session with a workspace. It requires an already trusted checkout, sends no model work prompt, waits for native initialize and current process proof, clicks Exit in Chrome and checks pending-question retention. It never answers a trust or native approval. The demo alone forwards through a real-Herdr adapter adding Claude `--strict-mcp-config`, keeping unrelated configured MCP workers out of the owned test group. Default owner launches containing extra MCP workers remain conservatively disabled; production arguments/config are unchanged. Create the isolated session/workspace, then run:
-
-```sh
-DROVER_CONTROL_LIVE_SESSION=<owned-session> \
-DROVER_CONTROL_LIVE_CWD=<already-trusted-checkout> \
-DROVER_EVIDENCE_DIR=/tmp/drover-controls-evidence \
-node tests/browser/run-controls-live.test.mjs
-```
-
-The normal `run-controls.test.mjs` uses controlled Herdr observations with the actual hub and Chrome, plus a clearly synthetic native client in an owned PTY connected through real Drover MCP bridges. It covers busy/approval refusal, delayed confirmation without a changed overview, immutable request IDs, changed panes, lost replies, restart, explicit reconciliation, retained questions and actual Markdown map-claim preservation. It also proves PATH/tool-text mismatch refusal, missing/adopted proof refusal, and delayed-old-handshake refusal after a same-terminal foreground replacement while the old process remains alive. Synthetic evidence is separate from the measured native matrix.
-
-## Archived unverified
-
-Archive normally needs proof that the run's recorded terminal is gone. When Drover cannot get that proof, the owner can still clean up with **Archive unverified**. It applies to a run (or the stale runs in a workstream or project) whose process cannot be verified because:
-
-- the recorded Herdr session is not the host's current target (for example a run recorded on `drover-demo` after the hub moved to `default`),
-- the recorded session is the current target but Herdr reports `server_not_running`, or
-- the remote host's spoke is gone, rebound or disconnected.
-
-It never applies when a live matching pane is seen, and it never covers open questions, pending approvals or uncertain input.
-
-What it does:
-
-- Changes Drover's records only. It sends no input to and closes no pane, in the recorded or the current session.
-- Evidence is read-only: one `herdr --session <recorded> api snapshot`. A remote run with a gone spoke is shown as "not checked: spoke unreachable" and makes no remote call.
-- The run page and the project and workstream pages list the blocking run, the reason, the evidence and the available actions before any click. The acknowledgement modal warns that a process may still be running; a persistent "Archived unverified" banner stays on the archived run and on any archived containing workstream or project.
-- Ticket claims are kept and listed; map Markdown is not edited.
-- Restore returns the run to its unverified state: the blocker and the banner come back, and the run is archived unverified again rather than normally.
-- The ledger event `run_archived_unverified` stores the recorded session, the current target and the probe result, never pane contents or prompts.
-- Permanent deletion still requires archive first. The deletion preview lists runs archived unverified (their processes are not stopped by deleting records) and held ticket claims.
-
-Archive and Archive unverified never close a pane. To stop the process, use **Exit** (below), or close the pane in Herdr.
-
 ## Exit closes the pane
 
 Exit is offered on every agent, including archived runs (an archived-unverified run's process may still be live), with the same process, version and idle proofs; interrupt stays refused for archived runs. Remote, unmeasured-OS and unverified cases keep their disabled reason and the pane link ([ADR 0005](adr/0005-exit-may-close-the-pane-after-a-verified-exit.md)).
 
 1. A confirm dialog names the steps.
 2. Drover sends the CLI's own exit and waits up to 30 seconds for a verified exit (a fresh observation of the agent's absence). Without one, the run view says "Exit not confirmed"; the pane stays open and nothing is resent.
-3. After a verified exit the run counts as closed: it is in the Finished group, never a Finished queue item, and a pending auto-close grace is cancelled.
+3. After a verified exit the run counts as closed: it is in the Finished group and never a Finished queue item. A pending [auto-close](auto-close.md) grace is cancelled.
 4. Drover then closes the pane. The attempt is saved before the call and journaled (`pane_close_attempted`, `pane_closed` or `pane_close_failed`) and never retried. A failed or unknown close shows "Pane still open: close it in Herdr". A pane that now holds a different terminal is not closed.
 5. Drover then archives the run, subject to the usual blockers (open questions, pending approvals, uncertain input, unsettled controls). A blocked run stays exited and un-archived with the reason on its run view. An already archived run stays archived and loses its unverified mark.
 
@@ -90,7 +57,7 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing ru
 
 **Restart.** `queued` resumes. A prompt `submitting` at restart becomes `unknown`. `submitted` and `delivered` stay. Attempted input is never sent again.
 
-**Remote runs.** A remote run uses the same queue, order, states and limits. The hub keeps the queue and sends one prompt at a time over the existing spoke `PromptRun` request, with the request ID as the spoke's idempotency key; the request is not new (it predates protocol 6) and protocol 6 does not change it. A new prompt for an offline remote run is refused with the reason "Host offline". Prompts queued before the disconnect stay held, and after the host reconnects the head reverifies the host, target, terminal and conversation before it is sent. A `submitted` prompt whose host stays unreachable becomes `unknown` after the 10 minute cap. A lost acknowledgment is settled from the spoke's journal if it can be read, otherwise it is `unknown`, and is never sent again. The spoke side is described in [spoke](spoke.md).
+**Remote runs.** A remote run uses the same queue, order, states and limits. The hub keeps the queue and sends one prompt at a time over the existing spoke `PromptRun` request, with the request ID as the spoke's idempotency key; the request is not new (it predates protocol 6) and protocol 6 does not change it. A new prompt for an offline remote run is refused with the reason "Host offline". Prompts queued before the disconnect stay held, waiting for the host indefinitely, and after the host reconnects the head reverifies the host, target, terminal and conversation before it is sent. A pane replaced under the same ID, or a new pane, never receives the text. A `submitted` prompt whose host stays unreachable becomes `unknown` after the 10 minute cap. A lost acknowledgment is settled from the spoke's journal if it can be read, otherwise it is `unknown`, and is never sent again. The spoke side is described in [spoke](spoke.md).
 
 **Attention.** An `unknown` prompt counts as the existing uncertain-input condition: it appears in the attention filter, disables conversation controls and blocks archive until the owner dismisses it. `queued`, `submitted` and `delivered` create no attention; `failed` and `dropped` show only on run detail.
 
@@ -104,27 +71,4 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing ru
 
 **Request IDs.** A terminal record that was pruned (see Privacy) no longer deduplicates its request ID, so a very late retry of an old ID would queue again. The browser mints a new ID after every definitive result, so this does not arise in normal use.
 
-## Herdr workspaces
-
-Launches (direct, workflow, map and linked fresh run), local or on a managed host, go into a Herdr workspace that Drover owns for the run's workstream. The binding key is `(project ID, workstream ID, host, exact Herdr target)`, never a display name, so same-named workstreams in different projects and different Herdr targets get separate workspaces. The binding is a workspace ID plus a Drover token, stored in the hub state and written at the end of the workspace label as `[drover:<token>]`. Renames are not pushed: the label is set at creation.
-
-- **Create.** Under a hub lock, after journalling a request ID and token in the hub state. Any journal entry still present is unresolved, whether the hub was killed, the reply was lost or Herdr returned an error: Drover lists the workspaces and matches the token first, and does not create again. An unmatched entry blocks a new create for 30 seconds from its start, and its token is never replaced before then. Only Herdr's own parameter refusal (or Herdr not being runnable) proves nothing was created and clears the entry; through a spoke the same holds for the spoke's own pre-Herdr `bad_request` validation refusal (see [spoke](spoke.md#herdr-workspaces-on-a-managed-host)); every other error leaves it unresolved. If the journal cannot be saved, the launch fails with a named reason and nothing is sent to Herdr.
-- **Verify before every launch.** The bound workspace must exist and its label must carry the token. The marker must be the last token of the label. Present with a missing or different marker (relabelled, or Herdr reused the ID for another workspace): the launch is refused with a named reason, the workspace is never adopted, and no other workspace is used. There is no automatic release. To recover by hand, either edit the workspace's label in Herdr so it ends with the marker named in the refusal, or close that workspace in Herdr (an absent ID is recreated on the next launch).
-- **Deleted workspace.** If the ID is absent, the next launch recreates the workspace with a new token, rebinds it and records a `workspace_recreated` ledger event. Existing runs stay pinned to their panes; nothing is moved.
-- **Never closed.** Drover never closes a workspace it owns and leaves the root tab that `workspace create` adds alone. Deleting a project or workstream removes its bindings and create journal in the same commit, but closes nothing: the workspace stays in Herdr, unowned, until the owner closes it.
-- **Capability probe.** Herdr 0.9.5 or newer is required, tested by a probe (`workspace create --help` offers `--cwd`, `--label` and `--no-focus`, and the snapshot lists workspaces: Herdr's snapshot schema requires a `workspaces` list, so a snapshot without one is unreadable and refuses the launch with the same named reason, never read as an empty session; only an explicit empty list means no workspaces), not by parsing the version. A failed probe refuses the launch with the named reason. Herdr Core stays disabled, and an unreachable server refuses the launch with Herdr's error.
-- **Grouping skipped, with a reason shown in the run detail:** a run with no workstream, and a remote run whose spoke predates protocol 6 (it answers `spoke_unsupported` to the workspace probe). They keep the session's first workspace. Every other remote run is grouped through the spoke; see [Herdr workspaces on a managed host](spoke.md#herdr-workspaces-on-a-managed-host).
-
-## Herdr tab names
-
-A new run's tab (Claude Code, Codex and OpenCode, local or on a managed host through the spoke) is created with the label `<name> [<run ID>]`. The name is the one the Drover UI shows: the owner's name for the run, or the generated one (`Review 1`, `Agent 2`) when there is none. Two runs of the same CLI with different names in one workspace therefore get different tabs. The name is cleaned for a tab (ANSI escape sequences, control characters and invisible Unicode format characters such as bidi overrides and zero-width characters removed, whitespace collapsed) and cut to 48 characters with an ellipsis; the run ID after it is never cut. The label is not part of the agent's launch line, so the 960-byte launch-line limit is unaffected, and Herdr's own tab-label limit is not known (Drover does not rely on one).
-
-The run ID stays in the label on purpose: two runs may share a name, and an unconfirmed `tab create` (a lost reply, a killed hub) is found again by its exact label. The hub records the label it used in the run (`tab_label`, and `resume_tab_label` for a resume tab) before it asks Herdr, so the later lookup keeps working after the run is renamed. If that record cannot be saved, the launch is refused (the run is Failed with the reason that its state could not be saved, and nothing is sent to Herdr), because a lost reply and a hub restart would otherwise leave a tab looked up under the wrong label. The resume label is recorded again for each resume attempt, and it is used only when it belongs to the latest resume request (it ends with ` resume <request ID>`); a stale one left by an earlier resume, after a hub died between appending a resume and recording its label, is ignored and the label is computed for the latest request instead. A run launched by an earlier build has no recorded label and is looked up by its old `<cli> <run ID>` label.
-
-**Renaming a run does not rename its tab.** Renaming in Drover is a Drover-only edit; it sends nothing to Herdr, so it can never rename another tab with the same title. Updating the one recorded live tab would need a new spoke request for a managed host, which is a protocol change, so it is not part of this release; the tab keeps the name the run had at launch and the run ID in it still identifies the run. Because no rename is sent, there is no rename failure to handle: apart from recording the label (above), a launch never depends on a cosmetic tab label beyond creating the tab with it. Renaming the live tab is NOT done.
-
 Not part of this release: agent messaging, wakes, handoffs, discovery and watchers.
-
-## Controls and auto-close
-
-Verified interrupt/exit methods and uncertain-action recovery are documented in [Conversation controls](run-controls.md). Opt-in [auto-close](auto-close.md) adds a cancellable60second grace for eligible completed runs, using those same verified Exit methods.

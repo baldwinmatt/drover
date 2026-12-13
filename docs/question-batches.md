@@ -5,7 +5,7 @@ Source, uncompiled and unrun labels below describe their named checkpoint revisi
 later evidence does not retroactively change those observations. The authoritative
 current status lives in the [ticket](../.scratch/drover-v1.1/issues/31-answer-a-batch-of-structured-questions-together.md),
 [commander progress](../.scratch/drover-v1.1/commander-progress.json) and
-[revision-bound evidence](../.scratch/drover-v1.1/evidence/31-question-batches/).
+revision-bound evidence (moved out of the repository to `~/Archive/drover-scratch/drover-v1.1/evidence/31-question-batches/` on the owner's machine, so it is not a repo path and not in a public clone).
 A newly changed HEAD is unverified until its own fresh checks are recorded there.
 
 ## Historical source refresh notes

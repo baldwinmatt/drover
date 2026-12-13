@@ -16,13 +16,13 @@ Hub and spoke use the host's normal Herdr instance by default. Browser sign-in, 
 
 ## Reference
 
-- [Quickstart](docs/quickstart.md), including browser access and session cookies
-- [Browser login and startup](docs/startup.md) and [Settings](docs/settings.md)
+- [Quickstart](docs/quickstart.md)
+- [Browser login and startup](docs/startup.md), including Herdr sessions, browser security and session cookies, and [Settings](docs/settings.md)
 - [Launch, adopt and questions](docs/launch-and-adopt.md) and [Workspace and priority](docs/workspace.md)
 - [Workflows and the attention queue](docs/workflows.md) and [Maps and document runs](docs/maps-and-documents.md)
 - [Conversation controls](docs/run-controls.md) and [Auto-close](docs/auto-close.md)
 - [Artifacts](docs/artifacts.md) and [Question batches](docs/question-batches.md)
-- [Managed execution hosts](docs/spoke.md)
+- [Managed execution hosts](docs/spoke.md) and [Herdr workspaces](docs/herdr-workspaces.md)
 - [Archive, restore and delete](docs/archive-and-delete.md) and [Workstream history](docs/history.md)
 - [Tests](docs/tests.md)
 - [CLI compatibility](docs/cli-compatibility.md) and [recovery and release](docs/recovery-and-release.md)

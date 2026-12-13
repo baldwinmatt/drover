@@ -2,9 +2,13 @@
 
 An artifact can attach to a project, a workstream, or both. Workstream artifacts are grouped as PRs, Docs and Links. **Detach** submits the displayed attachment revision and removes that attachment; the artifact, other attachments, reporting runs and history remain. You can attach a URL, a managed-host absolute path, or an existing artifact ID on the project or workstream page.
 
-A PR is identified by its case-insensitive GitHub repository and PR number. Other web artifacts use their URL. Files use host and resolved absolute path; local symlinks resolve before identity lookup, including before a following `..`. Missing tails keep their resolved ancestor. Non-regular files such as FIFOs are refused before a nonblocking access probe; a directory is accepted as a Markdown collection root. A remote file remains explicitly unverified until its host can verify it. Missing or inaccessible references stay visible. A path whose parent cannot be searched keeps an explicitly unverified identity until access returns. Recovery reconciles path aliases and attachment scopes without duplicating active attachments or undoing a detach. Embedded URL usernames and passwords are rejected.
+A PR is identified by its case-insensitive GitHub repository and PR number. Other web artifacts use their URL. Files use host and resolved absolute path; local symlinks resolve before identity lookup, including before a following `..`. Missing tails keep their resolved ancestor. Non-regular files such as FIFOs are refused before a nonblocking access probe; a directory is accepted as a Markdown collection root. A remote file remains explicitly unverified until its host can verify it. Missing or inaccessible references stay visible. A path whose parent cannot be searched keeps an explicitly unverified identity until access returns. Detach retries cannot remove a newer reattachment: an outdated revision is refused and the owner must refresh. Recovery reconciles path aliases and attachment scopes without duplicating active attachments or undoing a detach. Embedded URL usernames and passwords are rejected.
 
-Agents can call `drover_report_artifact` or include an `artifacts` array in `drover_report_status`. Each entry uses this shape:
+## Reporting artifacts
+
+### For agents
+
+Call `drover_report_artifact` or include an `artifacts` array in `drover_report_status`. Each entry uses this shape:
 
 ```json
 {
@@ -15,9 +19,11 @@ Agents can call `drover_report_artifact` or include an `artifacts` array in `dro
 }
 ```
 
-File references use `{"kind":"file","host":"local","path":"/absolute/path/design.md"}`. Optional `group` is `doc` or `link`; GitHub PRs are recognized automatically. Detach retries cannot remove a newer reattachment: an outdated revision is refused and the owner must refresh.
+File references use `{"kind":"file","host":"local","path":"/absolute/path/design.md"}`. Optional `group` is `doc` or `link`; GitHub PRs are recognized automatically.
 
 A report automatically attaches to the reporting run's workstream and retains its provenance. Reuse a report ID only for an exact retry in that same run. Replaying an old report does not undo a later detach or create another handoff. A genuinely new report ID reattaches and can create a fresh handoff.
+
+### What the owner sees
 
 An explicit PR handoff creates an owner acknowledgment item. Acknowledgment is durable and independent of GitHub merge/review state. Ordinary reports and manual attachments do not create attention. An agent handoff inherits its run workstream's priority. GitHub discovery items inherit the explicitly watched project's priority.
 
@@ -42,7 +48,7 @@ A local file or directory artifact opens in a Markview session that Drover start
 
 ### Remote source hosts
 
-For an artifact on a managed host, the spoke on that host starts, owns and stops the Markview process, and the owner's browser machine reaches it through a forward on the **same port number at both ends**. Markview only annotates and reviews when the browser uses the port Markview listens on, so a different local port loads a **read-only page**. The spoke operations are `MarkviewOpen`, `MarkviewCheck` and `MarkviewStop`. They are additive under [ADR 0002](adr/0002-additive-changes-do-not-bump-the-spoke-protocol.md): they shipped at protocol 5, protocol 6 carries them unchanged, the spoke advertises the `markview-sessions` capability, and an older spoke makes the hub report `spoke_unsupported`.
+For an artifact on a managed host, the spoke on that host starts, owns and stops the Markview process, and the owner's browser machine reaches it through a forward on the **same port number at both ends**. Markview only annotates and reviews when the browser uses the port Markview listens on, so a different local port loads a **read-only page**. The spoke operations and protocol facts are in [managed hosts](spoke.md#behavior-and-contracts); an older spoke makes the hub report `spoke_unsupported`.
 
 - **The spoke judges the paths.** It re-resolves the attached path, applies the same root rules as above (refuse `/`, home and its ancestors, credential folders, its own state directory) against its own HOME, and creates `.markview/` on its own filesystem. The hub's HOME and filesystem are never consulted. A remote path that is not already resolved is refused at attachment, as before. The hub records `created_dirs` entries as `<host>:<root>`.
 - **Who forwards.** If the owner sets `DROVER_BROWSER_ON_HUB=1` before starting the hub, the hub declares that its own machine is the browser machine. It then picks a port free on the hub, asks the spoke to use that port (the spoke refuses a port that is taken there and the hub tries another, up to five times), and starts `ssh -N -T -o ExitOnForwardFailure=yes -o BatchMode=yes ... -L 127.0.0.1:<port>:127.0.0.1:<port> <target>` with the hub's `--ssh-bin`. It records the forward's PID and start identity, and an exact-argv check guards every later signal, as for a session. Without the variable the hub starts nothing and shows the exact command, `ssh -N -L 127.0.0.1:<port>:127.0.0.1:<port> <target>`, to run on the browser machine. The hub being able to reach the host is never taken as proof that the browser can. The hub does not check that the owner's declaration is true.
@@ -80,13 +86,19 @@ The implementation follows GitHub's [fine-grained token permissions](https://doc
 
 ## Explicit push reports
 
+### For agents
+
 `drover_report_push` records a run's explicit report; it never runs git or pushes a ref:
 
 ```json
 {"report_id":"push-report-17","repository":"example/project","reference":"refs/heads/feature","sha":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
-Use the same report ID only for an exact retry. Repository, full branch/tag ref and, when supplied, full commit SHA are validated and stored with the reporting run, project and workstream. SHA is optional when it is unavailable; such a report preserves explicit run/repository/ref attribution without matching provider commit evidence. The ledger records the agent's claim with that attribution. A later GitHub observation of the same repository and head SHA links a separately attributed `push_evidence` entry to the explicit report. Observing a matching SHA alone never invents a push report or identifies who pushed.
+Use the same report ID only for an exact retry.
+
+### What Drover records
+
+Repository, full branch/tag ref and, when supplied, full commit SHA are validated and stored with the reporting run, project and workstream. SHA is optional when it is unavailable; such a report preserves explicit run/repository/ref attribution without matching provider commit evidence. The ledger records the agent's claim with that attribution. A later GitHub observation of the same repository and head SHA links a separately attributed `push_evidence` entry to the explicit report. Observing a matching SHA alone never invents a push report or identifies who pushed.
 
 A spoke resolves local file paths and probes access on the execution host before recording an artifact report. Its durable execution-file observation retains the original path, resolved host/path identity and access status; inaccessible parents remain provisional. The hub never resolves a remote path against its own filesystem. Replay validates the registered run, host, spoke, pane, terminal and conversation before applying an artifact or push report, and commits the transport receipt with the report.
 
@@ -98,7 +110,7 @@ A disconnected spoke can acknowledge artifact, push or status reports as **queue
 
 `state.json` owns artifact identity, attachment history, report IDs, current provider observations and owner acknowledgments. The queue and attachments restore from state without `ledger.jsonl`.
 
-`ledger.jsonl` contains one JSON event per line. Events have stable IDs, timestamps, actor, project/workstream/run/artifact IDs and safe references. Existing run launch/adoption/outcome, status report, question/answer/delivery, native decision, priority, attachment/report/handoff/acknowledgment and meaningful GitHub observation changes are recorded. Owner actions also record, among others, `workstream_created`, `run_named`, `run_archived`, `run_restored`, `run_archived_unverified`, `question_dismissed`, `input_uncertainty_acknowledged` and `artifact_identity_reconciled`, and for maps `map_archived`, `map_restored`, `map_detached` and `map_claim_released` (see [maps and documents](maps-and-documents.md#archive-restore-and-detach)). `owner_prompt` records each owner prompt transition (actor `owner` for queueing, dropping and dismissing, `hub` for the rest) and `workspace_recreated` records a rebound Herdr workspace (actor `drover`); both are described in [run controls](run-controls.md). This is not a closed list: the kinds the code writes also include the project and workstream archive, restore, create and delete events, `run_deleted`, `host_rebound`, `map_registered` and `github_watch_health`, and the ledger itself is the source for what a build records. Older ledgers may contain `run_moved` records, which are still read and shown in history; nothing emits that kind, because runs cannot move between workstreams. The shipped workstream history timeline reads these events, groups status reports, and links entries to their runs and artifacts. It reports missing, incomplete or unavailable ledger data while current work remains usable.
+`ledger.jsonl` contains one JSON event per line. Events have stable IDs, timestamps, actor, project/workstream/run/artifact IDs and safe references. Existing run launch/adoption/outcome, status report, question/answer/delivery, native decision, priority, attachment/report/handoff/acknowledgment and meaningful GitHub observation changes are recorded. Owner actions also record, among others, `workstream_created`, `run_named`, `run_archived`, `run_restored`, `run_archived_unverified`, `question_dismissed`, `input_uncertainty_acknowledged` and `artifact_identity_reconciled`, and for maps `map_archived`, `map_restored`, `map_detached` and `map_claim_released` (see [maps and documents](maps-and-documents.md#archive-restore-and-detach)). `owner_prompt` records each owner prompt transition (actor `owner` for queueing, dropping and dismissing, `hub` for the rest) and `workspace_recreated` records a rebound Herdr workspace (actor `drover`); both are described in [run controls](run-controls.md). This is not a closed list: the kinds the code writes also include the project and workstream archive, restore, create and delete events, `run_deleted`, `host_rebound`, `map_registered` and `github_watch_health`, and the ledger itself is the source for what a build records. Older ledgers may contain `run_moved` records, which are still read and shown in history; nothing emits that kind, because runs cannot move between workstreams. The shipped workstream history timeline reads these events, groups status reports, and links entries to their runs and artifacts. It reports missing, incomplete or unavailable ledger data while current work remains usable. See [workstream history](history.md) for how the timeline reads it.
 
 The state commit includes a durable event outbox. The ledger flush deduplicates IDs and repairs an interrupted final append. If ledger writing fails, owner state remains committed and pending events replay after storage recovers. Question/answer text, launch prompts, pane contents, document contents and token values are never copied to the ledger; URL query strings and fragments are removed from ledger references. Status reports produce an event reference rather than copying their text. Document runs record only the fixed document-read outcomes `read` or `unreadable`; summaries and read-error details remain in private state. Complete malformed ledger lines are skipped and preserved byte-for-byte, while history marks the projection incomplete. Genuine flush failures appear as a persistent “Ledger not recording” warning until recording recovers.
 
@@ -106,8 +118,4 @@ The `skipped_records` count in `/api/ledger` covers malformed complete records i
 
 ## Verification
 
-Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`, then `npm ci --prefix tests/browser && npm test --prefix tests/browser`. The artifact Chrome suite uses a read-only synthetic GitHub API and checks report replay, scoped detach/reattach, identity reuse, recurring triggers, acknowledgments, provider failure and restart without the ledger. Rust tests cover atomic failures, local file aliases and credential/private-text exclusion.
-
-## Where artifacts are documented
-
-Artifacts, read-only GitHub observation and ledger behavior are documented in [Artifacts](artifacts.md).
+Run the checks in [tests](tests.md). The artifact Chrome suite uses a read-only synthetic GitHub API and checks report replay, scoped detach/reattach, identity reuse, recurring triggers, acknowledgments, provider failure and restart without the ledger. Rust tests cover atomic failures, local file aliases and credential/private-text exclusion.
