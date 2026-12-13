@@ -6,6 +6,8 @@ The matrix below was first verified on December 2, 2026 and is NOT re-verified f
 | macOS hub / native Linux spoke, `aarch64-unknown-linux-gnu` | Linux 6.12.5-linuxkit / glibc 2.36 native ARM64 container over real SSH; Rust 1.95.0; Herdr 0.9.5; Claude Code 2.1.334 | Actual Claude map dispatch and document flow, real remote MCP question/browser answer; delayed answer after live wait, verified conversation wake and answer retrieval |
 | Native Linux single host, `aarch64-unknown-linux-gnu` | Same independently installed Linux dependencies; hub on Linux, owner Chrome through SSH loopback forwarding | Acceptance fixture runs the actual map/document owner loop and delayed wake on Linux |
 
+**Installed versions, checked December 13, 2026** (`--version` on the owner's macOS host, Herdr 0.9.5): Claude Code 2.1.346, Codex 0.173.0, OpenCode 2.4.2. Codex and OpenCode match the versions the owner ran on December 5. Claude Code is newer than the verified 2.1.337. No acceptance run has been made against 2.1.346 or against the 0.1.1 build, so treat 2.1.346 as installed, not verified, until `tests/acceptance/local.mjs` is run again.
+
 The installed macOS Herdr integrations are Claude v11, Codex v10 and OpenCode v13. The native Linux Claude integration is v11. No upstream credential files were copied between hosts or users. Linux build/tests use a separate unprivileged UID for POSIX permission-failure fixtures; actual authenticated Claude remains under its existing Linux account. Builds are native ARM64; these results do not verify x86_64, Windows or emulated binaries.
 
 ## Launch and control modes
