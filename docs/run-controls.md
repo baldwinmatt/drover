@@ -124,3 +124,7 @@ The run ID stays in the label on purpose: two runs may share a name, and an unco
 **Renaming a run does not rename its tab.** Renaming in Drover is a Drover-only edit; it sends nothing to Herdr, so it can never rename another tab with the same title. Updating the one recorded live tab would need a new spoke request for a managed host, which is a protocol change, so it is not part of this release; the tab keeps the name the run had at launch and the run ID in it still identifies the run. Because no rename is sent, there is no rename failure to handle: apart from recording the label (above), a launch never depends on a cosmetic tab label beyond creating the tab with it. Renaming the live tab is NOT done.
 
 Not part of this release: agent messaging, wakes, handoffs, discovery and watchers.
+
+## Controls and auto-close
+
+Verified interrupt/exit methods and uncertain-action recovery are documented in [Conversation controls](run-controls.md). Opt-in [auto-close](auto-close.md) adds a cancellable60second grace for eligible completed runs, using those same verified Exit methods.

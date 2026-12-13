@@ -26,3 +26,20 @@ A run whose workstream id is missing from the registry is kept, not deleted. The
 ## Upgrading from the one-directory layout
 
 A hub started on a directory that still holds `config.json`, `state.json` or `ledger.jsonl` with no tier files refuses to start and names the fix: `drover doctor --fix --yes`. The migration copies, converts, verifies and only then retires the old files (renamed to `drover-data.migrated-<date>`, or moved into that subdirectory of an override root); a failure removes what it created and leaves the old files in place. `--dry-run` prints the steps; without `--yes` the step is shown as "skipped, needs --yes". It is blocked while a hub holds the old lock or a service is installed: stop and uninstall the service first. The spoke keeps `~/.drover/spoke`.
+
+## Opening a hub and Herdr sessions
+
+Create a project and workstream in the browser. `drover open --state-dir /short/private/state` selects a different hub. Repeat calls reuse its active configuration. See [browser login and startup](startup.md) for headless access and manual recovery. Hub and spoke use the host's normal Herdr instance by default; no dedicated named session is needed. Herdr must already be running.
+Use `--herdr-session <name>` to target an existing named session. An unavailable override never falls back to another session. State lives in `<state-dir>/state.json` (default `./drover-data`).
+Unix socket paths are limited to ~100 bytes: start `drover hub --socket /short/hub.sock` explicitly if the state dir path is long; browser login uses an adjacent socket of the same path length.
+
+For an isolated named-session demo, keep the override explicit on both commands:
+
+```sh
+herdr --session drover-demo server &
+herdr --session drover-demo workspace create --label demo
+./target/debug/drover hub --herdr-session drover-demo
+# Remote named-session override: drover spoke --herdr-session remote-demo
+```
+
+Drover records the selected session with each run. Restarting with the same selection preserves its identity; changing the selection leaves controls disabled for runs belonging to the previous session. Inherited Herdr pane targeting does not redirect Drover's configured selection.

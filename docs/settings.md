@@ -27,3 +27,7 @@ When `config.toml` or `settings.toml` exists beside `state.json` (the owner-data
 - Files are read only at startup. A parse or validation error refuses start with the file, line and reason (`drover doctor` runs the same check). No file stores a revision: the hub keeps one in-memory revision for all files, set at load and bumped per save, and a stale dialog is refused until you reload.
 - Saves rewrite only the files that changed, each atomically (temp file, fsync, rename, fsync of the directory), in the order `settings.toml`, `registry.toml`, `config.toml`, editing in place so your comments and ordering survive. If a later write fails, the earlier files are restored to their prior bytes and the save reports failure. If that restore also fails, the hub keeps its old in-memory settings, reports it, and leaves a `config-rollback-failed` marker in the state directory that `drover doctor` flags. There is no cross-file transaction: check the files if you see that warning.
 - Hand edits made while the hub runs are not loaded until restart, and a save refuses to overwrite a changed `registry.toml`.
+
+## Settings in the browser
+
+Configure hosts, effective launch defaults and restart settings in **Settings**. See [Settings and effective configuration](settings.md) for flag precedence, target safety, migration and auto-close preferences.

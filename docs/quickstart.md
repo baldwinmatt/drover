@@ -82,3 +82,9 @@ The hub enforces these rules on every browser-facing request:
 - **Same origin for changes.** A request that is not GET, HEAD or OPTIONS is refused with `403 Drover only accepts changes from its own page` unless any `Sec-Fetch-Site` header is `same-origin` or `none` and any `Origin` header is `http://` plus exactly the `Host` value. An `https://` origin therefore fails: do not put an https terminator in front of the hub. Requests without either header (command-line clients) are not browser cross-origin requests and are accepted if authenticated.
 - **No framing.** Every response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`.
 - **Session cookie.** Signing in with the login token sets `drover_session_<port>` as `HttpOnly; SameSite=Strict; Path=/` and expires the old `drover_session` cookie. Sessions live only in the hub's memory: restarting the hub signs every browser out, and you sign in again with the token.
+
+## Browser session cookies
+
+Browser sessions use a cookie named `drover_session_<port>`, using the hub’s bound HTTP port. After upgrading from an older hub, sign in once with the login token. The hub answers only on loopback host names and refuses cross-origin changes and framing; see [Browser access and security](#browser-access-and-security).
+
+Known limitation: browsers do not separate cookies by port. Two hubs that bind the same port number on different machines, reached through different forwarded ports under one host name (for example `localhost` via `ssh -L`), share a cookie name and can sign each other out. Give each hub its own bound port, or use a different host name per hub, such as `127.0.0.1` and `localhost`.

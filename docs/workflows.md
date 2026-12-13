@@ -15,3 +15,7 @@ Herdr's safe launch-argument encoding does not accept multiline prompt arguments
 Verification: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`, then `npm ci --prefix tests/browser && npm test --prefix tests/browser`. The Chrome workflow suite covers gating/order, saved/uncertain items, hidden counts, phone context, workflow edits and immutable run settings; Rust tests additionally cover stale preview rejection, project scope, host/model errors, restart persistence and initial input recovery.
 
 After inspecting a pane, the owner can acknowledge its exact uncertain input reminder. This clears that reminder from Needs you while preserving the delivery-unknown outcome and its no-resend protection. The acknowledgement survives restart and is recorded in history. A later uncertain trust request requires a new acknowledgement.
+
+## Launching from a workflow
+
+Workflows: configure the project checkout and default host, save a reusable workflow, then preview and confirm a launch from a workstream. Each run retains the workflow revision and effective settings. See [workflows and the attention queue](workflows.md).
