@@ -68,7 +68,7 @@ The hub runs `ssh <target> drover relay`. SSH host-key checking remains enabled 
 
 Hello also carries two additive fields, `build` (the bare build label described under [Diagnostics](#diagnostics)) and `capabilities` (a list of feature names). Both are optional and ignored by peers that do not know them, so they do not change PROTOCOL: a hub treats a spoke without `build` as an unknown build, and an older hub reads the same Hello fields it always did.
 
-Additive changes never bump PROTOCOL, and no compatibility floor binds until a usable 0.1.1 is public; see [ADR 0002](adr/0002-additive-changes-do-not-bump-the-spoke-protocol.md). An operation an older spoke does not know is reported as `spoke_unsupported` (see [Diagnostics](#diagnostics)).
+Additive changes never bump PROTOCOL, and the compatibility floor is protocol 5 now that 0.1.1 is public; see [ADR 0002](adr/0002-additive-changes-do-not-bump-the-spoke-protocol.md). An operation an older spoke does not know is reported as `spoke_unsupported` (see [Diagnostics](#diagnostics)).
 
 The host view shows reachability, last observation and affected runs. Each outage has one warning, placed after prioritized items. Dismissal names the displayed outage and survives hub/browser restart until reconnection. A stale dismissal cannot dismiss a later outage. **Trust the new spoke** names the displayed replacement ID, then checks a fresh connection before saving that exact binding. A different next responder is refused.
 

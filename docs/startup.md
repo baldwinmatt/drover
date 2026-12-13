@@ -81,7 +81,7 @@ Known limitation: browsers do not separate cookies by port. Two hubs that bind t
 
 ## `registry.toml`
 
-If `registry.toml` exists in the owner-data directory (until the tier defaults switch on, the state directory itself), it holds your projects, workstreams and workflows, and `state.json` stops carrying them. Without the file, `state.json` stays authoritative and nothing changes.
+If `registry.toml` exists in the owner-data directory (with `--state-dir`, the `config/` directory under it), it holds your projects, workstreams and workflows, and `state.json` stops carrying them. Without the file, `state.json` stays authoritative and nothing changes.
 
 The file is hand-editable TOML: `[[projects]]`, `[[workstreams]]` and `[[workflows]]` entries, each with an `id` you write yourself. Entry order is rank order. Drover never generates ids on load. Unknown keys are errors, except the reserved names `jobs`, `web_tunnel` and `ledger_backup`, which are kept untouched. A missing or duplicate `id`, an unknown key or a syntax error refuses hub start with the file, line and reason; the hub never rewrites a file it could not parse, and `drover doctor` reports the same error. The hub reads the file only at startup. When the UI later saves, it edits the file in place, so your comments, ordering and keys it does not own survive.
 
