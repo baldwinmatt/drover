@@ -2,7 +2,9 @@
 
 Issues and specs for this repo live as markdown files in `.scratch/`.
 
-The active map is Drover 0.1.0 at `.scratch/drover-v1/map.md`. `.scratch/` is Git-ignored, so it exists only in a local checkout that has the planning tree; it is not part of a public clone. The `drover-v1` and `drover-v1.1` directories hold 0.1.0 and 0.1.1.
+Drover 0.1.0 and 0.1.1 have landed; `Cargo.toml` is at 0.1.1, and their planning trees are `.scratch/drover-v1/` and `.scratch/drover-v1.1/` (finished history, not active). `.scratch/` is Git-ignored, so it exists only in a local checkout that has the planning tree; it is not part of a public clone.
+
+Active efforts are `.scratch/drover-fast-follows/` (the follow-up release after 0.1.1; spec accepted 2026-12-06), `.scratch/agent-coordination/` and `.scratch/xdg-layout/`, each with a `map.md`. Goal tickets (`.scratch/<effort>/goal.md`, for example `repo-hygiene`) record newly raised work awaiting triage.
 
 ## Conventions
 
