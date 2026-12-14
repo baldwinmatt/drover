@@ -237,6 +237,8 @@ node -e "const fs=require('fs');new Function(fs.readFileSync('src/ui.html','utf8
 git diff --check
 ```
 
+Note: the page is now assembled from the parts in `src/ui/`; the command above predates that split.
+
 Preliminary bounded compile attempt on `2726ed0007acdd1c376d8f1c8f3a16067c512951`:
 
 ```sh

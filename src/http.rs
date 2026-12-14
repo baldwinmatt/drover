@@ -15,10 +15,36 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const INDEX: &str = include_str!("ui.html");
+/// The browser page, assembled from the parts under `src/ui/` in this fixed
+/// order: head, styles, body (which ends by opening the `<script>`), the script
+/// parts (one classic global scope, so the order is the load order), then the
+/// foot (which closes the script and the document).
+const INDEX_PARTS: &[&str] = &[
+    include_str!("ui/head.html"),
+    include_str!("ui/styles.css"),
+    include_str!("ui/body.html"),
+    include_str!("ui/script-api.js"),
+    include_str!("ui/script-state.js"),
+    include_str!("ui/script-rail.js"),
+    include_str!("ui/script-detail.js"),
+    include_str!("ui/script-prompts.js"),
+    include_str!("ui/script-batch.js"),
+    include_str!("ui/script-maps.js"),
+    include_str!("ui/script-settings.js"),
+    include_str!("ui/script-render.js"),
+    include_str!("ui/script-data.js"),
+    include_str!("ui/script-events.js"),
+    include_str!("ui/foot.html"),
+];
+
+/// The assembled page before the build label is substituted, joined once.
+fn index_template() -> &'static str {
+    static INDEX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| INDEX_PARTS.concat())
+}
 
 fn index_html() -> String {
-    INDEX
+    index_template()
         .replace("{{BUILD_LABEL}}", env!("DROVER_BUILD_LABEL"))
         .replace("{{BUILD_CLASS}}", env!("DROVER_BUILD_CLASS"))
 }
@@ -1847,20 +1873,20 @@ mod tests {
             .unwrap_or_else(|_| panic!("no number after `{before}`"))
     }
 
-    /// ui.html and the owner docs hard-code limits the hub enforces; they must move together.
+    /// The assembled page (src/ui/) and the owner docs hard-code limits the hub enforces; they must move together.
     #[test]
     fn ui_and_docs_state_the_queue_and_batch_limits_the_hub_enforces() {
         assert!(
-            INDEX.contains(&format!(
+            index_template().contains(&format!(
                 ".length}} of {} waiting)</h4>",
                 crate::state::DELIVERY_QUEUE_CAP
             )),
-            "ui.html \"of N waiting\" vs DELIVERY_QUEUE_CAP"
+            "ui \"of N waiting\" vs DELIVERY_QUEUE_CAP"
         );
         assert_eq!(
-            number_after(INDEX, "const dispatchBatchMax="),
+            number_after(index_template(), "const dispatchBatchMax="),
             crate::planning::MAX_BATCH_ROWS,
-            "ui.html dispatchBatchMax vs MAX_BATCH_ROWS"
+            "ui dispatchBatchMax vs MAX_BATCH_ROWS"
         );
         assert!(
             include_str!("../docs/run-controls.md").contains(&format!(
@@ -1869,6 +1895,18 @@ mod tests {
             )),
             "docs/run-controls.md queue limit vs DELIVERY_QUEUE_CAP"
         );
+    }
+
+    /// The page assembled from `src/ui/` is byte-for-byte the single `ui.html`
+    /// it replaced (length and FNV-1a 64 hash of the unsubstituted page).
+    #[test]
+    fn assembled_page_is_byte_identical_to_the_single_file_page() {
+        let page = index_template().as_bytes();
+        let hash = page.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(page.len(), 288522);
+        assert_eq!(hash, 0x6f63a0b7dfc40df2);
     }
 
     #[tokio::test]

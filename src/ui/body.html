@@ -1,0 +1,29 @@
+</head>
+<body>
+<section id="login" hidden style="max-width:34rem;margin:4rem auto;padding:0 1rem">
+  <h2>Drover</h2>
+  <h3>Sign in</h3>
+  <p>Paste the login token printed by <code>drover hub</code> (also in <code>auth-token</code> in the state directory).</p>
+  <form id="login-form" class="actions"><input id="token" type="password" placeholder="login token" autocomplete="off" required><button class="b primary">Sign in</button></form>
+  <div id="login-err" class="perr" hidden></div>
+</section>
+
+<header id="top" hidden>
+  <strong>drover</strong>
+  <span class="pill build {{BUILD_CLASS}}" id="build-identity" title="Identity of the source used to build this binary">{{BUILD_LABEL}}</span>
+  <button class="b" data-sel="settings:hub">Settings</button>
+  <span class="pill" id="session"></span>
+
+</header>
+<div id="connection" hidden role="status" aria-live="polite"></div>
+<p id="stale-since" hidden></p>
+<div id="reconnect-notice" hidden role="status"></div>
+<div id="queue-toast" role="status" aria-live="polite"></div>
+<div id="banner" hidden role="alert"></div>
+<div id="banner-more" hidden role="status"><span id="banner-hint" hidden></span><button class="b" id="banner-dismiss" type="button" hidden>Dismiss</button></div>
+<div id="ledger-warning" class="perr" hidden role="status"></div>
+<section id="workspace-attention" hidden aria-label="Needs you"></section>
+<div class="body" id="shell" hidden data-m="list"><div id="rail" role="tree" aria-label="Work"></div><div id="detail"></div></div>
+<footer id="keys" hidden></footer>
+
+<script>

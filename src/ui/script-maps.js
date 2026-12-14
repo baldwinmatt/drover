@@ -1,0 +1,86 @@
+function decisionTicketNumbers(mapId) {
+ try {const prefix=decisionPendingPrefix+mapId+':';return [...new Set(Object.keys(localStorage).filter(k=>k.startsWith(prefix)).map(k=>Number(k.slice(prefix.length).split(':')[0])).filter(n=>Number.isSafeInteger(n)&&n>0))];}catch{return [];}
+}
+// Frontier includes direct owner decisions, which are dispatchable too. A decision stays pending while a linked Drover run holds the claim.
+function mapTicketFrontier(t) {return t.status==='open'&&t.claim==null&&(t.reason==null||t.reason==='needs owner decision');}
+function mapTicketDecisionPending(t) {return !!t.owner_decision&&(mapTicketFrontier(t)||(t.drover_claim&&t.status==='claimed'&&t.claim!=null&&t.reason==='claimed'));}
+function mapTicketGroup(t) {return t.status==='resolved'?'resolved':t.status==='claimed'||t.claim!=null?'claimed':mapTicketFrontier(t)?'frontier':'blocked';}
+const mapGroupPreferences=new Map();
+function mapGroupKey(map,group) {return 'drover.mapGroup:'+map+':'+group;}
+function mapGroupOpen(map,group) {
+ const key=mapGroupKey(map,group);
+ if(mapGroupPreferences.has(key))return mapGroupPreferences.get(key);
+ try {const saved=localStorage.getItem(key);if(saved==='true'||saved==='false')return saved==='true';}catch{}
+ return group==='frontier';
+}
+function rememberMapGroup(element) {
+ if(!element.matches?.('details[data-map-group]')||!element.isConnected)return;
+ const key=mapGroupKey(element.dataset.mapId,element.dataset.mapGroup);
+ mapGroupPreferences.set(key,element.open);
+ try {localStorage.setItem(key,String(element.open));}catch{}
+}
+document.addEventListener('toggle',event=>rememberMapGroup(event.target),true);
+function mapPanel(map,selectedTicket) {
+ const snapshot=map.snapshot,progress=mapProgress(map),ws=map.default_workstream_id,tickets=progress?.tickets??[],frontier=progress?.frontier??[];
+ const number=n=>String(n).padStart(2,'0');
+ let h=`<div class="map-toolbar"><div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div>${map.archive?`<button class="b" data-map-lifecycle="${esc(map.id)}" data-action="restore">Restore map</button>`:`<button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="archive">Archive map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="detach">Detach map</button>`}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><dl class="kv"><dt>Status</dt><dd>${progress?`<span data-map-summary>${progress.resolved}/${progress.total} resolved · Frontier: ${frontier.length?frontier.map(t=>number(t.number)).join(', '):'none'}${map.unavailable?' · stale — last valid snapshot':''}</span><small class="muted" data-map-frontier-count> · ${frontier.length} frontier</small>`:`<span data-map-summary>${esc(mapSummaryText(map))}</span>`}</dd><dt>Workstream</dt><dd>${wsOf(ws)?lnk('ws:'+ws,wsOf(ws).name):'No available default workstream'}</dd><dt>Source map</dt><dd class="mono">${esc(map.source.host)}:${esc(map.source.path)}</dd><dt>Observed</dt><dd>${snapshot?'Last valid '+ago(snapshot.read_ms)+' ago':'Not yet read'}</dd></dl>${map.archive?`<div class="perr" data-map-archived>Archived ${ago(map.archive.at_ms)} ago. Refresh, dispatch and decisions are off, and this map is out of Needs you. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.</div>`:''}${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; ${progress?'last valid state is shown':'no valid snapshot is available'}.</div>`:''}`;
+ for(const number of map.retired_numbers??[]){const rc=D.planning.reconciliations?.[map.id]?.[number];if(rc){h+=`<p data-reconcile="${number}">Ticket ${number} now reads <strong>${esc(rc.new_title)}</strong> (${esc(rc.new_path)}) but earlier work was started on <strong>${esc(rc.old_title)}</strong> (${esc(rc.old_path)}): ${plural(rc.run_ids.length,'run')} and ${plural(rc.decision_ids.length,'recorded decision')} keep that history and are not rebound. Dispatch and decisions are off for this ticket only. Review them, then <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Accept new ticket ${number}</button>.</p>`;continue;}h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;}
+ if(progress&&!map.unavailable&&!map.archive&&frontier.length)h+=batchPanel(map,frontier,ws);
+ for(const group of progress?['frontier','claimed','blocked','resolved']:[]) {
+ const members=tickets.filter(t=>mapTicketGroup(t)===group);
+ if(group==='frontier'&&!members.length)continue;
+ h+=`<details data-map-id="${esc(map.id)}" data-map-group="${group}" ${mapGroupOpen(map.id,group)?'open':''}><summary data-reading-key="map-group-summary:${esc(map.id)}:${group}">${group[0].toUpperCase()+group.slice(1)} (${members.length})</summary>`;
+ for(const t of members){const eligible=mapTicketFrontier(t)||mapTicketDecisionPending(t),state=group==='resolved'?'resolved':group==='frontier'?(t.owner_decision?'needs your decision':'frontier'):t.owner_decision&&mapTicketDecisionPending(t)?'needs your decision':t.reason??group,runs=D.runs.filter(r=>(r.source ?? r.source_preview?.source)?.kind==='map'&&(r.source ?? r.source_preview?.source).map_id===map.id&&(r.source ?? r.source_preview?.source).ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><div class="map-ticket-heading"><h3 title="${esc(t.title)}">${number(t.number)} · ${esc(t.title)}</h3><span class="map-ticket-meta">${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</span></div>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
+ if(t.owner_decision)h+='<p data-owner-decision-notice>Owner-decision ticket: only the owner can record the answer, through Record decision below. An agent run can discuss and propose but cannot answer it.</p>';
+ const sourcePending=sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}));
+ if(sourcePending)h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);
+ else if(!map.unavailable&&!map.archive&&mapTicketFrontier(t)&&!map.retired_numbers?.includes(t.number))h+=panelGroup('ticket-launch:'+map.id+':'+t.number,'Start agent run',null,sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host),false,'ticket-launch');
+ const decisions=decisionPendings(map.id,t.number),authority=decisionAuthority(map);
+ for(const decision of decisions)h+=pendingDecisionForm(map.id,t.number,decision);
+ if(!decisions.some(p=>sameDecisionAuthority(p.authority,authority))&&(t.status==='open'||mapTicketDecisionPending(t))) {
+ const form=`<form data-map-decision="${esc(map.id)}:${t.number}" data-decision-authority="${esc(JSON.stringify(authority))}" data-decision-revision="${esc(snapshot.revision)}"><label>Decision<textarea data-key="${esc(decisionDraftKey(map.id,t.number,authority))}" required maxlength="4000"></textarea></label><button class="b ${t.owner_decision?'primary':''}" data-map-answer="${esc(map.id)}:${t.number}:new:${esc(decisionAuthorityKey(authority))}" ${map.unavailable||map.archive||!eligible?'disabled':''}>Record decision</button></form>`;
+ h+=t.owner_decision?form:`<details data-disclosure="map-record:${esc(map.id)}:${t.number}"><summary data-reading-key="map-record-summary:${esc(map.id)}:${t.number}">Record decision</summary>${form}</details>`;
+ }
+ h+='</div>';}
+ h+='</details>';}
+ for(const number of decisionTicketNumbers(map.id).filter(n=>!snapshot?.tickets.some(t=>t.number===n))) {
+  h+=`<div class="card"><h3>Saved decision for original ticket ${number}</h3><p>The original ticket is not in the current map. Its saved answer still belongs to its original authority.</p>${decisionPendings(map.id,number).map(p=>pendingDecisionForm(map.id,number,p)).join('')}</div>`;
+ }
+ h+=`<details data-disclosure="map-location:${esc(map.id)}"><summary>Update authoritative map location</summary><form class="card" data-update-map="${esc(map.id)}"><label>Host<select data-key="mapedit:${esc(map.id)}:host" data-default="${esc(map.source.host)}">${D.hosts.map(h=>`<option value="${esc(h.id)}">${esc(h.id)}</option>`).join('')}</select></label>${field('mapedit:'+map.id+':path','Checkout-relative map path',map.source.path)}<label>Default workstream<select data-key="mapedit:${esc(map.id)}:workstream" data-default="${esc(map.default_workstream_id)}"><option value="">No default workstream</option>${wsOptions(map.project_id,map.default_workstream_id)}</select></label><button class="b">Update map source</button></form></details>`;
+ return h;
+}
+function mapLifecycleConfirmation(p) {
+ const lead={archive:'Archive this map? It stops refreshing, leaves Needs you and cannot dispatch. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.',restore:'Restore this map? Drover re-reads its source and recomputes the frontier.',detach:'Detach this map permanently? Its runs, attachments and ledger history are kept, and their map links become "detached map: '+p.title+'". It cannot be restored; registering the source again starts a new, clean registration.'}[p.action];
+ const claims=p.action==='detach'?`${p.claims} claim${p.claims===1?'':'s'} held by finished runs will be released in Drover.`:`${p.claims} claim${p.claims===1?'':'s'} held stay in place.`;
+ return `${lead}\n\nMap: ${p.title}\nSource: ${p.host}:${p.source_path}\nLinked runs: ${p.runs}\nAttachments: ${p.attachments}\nClaims: ${claims}\n\n${p.notice}`;
+}
+function documentPanel(id) {
+ const pending=sourcePendings().find(p=>p.origin===JSON.stringify({kind:'document',attachment_id:id}));if(pending)return sourceForm({kind:'document',attachment_id:id},'',pending.expected.settings.workstream_id,null);
+ const a=D.artifact_data?.attachments.find(a=>a.id===id&&a.active),artifact=a&&artifactOf(a.artifact_id);if(!a||!artifact)return '<p>Document attachment is no longer active.</p>';
+ const w=a.scope.kind==='workstream'?wsOf(a.scope.id):null,project=w?.project_id??a.scope.id,ws=w?.id??D.planning.project_workstreams[project]??D.workstreams.find(w=>w.project_id===project)?.id,host=['file','unresolved_file'].includes(artifact.identity.kind)?artifact.identity.host:null;
+ return `<div class="crumb">${lnk('proj:'+project,proj(project)?.name??'')}</div><h2>Read ${esc(artifact.title)}</h2>${artifactCard(artifact,null)}${sourceForm({kind:'document',attachment_id:id},project,ws??'',host)}`;
+}
+function localHostPanel() {
+  const outage=D.panes?.outage, affected=(D.panes?.affected_run_ids ?? []).map(runOf).filter(Boolean);
+  return `<h2>Local execution host</h2><p data-host-observation>Last successful local Herdr read received: ${observationTime(hostObservations.get('local'))}.</p><p class="mono" data-herdr-target>${esc(targetLabel(hostOf('local')?.herdr_target))}</p>${D.panes?.error ? `<div class="perr">Herdr session ${esc(D.session)} is unavailable: ${esc(D.panes.error.message)}</div><p>${plural(affected.length,'run')} affected. Their last-known records are retained.</p>${outage && !outage.dismissed ? `<button class="b" data-dismiss-host="${esc(outage.id)}">Dismiss for this outage</button>` : '<p class="muted">Warning dismissed for this outage.</p>'}` : '<p class="ok">Host reconnected. The outage warning is cleared.</p>'}${affected.map(r=>`<p>${lnk('run:'+r.id,runName(r))}</p>`).join('')}`;
+}
+function needPanel(n) {
+  if(n.kind==='map') return mapPanel(n.map);
+  if(n.kind==='host') return n.host ? hostPanel(n.host) : localHostPanel();
+  if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null)}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
+  const r = n.run;
+  if (['finished','reported','control','trust','native','uncertain'].includes(n.kind)) return runPanel(r);
+  return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, runName(r))} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;
+}
+function hostPanel(x) {
+  if(x.local) return localHostPanel();
+  const rs = D.runs.filter(r => r.host === x.id);
+  const down = x.state === 'unreachable' || x.state === 'identity_mismatch';
+  return `<h2>${esc(x.id)}</h2><div class="crumb">Host${x.local ? ' · this machine' : ' · ' + esc(x.target)}</div>
+   <p><span class="dot ${x.state === 'connected' ? 'running' : x.state === 'connecting' ? 'launching' : 'failed'}"></span> <strong data-host-state="${esc(x.state)}">${esc(HSTATE[x.state] ?? x.state)}</strong>${down && x.down_since_ms ? ` · down for ${ago(x.down_since_ms)}` : ''}</p>
+   ${x.detail ? `<p>${esc(x.detail)}</p>` : ''}
+   ${down ? `<div class="card ${x.warning ? 'urgent' : ''}"><span class="chip bad">${x.state === 'identity_mismatch' ? 'Different spoke' : 'Unreachable'}</span><p>${plural(x.affected_runs, 'run')} on this host keep${x.affected_runs === 1 ? 's' : ''} the last known state with controls off.${x.warning ? '' : ' Warning dismissed for this outage.'}</p>
+     <div class="actions">${x.warning ? `<button class="b" data-dismiss-host="${esc(x.id)}" data-remote="true" data-outage="${x.outage}">Dismiss warning</button>` : ''}${x.state === 'identity_mismatch' ? `<button class="b primary" data-rebind-host="${esc(x.id)}" data-spoke="${esc(x.spoke_id)}">Trust the new spoke</button>` : ''}</div></div>` : ''}
+   <p class="mono" data-herdr-target>${esc(targetLabel(x.herdr_target))}</p><dl class="kv"><dt>Herdr session</dt><dd class="mono">${esc(x.herdr_session || '—')}</dd>${x.local ? '' : `<dt>Spoke</dt><dd class="mono">${esc(x.spoke_id || '—')}</dd><dt>Last seen</dt><dd>${observationTime(x.last_seen_ms)}</dd>`}</dl>
+   <h3>Runs <span class="muted">· ${rs.length} loaded</span></h3>${rs.length ? runGroups(rs,'host:'+x.id,runRow,true) : '<div class="muted">No runs on this host.</div>'}`;
+}
