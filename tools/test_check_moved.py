@@ -101,6 +101,46 @@ class CompareTests(unittest.TestCase):
         problems = check.compare(['use a::b; // note', 'fn old() {}'], ['fn new() {}'])
         self.assertEqual(problems, [('removed', 'fn old() {}'), ('added', 'fn new() {}')])
 
+    def test_wrapped_signature_with_widening_and_trailing_comma_passes(self):
+        removed = ['    async fn send(&self, id: &str, text: &str) -> Result<Vec<crate::state::DeliveryView>> {']
+        added = lines(
+            'pub(super) async fn send(\n    &self,\n    id: &str,\n    text: &str,\n) -> Result<Vec<crate::state::DeliveryView>> {'
+        )
+        self.assertEqual(check.compare(removed, added, 'daemon'), [])
+
+    def test_rewrapped_call_chain_passes(self):
+        removed = ['let v = a.b(x).c(y).d();']
+        added = lines('let v = a\n    .b(x)\n    .c(y)\n    .d();')
+        self.assertEqual(check.compare(removed, added), [])
+        self.assertEqual(check.compare(added, removed), [])
+
+    def test_wrapped_call_arguments_and_struct_literal_pass(self):
+        removed = lines('call(a, b);\nlet s = S { x: 1, y: 2 };')
+        added = lines('call(\n    a,\n    b,\n);\nlet s = S {\n    x: 1,\n    y: 2,\n};')
+        self.assertEqual(check.compare(removed, added), [])
+
+    def test_changed_tokens_fail_in_wrapped_code(self):
+        wrapped = lines('call(\n    a,\n    b,\n);')
+        for changed in ('call(a, c);', 'call(a, b, b);', 'calls(a, b);', 'call(a, b) + 1;', 'call(a, "b");'):
+            self.assertNotEqual(check.compare(wrapped, [changed]), [], changed)
+        self.assertNotEqual(check.compare(['call(a, b);'], ['call(a, b);', 'call(a, b);']), [])
+
+    def test_changed_string_literal_fails_even_when_wrapped(self):
+        removed = ['let s = "a  b";']
+        added = lines('let s =\n    "a b";')
+        self.assertEqual(len(check.compare(removed, added)), 2)
+
+    def test_cfg_test_before_mod_passes(self):
+        self.assertEqual(check.compare([], lines('#[cfg(test)]\nmod test_support;')), [])
+        self.assertEqual(check.compare(lines('#[cfg(test)]\nmod tests {\n}'), lines('#[cfg(test)]\nmod tests;')), [])
+
+    def test_cfg_test_before_anything_else_fails(self):
+        problems = check.compare([], lines('#[cfg(test)]\nfn helper() {'))
+        self.assertEqual(problems, [('added', '#[cfg(test)]'), ('added', 'fn helper() {')])
+
+    def test_other_attribute_before_mod_fails(self):
+        self.assertEqual(check.compare([], ['#[allow(dead_code)]', 'mod m;']), [('added', '#[allow(dead_code)]')])
+
 
 class CommandTests(unittest.TestCase):
     def git(self, root, *args):
