@@ -207,3 +207,62 @@ impl PromptRig {
         }
     }
 }
+
+/// A failed, never-started Map run whose ticket claim sits on `host`.
+pub(super) fn failed_map_run(hub: &Hub, host: &str) -> String {
+    use crate::planning::{MapSource, RunSource, SourceStage};
+    {
+        let mut store = hub.store.lock().unwrap();
+        let project = store.create_project("Archive").unwrap();
+        let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+        let settings = crate::workflow::EffectiveLaunch {
+            agent_kind: crate::state::AgentKind::None,
+            workstream_id: workstream.id.clone(),
+            workflow_id: "wf".into(),
+            workflow_revision: 1,
+            workflow_name: "Frozen".into(),
+            host: "local".into(),
+            cwd: "/tmp".into(),
+            cli: "claude".into(),
+            model: None,
+            instructions: String::new(),
+            prompt: String::new(),
+            final_prompt: String::new(),
+        };
+        let source = MapSource {
+            host: host.into(),
+            checkout: "/c".into(),
+            path: ".scratch/m".into(),
+            spoke_id: None,
+            herdr_session: "none".into(),
+        };
+        let run = store
+            .create_run(&workstream.id, "claude", "/tmp", "none")
+            .unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Failed;
+                r.source_stage = Some(SourceStage::Claimed);
+                r.source_request_id = Some("token".into());
+                r.source_preview = Some(crate::planning::SourcePreview {
+                    request: crate::planning::SourceRequest::Document {
+                        attachment_id: "a".into(),
+                    },
+                    options: Default::default(),
+                    source: RunSource::Map {
+                        map_id: "m".into(),
+                        ticket: 1,
+                        ticket_path: "1.md".into(),
+                        revision: "r".into(),
+                        source: source.clone(),
+                        registration: Box::new(source),
+                    },
+                    settings,
+                    execution_spoke_id: None,
+                    execution_session: None,
+                });
+            })
+            .unwrap()
+            .id
+    }
+}
