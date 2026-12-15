@@ -9,7 +9,10 @@ lines of each hunk into Rust token streams, cuts each stream into units and
 compares the multiset of removed units with the multiset of added units. Any
 unit that appears more often on one side is printed with its side ("removed"
 or "added") and the source line(s) it came from, and the exit status is 1.
-Exit status 0 means the diff only moved code. Exit status 2 means git failed.
+If the default diff reports differences, the comparison is retried with the
+patience, histogram and minimal algorithms, because git's alignment can split
+a pure move mid-list; any clean result passes. Failure prints the default
+report plus the algorithms tried. Exit status 0 means the diff only moved code. Exit status 2 means git failed.
 
 Layout is irrelevant, so nothing rustfmt does can fail a pure move. Line
 breaks, indentation and wrapping do not matter: a one-line signature equals its
@@ -353,8 +356,14 @@ def parse_diff(diff, read=None):
     return removed, added
 
 
-def git_diff(base, head, paths, cwd=None):
-    command = ['git', 'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', base, head]
+ALGORITHMS = ('default', 'patience', 'histogram', 'minimal')
+
+
+def git_diff(base, head, paths, cwd=None, algorithm='default'):
+    command = ['git', 'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff']
+    if algorithm != 'default':
+        command.append(f'--diff-algorithm={algorithm}')
+    command += [base, head]
     if paths:
         command += ['--'] + list(paths)
     output = subprocess.run(command, cwd=cwd, check=True, capture_output=True).stdout
@@ -375,15 +384,29 @@ def main(argv=None):
     parser.add_argument('--profile', choices=sorted(PROFILES), default='daemon')
     parser.add_argument('paths', nargs='*')
     args = parser.parse_args(argv)
-    try:
-        diff = git_diff(args.base, args.head, args.paths)
-    except subprocess.CalledProcessError as error:
-        sys.stderr.write(error.stderr.decode('utf-8', errors='replace'))
-        return 2
-    removed, added = parse_diff(diff, lambda side, path: git_file(args.base if side == 'old' else args.head, path))
-    problems = compare(removed, added, args.profile)
-    for side, line in problems:
-        print(f'{side}: {line}')
+    def read(side, path):
+        return git_file(args.base if side == 'old' else args.head, path)
+
+    first = None
+    for algorithm in ALGORITHMS:
+        try:
+            diff = git_diff(args.base, args.head, args.paths, algorithm=algorithm)
+        except subprocess.CalledProcessError as error:
+            sys.stderr.write(error.stderr.decode('utf-8', errors='replace'))
+            return 2
+        removed, added = parse_diff(diff, read)
+        problems = compare(removed, added, args.profile)
+        if first is None:
+            first = (removed, added, problems)
+        if not problems:
+            if algorithm != 'default':
+                print(f'note: the default diff algorithm reported differences; the {algorithm} algorithm found only a move')
+            break
+    else:
+        removed, added, problems = first
+        for side, line in problems:
+            print(f'{side}: {line}')
+        print(f'tried diff algorithms: {", ".join(ALGORITHMS)}')
     if problems:
         print(f'FAIL: {len(problems)} line(s) differ outside the {args.profile} allowlist')
         return 1

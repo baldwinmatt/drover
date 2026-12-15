@@ -1,5 +1,7 @@
 """Synthetic before and after pairs for the moved-not-changed check."""
+import contextlib
 import importlib.util
+import io
 import os
 import pathlib
 import subprocess
@@ -279,6 +281,75 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(check.main(['HEAD~1', 'HEAD']), 1)
                 self.assertEqual(check.main(['HEAD', 'HEAD']), 0)
                 self.assertEqual(check.main(['HEAD~1', 'no-such-revision']), 2)
+            finally:
+                os.chdir(cwd)
+
+    def run_main(self, outcomes):
+        """Run main with git_diff patched; outcomes maps algorithm to a diff text."""
+        calls = []
+
+        def fake(base, head, paths, cwd=None, algorithm='default'):
+            calls.append(algorithm)
+            return outcomes[algorithm]
+
+        original_diff, original_file = check.git_diff, check.git_file
+        check.git_diff, check.git_file = fake, lambda *args: []
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = check.main(['a', 'b'])
+        finally:
+            check.git_diff, check.git_file = original_diff, original_file
+        return status, calls, out.getvalue()
+
+    HEAD = 'diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n'
+    CLEAN = HEAD + '-call();\n+call();\n'
+    CHANGED = HEAD + '-call(1);\n+call(2);\n'
+
+    def test_default_algorithm_clean_is_not_retried(self):
+        status, calls, _ = self.run_main({a: self.CLEAN for a in check.ALGORITHMS})
+        self.assertEqual((status, calls), (0, ['default']))
+
+    def test_a_later_algorithm_finding_a_clean_move_passes(self):
+        outcomes = {a: self.CHANGED for a in check.ALGORITHMS}
+        outcomes['histogram'] = self.CLEAN
+        status, calls, out = self.run_main(outcomes)
+        self.assertEqual((status, calls), (0, ['default', 'patience', 'histogram']))
+        self.assertIn('histogram', out)
+
+    def test_real_change_fails_under_every_algorithm(self):
+        status, calls, out = self.run_main({a: self.CHANGED for a in check.ALGORITHMS})
+        self.assertEqual((status, calls), (1, list(check.ALGORITHMS)))
+        self.assertIn('removed: call(1);', out)
+        self.assertIn('tried diff algorithms: default, patience, histogram, minimal', out)
+
+    def test_git_error_stops_with_status_2(self):
+        def boom(*args, **kwargs):
+            raise subprocess.CalledProcessError(128, 'git', stderr=b'bad')
+        original = check.git_diff
+        check.git_diff = boom
+        try:
+            self.assertEqual(check.main(['a', 'b']), 2)
+        finally:
+            check.git_diff = original
+
+    def test_real_change_in_a_repo_fails_under_every_algorithm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self.git(root, 'init', '-q')
+            (root / 'a.rs').write_text(BEFORE)
+            self.git(root, 'add', '.')
+            self.git(root, 'commit', '-qm', 'base')
+            (root / 'a.rs').write_text(BEFORE.replace('        2\n', '        3\n'))
+            self.git(root, 'commit', '-qam', 'change')
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                for algorithm in check.ALGORITHMS:
+                    diff = check.git_diff('HEAD~1', 'HEAD', [], algorithm=algorithm)
+                    removed, added = check.parse_diff(diff)
+                    self.assertTrue(check.compare(removed, added), algorithm)
+                self.assertEqual(check.main(['HEAD~1', 'HEAD']), 1)
             finally:
                 os.chdir(cwd)
 
