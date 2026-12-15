@@ -136,12 +136,13 @@ pub fn adjacent_socket(socket: &Path) -> Result<std::path::PathBuf> {
 #[derive(Serialize, Deserialize)]
 struct Locator {
     socket: std::path::PathBuf,
-    device: u64,
     inode: u64,
 }
 
-/// Only a stale socket with the same recorded filesystem identity belongs to
-/// this state directory. Never let generic stale-socket cleanup claim a path
+/// Only a stale socket with the same recorded path and inode belongs to this
+/// state directory. The device number is not part of the identity: a reboot or
+/// re-attached volume renumbers it, and older locators that recorded one still
+/// parse because unknown fields are ignored. Never let generic stale-socket cleanup claim a path
 /// derived next to an explicit daemon socket on behalf of an unrelated hub.
 pub fn bind_control(dir: &Path, socket: &Path) -> Result<crate::daemon::BoundSocket> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -160,7 +161,6 @@ pub fn bind_control(dir: &Path, socket: &Path) -> Result<crate::daemon::BoundSoc
             ensure!(
                 metadata.file_type().is_socket()
                     && previous.socket == socket
-                    && previous.device == metadata.dev()
                     && previous.inode == metadata.ino(),
                 "refusing an unrelated occupied login control path"
             );
@@ -178,7 +178,6 @@ pub fn publish_locator(dir: &Path, socket: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(socket)?;
     let locator = Locator {
         socket: socket.into(),
-        device: metadata.dev(),
         inode: metadata.ino(),
     };
     let temporary = dir.join(format!(".login-control-{}", crate::random_hex(8)));

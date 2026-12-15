@@ -546,3 +546,23 @@ async fn owned_stale_control_can_restart_but_replaced_or_live_socket_is_refused(
     assert!(drover::browser_login::bind_control(&dir, &socket).is_err());
     assert!(socket.exists());
 }
+
+#[tokio::test]
+async fn a_renumbered_device_does_not_strand_our_own_stale_control_socket() {
+    let fixture = tempfile::Builder::new()
+        .prefix("dv23-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = std::fs::canonicalize(fixture.path()).unwrap();
+    let socket = dir.join("owner.sock");
+    drop(drover::browser_login::bind_control(&dir, &socket).unwrap());
+    drover::browser_login::publish_locator(&dir, &socket).unwrap();
+    // A locator written by an earlier build recorded a device that a reboot
+    // has since renumbered.
+    let path = drover::state::login_control_path(&dir);
+    let mut locator: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    locator["device"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_vec(&locator).unwrap()).unwrap();
+    bind_control_settled(&dir, &socket).unwrap();
+}
