@@ -1,0 +1,475 @@
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+struct ControlDelivery<'a> {
+    store: &'a Mutex<Store>,
+    run_id: &'a str,
+    request_id: &'a str,
+    armed: bool,
+}
+impl Drop for ControlDelivery<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut store) = self.store.lock() {
+                let _ = store.settle_control(
+                    self.run_id,
+                    self.request_id,
+                    crate::run_controls::Outcome::Uncertain,
+                    "Control request was interrupted; reconcile without resending",
+                );
+            }
+        }
+    }
+}
+
+impl Hub {
+    pub(super) fn control_proof(&self, run: &Run) -> Option<crate::run_controls::VersionProof> {
+        self.client_versions.lock().unwrap().get(run)
+    }
+    pub(super) async fn observe_mcp_client(
+        &self,
+        hello: crate::run_controls::ClientHello,
+        peer_pid: u32,
+        peer_uid: u32,
+    ) -> Result<()> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(&hello.run_id)?;
+        anyhow::ensure!(
+            run.host == LOCAL_HOST && !run.adopted && run.exited_ms.is_none(),
+            "No current launched local native instance"
+        );
+        let executable = self
+            .mcp
+            .exe
+            .to_str()
+            .context("Unparseable bridge executable path")?;
+        // Check actual OS ancestry/foreground before a delayed startup handshake
+        // may associate itself with the current native conversation.
+        anyhow::ensure!(
+            hello.bridge.pid == peer_pid
+                && hello.bridge.uid == peer_uid
+                && hello.bridge.parent == hello.native.pid
+                && hello.native.native_kind() == Some(run.cli.as_str()),
+            "Unverified native MCP peer"
+        );
+        hello.bridge.ensure_current()?;
+        hello.native.ensure_foreground(executable)?;
+        if run.agent_session.is_none() {
+            self.capture_reporting_session(&run.id).await;
+        }
+        let run = self.recorded_run(&run.id)?;
+        let endpoint = self.endpoint_for_run(&run)?;
+        let mut panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        crate::continuation::candidate_frame(&run, &hello, &mut panes)?;
+        matching_instance(&run, &panes, &endpoint.session())
+            .map_err(|e| anyhow::anyhow!(e.reason))?;
+        let mut store = self.store.lock().unwrap();
+        self.validate_recorded_endpoint(&store.data, &run)?;
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run.id)
+            .context("unknown run")?;
+        let proof = crate::run_controls::VersionProof::bind(
+            hello, current, peer_pid, peer_uid, executable,
+        )?;
+        let native = crate::continuation::NativeSession {
+            identity: proof.identity().clone(),
+        };
+        if current.native_session.as_ref() != Some(&native) {
+            store.update_run(&run.id, |r| r.native_session = Some(native))?;
+        }
+        let mut versions = self.client_versions.lock().unwrap();
+        versions.retain_runs(&store.data.runs);
+        versions.observe(proof);
+        Ok(())
+    }
+    pub(super) async fn run_controls(&self, id: &str) -> Result<crate::run_controls::View> {
+        let _guard = self.interactions.lock().await;
+        self.run_controls_locked(id).await
+    }
+    fn control_capability(
+        run: &Run,
+        pane: Option<&Pane>,
+        proof: Option<&crate::run_controls::VersionProof>,
+        action: crate::run_controls::Action,
+    ) -> crate::run_controls::Capability {
+        // Native proof needs a live foreground CLI process, which no test has,
+        // and native controls are measured on macOS only. Tests may enable a
+        // control only where the real check, judged as on macOS, refused solely
+        // for want of that proof; every other real reason stays.
+        #[cfg(test)]
+        if ENABLE_UNPROVEN_CONTROLS.get() {
+            let capability =
+                crate::run_controls::capability_on_platform(run, pane, proof, action, "macos");
+            if !capability.enabled
+                && pane.is_some()
+                && capability.reason.contains("could not be verified")
+            {
+                return crate::run_controls::Capability {
+                    enabled: true,
+                    method: Some("test control".into()),
+                    reason: "test control".into(),
+                };
+            }
+            return capability;
+        }
+        crate::run_controls::capability(run, pane, proof, action)
+    }
+    pub(super) async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
+        use crate::run_controls::{Action, Identity, View};
+        let run = self.recorded_run(id)?;
+        let panes = self.host_panes(&run.host).await;
+        let run = self.record_run_observation(&run, &panes)?;
+        let endpoint = self.endpoint_for_run(&run);
+        let pane = endpoint
+            .as_ref()
+            .ok()
+            .and_then(|endpoint| panes.as_ref().ok().map(|live| (endpoint, live)))
+            .and_then(|(endpoint, live)| matching_instance(&run, live, &endpoint.session()).ok());
+        // Recheck process/foreground after asynchronous pane observation. A
+        // backgrounded old CLI must not leave even an enabled preview behind.
+        let proof = self.control_proof(&run);
+        let identity = proof
+            .as_ref()
+            .map(|p| p.identity().clone())
+            .unwrap_or_else(|| Identity::of(&run, "unverified running process".into()));
+        let claimed_work = claim_attention(&self.store.lock().unwrap().data, &run);
+        let exited_approval_pending = run.pending_exited_approval();
+        let native_request_pending = run.pending_native_approval();
+        // An owner prompt whose delivery is unknown is uncertain input too.
+        let (uncertain_prompt, exit_hold, interrupt_hold) = {
+            let store = self.store.lock().unwrap();
+            (
+                store.data.unresolved_prompt(&run.id),
+                store.settling_hold(&run.id, crate::state::now_ms()),
+                store.data.typing_hold(&run.id),
+            )
+        };
+        let gated = |action, hold: Option<crate::state::InputHold>| {
+            if uncertain_prompt {
+                return crate::run_controls::Capability {
+                    enabled: false,
+                    method: None,
+                    reason: "Reconcile uncertain input before another control action".into(),
+                };
+            }
+            let capability = Self::control_capability(&run, pane, proof.as_ref(), action);
+            match hold {
+                // No other input may be typed behind input that is still being
+                // delivered or settling. Only a control that would otherwise be
+                // available shows this reason; an exited, remote, unverified or
+                // paneless run keeps its real one.
+                Some(hold) if capability.enabled => crate::run_controls::Capability {
+                    enabled: false,
+                    method: None,
+                    reason: hold.reason().into(),
+                },
+                _ => capability,
+            }
+        };
+        let exit_unconfirmed = run.exit_unconfirmed(crate::state::now_ms());
+        Ok(View {
+            identity,
+            interrupt: gated(Action::Interrupt, interrupt_hold),
+            exit: gated(Action::Exit, exit_hold),
+            attempts: run.control_actions,
+            exited_ms: run.exited_ms,
+            claimed_work,
+            exited_approval_pending,
+            native_request_pending,
+            auto_close: run.auto_close,
+            exit_unconfirmed,
+        })
+    }
+    pub(super) async fn confirm_control_running(
+        &self,
+        id: &str,
+        request_id: &str,
+        expected: crate::run_controls::Identity,
+    ) -> Result<crate::run_controls::View> {
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(id)?;
+        anyhow::ensure!(run.exited_ms.is_none(), "The agent was observed exited");
+        let endpoint = self.endpoint_for_run(&run)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        self.endpoint_for_run(&run)?;
+        matching_instance(&run, &panes, &endpoint.session())
+            .map_err(|v| anyhow::anyhow!(v.reason))?;
+        {
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &run)?;
+            anyhow::ensure!(
+                self.control_proof(&run).as_ref().map(|p| p.identity()) == Some(&expected),
+                "Running native process/version proof changed before confirmation"
+            );
+            store.confirm_control_running(id, request_id, &expected)?;
+        }
+        self.run_controls_locked(id).await
+    }
+    pub(super) async fn control_run(
+        &self,
+        id: &str,
+        request_id: &str,
+        action: crate::run_controls::Action,
+        expected: crate::run_controls::Identity,
+    ) -> Result<crate::run_controls::View> {
+        let _guard = self.interactions.lock().await;
+        self.control_run_locked(id, request_id, action, expected, None)
+            .await
+    }
+    pub(super) async fn control_run_locked(
+        &self,
+        id: &str,
+        request_id: &str,
+        action: crate::run_controls::Action,
+        expected: crate::run_controls::Identity,
+        auto_guard: Option<&crate::auto_close::Evaluation>,
+    ) -> Result<crate::run_controls::View> {
+        use crate::run_controls::{Action, Attempt, Identity, Outcome};
+        let run = self.recorded_run(id)?;
+        if let Some(previous) = run
+            .control_actions
+            .iter()
+            .find(|a| a.request_id == request_id)
+        {
+            anyhow::ensure!(
+                previous.action == action && previous.identity == expected,
+                "control request ID is bound to a different payload"
+            );
+            return self.run_controls_locked(id).await;
+        }
+        let preview = self.run_controls_locked(id).await?;
+        anyhow::ensure!(
+            preview.identity == expected,
+            "Run or CLI version changed; refresh before confirming"
+        );
+        let capability = match action {
+            Action::Interrupt => preview.interrupt,
+            Action::Exit => preview.exit,
+        };
+        anyhow::ensure!(capability.enabled, "{}", capability.reason);
+        let attempt = Attempt {
+            request_id: request_id.into(),
+            action,
+            identity: expected.clone(),
+            method: capability
+                .method
+                .clone()
+                .context("missing verified control method")?,
+            outcome: Outcome::Sending,
+            at_ms: crate::state::now_ms(),
+            detail: "Intent saved before native input".into(),
+            owner_confirmed_running_ms: None,
+            observed_absent_ms: None,
+        };
+        {
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &run)?;
+            store.begin_control(id, attempt)?;
+        }
+        if action == Action::Exit {
+            self.answered.notify_waiters();
+        }
+        let mut delivery = ControlDelivery {
+            store: &self.store,
+            run_id: id,
+            request_id,
+            armed: true,
+        };
+        // Final fresh identity/state check after durable intent, immediately before input.
+        let ready = async {
+            let current = self.recorded_run(id)?;
+            anyhow::ensure!(
+                Identity::of(&current, expected.cli_version.clone())
+                    .with_process(expected.process.clone())
+                    == expected,
+                "Run identity changed"
+            );
+            let auto_source = if auto_guard.is_some() {
+                Some(self.auto_close_ticket(&current).await)
+            } else {
+                None
+            };
+            let endpoint = self.endpoint_for_run(&current)?;
+            let panes = self
+                .host_panes(&current.host)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            self.endpoint_for_run(&current)?;
+            let pane = matching_instance(&current, &panes, &endpoint.session())
+                .map_err(|v| anyhow::anyhow!(v.reason))?;
+            anyhow::ensure!(
+                action != Action::Exit
+                    || (matches!(pane.agent_status.as_deref(), Some("idle" | "done"))
+                        && current.awaiting_owner.is_none()),
+                "Agent is busy or showing a native approval; interrupt first"
+            );
+            anyhow::ensure!(
+                action != Action::Interrupt || pane.agent_status.as_deref() == Some("working"),
+                "The conversation is no longer working; interrupt was not sent"
+            );
+            anyhow::ensure!(
+                self.control_proof(&current).as_ref().map(|p| p.identity()) == Some(&expected),
+                "Running native process/version proof changed before input"
+            );
+            let auto_config = auto_guard.map(|_| self.settings.lock().unwrap().effective());
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &current)?;
+            store
+                .data
+                .ensure_active_workstream(&current.workstream_id)?;
+            let latest = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .context("unknown run")?;
+            anyhow::ensure!(
+                Identity::of(latest, expected.cli_version.clone())
+                    .with_process(expected.process.clone())
+                    == expected
+                    && (action.reaches_archived_run() || latest.archived_ms.is_none()),
+                "Run changed after native observation"
+            );
+            if let Some(guard) = auto_guard {
+                anyhow::ensure!(
+                    action == Action::Exit
+                        && !latest.auto_close.keep_open
+                        && latest.auto_close.phase == crate::auto_close::Phase::Closing
+                        && latest.auto_close.request_id.as_deref() == Some(request_id),
+                    "Auto-close was cancelled or changed"
+                );
+                let mut candidate = latest.clone();
+                candidate
+                    .control_actions
+                    .retain(|a| a.request_id != request_id);
+                let source = auto_source
+                    .context("Missing auto-close source check")?
+                    .and_then(|evidence| {
+                        anyhow::ensure!(
+                            evidence
+                                .as_ref()
+                                .is_none_or(|e| Self::auto_close_evidence_current(&store.data, e)),
+                            "Auto-close source changed before Exit"
+                        );
+                        Ok(evidence)
+                    })
+                    .map_err(|_| "Authoritative source unavailable or changed".into());
+                // Defence in depth: the preview gate and the interactions lock
+                // already cover this today. It re-judges every rule, including
+                // the input hold, from the state read under this lock, so a
+                // later change to either cannot let Exit type behind input.
+                let fresh = crate::auto_close::evaluate(
+                    &store.data,
+                    &candidate,
+                    Self::auto_close_enabled(
+                        auto_config
+                            .as_ref()
+                            .context("Missing auto-close preferences")?,
+                        &store.data,
+                        &candidate,
+                    ),
+                    &capability,
+                    Some(expected.clone()),
+                    source,
+                    store.input_settling(id, crate::state::now_ms()),
+                    crate::state::now_ms(),
+                );
+                if !fresh.eligible() || !guard.same_context(&fresh) {
+                    // The subsequent NotSent outcome must retain the actual
+                    // final failed rules/source evidence, not an earlier pass.
+                    let mut state = latest.auto_close.clone();
+                    state.evaluation = Some(fresh);
+                    store.set_auto_close(id, state)?;
+                    anyhow::bail!("Auto-close rules, source or identity changed before Exit");
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = ready {
+            self.store.lock().unwrap().settle_control(
+                id,
+                request_id,
+                Outcome::NotSent,
+                &format!("Refused before sending: {error}"),
+            )?;
+            delivery.armed = false;
+            return self.run_controls_locked(id).await;
+        }
+        // Remote cells are deliberately disabled until native transport evidence exists.
+        let result = match action {
+            Action::Exit => {
+                self.herdr
+                    .prompt(
+                        expected.pane_id.as_deref().context("missing pane")?,
+                        "/exit",
+                    )
+                    .await
+            }
+            Action::Interrupt => {
+                self.herdr
+                    .send_keys(
+                        expected.pane_id.as_deref().context("missing pane")?,
+                        &["esc"],
+                    )
+                    .await
+            }
+        };
+        self.store.lock().unwrap().settle_control(
+            id,
+            request_id,
+            if result.is_ok() {
+                Outcome::Submitted
+            } else {
+                Outcome::Uncertain
+            },
+            if result.is_ok() {
+                "Native input submitted; receipt awaits observation"
+            } else {
+                "Native reply lost or refused after admission; never resend automatically"
+            },
+        )?;
+        delivery.armed = false;
+        self.run_controls_locked(id).await
+    }
+
+    /// Re-verify against a fresh snapshot, then focus. A stale or reused pane
+    /// never receives the action.
+    pub(super) async fn focus(&self, run_id: &str) -> Result<RunView> {
+        let run = self.recorded_run(run_id)?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let frame = crate::continuation::presence_frame(&run, &panes);
+        let verification = verify(&run, &frame, &self.endpoint_for_run(&run)?.session());
+        if !verification.focusable {
+            anyhow::bail!("refused: {} ({})", verification.reason, run.id);
+        }
+        let pane = run.pane_id.as_deref().unwrap_or_default();
+        self.herdr_for(&run.host)?
+            .focus_pane(
+                pane,
+                crate::host::RequestIdentity {
+                    id: "focus",
+                    spoke: run.spoke_id.as_deref(),
+                    session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
+        Ok(self.view(run, &Ok(panes)).await)
+    }
+}
