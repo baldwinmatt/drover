@@ -27,6 +27,14 @@ def lines(text):
     return text.splitlines()
 
 
+def tail(text):
+    """Lines of a hunk that starts inside a use item."""
+    out = check.Lines()
+    out.mark_break('', True)
+    out.extend(text.splitlines())
+    return out
+
+
 class CompareTests(unittest.TestCase):
     def test_pure_move_passes(self):
         removed = lines('    fn moved(&self) -> u8 {\n        2\n    }\n')
@@ -141,11 +149,120 @@ class CompareTests(unittest.TestCase):
     def test_other_attribute_before_mod_fails(self):
         self.assertEqual(check.compare([], ['#[allow(dead_code)]', 'mod m;']), [('added', '#[allow(dead_code)]')])
 
+    def test_cfg_test_before_use_passes(self):
+        self.assertEqual(check.compare([], lines('#[cfg(test)]\nuse runtime::monitor;')), [])
+        self.assertEqual(check.compare([], lines('#[cfg(test)]\npub use a::b;')), [])
+
+    def test_cfg_test_before_multiline_use_passes(self):
+        self.assertEqual(check.compare([], lines('#[cfg(test)]\nuse socket::{\n    serve_conn,\n    other,\n};')), [])
+
+    def test_cfg_test_before_other_items_still_fails(self):
+        for item in ('fn helper() {', 'struct S;', 'impl S {', 'let x = 1;', 'x.run();'):
+            problems = check.compare([], ['#[cfg(test)]', item])
+            self.assertIn(('added', '#[cfg(test)]'), problems, item)
+
+    def test_cfg_test_with_blank_line_before_use_passes(self):
+        self.assertEqual(check.compare([], lines('#[cfg(test)]\n\nuse a::b;')), [])
+        self.assertEqual(check.compare([], lines('#[cfg(test)]\n\nfn f() {')), [('added', '#[cfg(test)]'), ('added', 'fn f() {')])
+
+    def test_use_with_a_changed_statement_after_cfg_test_use_still_fails(self):
+        problems = check.compare([], lines('#[cfg(test)]\nuse a::b;\nlet x = 1;'))
+        self.assertEqual(problems, [('added', 'let x = 1;')])
+
+    def test_hunk_starting_inside_a_use_list_passes(self):
+        removed = tail('    d,\n    e,\n};')
+        added = tail('    d,\n    e,\n    f,\n};')
+        self.assertEqual(check.compare(removed, added), [])
+        self.assertEqual(check.compare([], tail('    f,\n};')), [])
+        self.assertEqual(check.compare([], tail('    f,\n    g::{h, i},\n};')), [])
+
+    def test_hunk_starting_inside_a_use_list_still_checks_later_code(self):
+        added = tail('    f,\n};\nlet x = 1;')
+        self.assertEqual(check.compare([], added), [('added', 'let x = 1;')])
+
+    def test_unproven_use_tail_is_compared_normally(self):
+        problems = check.compare(['    a,', '    b,', '};'], ['    a,', '    c,', '};'])
+        self.assertIn(('removed', 'b,'), problems)
+        self.assertIn(('added', 'c,'), problems)
+
+    def test_use_tail_is_decided_from_the_file_text_before_the_hunk(self):
+        self.assertTrue(check.ends_inside_use('mod a;\nuse a::{\n    b,'))
+        self.assertTrue(check.ends_inside_use('pub(super) use a::{\n    b,'))
+        self.assertTrue(check.ends_inside_use('use a::{\n    b, // use c;\n'))
+        self.assertFalse(check.ends_inside_use('use a::{b};\nlet s = S {\n    a,'))
+        self.assertFalse(check.ends_inside_use(''))
+
+    def test_hunk_in_a_struct_literal_after_a_use_is_not_a_use_tail(self):
+        files = {('old', 'a.rs'): ['use a::b;', 'let s = S {', '    a,', '    b,', '};'],
+                 ('new', 'a.rs'): ['use a::b;', 'let s = S {', '    a,', '    c,', '};']}
+        text = 'diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -4,2 +4,2 @@\n-    b,\n-};\n+    c,\n+};\n'
+        removed, added = check.parse_diff(text, lambda side, path: files[(side, path)])
+        self.assertEqual(check.compare(removed, added), [('removed', 'b,'), ('added', 'c,')])
+
+    def test_rewrapped_use_list_tail_from_a_real_diff_passes(self):
+        files = {('old', 'a.rs'): ['use a::{', '    b, c,', '    d,', '};', 'fn f() {}'],
+                 ('new', 'a.rs'): ['use a::{', '    b,', '    c,', '    d,', '};', 'fn f() {}']}
+        text = 'diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -2,2 +2,3 @@\n-    b, c,\n-    d,\n+    b,\n+    c,\n+    d,\n'
+        removed, added = check.parse_diff(text, lambda side, path: files[(side, path)])
+        self.assertEqual(check.compare(removed, added), [])
+        self.assertTrue(removed.in_use and added.in_use)
+
+    def test_visibility_prefixed_use_items_are_ignored(self):
+        for prefix in ('pub ', 'pub(super) ', 'pub(crate) ', 'pub(in crate::a) '):
+            self.assertEqual(check.compare([], [prefix + 'use a::b;']), [], prefix)
+        self.assertEqual(check.compare([], ['pub(super) use a::{', '    b,', '};']), [])
+        self.assertEqual(check.compare([], ['pub(super) fn x() {}']), [('added', 'pub(super) fn x() {}')])
+        self.assertEqual(check.compare([], ['pub(crate) fn x() {}']), [('added', 'pub(crate) fn x() {}')])
+
+    def test_hunk_ending_a_block_is_not_mistaken_for_a_use_tail(self):
+        self.assertEqual(check.compare([], lines('    call();\n}\n')), [('added', 'call();')])
+        self.assertEqual(check.compare([], lines('    let x = 1;\n};')), [('added', '};'), ('added', 'let x = 1;')])
+
+    def test_added_comments_and_module_docs_are_ignored(self):
+        added = lines('//! Socket code.\n\n/// Doc.\n// plain\n/* block */\nfn f() {\n}')
+        self.assertEqual(check.compare(lines('fn f() {\n}'), added), [])
+        self.assertEqual(check.compare([], ['//! Only a doc line']), [])
+
+    def test_comment_does_not_hide_code_on_the_same_line(self):
+        self.assertEqual(check.compare([], ['call(); // note']), [('added', 'call(); // note')])
+        self.assertEqual(check.compare(['call();'], ['call(); // note']), [])
+
+    def test_lone_cfg_test_at_end_of_hunk_uses_the_next_file_line(self):
+        def diff(next_text):
+            text = 'diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -3,0 +4 @@ mod x;\n+#[cfg(test)]\n'
+            files = {('new', 'a.rs'): ['', '', '', '#[cfg(test)]', next_text], ('old', 'a.rs'): []}
+            removed, added = check.parse_diff(text, lambda side, path: files[(side, path)])
+            return check.compare(removed, added)
+
+        self.assertEqual(diff('use socket::serve_conn;'), [])
+        self.assertEqual(diff('mod socket;'), [])
+        self.assertEqual(diff('fn helper() {'), [('added', '#[cfg(test)]')])
+        self.assertEqual(diff(''), [('added', '#[cfg(test)]')])
+
 
 class CommandTests(unittest.TestCase):
     def git(self, root, *args):
         env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
         subprocess.run(['git', *args], cwd=root, check=True, capture_output=True, env=env)
+
+    def test_command_accepts_cfg_test_added_before_an_unchanged_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self.git(root, 'init', '-q')
+            (root / 'a.rs').write_text('mod a;\nuse b::c;\nfn f() {}\n')
+            self.git(root, 'add', '.')
+            self.git(root, 'commit', '-qm', 'base')
+            (root / 'a.rs').write_text('mod a;\n#[cfg(test)]\nuse b::c;\nfn f() {}\n')
+            self.git(root, 'commit', '-qam', 'cfg')
+            (root / 'a.rs').write_text('mod a;\n#[cfg(test)]\nuse b::c;\n#[cfg(test)]\nfn f() {}\n')
+            self.git(root, 'commit', '-qam', 'cfg fn')
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                self.assertEqual(check.main(['HEAD~2', 'HEAD~1']), 0)
+                self.assertEqual(check.main(['HEAD~1', 'HEAD']), 1)
+            finally:
+                os.chdir(cwd)
 
     def test_command_reports_offending_lines_and_exit_status(self):
         with tempfile.TemporaryDirectory() as directory:

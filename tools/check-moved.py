@@ -16,15 +16,22 @@ breaks, indentation and wrapping do not matter: a one-line signature equals its
 wrapped form. A trailing comma before `)`, `]`, `}` or `>` is dropped, which
 covers the comma rustfmt adds when it wraps a list. A changed identifier,
 literal, operator or number of calls still changes a unit and fails. Strings
-and comments are compared verbatim (comments with whitespace collapsed).
+are compared verbatim.
 
 A unit ends at `;`, `{`, `}`, a comma outside any `(` or `[`, a comment, or an
 attribute's `]`. A new hunk or file starts a fresh token stream.
 
 Ignored on both sides before comparing:
     `}` closers, `impl Hub {` wrappers, `use` items (including multi-line
-    lists and a comment trailing on the same line), `mod` lines, and a
-    `#[cfg(test)]` attribute directly before a `mod` line.
+    lists), `mod` lines, every comment (`//`, `//!`, `///`, block comments;
+    a comment is never code), and a `#[cfg(test)]` attribute directly before a
+    `mod` line or a `use` item (blank lines and comments between are fine).
+    When that attribute is the last thing in its hunk, the unchanged line after
+    the hunk is read from the file at that revision (git show) to decide.
+    A hunk that starts inside a multi-line `use x::{...}` list, because the
+    opening line is unchanged context, has that tail ignored up to its `;`.
+    That is decided only from the file text before the hunk (git show); if it
+    cannot be read, the hunk's lines are compared normally.
 Visibility widening is allowed by dropping the prefix before comparing:
     daemon profile (default)  `pub(super)`
     e2e profile               `pub(super)` and `pub(crate)`
@@ -53,6 +60,8 @@ TOKEN = re.compile(r"""
   | (?P<other>.)
 """, re.VERBOSE | re.DOTALL)
 
+USE_OR_MOD = re.compile(r'\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|mod)\b')
+
 CLOSERS = {')', ']', '}', '>'}
 
 
@@ -62,9 +71,14 @@ class Lines(list):
     def __init__(self, *args):
         super().__init__(*args)
         self.breaks = set()
+        self.follow = {}
+        self.in_use = set()
 
-    def mark_break(self):
+    def mark_break(self, follow='', in_use=False):
         self.breaks.add(len(self))
+        self.follow[len(self)] = follow
+        if in_use:
+            self.in_use.add(len(self))
 
 
 def tokenize(text):
@@ -88,10 +102,13 @@ def tokenize(text):
 
 
 def segments(lines):
+    """Yield (hunk lines, text of the file line after the hunk or '', starts inside a use item)."""
     breaks = sorted(getattr(lines, 'breaks', ()))
+    follow = getattr(lines, 'follow', {})
+    in_use = getattr(lines, 'in_use', ())
     cuts = [0] + [b for b in breaks if 0 < b < len(lines)] + [len(lines)]
     for begin, end in zip(cuts, cuts[1:]):
-        yield list(lines[begin:end])
+        yield list(lines[begin:end]), follow.get(begin, ''), begin in in_use
 
 
 def strip_visibility(words, profile):
@@ -122,14 +139,64 @@ def drop_trailing_commas(tokens):
     return kept
 
 
-def units_of(seg_lines):
+NOT_USE_WORDS = {'let', 'fn', 'return', 'if', 'else', 'match', 'for', 'while', 'loop', 'impl',
+                 'struct', 'enum', 'mod', 'use', 'const', 'static', 'trait', 'type', 'unsafe', 'async'}
+
+
+def use_item_at(tokens, index):
+    """True if a `use` item, with any visibility prefix, starts at tokens[index]."""
+    if tokens[index][1] == 'use':
+        return True
+    if tokens[index][1] != 'pub':
+        return False
+    index += 1
+    if index < len(tokens) and tokens[index][1] == '(':
+        while index < len(tokens) and tokens[index][1] != ')':
+            index += 1
+        index += 1
+    return index < len(tokens) and tokens[index][1] == 'use'
+
+
+def ends_inside_use(text):
+    """True if text, the file lines before a hunk, ends inside a `use` item."""
+    inside = False
+    tokens = [t for t in tokenize(text) if t[0] != 'comment']
+    for index, (_, word, _, _) in enumerate(tokens):
+        if inside:
+            inside = word != ';'
+        elif word == 'use':
+            inside = True
+    return inside
+
+
+def use_tail_end(tokens, starts_in_use=False):
+    """If the hunk starts inside a `use x::{...}` list (known from the file text before it), return the index after its `;`, else 0."""
+    if not starts_in_use:
+        return 0
+    depth = 0
+    lowest = 0
+    for index, (kind, text, _, _) in enumerate(tokens):
+        if kind == 'comment':
+            continue
+        if text == '{':
+            depth += 1
+        elif text == '}':
+            depth -= 1
+            lowest = min(lowest, depth)
+        elif text == ';':
+            return index + 1 if lowest < 0 else 0
+        elif not (text in (',', '*', '::') or (kind == 'word' and text not in NOT_USE_WORDS)):
+            return 0
+    return 0
+
+
+def units_of(seg_lines, starts_in_use=False):
     """Cut one hunk's token stream into (kind, tokens, first_line, last_line)."""
     tokens = drop_trailing_commas(tokenize('\n'.join(seg_lines)))
     units = []
     cur = []
     depth = 0
     stack = []
-    use_end_line = None
 
     def flush():
         nonlocal cur
@@ -137,16 +204,15 @@ def units_of(seg_lines):
             units.append(('code', [t[1] for t in cur], cur[0][2], cur[-1][3]))
             cur = []
 
-    index = 0
+    index = use_tail_end(tokens, starts_in_use)
+    if index:
+        units.append(('use', [], tokens[0][2], tokens[index - 1][3]))
     while index < len(tokens):
         kind, text, first, last = tokens[index]
         if kind == 'comment':
             flush()
-            if use_end_line != first:
-                units.append(('comment', [text], first, last))
             index += 1
             continue
-        use_end_line = None
         nxt = tokens[index + 1][1] if index + 1 < len(tokens) else ''
         if not cur and text == '#' and (nxt == '[' or (nxt == '!' and index + 2 < len(tokens) and tokens[index + 2][1] == '[')):
             start = index
@@ -157,11 +223,12 @@ def units_of(seg_lines):
                 index += 1
             units.append(('attr', [t[1] for t in tokens[start:index]], tokens[start][2], tokens[index - 1][3]))
             continue
-        if not cur and (text == 'use' or (text == 'pub' and nxt == 'use')):
+        if not cur and use_item_at(tokens, index):
+            start = index
             while index < len(tokens) and tokens[index][1] != ';':
                 index += 1
-            use_end_line = tokens[index][3] if index < len(tokens) else None
             index += 1
+            units.append(('use', [], tokens[start][2], tokens[min(index, len(tokens)) - 1][3]))
             continue
         cur.append(tokens[index])
         if text in ('(', '['):
@@ -185,9 +252,11 @@ def units_of(seg_lines):
 
 def significant(lines, profile):
     """Yield (key, display) for each unit that is not allowlisted."""
-    for seg in segments(lines):
-        units = [(kind, strip_visibility(words, profile), first, last) for kind, words, first, last in units_of(seg)]
+    for seg, after, starts_in_use in segments(lines):
+        units = [(kind, strip_visibility(words, profile), first, last) for kind, words, first, last in units_of(seg, starts_in_use)]
         for index, (kind, words, first, last) in enumerate(units):
+            if kind == 'use':
+                continue
             if kind == 'code':
                 if len(words) == 3 and words[0] == 'mod' and words[2] in (';', '{'):
                     continue
@@ -195,6 +264,10 @@ def significant(lines, profile):
                     continue
             if kind == 'attr' and words == tokens_of('#[cfg(test)]'):
                 following = units[index + 1] if index + 1 < len(units) else None
+                if following and following[0] == 'use':
+                    continue
+                if not following and USE_OR_MOD.match(after):
+                    continue
                 if following and following[0] == 'code' and len(following[1]) == 3 and following[1][0] == 'mod' and following[1][2] in (';', '{'):
                     continue
             display = ' '.join(part.strip() for part in seg[first:last + 1])
@@ -220,21 +293,58 @@ def compare(removed, added, profile='daemon'):
     return problems
 
 
-def parse_diff(diff):
+HUNK = re.compile(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+FILE = re.compile(r'diff --git a/(.*) b/(.*)$')
+
+
+def next_line(read, side, path, start, count):
+    """Return the text of the file line after a hunk, or '' if unknown."""
+    if read is None or path is None:
+        return ''
+    source = read(side, path)
+    index = start + count if count else start + 1
+    return source[index - 1] if 0 < index <= len(source) else ''
+
+
+def text_before(read, side, path, start, count):
+    """Return the text of the file lines before a hunk, or '' if unknown."""
+    if read is None or path is None:
+        return ''
+    return '\n'.join(read(side, path)[:start - 1 if count else start])
+
+
+def parse_diff(diff, read=None):
+    """Split a diff into removed and added Lines.
+
+    read(side, path), side 'old' or 'new', returns that file's lines at the
+    revision, and is used to see the line after a hunk.
+    """
     removed, added = Lines(), Lines()
     in_header = False
+    old_path = new_path = None
     for line in diff.split('\n'):
         if line.startswith('diff --git '):
             in_header = True
+            found = FILE.match(line)
+            old_path, new_path = found.groups() if found else (None, None)
             removed.mark_break()
             added.mark_break()
             continue
         if in_header:
             in_header = not line.startswith('@@')
-            continue
+            if in_header:
+                continue
         if line.startswith('@@'):
-            removed.mark_break()
-            added.mark_break()
+            found = HUNK.match(line)
+            if found:
+                old_start, old_count, new_start, new_count = found.groups()
+                old_args = (read, 'old', old_path, int(old_start), int(old_count or 1))
+                new_args = (read, 'new', new_path, int(new_start), int(new_count or 1))
+                removed.mark_break(next_line(*old_args), ends_inside_use(text_before(*old_args)))
+                added.mark_break(next_line(*new_args), ends_inside_use(text_before(*new_args)))
+            else:
+                removed.mark_break()
+                added.mark_break()
             continue
         if line.startswith('-'):
             removed.append(line[1:])
@@ -251,6 +361,13 @@ def git_diff(base, head, paths, cwd=None):
     return output.decode('utf-8', errors='surrogateescape')
 
 
+def git_file(revision, path, cwd=None):
+    result = subprocess.run(['git', 'show', f'{revision}:{path}'], cwd=cwd, capture_output=True)
+    if result.returncode:
+        return []
+    return result.stdout.decode('utf-8', errors='surrogateescape').split('\n')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Check that a diff only moved code.')
     parser.add_argument('base')
@@ -263,7 +380,7 @@ def main(argv=None):
     except subprocess.CalledProcessError as error:
         sys.stderr.write(error.stderr.decode('utf-8', errors='replace'))
         return 2
-    removed, added = parse_diff(diff)
+    removed, added = parse_diff(diff, lambda side, path: git_file(args.base if side == 'old' else args.head, path))
     problems = compare(removed, added, args.profile)
     for side, line in problems:
         print(f'{side}: {line}')
