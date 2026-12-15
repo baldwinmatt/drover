@@ -308,3 +308,20 @@ async fn resume_tooltip_does_not_borrow_the_archive_refusal_prefix() {
     );
     assert!(!continuation.launch_again.reason.contains("Archive refused"));
 }
+
+#[test]
+fn a_refused_resume_fails_without_the_never_started_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    let workstream = store.create_workstream(&project.id, "W").unwrap();
+    let mut run = store
+        .create_run(&workstream.id, "claude", "/tmp", "none")
+        .unwrap();
+    record_line_limit_refusal(&mut run, true, "canonical mode");
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.detail.starts_with("Resume refused"));
+    assert!(!run.start_refused_before_input && !run.proven_never_started());
+    record_line_limit_refusal(&mut run, false, "canonical mode");
+    assert!(run.start_refused_before_input && run.proven_never_started());
+}

@@ -446,3 +446,88 @@ async fn exhausted_local_map_read_capacity_marks_the_map_unavailable() {
         "{tracked:?}"
     );
 }
+
+#[tokio::test]
+async fn a_permanently_unreleasable_claim_is_abandoned_only_by_an_explicit_owner_archive() {
+    // F2b #2: a dropped host (or replaced spoke, or deleted checkout) can
+    // never confirm the release; the owner must still be able to archive.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let id = failed_map_run(&hub, "offline-host");
+    let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
+    assert!(error.contains("cannot be released"), "{error}");
+    assert!(error.contains("Archive anyway"), "{error}");
+    assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+    let run = hub.archive_run(&id, true).await.unwrap();
+    assert!(run.archived_ms.is_some());
+    assert!(run.claim_abandoned);
+    assert!(!run.source_release_pending());
+    assert!(
+        run.detail.contains("Claim abandoned by owner"),
+        "{}",
+        run.detail
+    );
+    assert!(run.detail.contains("unknown host"), "{}", run.detail);
+}
+
+#[tokio::test]
+async fn the_release_sweep_selects_only_runs_with_a_claim_to_release() {
+    // F2b #13: a failed Document run can never be released; stop re-listing it.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let map_run = failed_map_run(&hub, "local");
+    let document_run = {
+        let mut store = hub.store.lock().unwrap();
+        let ws = store.data.workstreams[0].id.clone();
+        let run = store.create_run(&ws, "claude", "/tmp", "none").unwrap();
+        let preview = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == map_run)
+            .unwrap()
+            .source_preview
+            .clone()
+            .map(|mut p| {
+                p.source = crate::planning::RunSource::Document {
+                    artifact_id: "a".into(),
+                    attachment_id: "b".into(),
+                    attachment_revision: 1,
+                    reference: crate::planning::DocumentReference::Url {
+                        url: "https://example.com/d".into(),
+                    },
+                };
+                p
+            });
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Failed;
+                r.source_stage = Some(crate::planning::SourceStage::Claimed);
+                r.source_request_id = Some("doc-token".into());
+                r.source_preview = preview;
+            })
+            .unwrap()
+            .id
+    };
+    let work = hub.source_sweep_work(SourceSweep::ReleaseClaims);
+    let selected: Vec<&String> = work.values().flatten().collect();
+    assert!(selected.contains(&&map_run), "{work:?}");
+    assert!(!selected.contains(&&document_run), "{work:?}");
+}
+
+#[tokio::test]
+async fn a_panicking_host_task_does_not_end_the_sweeper_or_stall_its_host() {
+    // F2b #9.
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut hosts = HashMap::new();
+    let mut active: HashSet<String> = ["bad".to_string(), "good".to_string()].into();
+    let bad = tasks.spawn(async { panic!("injected host failure") });
+    hosts.insert(bad.id(), "bad".to_string());
+    let good = tasks.spawn(async { "good".to_string() });
+    hosts.insert(good.id(), "good".to_string());
+    while let Some(result) = tasks.join_next_with_id().await {
+        settle_sweep_task(result, &mut hosts, &mut active);
+    }
+    assert!(active.is_empty(), "{active:?}");
+    assert!(hosts.is_empty());
+}

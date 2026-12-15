@@ -415,3 +415,51 @@ async fn concurrent_pane_requests_share_one_slow_snapshot() {
     .expect("pane polls queued a separate slow snapshot per request");
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
 }
+
+#[tokio::test]
+async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("herdr");
+    let started = dir.path().join("started");
+    std::fs::write(&bin, format!(
+        "#!/bin/sh\nif [ ! -f '{0}' ]; then touch '{0}'; exec sleep 10; fi\nprintf '%s\n' '{{\"panes\":[]}}'\n",
+        started.display()
+    )).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut hub = hub(dir.path());
+    Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
+
+    let leader = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.handle(Request::Panes).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut waiting = std::pin::pin!(hub.handle(Request::Panes));
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    leader.abort();
+    assert!(matches!(leader.await, Err(error) if error.is_cancelled()));
+    let response = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        Response::Panes {
+            panes: Some(_),
+            error: None,
+            outage: None,
+            ..
+        }
+    ));
+}

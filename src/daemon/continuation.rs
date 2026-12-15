@@ -356,3 +356,15 @@ pub(super) fn recorded_continuation_label(run: &Run) -> String {
         legacy()
     }
 }
+
+/// Herdr refused the launch line before queuing input, so the command never ran.
+/// A fresh start is then proven never started. A resume reuses a run whose
+/// original agent did run, so it records the failure without that proof.
+pub(super) fn record_line_limit_refusal(run: &mut Run, resumed: bool, message: &str) {
+    run.status = RunStatus::Failed;
+    run.start_refused_before_input = !resumed;
+    run.detail = format!(
+        "{} refused before any input reached the shell: {message}",
+        if resumed { "Resume" } else { "Launch" }
+    );
+}

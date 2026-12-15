@@ -946,3 +946,111 @@ async fn an_archived_unverified_run_stays_archived_and_loses_its_unverified_mark
     assert!(store.data.runs[0].archived_ms.is_some());
     assert!(store.data.unverified_archives.is_empty());
 }
+
+#[tokio::test]
+async fn a_failed_attention_save_is_still_reflected_in_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let run = {
+        let mut store = hub.store.lock().unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let r = store.create_run(&w.id, "claude", "/tmp", "none").unwrap();
+        store
+            .update_run(&r.id, |r| {
+                r.launch_prompt_outcome = Some(InputOutcome::DeliveryUnknown)
+            })
+            .unwrap()
+    };
+    // A directory where the temp file belongs fails the write for every
+    // uid, root included (chmod is ignored by root).
+    std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+    let view = hub.view(run, &Ok(Vec::new())).await;
+    assert!(
+        view.run.attention_since_ms.is_some(),
+        "attention state must not depend on a successful save"
+    );
+}
+
+#[tokio::test]
+async fn background_attention_stays_in_the_queue_when_saving_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("herdr");
+    let frame = serde_json::json!({"panes": [{
+        "pane_id": "w1:p1",
+        "terminal_id": "recorded",
+        "agent": "claude",
+        "agent_session": "recorded-session",
+        "agent_status": "blocked",
+    }]});
+    std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{frame}'\n")).unwrap();
+    let mut hub = hub(dir.path());
+    Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&script, "none");
+    let (older, newer) = {
+        let mut store = hub.store.lock().unwrap();
+        let project = store.create_project("Queue").unwrap();
+        let workstream = store.create_workstream(&project.id, "Runs").unwrap();
+        let older = store
+            .create_run(&workstream.id, "claude", "/tmp", "none")
+            .unwrap();
+        store
+            .update_run(&older.id, |run| {
+                run.status = RunStatus::Running;
+                run.pane_id = Some("w1:p1".into());
+                run.terminal_id = Some("recorded".into());
+                run.agent_session = Some("recorded-session".into());
+                run.created_ms = 1;
+            })
+            .unwrap();
+        let newer = store
+            .create_run(&workstream.id, "claude", "/tmp", "none")
+            .unwrap();
+        (older.id, newer.id)
+    };
+    let fetch = |attention| {
+        hub.handle(Request::RunSummariesV1 {
+            cursor: None,
+            limit: Some(1),
+            filter: crate::run_list::RunFilter {
+                attention,
+                ..Default::default()
+            },
+        })
+    };
+    let Response::RunSummariesV1 { runs, .. } = Box::pin(fetch(false)).await else {
+        panic!("missing recent page");
+    };
+    assert_eq!(runs[0].id, newer);
+    let previous = std::fs::read(dir.path().join("state.json")).unwrap();
+    std::fs::create_dir(dir.path().join("state.json.tmp")).unwrap();
+    let snapshot = hub.host_panes(LOCAL_HOST).await;
+    assert!(snapshot.is_ok());
+    hub.record_attention_observation(LOCAL_HOST, &snapshot);
+    let since = hub
+        .recorded_run(&older)
+        .unwrap()
+        .attention_since_ms
+        .expect("background observation retains queue age before a detail read");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    hub.record_attention_observation(LOCAL_HOST, &snapshot);
+    let Response::RunSummariesV1 { runs, .. } = Box::pin(fetch(true)).await else {
+        panic!("missing attention page");
+    };
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, older);
+    assert_eq!(runs[0].attention_since_ms, Some(since));
+    assert_eq!(
+        std::fs::read(dir.path().join("state.json")).unwrap(),
+        previous
+    );
+}
+
+#[tokio::test]
+async fn never_started_archive_waits_for_the_ticket_claim_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let id = failed_map_run(&hub, "offline-host");
+    let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
+    assert!(error.contains("claim"), "{error}");
+    assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+}

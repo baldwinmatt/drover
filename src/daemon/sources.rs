@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 impl Hub {
     pub(super) async fn wayfinder_preview(
         &self,

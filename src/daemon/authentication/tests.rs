@@ -628,3 +628,107 @@ async fn authentication_confirmation_is_one_use_and_checks_changed_preview() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn doctor_operation_uses_captured_selection_even_if_changed_before_first_poll() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("unexpected-probe");
+    let executable = dir.path().join("must-not-run");
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nprintf probe > '{}'; exit 93\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut h = hub(dir.path());
+    Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::new(executable.to_str().unwrap(), "none")
+        .with_path(dir.path().to_str().unwrap().into());
+    let original: crate::herdr::HerdrTarget = serde_json::from_value(serde_json::json!({"backend":"core","session":"captured-unsupported","socket":null,"machine":null})).unwrap();
+    h.store.lock().unwrap().data.local_herdr_target = Some(original.clone());
+    let revision = h.settings.lock().unwrap().document.revision;
+    let (target, checkouts) = h.diagnostic_inputs(LOCAL_HOST).unwrap();
+    let operation = h.diagnostics(LOCAL_HOST, target, checkouts, revision);
+    // An async operation has not been polled yet: reproduce the exact
+    // capture-to-first-poll seam without clocks or scheduling assumptions.
+    h.store.lock().unwrap().data.local_herdr_target = Some(h.herdr.target());
+    let report = operation.await.unwrap();
+    assert_eq!(report.checks.len(), 1);
+    assert_eq!(report.checks[0].target.as_ref(), Some(&original));
+    assert_eq!(report.checks[0].host, LOCAL_HOST);
+    assert_eq!(report.checks[0].outcome, crate::doctor::Outcome::Fail);
+    assert!(report.checks[0].detail.contains("unsupported"));
+    assert!(
+        !marker.exists(),
+        "newer supported selection must not be probed"
+    );
+}
+
+#[tokio::test]
+async fn doctor_timeout_retains_request_start_target_after_stored_selection_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("version-started");
+    let executable = dir.path().join("owned-herdr");
+    // Only this owned Herdr --version call waits. Refusal stubs keep
+    // CLI version/auth lookups from falling through to installed alternatives.
+    for cli in ["claude", "codex", "opencode"] {
+        let stub = dir.path().join(cli);
+        std::fs::write(&stub, "#!/bin/sh\nexit 93\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf started > '{}'; exec /bin/sleep 10; fi\nexit 93\n", marker.display())).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut h = hub(dir.path());
+    Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::new(executable.to_str().unwrap(), "none")
+        .with_path(dir.path().to_str().unwrap().into());
+    let original = h
+        .store
+        .lock()
+        .unwrap()
+        .data
+        .local_herdr_target
+        .clone()
+        .unwrap();
+    let running = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            // The probe must start before this runs out, so it is generous;
+            // the probe itself sleeps far longer.
+            h.diagnostics_with_timeout(LOCAL_HOST, Duration::from_secs(4))
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("owned version probe started under the original target");
+    let replacement = crate::herdr::HerdrTarget::tui("replacement-after-request-start");
+    h.store.lock().unwrap().data.local_herdr_target = Some(replacement.clone());
+    let report = running.await.unwrap();
+    assert_eq!(report.checks.len(), 1);
+    let check = &report.checks[0];
+    assert_eq!(check.host, LOCAL_HOST);
+    assert_eq!(check.target.as_ref(), Some(&original));
+    assert_eq!(
+        check.context,
+        "configured host route; request-start target snapshot"
+    );
+    assert!(check.method.contains("Existing configured host route"));
+    assert!(check.detail.contains("timed out"));
+    assert!(check.observed_ms > 0);
+    assert_eq!(check.outcome, crate::doctor::Outcome::UnableToDetermine);
+    assert!(!check.ok);
+    assert_eq!(report.totals.unable_to_determine, 1);
+    assert_eq!(
+        h.store.lock().unwrap().data.local_herdr_target,
+        Some(replacement)
+    );
+}
