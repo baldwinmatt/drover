@@ -1,4 +1,3 @@
-use super::{assert_call_counts_stay, write_pane_snapshot};
 use crate::common::*;
 use crate::remote::{cut_relays, launched_snapshot, remote, start_remote_hub, wait_host};
 use std::process::{Command, Stdio};

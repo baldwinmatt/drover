@@ -1,4 +1,3 @@
-use super::write_pane_snapshot;
 use crate::common::*;
 use crate::remote::{launched_snapshot, remote, wait_host, FAKE_SSH};
 use std::process::Command;

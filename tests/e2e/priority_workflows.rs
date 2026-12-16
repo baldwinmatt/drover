@@ -1,4 +1,3 @@
-use super::write_pane_snapshot;
 use crate::common::*;
 use std::time::{Duration, Instant};
 

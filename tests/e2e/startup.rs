@@ -1111,3 +1111,210 @@ fn spoke_socket_is_private_at_bind_and_state_directory_is_private() {
         );
     }
 }
+
+#[test]
+fn normal_session_default_survives_restart_and_never_falls_back_from_an_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let env = [
+        ("FAKE_HERDR_ALLOW_SESSION", "default"),
+        ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ("HERDR_SESSION", "inherited-other-session"),
+        ("HERDR_SOCKET_PATH", "/not-the-configured-endpoint"),
+    ];
+    let hub = start_selection(dir.path(), None, FAKE_HERDR, &env, &[]);
+    let cookie = login(&hub);
+    assert_eq!(get(&hub, &cookie, "/api/panes")["herdr_session"], "default");
+    let ws = workstream(&hub, &cookie);
+    let (st, adopted) = post(
+        &hub,
+        &cookie,
+        &format!("/api/workstreams/{ws}/adopt"),
+        r#"{"pane_id":"w1:p1"}"#,
+    );
+    assert_eq!(st, 200, "{adopted}");
+    let id = adopted["run"]["id"].as_str().unwrap();
+    assert_eq!(
+        run_view(&hub, &cookie, id)["verification"]["state"],
+        "verified"
+    );
+    drop(hub);
+
+    let hub = start_selection(dir.path(), None, FAKE_HERDR, &env, &[]);
+    let cookie = login(&hub);
+    assert_eq!(run_view(&hub, &cookie, id)["herdr_session"], "default");
+    assert_eq!(
+        post(&hub, &cookie, &format!("/api/runs/{id}/focus"), "").0,
+        200
+    );
+    drop(hub);
+
+    // Both selectors expose identical synthetic pane/terminal/conversation IDs.
+    // The explicitly different server selection must still refuse old controls.
+    let hub = start_selection(dir.path(), Some("demo"), FAKE_HERDR, &env, &[]);
+    let cookie = login(&hub);
+    assert_eq!(
+        run_view(&hub, &cookie, id)["verification"]["state"],
+        "unverified"
+    );
+    let before = count(&log, "agent focus");
+    assert_eq!(
+        post(&hub, &cookie, &format!("/api/runs/{id}/focus"), "").0,
+        400
+    );
+    assert_eq!(count(&log, "agent focus"), before);
+    drop(hub);
+
+    let missing = start_selection(dir.path(), Some("unavailable-named"), FAKE_HERDR, &env, &[]);
+    let cookie = login(&missing);
+    assert_eq!(
+        get(&missing, &cookie, "/api/panes")["error"]["kind"],
+        "unavailable"
+    );
+    drop(missing);
+
+    // An unavailable normal endpoint is also visible, rather than choosing demo.
+    let unavailable = start_selection(dir.path(), None, FAKE_HERDR, &[], &[]);
+    let cookie = login(&unavailable);
+    assert_eq!(
+        get(&unavailable, &cookie, "/api/panes")["error"]["kind"],
+        "unavailable"
+    );
+}
+
+#[cfg(test)]
+mod settings_targets {
+    use super::*;
+    use drover::herdr::{HerdrBackend, HerdrTarget};
+
+    fn fixture(dir: &std::path::Path, legacy_core: bool) -> (String, String, serde_json::Value) {
+        let path = state_file(dir);
+        let mut store = drover::state::Store::open(&path).unwrap();
+        let project = store.create_project("Recorded project").unwrap();
+        let workstream = store
+            .create_workstream(&project.id, "Historical run")
+            .unwrap();
+        let run = store
+            .create_run(&workstream.id, "codex", "/tmp", "historical")
+            .unwrap();
+        store
+            .update_run(&run.id, |r| r.status = drover::state::RunStatus::Failed)
+            .unwrap();
+        let mut data = store.data.clone();
+        drop(store);
+        if legacy_core {
+            data.local_herdr_target = Some(HerdrTarget {
+                backend: HerdrBackend::Core,
+                session: "legacy-core".into(),
+                socket: None,
+                machine: None,
+            });
+            std::fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        }
+        (
+            workstream.id,
+            run.id,
+            serde_json::to_value(run.herdr_target).unwrap(),
+        )
+    }
+    fn save(
+        h: &Hub,
+        cookie: &str,
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> serde_json::Value {
+        let view = get(h, cookie, "/api/settings")["settings"].clone();
+        let mut config = view["stored"].clone();
+        change(&mut config);
+        let (status, result) = post(
+            h,
+            cookie,
+            "/api/settings",
+            &serde_json::json!({"revision":view["revision"],"config":config}).to_string(),
+        );
+        assert_eq!(status, 200, "{result}");
+        result["settings"].clone()
+    }
+    fn automatic(view: &serde_json::Value) {
+        assert!(view["stored"]["local_target"].is_null());
+        assert_eq!(view["stored"]["local_target_selected"], true);
+        assert_eq!(view["resolved_targets"]["local"]["backend"], "tui");
+        assert_eq!(view["resolved_targets"]["local"]["session"], "demo");
+    }
+    #[test]
+    fn clearing_a_local_core_selector_survives_restart_after_an_intervening_state_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workstream, run, pin) = fixture(dir.path(), false);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        let core = save(
+            &h,
+            &cookie,
+            |c| c["local_target"] = serde_json::json!({"backend":"core","session":"unsupported","socket":null,"machine":null}),
+        );
+        assert_eq!(core["resolved_targets"]["local"]["backend"], "core");
+        assert_eq!(
+            post(
+                &h,
+                &cookie,
+                "/api/projects",
+                r#"{"name":"Force durable Core state"}"#
+            )
+            .0,
+            200
+        );
+        let durable: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_file(dir.path())).unwrap()).unwrap();
+        assert_eq!(durable["local_herdr_target"]["backend"], "core");
+        automatic(&save(&h, &cookie, |c| {
+            c["local_target"] = serde_json::Value::Null;
+            c.as_object_mut().unwrap().remove("local_target_selected");
+        }));
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+        drop(h);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        automatic(&get(&h, &cookie, "/api/settings")["settings"]);
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+        // No actual agent can start through /usr/bin/false. Admission itself
+        // proves Automatic no longer falls back to the stale unsupported Core.
+        let (status, result) = post(
+            &h,
+            &cookie,
+            &format!("/api/workstreams/{workstream}/runs"),
+            r#"{"cwd":"/tmp","cli":"codex"}"#,
+        );
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["run"]["herdr_target"]["backend"], "tui");
+    }
+    #[test]
+    fn unrelated_saves_preserve_legacy_core_but_explicit_automatic_replaces_it_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, run, pin) = fixture(dir.path(), true);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        let untouched = save(&h, &cookie, |c| {
+            c["defaults"]["agent_kind"] = "research".into()
+        });
+        assert!(untouched["stored"]["local_target"].is_null());
+        assert_eq!(untouched["stored"]["local_target_selected"], false);
+        assert_eq!(
+            untouched["resolved_targets"]["local"]["session"],
+            "legacy-core"
+        );
+        drop(h);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        let view = get(&h, &cookie, "/api/settings")["settings"].clone();
+        assert_eq!(view["resolved_targets"]["local"]["session"], "legacy-core");
+        automatic(&save(&h, &cookie, |c| {
+            assert!(c["local_target"].is_null());
+            c["local_target_selected"] = true.into();
+        }));
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+        drop(h);
+        let h = start_bin(dir.path(), "demo", "/usr/bin/false", &[]);
+        let cookie = login(&h);
+        automatic(&get(&h, &cookie, "/api/settings")["settings"]);
+        assert_eq!(run_view(&h, &cookie, &run)["herdr_target"], pin);
+    }
+}

@@ -1,9 +1,9 @@
-use super::{
-    host_view, launched_snapshot, remote, remote_launch, spoke_rpc, stop, wait_host,
-    write_pane_snapshot, Remote, FAKE_SSH,
-};
 use crate::common::*;
-use std::time::Duration;
+use crate::remote::{
+    host_view, launched_snapshot, remote, remote_launch, spoke_rpc, wait_host, Remote, FAKE_SSH,
+};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 // ---- Herdr workspaces owned per project and workstream (synthetic fixture) ----
 
@@ -1161,4 +1161,82 @@ fn the_spoke_offers_workspace_operations_under_protocol_6_and_a_capability() {
     );
     assert_eq!(long["ok"], false, "{long}");
     assert_eq!(count(&log, "workspace create --cwd"), 1);
+}
+
+#[test]
+fn fake_herdr_logging_resumes_after_the_lock_holder_dies() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let mut holder = ChildGuard(Command::new("python3").args(["-u", "-c",
+        "import fcntl, signal, sys; log=open(sys.argv[1], 'a'); fcntl.flock(log, fcntl.LOCK_EX); print('locked'); signal.pause()"
+    ]).arg(&log).stdout(Stdio::piped()).spawn().unwrap());
+    let mut output = std::io::BufReader::new(holder.stdout.take().unwrap());
+    assert_eq!(
+        read_line_with_timeout(&mut output, Duration::from_secs(3)).unwrap(),
+        "locked\n"
+    );
+    let mut fixture = ChildGuard(
+        Command::new(FAKE_HERDR)
+            .args(["--session", "demo", "api", "snapshot"])
+            .env_remove("HERDR_SESSION")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env("FAKE_HERDR_LOG", &log)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        assert!(
+            fixture.try_wait().unwrap().is_none(),
+            "fixture bypassed the held log lock"
+        );
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    wait_until("fixture to append after the lock holder was killed", || {
+        fixture.try_wait().unwrap().is_some()
+    });
+    assert!(fixture.try_wait().unwrap().unwrap().success());
+    assert_eq!(std::fs::read_to_string(log).unwrap(), "demo api snapshot\n");
+}
+
+#[test]
+fn concurrent_snapshot_readers_only_see_complete_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panes.json");
+    let old = format!(r#"{{"panes":[],"label":"{}"}}"#, "a".repeat(256 * 1024));
+    let new = format!(r#"{{"panes":[],"label":"{}"}}"#, "b".repeat(256 * 1024));
+    write_pane_snapshot(&path, &old).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..40 {
+                write_pane_snapshot(&path, &new).unwrap();
+                write_pane_snapshot(&path, &old).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        start.wait();
+        loop {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                bytes == old.as_bytes() || bytes == new.as_bytes(),
+                "reader observed a partial snapshot of {} bytes",
+                bytes.len()
+            );
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+        }
+    });
+}
+
+fn stop(mut h: Hub) {
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
 }

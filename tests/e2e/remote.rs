@@ -1,4 +1,3 @@
-use super::{assert_call_counts_stay, write_pane_snapshot};
 use crate::common::*;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -1880,4 +1879,117 @@ mod remote_owner_prompts {
             });
         }
     }
+}
+
+#[test]
+fn host_outage_dismissal_is_shared_durable_and_counts_only_affected_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let outage_path = dir.path().join("outage");
+    std::fs::write(&outage_path, "offline").unwrap();
+    let mut store = open_store(dir.path());
+    let p = store.create_project("P").unwrap();
+    let ws = store.create_workstream(&p.id, "W").unwrap();
+    let current = store
+        .create_run(&ws.id, "claude", dir.path().to_str().unwrap(), "demo")
+        .unwrap();
+    store
+        .update_run(&current.id, |r| {
+            r.status = drover::state::RunStatus::Running
+        })
+        .unwrap();
+    let failed = store
+        .create_run(&ws.id, "claude", dir.path().to_str().unwrap(), "demo")
+        .unwrap();
+    store
+        .update_run(&failed.id, |r| r.status = drover::state::RunStatus::Failed)
+        .unwrap();
+    let foreign = store
+        .create_run(
+            &ws.id,
+            "claude",
+            dir.path().to_str().unwrap(),
+            "other-session",
+        )
+        .unwrap();
+    store
+        .update_run(&foreign.id, |r| {
+            r.status = drover::state::RunStatus::Running
+        })
+        .unwrap();
+    drop(store);
+    let hold = dir.path().join("hold-old-observation");
+    let envs = [
+        ("FAKE_HERDR_OUTAGE", outage_path.to_str().unwrap()),
+        ("FAKE_HERDR_OUTAGE_HOLD", hold.to_str().unwrap()),
+    ];
+    let mut h = start_with(dir.path(), "demo", &envs);
+    let cookie = login(&h);
+    let panes = |h: &Hub, cookie: &str| {
+        let (_, _, body) = req(
+            h.port,
+            "GET",
+            "/api/panes",
+            &format!("127.0.0.1:{}", h.port),
+            Some(cookie),
+            None,
+        );
+        json(&body)
+    };
+    let first = panes(&h, &cookie);
+    let outage_id = first["outage"]["id"].as_str().unwrap();
+    assert_eq!(first["affected_run_ids"], serde_json::json!([current.id]));
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/host-warning/dismiss",
+            &serde_json::json!({"outage_id":outage_id}).to_string()
+        )
+        .0,
+        200
+    );
+    assert_eq!(panes(&h, &cookie)["outage"]["dismissed"], true);
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    drop(h);
+    h = start_with(dir.path(), "demo", &envs);
+    let cookie = login(&h);
+    let after = panes(&h, &cookie);
+    assert_eq!(after["outage"]["id"], outage_id);
+    assert_eq!(after["outage"]["started_ms"], first["outage"]["started_ms"]);
+    assert_eq!(after["outage"]["dismissed"], true);
+    assert_eq!(after["affected_run_ids"], first["affected_run_ids"]);
+    std::thread::scope(|scope| {
+        std::fs::write(&hold, "hold").unwrap();
+        let stale = scope.spawn(|| panes(&h, &cookie));
+        wait_until("old outage observation held", || {
+            hold.with_extension("observed").exists()
+        });
+        std::fs::remove_file(&outage_path).unwrap();
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_file(&hold).unwrap();
+        });
+        wait_until("healthy observation after outage clears", || {
+            panes(&h, &cookie)["outage"].is_null()
+        });
+        stale.join().unwrap();
+    });
+    std::fs::write(&outage_path, "offline again").unwrap();
+    wait_until("new undismissed outage", || {
+        panes(&h, &cookie)["outage"]["dismissed"] == false
+    });
+    let next = panes(&h, &cookie);
+    assert_ne!(next["outage"]["id"], outage_id);
+    assert_eq!(next["outage"]["dismissed"], false);
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            "/api/host-warning/dismiss",
+            &serde_json::json!({"outage_id":outage_id}).to_string()
+        )
+        .0,
+        400
+    );
 }

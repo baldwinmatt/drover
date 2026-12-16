@@ -1,4 +1,3 @@
-use super::{assert_call_counts_stay, write_pane_snapshot};
 use crate::common::*;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -1388,4 +1387,410 @@ fn mcp_batch_answers_notes_subset_and_idempotent_http_save() {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("batch delivery was not acknowledged");
+}
+
+/// Synthetic proof: a real hub process and the synthetic Herdr fixture, driven
+/// over the hub socket. The HTTP routes are not part of this slice.
+mod owner_prompts {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    fn op(dir: &std::path::Path, request: serde_json::Value) -> serde_json::Value {
+        let mut stream = UnixStream::connect(hub_socket(dir)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        json(&line)
+    }
+    fn states(dir: &std::path::Path) -> Vec<String> {
+        op(
+            dir,
+            serde_json::json!({"op":"owner_prompts","run_id":"run-a"}),
+        )["owner_prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}:{}",
+                    p["request_id"].as_str().unwrap(),
+                    p["state"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+    fn wait_for(dir: &std::path::Path, want: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = states(dir);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "wanted {want:?}, got {got:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn queued_prompts_wait_for_idle_resume_after_restart_and_are_never_sent_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let panes = dir.path().join("panes.json");
+        let log = dir.path().join("herdr.log");
+        let write_panes = |status: &str| {
+            std::fs::write(
+                &panes,
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","terminal_id":"term_a","agent":"claude","agent_session":"sess-1","agent_status":status}]}).to_string(),
+            )
+            .unwrap();
+        };
+        write_panes("working");
+        std::fs::write(
+            state_file(dir.path()),
+            serde_json::json!({
+                "projects":[{"id":"p","name":"P"}],
+                "workstreams":[{"id":"w","project_id":"p","name":"W"}],
+                "runs":[{"id":"run-a","workstream_id":"w","cli":"claude","cwd":"/tmp","status":"running","detail":"Fixture","herdr_session":"demo","pane_id":"w1:p1","terminal_id":"term_a","agent_session":"sess-1","created_ms":1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = [
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ];
+        let hub = start_with(dir.path(), "demo", &env);
+        for (id, text) in [("req-1", "first prompt"), ("req-2", "second prompt")] {
+            let reply = op(
+                dir.path(),
+                serde_json::json!({"op":"queue_owner_prompt","run_id":"run-a","request_id":id,"content":text}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        assert_eq!(states(dir.path()), ["req-1:queued", "req-2:queued"]);
+        let again = op(
+            dir.path(),
+            serde_json::json!({"op":"queue_owner_prompt","run_id":"run-a","request_id":"req-1","content":"first prompt"}),
+        );
+        assert_eq!(
+            again["owner_prompts"].as_array().unwrap().len(),
+            2,
+            "{again}"
+        );
+        drop(hub);
+        // A restart keeps the queue and sends nothing while the run is busy.
+        let hub = start_with(dir.path(), "demo", &env);
+        assert_eq!(states(dir.path()), ["req-1:queued", "req-2:queued"]);
+        write_panes("idle");
+        wait_for(dir.path(), &["req-1:submitted", "req-2:queued"]);
+        // A submitted head holds the queue until a turn is observed.
+        write_panes("working");
+        wait_for(dir.path(), &["req-1:delivered", "req-2:queued"]);
+        write_panes("idle");
+        wait_for(dir.path(), &["req-1:delivered", "req-2:submitted"]);
+        drop(hub);
+        // Submitted prompts stay submitted and are never sent again.
+        let _hub = start_with(dir.path(), "demo", &env);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(states(dir.path()), ["req-1:delivered", "req-2:submitted"]);
+        let sent = std::fs::read_to_string(&log).unwrap();
+        let prompts: Vec<_> = sent
+            .lines()
+            .filter(|l| l.contains("agent prompt"))
+            .collect();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert!(prompts[0].contains("first prompt") && prompts[1].contains("second prompt"));
+        let detail = op(
+            dir.path(),
+            serde_json::json!({"op":"run_detail_v1","run_id":"run-a"}),
+        );
+        assert_eq!(
+            detail["run"]["owner_prompts"].as_array().unwrap().len(),
+            2,
+            "{detail}"
+        );
+        let summary = op(dir.path(), serde_json::json!({"op":"run_summaries_v1"}));
+        assert!(!summary.to_string().contains("first prompt"), "{summary}");
+        let ledger = std::fs::read_to_string(ledger_file(dir.path())).unwrap();
+        assert!(
+            !ledger.contains("first prompt") && ledger.contains("owner_prompt"),
+            "{ledger}"
+        );
+    }
+
+    #[test]
+    fn an_edited_queued_prompt_keeps_its_place_survives_restart_and_sends_the_new_text_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let panes = dir.path().join("panes.json");
+        let log = dir.path().join("herdr.log");
+        let write_panes = |status: &str| {
+            std::fs::write(
+                &panes,
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","terminal_id":"term_a","agent":"claude","agent_session":"sess-1","agent_status":status}]}).to_string(),
+            )
+            .unwrap();
+        };
+        write_panes("working");
+        std::fs::write(
+            state_file(dir.path()),
+            serde_json::json!({
+                "projects":[{"id":"p","name":"P"}],
+                "workstreams":[{"id":"w","project_id":"p","name":"W"}],
+                "runs":[{"id":"run-a","workstream_id":"w","cli":"claude","cwd":"/tmp","status":"running","detail":"Fixture","herdr_session":"demo","pane_id":"w1:p1","terminal_id":"term_a","agent_session":"sess-1","created_ms":1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = [
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ];
+        let hub = start_with(dir.path(), "demo", &env);
+        for (id, text) in [("req-1", "first prompt"), ("req-2", "second prompt")] {
+            op(
+                dir.path(),
+                serde_json::json!({"op":"queue_owner_prompt","run_id":"run-a","request_id":id,"content":text}),
+            );
+        }
+        let edited = op(
+            dir.path(),
+            serde_json::json!({"op":"edit_owner_prompt","run_id":"run-a","request_id":"req-1","content":"EDITED_TEXT"}),
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(edited["owner_prompts"][0]["request_id"], "req-1");
+        assert_eq!(edited["owner_prompts"][0]["revision"], 1);
+        assert_eq!(edited["owner_prompts"][0]["content"], "EDITED_TEXT");
+        assert_eq!(
+            edited["owner_prompts"][1]
+                .get("revision")
+                .and_then(|v| v.as_u64()),
+            Some(0)
+        );
+        let refused = op(
+            dir.path(),
+            serde_json::json!({"op":"edit_owner_prompt","run_id":"run-a","request_id":"req-1","content":"x\u{1b}"}),
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+        drop(hub);
+        let _hub = start_with(dir.path(), "demo", &env);
+        let after = op(
+            dir.path(),
+            serde_json::json!({"op":"owner_prompts","run_id":"run-a"}),
+        );
+        assert_eq!(after["owner_prompts"][0]["revision"], 1, "{after}");
+        assert_eq!(states(dir.path()), ["req-1:queued", "req-2:queued"]);
+        write_panes("idle");
+        wait_for(dir.path(), &["req-1:submitted", "req-2:queued"]);
+        let sent = std::fs::read_to_string(&log).unwrap();
+        let prompts: Vec<_> = sent
+            .lines()
+            .filter(|l| l.contains("agent prompt"))
+            .collect();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("EDITED_TEXT") && !sent.contains("first prompt"));
+        // Once sent, the prompt can no longer be edited.
+        let late = op(
+            dir.path(),
+            serde_json::json!({"op":"edit_owner_prompt","run_id":"run-a","request_id":"req-1","content":"too late"}),
+        );
+        assert_eq!(late["ok"], false, "{late}");
+        let ledger = std::fs::read_to_string(ledger_file(dir.path())).unwrap();
+        assert!(!ledger.contains("EDITED_TEXT"), "{ledger}");
+    }
+
+    #[test]
+    fn the_owner_prompt_routes_need_login_and_cannot_name_an_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let panes = dir.path().join("panes.json");
+        std::fs::write(
+            &panes,
+            serde_json::json!({"panes":[{"pane_id":"w1:p1","terminal_id":"term_a","agent":"claude","agent_session":"sess-1","agent_status":"working"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state_file(dir.path()),
+            serde_json::json!({
+                "projects":[{"id":"p","name":"P"}],
+                "workstreams":[{"id":"w","project_id":"p","name":"W"}],
+                "runs":[{"id":"run-a","workstream_id":"w","cli":"claude","cwd":"/tmp","status":"running","detail":"Fixture","herdr_session":"demo","pane_id":"w1:p1","terminal_id":"term_a","agent_session":"sess-1","created_ms":1}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let hub = start_with(
+            dir.path(),
+            "demo",
+            &[("FAKE_HERDR_PANES", panes.to_str().unwrap())],
+        );
+        let host = format!("127.0.0.1:{}", hub.port);
+        let path = "/api/runs/run-a/owner-prompts";
+        let (status, _, _) = req(hub.port, "GET", path, &host, None, None);
+        assert_eq!(status, 401, "owner prompts need the owner session");
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            None,
+            Some(r#"{"request_id":"r1","content":"x"}"#),
+        );
+        assert_eq!(status, 401);
+        let cookie = login(&hub);
+        let body = |extra: &str| format!(r#"{{"request_id":"r1","content":"hello"{extra}}}"#);
+        // The endpoint takes no origin, so naming one is refused and creates nothing.
+        for extra in [
+            r#","origin":"agent""#,
+            r#","origin":"owner""#,
+            r#","state":"delivered""#,
+        ] {
+            let (status, _, reply) = req(
+                hub.port,
+                "POST",
+                path,
+                &host,
+                Some(&cookie),
+                Some(&body(extra)),
+            );
+            assert!((400..500).contains(&status), "{status} {reply}");
+        }
+        let (_, _, listed) = req(hub.port, "GET", path, &host, Some(&cookie), None);
+        assert_eq!(
+            json(&listed)["owner_prompts"].as_array().unwrap().len(),
+            0,
+            "{listed}"
+        );
+        let (status, _, reply) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(&body("")),
+        );
+        assert_eq!(status, 200, "{reply}");
+        let record = &json(&reply)["owner_prompts"][0];
+        assert_eq!(
+            (record["origin"].as_str(), record["state"].as_str()),
+            (Some("owner"), Some("queued"))
+        );
+        assert_eq!(json(&reply)["send"]["enabled"], true);
+        // A repeated request ID returns the existing record.
+        let (status, _, again) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(&body("")),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(json(&again)["owner_prompts"].as_array().unwrap().len(), 1);
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(r#"{"request_id":"r1","content":"different"}"#),
+        );
+        assert!((400..500).contains(&status));
+        // The summary list carries no bodies; run detail does.
+        let (_, _, summaries) = req(
+            hub.port,
+            "GET",
+            "/api/run-summaries/v1",
+            &host,
+            Some(&cookie),
+            None,
+        );
+        assert!(!summaries.contains("hello"), "{summaries}");
+        let (_, _, detail) = req(
+            hub.port,
+            "GET",
+            "/api/runs/run-a/detail/v1",
+            &host,
+            Some(&cookie),
+            None,
+        );
+        assert_eq!(
+            json(&detail)["run"]["owner_prompts"][0]["content"],
+            "hello",
+            "{detail}"
+        );
+        let drop = format!("{path}/r1/drop");
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            &drop,
+            &host,
+            Some(&cookie),
+            Some(r#"{"origin":"agent"}"#),
+        );
+        assert!((400..500).contains(&status));
+        let (status, _, reply) = req(hub.port, "POST", &drop, &host, Some(&cookie), Some("{}"));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(json(&reply)["owner_prompts"][0]["state"], "dropped");
+        // Edit: login required, unknown fields refused, success, and a refused state.
+        let edit_path = |id: &str| format!("{path}/{id}/edit");
+        let (_, _, _) = req(
+            hub.port,
+            "POST",
+            path,
+            &host,
+            Some(&cookie),
+            Some(r#"{"request_id":"r2","content":"before"}"#),
+        );
+        let edit = edit_path("r2");
+        let (status, _, _) = req(
+            hub.port,
+            "POST",
+            &edit,
+            &host,
+            None,
+            Some(r#"{"content":"after"}"#),
+        );
+        assert_eq!(status, 401, "edit needs the owner session");
+        for extra in [
+            r#","origin":"agent""#,
+            r#","state":"delivered""#,
+            r#","request_id":"x""#,
+        ] {
+            let (status, _, _) = req(
+                hub.port,
+                "POST",
+                &edit,
+                &host,
+                Some(&cookie),
+                Some(&format!(r#"{{"content":"after"{extra}}}"#)),
+            );
+            assert!((400..500).contains(&status), "{extra}");
+        }
+        let (_, _, unchanged) = req(hub.port, "GET", path, &host, Some(&cookie), None);
+        assert_eq!(json(&unchanged)["owner_prompts"][1]["content"], "before");
+        let (status, _, reply) = req(
+            hub.port,
+            "POST",
+            &edit,
+            &host,
+            Some(&cookie),
+            Some(r#"{"content":"after"}"#),
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(json(&reply)["owner_prompts"][1]["content"], "after");
+        assert_eq!(json(&reply)["owner_prompts"][1]["revision"], 1);
+        // A dropped prompt is a refused state.
+        let (status, _, reply) = req(
+            hub.port,
+            "POST",
+            &edit_path("r1"),
+            &host,
+            Some(&cookie),
+            Some(r#"{"content":"too late"}"#),
+        );
+        assert!((400..500).contains(&status), "{reply}");
+        assert!(reply.contains("dropped"), "{reply}");
+    }
 }

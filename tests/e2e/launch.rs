@@ -1,7 +1,4 @@
-use super::{
-    cut_relays, launched_snapshot, remote, remote_launch, start_remote_hub, wait_host,
-    write_pane_snapshot,
-};
+use super::{cut_relays, launched_snapshot, remote, remote_launch, start_remote_hub, wait_host};
 use crate::common::*;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -1586,5 +1583,136 @@ fn remote_reconciliation_preserves_the_specific_start_failure() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn startup_resumes_only_never_attempted_first_prompts_with_recorded_native_identity() {
+    use drover::state::{InputOutcome, RunStatus, Store};
+    let cases = [
+        (None, Some("recorded"), "recorded", true),
+        (
+            Some(InputOutcome::Sending),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::Submitted),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::DeliveryUnknown),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::Confirmed),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (
+            Some(InputOutcome::Conflicted),
+            Some("recorded"),
+            "recorded",
+            false,
+        ),
+        (None, None, "unproven", false),
+        (None, Some("recorded"), "replacement", false),
+    ];
+    for (outcome, recorded, observed, should_submit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let panes = dir.path().join("panes");
+        write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"claude","agent_session":observed,"agent_status":"idle"}]}).to_string()).unwrap();
+        let mut store = Store::open(state_file(dir.path())).unwrap();
+        let p = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&p.id, "W").unwrap();
+        store
+            .configure_project(
+                &p.id,
+                Some("local".into()),
+                [("local".into(), dir.path().to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        let workflow = store
+            .save_workflow(
+                &p.id,
+                None,
+                drover::workflow::WorkflowFields {
+                    name: "Frozen task".into(),
+                    instructions: "Original frozen instructions".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let options = drover::workflow::LaunchOptions {
+            workflow_id: workflow.id.clone(),
+            prompt: "Exact original task".into(),
+            ..Default::default()
+        };
+        let expected = drover::workflow::resolve(&store.data, &ws.id, &options).unwrap();
+        let frozen = expected.final_prompt.clone();
+        let (run, _) = store
+            .create_workflow_run("startup-first-prompt", expected, "demo", &options)
+            .unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.pane_id = Some("w1:p9".into());
+                r.terminal_id = Some("term_new".into());
+                r.agent_session = recorded.map(str::to_string);
+                r.launch_prompt_outcome = outcome;
+            })
+            .unwrap();
+        // The persisted confirmation owns the old task even after its workflow changes.
+        store
+            .save_workflow(
+                &p.id,
+                Some(&workflow.id),
+                drover::workflow::WorkflowFields {
+                    name: "Edited task".into(),
+                    instructions: "Must never replace the original".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+        let envs = [
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ];
+        let mut h = start_with(dir.path(), "demo", &envs);
+        let cookie = login(&h);
+        if should_submit {
+            wait_until("startup first prompt", || {
+                run_view(&h, &cookie, &run.id)["launch_prompt_outcome"] == "submitted"
+            });
+            assert_eq!(count(&log, "agent prompt"), 1);
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert!(calls.contains(&frozen));
+            assert!(!calls.contains("Must never replace"));
+            h.child.kill().unwrap();
+            h.child.wait().unwrap();
+            drop(h);
+            h = start_with(dir.path(), "demo", &envs);
+            let cookie = login(&h);
+            assert_eq!(
+                run_view(&h, &cookie, &run.id)["launch_prompt_outcome"],
+                "submitted"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            count(&log, "agent prompt"),
+            usize::from(should_submit),
+            "{outcome:?}/{recorded:?}/{observed}"
+        );
+        assert_eq!(count(&log, "tab create"), 0);
+        assert_eq!(count(&log, "agent start"), 0);
     }
 }

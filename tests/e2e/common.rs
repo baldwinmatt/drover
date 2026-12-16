@@ -840,3 +840,32 @@ pub(crate) fn wait_for_question(h: &Hub, cookie: &str) -> serde_json::Value {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Observe for more than two 2-second monitor/wake cycles. A one-shot read
+/// immediately after a reply cannot exclude work queued by that reply.
+pub(crate) fn assert_call_counts_stay(log: &std::path::Path, expected: &[(&str, usize)]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        for (needle, wanted) in expected {
+            assert_eq!(
+                count(log, needle),
+                *wanted,
+                "unexpected asynchronous {needle}"
+            );
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) fn write_pane_snapshot(
+    path: &std::path::Path,
+    bytes: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    staged.write_all(bytes.as_ref())?;
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
