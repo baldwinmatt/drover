@@ -663,3 +663,59 @@ pub(crate) fn named_workstream(h: &Hub, cookie: &str, project: &str, workstream:
     assert_eq!(status, 200, "{created}");
     created["workstream"]["id"].as_str().unwrap().to_string()
 }
+
+/// Launch and poll until the run leaves `launching`.
+pub(crate) fn launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_json::Value) {
+    let host = format!("127.0.0.1:{}", h.port);
+    let body = serde_json::json!({ "cwd": cwd }).to_string();
+    let (st, _, b) = req(
+        h.port,
+        "POST",
+        &format!("/api/workstreams/{ws}/runs"),
+        &host,
+        Some(cookie),
+        Some(&body),
+    );
+    let mut v = json(&b);
+    if st != 200 {
+        return (st, v);
+    }
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["run"]["status"], "launching");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, _, b) = req(
+            h.port,
+            "GET",
+            "/api/run-summaries/v1",
+            &host,
+            Some(cookie),
+            None,
+        );
+        let runs = json(&b);
+        let run = runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .unwrap()
+            .clone();
+        if run["status"] != "launching" {
+            v["run"] = run;
+            return (st, v);
+        }
+        assert!(Instant::now() < deadline, "launch never finished");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) fn run_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
+    get(h, cookie, &format!("/api/runs/{id}/detail/v1"))["run"].clone()
+}
+
+/// Snapshot with one Claude pane whose terminal and session are chosen by the caller.
+pub(crate) fn snapshot(terminal: &str, session: &str, agent: &str) -> String {
+    format!(
+        r#"{{"result":{{"panes":[{{"pane_id":"w1:p1","terminal_id":"{terminal}","workspace_id":"w1","tab_id":"w1:t1","agent_status":"idle","agent":"{agent}","agent_session":{{"value":"{session}"}},"cwd":"/work"}},{{"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1"}}]}}}}"#
+    )
+}
