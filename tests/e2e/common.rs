@@ -455,3 +455,211 @@ pub(crate) fn wait_for_state(what: &str, limit: Duration, mut done: impl FnMut()
     }
     panic!("timed out waiting for {what}");
 }
+
+pub(crate) fn failed_start_stderr(command: &mut Command, description: &str) -> String {
+    let path = tempfile::NamedTempFile::new().unwrap();
+    let mut child = ChildGuard(
+        command
+            .stdout(Stdio::null())
+            .stderr(path.reopen().unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success(), "{description} unexpectedly succeeded");
+            return std::fs::read_to_string(path.path()).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{description} did not exit before the deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) struct ReadOnlyDirectory {
+    path: std::path::PathBuf,
+    permissions: std::fs::Permissions,
+}
+impl ReadOnlyDirectory {
+    pub(crate) fn new(path: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        Self {
+            path: path.into(),
+            permissions,
+        }
+    }
+}
+impl Drop for ReadOnlyDirectory {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::set_permissions(&self.path, self.permissions.clone()) {
+            eprintln!("could not restore fixture permissions: {e}");
+        }
+    }
+}
+
+/// Create a project and workstream; return the workstream ID.
+pub(crate) fn workstream(h: &Hub, cookie: &str) -> String {
+    named_workstream(h, cookie, "P", "W")
+}
+
+pub(crate) fn post(h: &Hub, cookie: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    let host = format!("127.0.0.1:{}", h.port);
+    let (st, _, b) = req(h.port, "POST", path, &host, Some(cookie), Some(body));
+    (st, json(&b))
+}
+
+pub(crate) struct Spoke {
+    pub(crate) child: ChildGuard,
+    pub(crate) socket: std::path::PathBuf,
+    pub(crate) _authentication: Option<tempfile::TempDir>,
+}
+
+pub(crate) fn start_spoke(dir: &std::path::Path, env: &[(&str, &str)]) -> Spoke {
+    start_spoke_session(dir, env, "demo")
+}
+
+pub(crate) fn start_spoke_session(
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+    session: &str,
+) -> Spoke {
+    start_spoke_selection(dir, env, Some(session))
+}
+
+pub(crate) fn start_spoke_selection(
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+    session: Option<&str>,
+) -> Spoke {
+    std::fs::create_dir_all(dir).unwrap();
+    let socket = dir.join("spoke.sock");
+    let authentication = synthetic_authentication();
+    let authentication_path = synthetic_authentication_path(authentication.path(), env);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
+    configure_test_child(&mut command, env);
+    command
+        .envs(env.iter().copied())
+        .env("PATH", authentication_path)
+        .args(["spoke", "--state-dir"])
+        .arg(dir);
+    if let Some(session) = session {
+        command.args(["--herdr-session", session]);
+    }
+    command
+        .args(["--herdr-bin", FAKE_HERDR])
+        .stdout(Stdio::null());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("spoke exited before Hello: {status}");
+        }
+        assert!(Instant::now() < deadline, "spoke did not answer Hello");
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket) {
+            if writeln!(stream, r#"{{"op":"hello"}}"#).is_ok() {
+                let mut reader = std::io::BufReader::new(stream);
+                if let Ok(line) = read_line_with_timeout(&mut reader, Duration::from_millis(250)) {
+                    let response = json(&line);
+                    assert_eq!(response["ok"], true, "{response}");
+                    assert!(response["data"]["spoke_id"].is_string(), "{response}");
+                    return Spoke {
+                        _authentication: Some(authentication),
+                        child,
+                        socket,
+                    };
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) fn get(h: &Hub, cookie: &str, path: &str) -> serde_json::Value {
+    let host = format!("127.0.0.1:{}", h.port);
+    let (_, _, b) = req(h.port, "GET", path, &host, Some(cookie), None);
+    json(&b)
+}
+
+pub(crate) fn count(log: &std::path::Path, needle: &str) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(needle))
+        .count()
+}
+
+pub(crate) fn doctor_output(args: &[&str]) -> serde_json::Value {
+    let authentication = synthetic_authentication();
+    let output = Command::new(env!("CARGO_BIN_EXE_drover"))
+        .args([
+            "doctor",
+            "--cli",
+            "claude",
+            "--herdr-bin",
+            FAKE_HERDR,
+            "--herdr-session",
+            "demo",
+        ])
+        .env(
+            "PATH",
+            synthetic_authentication_path(authentication.path(), &[]),
+        )
+        .args(args)
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+pub(crate) fn diagnostic<'a>(checks: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == name)
+        .unwrap()
+}
+
+pub(crate) fn filesystem_fault_shim(dir: &std::path::Path) -> std::path::PathBuf {
+    let shim = dir.join("save-fault.so");
+    let mut cc = Command::new("cc");
+    cc.args(if cfg!(target_os = "macos") {
+        vec!["-dynamiclib"]
+    } else {
+        vec!["-shared", "-fPIC"]
+    });
+    assert!(cc
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fail-starting-save.c"
+        ))
+        .arg("-o")
+        .arg(&shim)
+        .status()
+        .unwrap()
+        .success());
+    shim
+}
+
+pub(crate) fn named_workstream(h: &Hub, cookie: &str, project: &str, workstream: &str) -> String {
+    let (status, created) = post(
+        h,
+        cookie,
+        "/api/projects",
+        &serde_json::json!({ "name": project }).to_string(),
+    );
+    assert_eq!(status, 200, "{created}");
+    let pid = created["project"]["id"].as_str().unwrap().to_string();
+    let (status, created) = post(
+        h,
+        cookie,
+        &format!("/api/projects/{pid}/workstreams"),
+        &serde_json::json!({ "name": workstream }).to_string(),
+    );
+    assert_eq!(status, 200, "{created}");
+    created["workstream"]["id"].as_str().unwrap().to_string()
+}
