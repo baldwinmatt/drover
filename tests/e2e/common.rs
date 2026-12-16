@@ -719,3 +719,124 @@ pub(crate) fn snapshot(terminal: &str, session: &str, agent: &str) -> String {
         r#"{{"result":{{"panes":[{{"pane_id":"w1:p1","terminal_id":"{terminal}","workspace_id":"w1","tab_id":"w1:t1","agent_status":"idle","agent":"{agent}","agent_session":{{"value":"{session}"}},"cwd":"/work"}},{{"pane_id":"w1:p2","terminal_id":"term_b","workspace_id":"w1","tab_id":"w1:t1"}}]}}}}"#
     )
 }
+
+/// A generated MCP config is created and then written, so it can exist while
+/// still empty or partial. Ready means the whole JSON document is readable.
+pub(crate) fn mcp_config_ready(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some()
+}
+
+/// A stdio MCP client speaking to `drover mcp` as the config's command line.
+pub(crate) struct McpClient {
+    pub(crate) child: Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+    next: u64,
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+impl McpClient {
+    /// Start the exact command the run's MCP config names.
+    pub(crate) fn from_config(path: &str) -> Self {
+        let cfg = json(&std::fs::read_to_string(path).unwrap());
+        let s = &cfg["mcpServers"]["drover"];
+        Self::from_command(
+            s["command"].as_str().unwrap(),
+            &s["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    }
+    pub(crate) fn from_command(command: &str, args: &[String]) -> Self {
+        let mut child = Command::new(command)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            out,
+            next: 1,
+        }
+    }
+
+    pub(crate) fn send(&mut self, method: &str, params: serde_json::Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        let msg = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let w = self.child.stdin.as_mut().unwrap();
+        writeln!(w, "{msg}").unwrap();
+        id
+    }
+
+    pub(crate) fn recv(&mut self) -> serde_json::Value {
+        let line = read_line_with_timeout(&mut self.out, Duration::from_secs(30)).unwrap();
+        json(&line)
+    }
+
+    pub(crate) fn worker_context(&mut self) -> serde_json::Value {
+        let id = self.send(
+            "initialize",
+            serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{}}),
+        );
+        let reply = self.recv();
+        assert_eq!(reply["id"], id);
+        let instructions = reply["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("drover_ask_question"));
+        let text = instructions
+            .split_once("Drover dispatched-worker context: ")
+            .unwrap()
+            .1;
+        let context = text.split_once(". Adopt this existing claim").unwrap().0;
+        serde_json::from_str(context).unwrap()
+    }
+
+    pub(crate) fn tool_send(&mut self, name: &str, args: serde_json::Value) -> u64 {
+        self.send(
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": args}),
+        )
+    }
+
+    pub(crate) fn tool(&mut self, name: &str, args: serde_json::Value) -> (bool, String) {
+        let id = self.tool_send(name, args);
+        let r = self.recv();
+        assert_eq!(r["id"], id);
+        (
+            r["result"]["isError"].as_bool().unwrap(),
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    }
+}
+
+pub(crate) fn questions(h: &Hub, cookie: &str) -> serde_json::Value {
+    let host = format!("127.0.0.1:{}", h.port);
+    json(&req(h.port, "GET", "/api/questions", &host, Some(cookie), None).2)["questions"].clone()
+}
+
+pub(crate) fn wait_for_question(h: &Hub, cookie: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(q) = questions(h, cookie).as_array().unwrap().first() {
+            return q.clone();
+        }
+        assert!(Instant::now() < deadline, "question never arrived");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
