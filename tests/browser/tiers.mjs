@@ -1,5 +1,5 @@
 // Where the hub keeps its files under a `--state-dir` override root: config/, state/ and share/ (src/paths.rs).
-// The JS counterpart of the tier helpers in tests/e2e.rs. Path-only helpers never create directories, so they are safe to poll
+// The JS counterpart of the tier helpers in tests/e2e/common.rs. Path-only helpers never create directories, so they are safe to poll
 // before the hub starts; the *File helpers create the tier directory so a test can seed it directly.
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';

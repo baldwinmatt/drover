@@ -5,33 +5,8 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-struct Hub {
-    child: ChildGuard,
-    port: u16,
-    token: String,
-    // Fields drop in declaration order: reap the child before removing its tools.
-    _authentication: tempfile::TempDir,
-}
-
-/// Own the process from the instant spawn succeeds, including readiness failures.
-struct ChildGuard(Child);
-impl std::ops::Deref for ChildGuard {
-    type Target = Child;
-    fn deref(&self) -> &Child {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for ChildGuard {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.0
-    }
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.0.kill().ok();
-        self.0.wait().ok();
-    }
-}
+mod common;
+use common::*;
 
 fn failed_start_stderr(command: &mut Command, description: &str) -> String {
     let path = tempfile::NamedTempFile::new().unwrap();
@@ -122,68 +97,6 @@ fn permission_fault_modes_are_restored_after_a_panic() {
     );
 }
 
-fn read_line_with_timeout<R: Read + std::os::fd::AsRawFd>(
-    reader: &mut std::io::BufReader<R>,
-    timeout: Duration,
-) -> std::io::Result<String> {
-    use std::io::{BufRead, Error, ErrorKind};
-    let fd = reader.get_ref().as_raw_fd();
-    // SAFETY: fd belongs to the borrowed reader for this whole operation.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(Error::last_os_error());
-    }
-    let deadline = Instant::now() + timeout;
-    let mut line = Vec::new();
-    loop {
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => {
-                return Err(Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "MCP closed before replying",
-                ))
-            }
-            Ok(_) if line.ends_with(b"\n") => {
-                return String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e))
-            }
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            Err(e) => return Err(e),
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(Error::new(
-                ErrorKind::TimedOut,
-                "MCP response deadline elapsed",
-            ));
-        };
-        let mut event = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: event is one initialized pollfd and fd remains owned by reader.
-        let ready = unsafe {
-            libc::poll(
-                &mut event,
-                1,
-                remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
-            )
-        };
-        if ready == 0 {
-            return Err(Error::new(
-                ErrorKind::TimedOut,
-                "MCP response deadline elapsed",
-            ));
-        }
-        if ready < 0 {
-            let error = Error::last_os_error();
-            if error.kind() != ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-}
-
 #[test]
 fn a_partial_mcp_line_has_a_deadline_instead_of_hanging_the_suite() {
     let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -243,30 +156,6 @@ fn fake_herdr_logging_resumes_after_the_lock_holder_dies() {
     });
     assert!(fixture.try_wait().unwrap().unwrap().success());
     assert_eq!(std::fs::read_to_string(log).unwrap(), "demo api snapshot\n");
-}
-
-fn configure_test_child(command: &mut Command, env: &[(&str, &str)]) {
-    if let Some((_, log)) = env.iter().find(|(key, _)| *key == "TEST_STDERR_LOG") {
-        command.stderr(std::fs::File::create(log).unwrap());
-    }
-    if let Some((_, limit)) = env.iter().find(|(key, _)| *key == "TEST_NOFILE_LIMIT") {
-        use std::os::unix::process::CommandExt;
-        let limit: libc::rlim_t = limit.parse().unwrap();
-        // SAFETY: only the spawned child changes its descriptor limit.
-        unsafe {
-            command.pre_exec(move || {
-                let limits = libc::rlimit {
-                    rlim_cur: limit,
-                    rlim_max: limit,
-                };
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
-    }
 }
 
 #[test]
@@ -397,244 +286,6 @@ fn a_partially_written_mcp_config_is_not_ready() {
     assert!(!mcp_config_ready(&config), "a partial config is not ready");
     std::fs::write(&config, "{\"mcpServers\":{}}").unwrap();
     assert!(mcp_config_ready(&config));
-}
-
-/// Each helper returns a path in the hub's tier layout under `root`, creating
-/// the tier directory so tests can write there directly.
-fn tier_file(root: &std::path::Path, tier: &str, name: &str) -> std::path::PathBuf {
-    let dir = root.join(tier);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
-}
-fn state_file(root: &std::path::Path) -> std::path::PathBuf {
-    tier_file(root, "state", "state.json")
-}
-fn hub_socket(root: &std::path::Path) -> std::path::PathBuf {
-    tier_file(root, "state", "hub.sock")
-}
-fn ledger_file(root: &std::path::Path) -> std::path::PathBuf {
-    tier_file(root, "share", "ledger.jsonl")
-}
-fn registry_file(root: &std::path::Path) -> std::path::PathBuf {
-    tier_file(root, "config", "registry.toml")
-}
-/// A store on the tier layout, as the hub opens it.
-fn open_store(root: &std::path::Path) -> drover::state::Store {
-    let registry = drover::registry::RegistryHandle::open(&registry_file(root)).unwrap();
-    drover::state::Store::open_full(state_file(root), registry, Some(ledger_file(root))).unwrap()
-}
-/// The id of the first project in the hub's registry.
-fn first_project_id(root: &std::path::Path) -> serde_json::Value {
-    let (registry, _) = drover::registry::load(&registry_file(root))
-        .unwrap()
-        .unwrap();
-    serde_json::json!(registry.projects[0].id)
-}
-
-fn start(dir: &std::path::Path, session: &str) -> Hub {
-    start_with(dir, session, &[])
-}
-
-const FAKE_HERDR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-herdr.sh");
-
-fn start_with(dir: &std::path::Path, session: &str, env: &[(&str, &str)]) -> Hub {
-    start_bin(dir, session, FAKE_HERDR, env)
-}
-
-fn start_bin(dir: &std::path::Path, session: &str, bin: &str, env: &[(&str, &str)]) -> Hub {
-    start_args(dir, session, bin, env, &[])
-}
-
-fn start_args(
-    dir: &std::path::Path,
-    session: &str,
-    bin: &str,
-    env: &[(&str, &str)],
-    extra: &[String],
-) -> Hub {
-    start_selection(dir, Some(session), bin, env, extra)
-}
-
-fn start_selection(
-    dir: &std::path::Path,
-    session: Option<&str>,
-    bin: &str,
-    env: &[(&str, &str)],
-    extra: &[String],
-) -> Hub {
-    let authentication = synthetic_authentication();
-    let authentication_path = synthetic_authentication_path(authentication.path(), env);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_drover"));
-    configure_test_child(&mut command, env);
-    command
-        .env(
-            "FAKE_HERDR_WORKSPACES",
-            dir.join("fake-herdr-workspaces.json"),
-        )
-        .envs(env.iter().copied())
-        .env("PATH", authentication_path)
-        .args(["hub", "--state-dir"])
-        .arg(dir);
-    if let Some(session) = session {
-        command.args(["--herdr-session", session]);
-    }
-    if env.iter().any(|(key, _)| *key == "TEST_UMASK_022") {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: umask is async-signal-safe and runs only in the child.
-        unsafe {
-            command.pre_exec(|| {
-                libc::umask(0o022);
-                Ok(())
-            });
-        }
-    }
-    let mut child = ChildGuard(
-        command
-            .args(["--herdr-bin", bin, "--listen", "127.0.0.1:0"])
-            .args(extra)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut banner = std::io::BufReader::new(child.stdout.take().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut port = None;
-    loop {
-        let line = read_line_with_timeout(
-            &mut banner,
-            deadline.saturating_duration_since(Instant::now()),
-        )
-        .expect("hub exited or timed out before startup banner");
-        let line = line.trim();
-        if let Some(address) = line.strip_prefix("web UI:").map(str::trim) {
-            let addr = address
-                .strip_prefix("http://")
-                .unwrap()
-                .parse::<std::net::SocketAddr>()
-                .unwrap();
-            port = Some(addr.port());
-        }
-        if let Some(token) = line.strip_prefix("login token:").map(str::trim) {
-            return Hub {
-                _authentication: authentication,
-                child,
-                port: port.expect("startup banner did not report its listen port"),
-                token: token.to_owned(),
-            };
-        }
-    }
-}
-
-// Only synthetic fixture children inherit these strict, owned status commands.
-// They never run an upstream CLI, login, model or native agent process.
-fn synthetic_authentication() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new()
-        .prefix("drover-synthetic-auth-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    for (cli, version) in [
-        ("claude", "2.1.336"),
-        ("codex", "0.173.0"),
-        ("opencode", "1.0.204"),
-    ] {
-        let group = if cli == "codex" { "login" } else { "auth" };
-        let root = if cli == "opencode" {
-            "opencode auth"
-        } else {
-            group
-        };
-        let status = if cli == "opencode" {
-            "opencode auth list"
-        } else {
-            "status"
-        };
-        let script = format!(
-            r#"#!/bin/sh
-if [ "$#" = 1 ] && [ "$1" = --version ]; then printf '%s\n' '{version}'; exit 0; fi
-if [ "$#" = 1 ] && [ "$1" = --help ]; then printf 'Commands:\n  {root}  Owned interface\n'; exit 0; fi
-if [ "$#" = 2 ] && [ "$1 $2" = '{group} --help' ]; then printf 'Commands:\n  {status}  Owned read-only status\n'; exit 0; fi
-case "{cli}:$1:$2:$#" in
- claude:auth:status:2) printf '%s\n' '{{"loggedIn":true,"authMethod":"claude.ai"}}'; exit 0;;
- codex:login:status:2) printf 'Logged in using ChatGPT\n' >&2; exit 0;;
- opencode:auth:list:2) printf '%s\n' '{{"providers":["owned-synthetic"]}}'; exit 0;;
-esac
-exit 93
-"#
-        );
-        let path = dir.path().join(cli);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    dir
-}
-fn synthetic_authentication_path(
-    owned: &std::path::Path,
-    env: &[(&str, &str)],
-) -> std::ffi::OsString {
-    let previous = env
-        .iter()
-        .find_map(|(key, value)| (*key == "PATH").then_some(std::ffi::OsString::from(*value)))
-        .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
-    std::env::join_paths(
-        std::iter::once(owned.to_path_buf()).chain(std::env::split_paths(&previous)),
-    )
-    .unwrap()
-}
-
-/// Returns (status, headers-lowercased, body).
-// Existing non-authentication scenarios explicitly consent only to the exact
-// challenge returned for their original request. No launch mutation is retried.
-fn req(
-    port: u16,
-    method: &str,
-    path: &str,
-    host: &str,
-    cookie: Option<&str>,
-    body: Option<&str>,
-) -> (u16, String, String) {
-    let response = req_raw(port, method, path, host, cookie, body);
-    let launch_path = path == "/api/source-launches"
-        || path == "/api/continuation-requests"
-        || path.strip_prefix("/api/workstreams/").is_some_and(|rest| {
-            rest.split_once('/').is_some_and(|(id, action)| {
-                !id.is_empty() && matches!(action, "runs" | "workflow-runs")
-            })
-        });
-    if method != "POST" || response.0 != 400 || !launch_path {
-        return response;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&response.2) else {
-        return response;
-    };
-    if !matches!(
-        value["authentication"]["status"].as_str(),
-        Some("signed_in" | "unable_to_determine")
-    ) {
-        return response;
-    }
-    let Some(id) = value
-        .get("confirmation_id")
-        .and_then(|v| v.as_str())
-        .filter(|_| value.get("authentication").is_some())
-    else {
-        return response;
-    };
-    let confirm = serde_json::json!({"confirmation_id":id}).to_string();
-    let (status, headers, body) = req_raw(
-        port,
-        "POST",
-        "/api/authentication/confirm",
-        host,
-        cookie,
-        Some(&confirm),
-    );
-    let value = serde_json::from_str::<serde_json::Value>(&body).unwrap();
-    (
-        status,
-        headers,
-        value.get("result").map(|v| v.to_string()).unwrap_or(body),
-    )
 }
 
 // A bounded mock HTTP peer verifies the fixture's consent transport itself;
@@ -787,76 +438,6 @@ fn synthetic_status_tools_refuse_login_model_and_unknown_arguments() {
             assert!(output.stdout.is_empty() && output.stderr.is_empty());
         }
     }
-}
-
-fn req_raw(
-    port: u16,
-    method: &str,
-    path: &str,
-    host: &str,
-    cookie: Option<&str>,
-    body: Option<&str>,
-) -> (u16, String, String) {
-    req_with(port, method, path, host, cookie, body, &[])
-}
-
-fn req_with(
-    port: u16,
-    method: &str,
-    path: &str,
-    host: &str,
-    cookie: Option<&str>,
-    body: Option<&str>,
-    extra: &[(&str, &str)],
-) -> (u16, String, String) {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    s.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
-    let body = body.unwrap_or("");
-    let mut r = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
-    if let Some(c) = cookie {
-        r += &format!("Cookie: {c}\r\n");
-    }
-    for (name, value) in extra {
-        r += &format!("{name}: {value}\r\n");
-    }
-    if !body.is_empty() {
-        r += &format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-    }
-    s.write_all(format!("{r}\r\n{body}").as_bytes()).unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    let (head, body) = out.split_once("\r\n\r\n").unwrap();
-    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, head.to_lowercase(), body.to_string())
-}
-
-fn login(h: &Hub) -> String {
-    let host = format!("127.0.0.1:{}", h.port);
-    let (st, head, _) = req(
-        h.port,
-        "POST",
-        "/api/login",
-        &host,
-        None,
-        Some(&format!(r#"{{"token":"{}"}}"#, h.token)),
-    );
-    assert_eq!(st, 200);
-    let c = head.lines().find(|l| l.starts_with("set-cookie:")).unwrap();
-    assert!(c.contains("httponly") && c.contains("samesite=strict"));
-    c["set-cookie:".len()..]
-        .trim()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string()
-}
-
-fn json(s: &str) -> serde_json::Value {
-    serde_json::from_str(s).unwrap()
 }
 
 #[test]
@@ -5458,10 +5039,6 @@ fn host_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
         .find(|x| x["id"] == id)
         .unwrap()
         .clone()
-}
-
-fn wait_until(what: &str, f: impl FnMut() -> bool) {
-    wait_for_state(what, Duration::from_secs(20), f);
 }
 
 fn wait_host(h: &Hub, cookie: &str, what: &str, f: impl Fn(&serde_json::Value) -> bool) {
@@ -13216,16 +12793,6 @@ fn markview_port_open(port: u64) -> bool {
         Duration::from_millis(300),
     )
     .is_ok()
-}
-fn wait_for_state(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if done() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("timed out waiting for {what}");
 }
 fn markview_args(pid: u64) -> String {
     let out = Command::new("ps")
