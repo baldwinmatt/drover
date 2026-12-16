@@ -11,6 +11,7 @@ on:
       - "src/spoke.rs"
       - "src/doctor.rs"
       - "src/daemon.rs"
+      - "src/daemon/**"
       - "src/main.rs"
       - "tests/fixtures/**"
       - "Cargo.toml"

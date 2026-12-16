@@ -233,11 +233,11 @@ names and every browser package test entry were retained:
 ```sh
 cargo fmt --check
 node --check tests/browser/question-batches.test.mjs
-node -e "const fs=require('fs');new Function(fs.readFileSync('src/ui.html','utf8').match(/<script>([\s\S]*)<\/script>/)[1]);"
+node -e "const fs=require('fs');const parts='head.html styles.css body.html script-api.js script-state.js script-rail.js script-detail.js script-prompts.js script-batch.js script-maps.js script-settings.js script-render.js script-data.js script-events.js foot.html'.split(' ');new Function(parts.map(f=>fs.readFileSync('src/ui/'+f,'utf8')).join('').match(/<script>([\s\S]*)<\/script>/)[1]);"
 git diff --check
 ```
 
-Note: the page is now assembled from the parts in `src/ui/`; the command above predates that split.
+Note: the page is assembled from the parts in `src/ui/`, joined in the order of `INDEX_PARTS` in `src/http.rs`; the command above checks the assembled script.
 
 Preliminary bounded compile attempt on `2726ed0007acdd1c376d8f1c8f3a16067c512951`:
 

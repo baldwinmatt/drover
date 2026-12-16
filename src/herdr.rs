@@ -651,8 +651,8 @@ pub const WORKSPACE_UNSUPPORTED: &str = "workspace_unsupported";
 /// No other create error proves that nothing was created.
 pub const WORKSPACE_REFUSED: &str = "workspace_refused";
 /// Innermost bound on one `workspace create`: this 10 s < the spoke relay's call
-/// timeout in host.rs (20 s) < the hub's settle window in daemon.rs (30 s). Each
-/// outer bound must outlast the one inside it; a build-time check in daemon.rs
+/// timeout in host.rs (20 s) < the hub's settle window in daemon/launch.rs (30 s). Each
+/// outer bound must outlast the one inside it; a build-time check in daemon/launch.rs
 /// keeps that order.
 pub(crate) const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 
