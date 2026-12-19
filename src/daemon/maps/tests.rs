@@ -556,6 +556,74 @@ async fn archive_stops_the_release_sweep_and_restore_lets_it_act_again() {
 }
 
 #[tokio::test]
+async fn the_sweep_leaves_an_archived_claim_and_its_map_file_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let map = dir.path().join("map.md");
+    std::fs::write(&map, "# Map\nStatus: claimed\n").unwrap();
+    let before = std::fs::read(&map).unwrap();
+    let id = failed_map_run(&hub, "local");
+    hub.store
+        .lock()
+        .unwrap()
+        .update_run(&id, |r| {
+            if let Some(preview) = r.source_preview.as_mut() {
+                if let crate::planning::RunSource::Map { source, .. } = &mut preview.source {
+                    source.checkout = dir.path().to_str().unwrap().into();
+                    source.path = "map.md".into();
+                }
+            }
+        })
+        .unwrap();
+    let archive::ArchiveOutcome::NeedsAcknowledgement(warnings) =
+        hub.archive_run(&id, &[]).await.unwrap()
+    else {
+        panic!("a held claim needs confirmation")
+    };
+    let keys: Vec<String> = warnings.iter().map(|w| w.key.clone()).collect();
+    hub.archive_run(&id, &keys).await.unwrap();
+    // Run the whole sweep: select, then release whatever was selected.
+    for (_, ids) in hub.source_sweep_work(SourceSweep::ReleaseClaims) {
+        for id in ids {
+            hub.release_failed_source(&id).await;
+        }
+    }
+    assert_eq!(
+        std::fs::read(&map).unwrap(),
+        before,
+        "map file byte-identical"
+    );
+    assert!(hub.recorded_run(&id).unwrap().holds_ticket_claim());
+}
+
+#[tokio::test]
+async fn an_archived_launching_source_run_still_recovers_to_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let id = failed_map_run(&hub, "local");
+    hub.store
+        .lock()
+        .unwrap()
+        .update_run(&id, |r| r.status = RunStatus::Launching)
+        .unwrap();
+    hub.store
+        .lock()
+        .unwrap()
+        .set_run_archived(&id, true, None)
+        .unwrap();
+    hub.recover_unstarted_sources();
+    let run = hub.recorded_run(&id).unwrap();
+    assert_eq!(run.status, RunStatus::Failed, "the record still settles");
+    assert!(run.archived_ms.is_some());
+    // The map-releasing sweep still skips it.
+    assert!(!hub
+        .source_sweep_work(SourceSweep::ReleaseClaims)
+        .values()
+        .flatten()
+        .any(|r| *r == id));
+}
+
+#[tokio::test]
 async fn a_panicking_host_task_does_not_end_the_sweeper_or_stall_its_host() {
     // F2b #9.
     let mut tasks = tokio::task::JoinSet::new();

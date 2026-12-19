@@ -108,7 +108,6 @@ function allRunsPanel() {
  return `<h2>All agent runs</h2><p class="muted">${rows.length} shown · ${runPage.runs.length} of ${runPage.total} retained runs loaded${runPage.next_cursor?' · load older runs for more history':''}</p><div class="all-runs-scroll" data-reading-key="all-runs-scroll" role="region" aria-label="Agent runs with project and workstream context" tabindex="0"><table class="all-runs-table"><colgroup><col style="width:18%"><col style="width:13%"><col style="width:16%"><col style="width:13%"><col style="width:32%"><col style="width:8%"></colgroup><thead><tr><th>Agent run</th><th>Project</th><th>Workstream</th><th>State</th><th>Latest report</th><th>CLI</th></tr></thead><tbody>${rows.map(r=>{const w=wsOf(r.workstream_id),p=w&&proj(w.project_id);return `<tr data-run="${esc(r.id)}" data-reading-key="all-runs:${esc(r.id)}"><th scope="row"><span class="table-name table-label">${lnk('run:'+r.id,runName(r),'all-runs:'+r.id+':run')}</span><small>${kindTag(r)}</small></th><td><span class="table-label" title="${esc(p?.name??w?.project_id??'')}">${p?lnk('proj:'+p.id,p.name,'all-runs:'+r.id+':project'):'Project unavailable'}</span></td><td><span class="table-label" title="${esc(w?.name??r.workstream_id)}">${w?lnk('ws:'+w.id,w.name,'all-runs:'+r.id+':workstream'):'Workstream unavailable'}</span></td><td><span class="run-state ${r.exited_ms?'exited':dotOf(r)}">${esc(STATUS(r))}</span>${r.archived_ms?'<small>Archived</small>':''}</td><td><span class="table-label muted" title="${esc(r.reported_status||r.detail)}">${esc(r.reported_status||r.detail)}</span><small data-verification="${esc(r.verification.state)}">${esc(r.verification.state)}</small></td><td class="mono">${esc(r.cli)}</td></tr>`;}).join('')||'<tr><td colspan="6">No matching runs in the loaded view.</td></tr>'}</tbody></table></div>${runPage.next_cursor?'<button class="b" data-load-more-runs>Load older runs</button>':''}`;
 }
 function scopeIsArchived(workstream,project) {const w=wsOf(workstream);return !!(w?.archive || proj(project ?? w?.project_id)?.archive);}
-const scopeBlockers = new Map();
 let deletionPreview=null;
 const deletionBlockers=new Map();
 async function deletionAction(target,action) {
@@ -127,8 +126,7 @@ function deletionControls(kind,id) {
 }
 function scopeLifecycle(item,kind) {
  const parent=kind==='workstream' && proj(item.project_id)?.archive;
- const blockers=scopeBlockers.get(kind+':'+item.id) ?? [];
- return `<p>${item.archive?'Archived · ':''}History, claims and source files are preserved. Archive changes Drover's records only: it never exits or closes panes; use Exit to stop a live agent.</p>${scopeStalePanel(item,kind)}<button class="b" data-scope-lifecycle="${esc(item.id)}" data-kind="${kind}" data-archived="${!item.archive}" ${parent?'disabled title="Restore the project first"':''}>${item.archive?'Restore':'Archive '+kind+'…'}</button>${item.archive?deletionControls(kind,item.id):''}${parent?'<p class="muted">Restore the project before this workstream.</p>':''}${blockers.length?`<div class="card urgent" data-scope-blockers><h3>Last archive attempt was blocked</h3>${blockers.map(b=>`<p>${runReferenceLink(b.run_id)} · ${esc(b.reason)}</p>`).join('')}</div>`:''}`;
+ return `<p>${item.archive?'Archived · ':''}History, claims and source files are preserved. Archive changes Drover's records only: it never exits or closes panes; use Exit to stop a live agent.</p>${scopeStalePanel(item,kind)}<button class="b" data-scope-lifecycle="${esc(item.id)}" data-kind="${kind}" data-archived="${!item.archive}" ${parent?'disabled title="Restore the project first"':''}>${item.archive?'Restore':'Archive '+kind+'…'}</button>${item.archive?deletionControls(kind,item.id):''}${parent?'<p class="muted">Restore the project before this workstream.</p>':''}`;
 }
 const staleOf=r=>r.stale??D.staleRuns?.[r.id], unverifiedOf=r=>r.unverified_archive??D.unverifiedArchives?.[r.id];
 const WARNING_LABELS={live_pane:'A live pane may still be running this agent',pane_identity_unclear:'The recorded pane now holds something else',host_unreachable:'Drover could not read the host',target_changed:'The recorded Herdr session is not the current target',session_unreachable:'The recorded Herdr session is not running',spoke_unreachable:'The host spoke is unreachable',launch_unproven:'Drover cannot prove no process started',unfinished:'The run has not reported completion',open_question:'Open questions',saved_answer:'Saved answers not yet delivered',pending_approval:'Pending approvals or controls',uncertain_input:'Input with uncertain delivery',map_claim:'A ticket claim stays held'};
@@ -139,12 +137,17 @@ function archiveWarningText(warnings) {
 }
 // One action: Archive lists the warnings, the owner confirms them, and the same request repeats with their keys. Resolves to false when the owner cancels.
 async function archiveConfirmed(url,body) {
- try {return await post(url,body);}
- catch(error) {
-  if(!error.warnings?.length) throw error;
-  if(!confirm(archiveWarningText(error.warnings))) return false;
-  return post(url,{...body,acknowledged:error.warnings.map(w=>w.key)});
+ // The owner confirms the list they saw. If the hub answers that confirmation with a changed list, show that list too, up to three times.
+ let acknowledged;
+ for(let pass=0;pass<3;pass++) {
+  try {return await post(url,acknowledged?{...body,acknowledged}:body);}
+  catch(error) {
+   if(!error.warnings?.length) throw error;
+   if(!confirm(archiveWarningText(error.warnings))) return false;
+   acknowledged=error.warnings.map(w=>w.key);
+  }
  }
+ return post(url,{...body,acknowledged});
 }
 function unverifiedBanner(r) {
  const u=unverifiedOf(r);

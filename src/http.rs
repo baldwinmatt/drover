@@ -1882,8 +1882,8 @@ mod tests {
         let hash = page.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
             (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
         });
-        assert_eq!(page.len(), 286784);
-        assert_eq!(hash, 0x25d33497e0ee818b);
+        assert_eq!(page.len(), 286609);
+        assert_eq!(hash, 0x82d8460529340b5b);
     }
 
     #[tokio::test]

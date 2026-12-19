@@ -11,7 +11,7 @@ Archive used to be several paths: **Archive**, **Archive anyway** for a gone run
 - **Records only.** Archive never sends input, closes a pane, or releases, abandons or edits a map ticket. It reads host state only.
 - **Open work stays recorded.** Open questions, approvals and uncertain input stay on the archived run and leave the attention queue. Restore returns them.
 - **The ledger records every override** by fixed code (`run_archived_unverified`), never pane contents, prompts or question text.
-- **Exit and Delete are unchanged.** Exit stays a separate action. After a verified Exit, Drover confirms only an unreported completion and a held ticket claim. Delete still requires archive first and rechecks native absence.
+- **Exit and Delete are unchanged.** Exit stays a separate action. After a verified Exit, Drover confirms only an unreported completion; a held ticket claim, open questions, approvals and uncertain input leave the run exited and un-archived with the reason shown. Delete still requires archive first and rechecks native absence.
 
 ## Reversal: Archive no longer releases or abandons claims
 

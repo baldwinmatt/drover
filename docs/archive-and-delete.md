@@ -27,7 +27,7 @@ Archive reads host state only: for a local run, one read-only snapshot, and for 
 
 The ledger event `run_archived_unverified` records every override: the fixed codes you confirmed, plus the recorded session, the current target and the probe result when the process could not be verified. It never stores pane contents, prompts or question text. A run archived with no warning records `run_archived`.
 
-**Exit** archives the run itself after a verified exit. The exit shows the process is gone, so an unreported completion and a held ticket claim are confirmed for you; open questions, approvals and uncertain input are not, and the run stays exited and un-archived with the reason shown (see [Exit closes the pane](run-controls.md#exit-closes-the-pane)). Exit stays a separate action.
+**Exit** archives the run itself after a verified exit. The exit shows the process is gone, so only an unreported completion is confirmed for you; a held ticket claim, open questions, approvals and uncertain input are not, and the run stays exited and un-archived with the reason shown (see [Exit closes the pane](run-controls.md#exit-closes-the-pane)). Exit stays a separate action.
 
 Finished runs appear in a collapsed counted group. Archived runs are hidden behind **Archived (n)** with **Restore**. Group preferences persist in this browser. Enable **Include archived** to find archived run names in the rail.
 

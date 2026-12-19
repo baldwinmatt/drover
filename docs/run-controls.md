@@ -33,7 +33,7 @@ Exit is offered on every agent, including archived runs (a run archived with a l
 2. Drover sends the CLI's own exit and waits up to 30 seconds for a verified exit (a fresh observation of the agent's absence). Without one, the run view says "Exit not confirmed"; the pane stays open and nothing is resent.
 3. After a verified exit the run counts as closed: it is in the Finished group and never a Finished queue item. A pending [auto-close](auto-close.md) grace is cancelled.
 4. Drover then closes the pane. The attempt is saved before the call and journaled (`pane_close_attempted`, `pane_closed` or `pane_close_failed`) and never retried. A failed or unknown close shows "Pane still open: close it in Herdr". A pane that now holds a different terminal is not closed.
-5. Drover then archives the run, except that Exit does not confirm open questions, pending approvals, uncertain input or unsettled controls for you: those are [Archive warnings](archive-and-delete.md#archive-a-run) the owner confirms. A run with one stays exited and un-archived with the reason on its run view. An already archived run stays archived and loses its unverified mark.
+5. Drover then archives the run, except that Exit confirms only an unreported completion for you, not a held ticket claim, open questions, pending approvals, uncertain input or unsettled controls: those are [Archive warnings](archive-and-delete.md#archive-a-run) the owner confirms. A run with one stays exited and un-archived with the reason on its run view. An already archived run stays archived and loses its unverified mark.
 
 ## Owner prompts
 

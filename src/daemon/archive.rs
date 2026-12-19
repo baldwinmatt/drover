@@ -555,9 +555,9 @@ impl Hub {
     }
 
     /// The archive step of a verified Exit. The exit already shows the process
-    /// is gone, so an unreported completion and a held ticket claim are
-    /// confirmed here; open questions, approvals and uncertain input are not:
-    /// the owner decides those, so the run stays exited with the reason shown.
+    /// is gone, so only an unreported completion is confirmed here. A held
+    /// ticket claim, open questions, approvals and uncertain input are not: the
+    /// owner decides those, so the run stays exited with the reason shown.
     async fn archive_after_exit(&self, id: &str) -> Option<String> {
         let what = |w: &crate::lifecycle::ArchiveWarning| match w.code.as_str() {
             "open_question" => "open questions",
@@ -577,7 +577,7 @@ impl Hub {
                 Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
                     let left: Vec<_> = warnings
                         .iter()
-                        .filter(|w| !matches!(w.code.as_str(), "unfinished" | "map_claim"))
+                        .filter(|w| w.code != "unfinished")
                         .map(what)
                         .collect();
                     if !left.is_empty() {
@@ -649,17 +649,22 @@ impl Hub {
             .find(|r| r.id == run.id)
             .context("unknown run")?;
         anyhow::ensure!(
-            current.status == run.status
-                && current.pane_id == run.pane_id
-                && current.terminal_id == run.terminal_id
-                && current.agent_session == run.agent_session
-                && current.host == run.host
-                && current.spoke_id == run.spoke_id
-                && current.herdr_session == run.herdr_session
-                && current.herdr_target == run.herdr_target,
+            Self::same_identity(run, current),
             "Run identity changed during terminal absence check; refresh and reconcile first"
         );
         Ok(())
+    }
+
+    /// Whether two reads of a run describe the same process on the same host.
+    fn same_identity(a: &Run, b: &Run) -> bool {
+        a.status == b.status
+            && a.pane_id == b.pane_id
+            && a.terminal_id == b.terminal_id
+            && a.agent_session == b.agent_session
+            && a.host == b.host
+            && a.spoke_id == b.spoke_id
+            && a.herdr_session == b.herdr_session
+            && a.herdr_target == b.herdr_target
     }
 
     /// Proves the recorded terminal is gone or an exited shell. The reason is
@@ -761,22 +766,39 @@ impl Hub {
                 findings.insert(run.id.clone(), self.native_findings(run).await);
             }
         }
+        self.commit_scope_archive(scope, archived, acknowledged, runs, findings)
+    }
+
+    /// The locked half of a scope archive. `read` is each run as it was when
+    /// its host findings were read; a run that differs now (pane rebound,
+    /// status changed) or appeared is listed again, because what was read no
+    /// longer describes it. Everything is judged on the runs as they are now.
+    fn commit_scope_archive(
+        &self,
+        scope: &crate::lifecycle::Scope,
+        archived: bool,
+        acknowledged: &[String],
+        read: Vec<Run>,
+        mut findings: BTreeMap<String, Vec<Finding>>,
+    ) -> Result<ScopeOutcome> {
         let mut store = self.store.lock().unwrap();
-        // Everything below is judged under this lock, on the runs as they are
-        // now: a run that gained a warning, or appeared, since the preview is
-        // listed again instead of being archived on the old confirmation.
         let runs = store.data.scope_runs(scope)?;
         let mut warnings = Vec::new();
         let mut overrides = BTreeMap::new();
         if archived {
             for run in runs.iter().filter(|r| r.archived_ms.is_none()) {
-                let native = findings.remove(&run.id).unwrap_or_else(|| {
-                    vec![Finding {
+                let unchanged = read
+                    .iter()
+                    .find(|r| r.id == run.id)
+                    .is_some_and(|before| Self::same_identity(before, run));
+                let native = match findings.remove(&run.id) {
+                    Some(native) if unchanged => native,
+                    _ => vec![Finding {
                         code: "host_unreachable",
-                        detail: "This run appeared while Drover was reading the host, so its process was not checked.".into(),
+                        detail: "This run changed or appeared while Drover was reading the host, so its process was not checked.".into(),
                         evidence: None,
-                    }]
-                });
+                    }],
+                };
                 let (run_warnings, mark) = self.collect_warnings(&store.data, run, native);
                 if let Some(mark) = mark {
                     overrides.insert(run.id.clone(), mark);

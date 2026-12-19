@@ -36,9 +36,9 @@ pub struct ArchiveWarning {
     pub code: String,
     /// What is left behind, for the confirmation.
     pub detail: String,
-    /// `<run id>/<code>`, or `<run id>/<code>:<n>` for a counted warning: what
-    /// the owner echoes back to confirm this warning. A changed count is a
-    /// different key, so the owner confirms what they saw.
+    /// `<run id>/<code>[:<n>]#<hash of detail>`: what the owner echoes back to
+    /// confirm this warning. A changed count or detail is a different key, so
+    /// the owner confirms what they saw.
     pub key: String,
 }
 
@@ -62,20 +62,37 @@ pub const WARNING_CODES: &[&str] = &[
 impl ArchiveWarning {
     pub fn new(run: &Run, code: &str, detail: impl Into<String>) -> Self {
         debug_assert!(WARNING_CODES.contains(&code), "unknown warning code {code}");
-        Self {
+        let mut warning = Self {
             run_id: run.id.clone(),
             run_name: run.display_name(),
             code: code.into(),
             detail: detail.into(),
-            key: format!("{}/{code}", run.id),
-        }
+            key: String::new(),
+        };
+        warning.key = warning.make_key(None);
+        warning
+    }
+
+    /// `<run id>/<code>[:<n>]#<hash of the detail>`: the confirmation binds to
+    /// what the owner read, so a changed detail or count is a different key.
+    fn make_key(&self, count: Option<usize>) -> String {
+        let hash = self.detail.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let count = count.map(|n| format!(":{n}")).unwrap_or_default();
+        format!(
+            "{}/{}{count}#{:08x}",
+            self.run_id,
+            self.code,
+            hash & 0xffff_ffff
+        )
     }
 }
 
 impl ArchiveWarning {
     /// Bind the confirmation to how many items the warning covers.
     pub fn counted(mut self, n: usize) -> Self {
-        self.key = format!("{}:{n}", self.key);
+        self.key = self.make_key(Some(n));
         self
     }
 }
@@ -136,7 +153,7 @@ impl StateData {
         if run.holds_ticket_claim() {
             out.push(w(
                 "map_claim",
-                "The run holds a ticket claim. Archive keeps it and does not edit the map; the ticket stays claimed until you free it there.",
+                "The run holds a ticket claim. Archive keeps it and does not edit the map; the ticket stays claimed until you free it there. The background release sweep skips the run until you Restore it.",
             ));
         }
         out

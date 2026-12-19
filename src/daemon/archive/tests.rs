@@ -522,7 +522,7 @@ async fn a_warning_that_appears_after_the_preview_is_listed_again_for_a_run_and_
     let scope = crate::lifecycle::Scope::Project(project);
     let scope_seen = scope_list(&hub, &scope).await;
     assert!(
-        seen.iter().any(|w| w.key.ends_with("open_question:1")),
+        seen.iter().any(|w| w.key.contains("open_question:1#")),
         "{seen:?}"
     );
     // The agent asks again after the owner saw "1 open question".
@@ -537,7 +537,7 @@ async fn a_warning_that_appears_after_the_preview_is_listed_again_for_a_run_and_
         panic!("a changed count must not be covered by the old confirmation")
     };
     assert!(
-        now.iter().any(|w| w.key.ends_with("open_question:2")),
+        now.iter().any(|w| w.key.contains("open_question:2#")),
         "{now:?}"
     );
     assert!(matches!(
@@ -549,6 +549,59 @@ async fn a_warning_that_appears_after_the_preview_is_listed_again_for_a_run_and_
     assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
     // Confirming what is listed now archives.
     assert!(archive_confirmed(&hub, &run).await.archived_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_run_that_changes_between_the_host_read_and_the_lock_is_listed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+    let (project, run) = stale_run(&hub, "default");
+    let scope = crate::lifecycle::Scope::Project(project);
+    let read = hub.store.lock().unwrap().data.scope_runs(&scope).unwrap();
+    let mut findings = BTreeMap::new();
+    findings.insert(run.clone(), hub.native_findings(&read[0]).await);
+    // The pane is rebound after the host read, before the commit.
+    hub.store
+        .lock()
+        .unwrap()
+        .update_run(&run, |r| r.terminal_id = Some("rebound".into()))
+        .unwrap();
+    let ScopeOutcome::NeedsAcknowledgement(warnings) = hub
+        .commit_scope_archive(&scope, true, &[], read.clone(), findings)
+        .unwrap()
+    else {
+        panic!("a changed run must be listed")
+    };
+    assert!(
+        codes(&warnings).contains(&"host_unreachable"),
+        "{warnings:?}"
+    );
+    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+    // Even a confirmation of that list cannot reuse the stale read for the run.
+    let mut findings = BTreeMap::new();
+    findings.insert(run.clone(), Vec::new());
+    assert!(matches!(
+        hub.commit_scope_archive(&scope, true, &[], read, findings)
+            .unwrap(),
+        ScopeOutcome::NeedsAcknowledgement(_)
+    ));
+    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+}
+
+#[tokio::test]
+async fn a_confirmation_key_binds_to_the_detail_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let (_, id) = stale_run(&hub, "none");
+    let run = hub.recorded_run(&id).unwrap();
+    let a = ArchiveWarning::new(&run, "map_claim", "claims ticket 1");
+    let b = ArchiveWarning::new(&run, "map_claim", "claims ticket 2");
+    assert_ne!(a.key, b.key, "a changed detail is a different confirmation");
+    assert_eq!(
+        a.key,
+        ArchiveWarning::new(&run, "map_claim", "claims ticket 1").key
+    );
+    assert_ne!(a.clone().counted(1).key, a.counted(2).key);
 }
 
 #[tokio::test]
@@ -1002,6 +1055,40 @@ async fn an_archive_blocker_leaves_the_exited_run_unarchived_with_its_reason() {
     let closure = run.exit_closure.unwrap();
     assert_eq!(closure.pane, crate::state::PaneClose::Closed);
     assert!(closure.archive_blocked.unwrap().contains("question"));
+}
+
+#[tokio::test]
+async fn a_verified_exit_leaves_a_run_with_a_ticket_claim_exited_and_un_archived() {
+    let rig = PromptRig::new("idle");
+    let held = failed_map_run(&rig.hub, "local");
+    {
+        let mut store = rig.hub.store.lock().unwrap();
+        let (token, preview, stage) = {
+            let r = store.data.runs.iter().find(|r| r.id == held).unwrap();
+            (
+                r.source_request_id.clone(),
+                r.source_preview.clone(),
+                r.source_stage,
+            )
+        };
+        store
+            .update_run(&rig.run, |r| {
+                r.source_request_id = token;
+                r.source_preview = preview;
+                r.source_stage = stage;
+            })
+            .unwrap();
+    }
+    rig.confirm_exit();
+    rig.hub.finish_exits().await;
+    let run = rig.hub.recorded_run(&rig.run).unwrap();
+    assert_eq!(rig.closes(), 1, "the pane still closes");
+    assert!(
+        run.archived_ms.is_none(),
+        "a held claim is the owner's to confirm"
+    );
+    let reason = run.exit_closure.unwrap().archive_blocked.unwrap();
+    assert!(reason.contains("ticket claim"), "{reason}");
 }
 
 #[tokio::test]

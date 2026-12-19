@@ -161,8 +161,9 @@ impl Hub {
             .runs
             .iter()
             .filter(|r| {
-                r.archived_ms.is_none()
-                    && matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
+                // Only Drover's own record changes here, never the map, so an
+                // archived run recovers too.
+                matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                     && matches!(
                         r.source_stage,
                         Some(
