@@ -46,13 +46,20 @@ The fixture creates its own short unique named session and empty workspace, reco
 
 ## Flake rate
 
-`tools/flake-rate.py` measures how often one browser suite passes. It runs `node tests/browser/<suite>.test.mjs` the given number of times, optionally beside busy-loop processes that compete for the CPU, and prints JSON: per-test pass and failure counts, the failure reasons grouped by their first assertion line, and the run numbers that failed. A suite file counts as one test, and the browser runner does not retry, so the report has no retry count. Build first (`cargo build --locked`, `npm ci` in `tests/browser`).
+`tools/flake-rate.py` measures how often one browser suite passes. It runs `node tests/browser/<suite>.test.mjs` the given number of times, optionally beside busy-loop processes that compete for the CPU, and prints JSON. Build first (`cargo build --locked`, `npm ci` in `tests/browser`); it exits 1 with a message if the debug binary or `tests/browser/node_modules` is missing, if the suite is unknown, or if `--runs` is below 1 or `--load` is negative. Each run is its own process group, killed whole on timeout so Chrome and the hub cannot leak into the next run.
 
 ```sh
 python3 tools/flake-rate.py --suite desktop-layout --runs 20 --load 48 > flake.json
 # or, from tests/browser: npm run flake-rate -- --suite desktop-layout --runs 20 --load 48
 ```
 
-Baseline, 2026-12-19 at `bdf08d0`, macOS, 20 runs with 48 busy loops: `desktop-layout` passed 20 of 20, no failures. The ~15% failure of "collapsed groups survive refresh" (review-0.1.1-followups 23) did not reproduce at this load, so the suite is not yet shown to be flaky by this measure. The test already stops the page's two-second poll before its explicit refreshes; a failure needs a heavier or longer run (raise `--runs`) to show. Treat 0 of 20 as "no failure seen", not as proof of determinism.
+What is counted:
 
-The fixed sleeps, retry loops and wait budgets in `tests/` and `src/daemon/test_support.rs` are inventoried with file and line in `.scratch/deterministic-tests/inventory.md` (kept out of Git); slices 02-04 of the deterministic-tests spec are written from it.
+- `tests.<suite>`: `passes` and `failures`, one per run, exit status 0 meaning pass. The runner does not retry, so there is no retry count.
+- `tests.<check>`: only for suites whose last stdout line is JSON with a `checks` array. `passes` counts passing runs that listed the check; `missing` is the other runs. A failed run reports no checks, so its failure is recorded against the suite, not against a check.
+- `failure_reasons` groups failed runs by the first `...Error: message` line, or the last output line; `failures` lists the run numbers. A timeout is recorded as `timeout after Ns`.
+- `date`, `commit` and `dirty` (true if the working tree had uncommitted changes). Record baselines from a clean tree.
+
+Baseline: BASELINE_PLACEHOLDER
+
+The fixed sleeps, retry loops and wait budgets in `tests/` and `src/daemon/test_support.rs` were inventoried with file and line for the deterministic-tests slices. The inventory is kept locally by the maintainer, not in this repository.
