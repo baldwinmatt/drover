@@ -90,14 +90,16 @@ def run_once(command, cwd, timeout):
     return False, failure_reason(err + '\n' + out), []
 
 
+def git(*args, root=ROOT):
+    return subprocess.run(['git', *args], cwd=root, capture_output=True, text=True).stdout.strip()
+
+
 def git_commit():
-    done = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=ROOT, capture_output=True, text=True)
-    return done.stdout.strip() or 'unknown'
+    return git('rev-parse', '--short', 'HEAD') or 'unknown'
 
 
 def git_dirty(root=ROOT):
-    done = subprocess.run(['git', 'status', '--porcelain'], cwd=root, capture_output=True, text=True)
-    return bool(done.stdout.strip())
+    return bool(git('status', '--porcelain', root=root))
 
 
 def preflight(root=ROOT):
