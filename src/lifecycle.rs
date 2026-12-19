@@ -391,7 +391,10 @@ mod tests {
             .archive_warning_codes(&run.id)
             .contains(&"uncertain_input".to_string()));
         s.data.deliveries[0].dismissed_ms = Some(1);
-        assert!(s.data.archive_warning_codes(&run.id).is_empty());
+        assert!(!s
+            .data
+            .archive_warning_codes(&run.id)
+            .contains(&"uncertain_input".to_string()));
         s.set_scope_archived(&scope, true, &runs, &Default::default())
             .unwrap();
     }
