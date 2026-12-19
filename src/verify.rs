@@ -198,6 +198,8 @@ pub fn cleared_conversation<'a>(
         || run.status != RunStatus::Running
         || run.exited_ms.is_some()
         || run.archived_ms.is_some()
+        // A restored run that was already replaced is history, not a candidate.
+        || run.replaced_by.is_some()
     {
         return None;
     }

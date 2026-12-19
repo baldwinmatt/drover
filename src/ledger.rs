@@ -456,7 +456,8 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 ));
             }
         }
-        if old.is_none() {
+        // A run created by a replacement is covered by its one `run_replaced` event.
+        if old.is_none() && r.replaces.is_none() {
             out.push(event(
                 new,
                 if r.adopted {

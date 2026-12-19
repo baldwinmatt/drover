@@ -147,7 +147,7 @@ impl Hub {
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
     ) -> Result<Run> {
-        self.record_observation(expected, panes, true)
+        self.record_observation(expected, panes, true, false)
     }
     /// Read-only views reconcile approval and attention but never record an
     /// exit: a GET must not persist state that authorizes archive or disables controls.
@@ -156,13 +156,14 @@ impl Hub {
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
     ) -> Result<Run> {
-        self.record_observation(expected, panes, false)
+        self.record_observation(expected, panes, false, false)
     }
     pub(super) fn record_observation(
         &self,
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
         may_record_exit: bool,
+        may_replace: bool,
     ) -> Result<Run> {
         use crate::run_controls::Identity;
         let endpoint = self.endpoint_for_run(expected).ok();
@@ -182,7 +183,7 @@ impl Hub {
         // pane, terminal and CLI now run a new conversation. Archive this run
         // and adopt the new one in one saved change. Only an observation that
         // may record state does this; a GET never does.
-        if may_record_exit {
+        if may_replace {
             if let (Some(endpoint), Ok(live)) = (&endpoint, panes) {
                 if self
                     .validate_recorded_endpoint(&store.data, &current)
@@ -198,8 +199,18 @@ impl Hub {
                                 && tracks_local_pane(r, pane, &self.herdr.session)
                         });
                         if !tracked {
-                            let (old, _new) = store.replace_conversation(&current.id, pane)?;
-                            return Ok(old);
+                            // Any failure (an archived workstream, a failed save)
+                            // leaves both runs as they were and falls through to
+                            // this run's ordinary observation.
+                            match store.replace_conversation(&current.id, pane) {
+                                Ok((old, _new)) => return Ok(old),
+                                Err(error) => {
+                                    eprintln!(
+                                        "could not adopt the cleared conversation of {}: {error:#}",
+                                        current.id
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -275,7 +286,7 @@ impl Hub {
             .cloned()
             .collect();
         for run in runs {
-            if let Err(error) = self.record_run_observation(&run, panes) {
+            if let Err(error) = self.record_observation(&run, panes, true, true) {
                 eprintln!("could not save observed native state: {error:#}");
             }
         }

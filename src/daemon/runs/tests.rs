@@ -309,6 +309,10 @@ async fn a_cleared_claude_conversation_is_adopted_in_place_and_the_old_run_archi
         !events.iter().any(|e| e.kind == "run_archived"),
         "the replacement is the one event for the old run's archive"
     );
+    assert!(
+        !events.iter().any(|e| e.kind == "run_adopted"),
+        "the successor's creation is part of the one replacement event"
+    );
 
     // Repeated polls change nothing, and so does a restart.
     let saved = std::fs::read(dir.path().join("state.json")).unwrap();
@@ -435,4 +439,68 @@ fn an_old_state_file_without_the_replacement_links_loads() {
     let store = crate::state::Store::open(&path).unwrap();
     assert_eq!(store.data.runs.len(), 1);
     assert!(store.data.runs[0].replaced_by.is_none() && store.data.runs[0].replaces.is_none());
+}
+
+#[tokio::test]
+async fn a_read_request_never_replaces_only_the_poll_does() {
+    let (h, _d, old) = cleared_rig("claude");
+    let panes = Ok(live_pane("claude", "term_a", "sess-2"));
+    // The controls and continuation reads record observations but never replace.
+    h.record_run_observation(&old, &panes).unwrap();
+    h.record_view_observation(&old, &panes).unwrap();
+    assert_eq!(runs_of(&h).len(), 1, "a GET after a clear leaves one run");
+    // The monitor poll then replaces.
+    h.record_attention_observation(LOCAL_HOST, &panes);
+    assert_eq!(runs_of(&h).len(), 2);
+}
+
+#[tokio::test]
+async fn a_restored_replaced_run_is_never_replaced_twice() {
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    let successor = h.recorded_run(&old.id).unwrap().replaced_by.unwrap();
+    {
+        let mut store = h.store.lock().unwrap();
+        store.set_run_archived(&old.id, false, None).unwrap();
+        store
+            .update_run(&successor, |r| r.exited_ms = Some(crate::state::now_ms()))
+            .unwrap();
+    }
+    let panes = Ok(live_pane("claude", "term_a", "sess-2"));
+    let current = h.recorded_run(&old.id).unwrap();
+    h.record_observation(&current, &panes, true, true)
+        .expect("polls keep working after the restore");
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    assert_eq!(runs_of(&h).len(), 2, "nothing is replaced twice");
+    assert_eq!(
+        h.recorded_run(&old.id).unwrap().replaced_by.as_deref(),
+        Some(successor.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_that_cannot_happen_falls_through_to_the_ordinary_observation() {
+    let (h, _d, old) = cleared_rig("claude");
+    // An archived workstream refuses the new run, but the run's own
+    // observation (here a verified exit) must still be recorded.
+    {
+        let mut store = h.store.lock().unwrap();
+        let w = store
+            .data
+            .workstreams
+            .iter()
+            .position(|w| w.id == old.workstream_id)
+            .unwrap();
+        store.data.workstreams[w].archive = Some(crate::lifecycle::Archive {
+            at_ms: 1,
+            action_id: "a".into(),
+            cascade: None,
+        });
+    }
+    let panes = Ok(live_pane("claude", "term_a", "sess-2"));
+    let current = h.recorded_run(&old.id).unwrap();
+    let observed = h.record_observation(&current, &panes, true, true);
+    assert!(observed.is_ok(), "{observed:?}");
+    assert_eq!(runs_of(&h).len(), 1, "no run was created");
+    assert!(h.recorded_run(&old.id).unwrap().archived_ms.is_none());
 }
