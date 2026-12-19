@@ -559,3 +559,95 @@ async fn auto_close_execute_refuses_while_input_is_in_flight() {
     assert!(run.control_actions.is_empty());
     assert_eq!(rig.sends().len(), 1, "no /exit was typed");
 }
+
+fn unverified_claude() -> crate::run_controls::ClientInfo {
+    crate::run_controls::ClientInfo {
+        name: "claude-code".into(),
+        version: "2.1.351".into(),
+    }
+}
+
+/// An unverified client's hello is remembered only to word the reason: Exit
+/// stays off, no input is sent and no process proof appears.
+#[tokio::test]
+async fn an_unverified_hello_rewrites_the_reason_and_enables_nothing() {
+    let _controls = UnprovenControls::enabled();
+    let rig = PromptRig::new("idle");
+    let run = rig.hub.recorded_run(&rig.run).unwrap();
+    let before = rig.hub.run_controls(&rig.run).await.unwrap();
+    assert!(
+        before.exit.enabled,
+        "with the test seam and no report, the only refusal is the missing proof"
+    );
+    rig.hub.note_unverified_client(&run, &unverified_claude());
+    let view = rig.hub.run_controls(&rig.run).await.unwrap();
+    assert!(!view.exit.enabled && !view.interrupt.enabled);
+    assert!(
+        view.exit.reason.contains("reported version 2.1.351")
+            && view.exit.reason.contains("2.1.336")
+            && view.exit.reason.contains("Archive"),
+        "{}",
+        view.exit.reason
+    );
+    assert!(
+        !view.interrupt.reason.contains("Exit is off"),
+        "{}",
+        view.interrupt.reason
+    );
+    assert!(
+        view.identity.process.is_none(),
+        "no process proof was bound"
+    );
+    assert!(rig.hub.control_proof(&run).is_none());
+    assert!(rig.sends().is_empty(), "nothing was typed");
+}
+
+/// The unverified path takes neither the interaction lock nor any host read.
+#[tokio::test]
+async fn noting_an_unverified_client_takes_no_interaction_lock() {
+    let rig = PromptRig::new("idle");
+    let run = rig.hub.recorded_run(&rig.run).unwrap();
+    let held = rig.hub.interactions.lock().await;
+    rig.hub.note_unverified_client(&run, &unverified_claude());
+    drop(held);
+    assert!(rig
+        .hub
+        .client_versions
+        .lock()
+        .unwrap()
+        .unverified(&run)
+        .is_some());
+}
+
+/// The remembered version is pruned with its run, and forgotten when the run
+/// is no longer in the pane, terminal and conversation that reported it.
+#[tokio::test]
+async fn an_unverified_entry_is_pruned_with_its_run_and_does_not_outlive_its_pane() {
+    let rig = PromptRig::new("idle");
+    let run = rig.hub.recorded_run(&rig.run).unwrap();
+    rig.hub.note_unverified_client(&run, &unverified_claude());
+    let mut replaced = run.clone();
+    replaced.terminal_id = Some("another-terminal".into());
+    {
+        let versions = rig.hub.client_versions.lock().unwrap();
+        assert!(versions.unverified(&run).is_some());
+        assert!(
+            versions.unverified(&replaced).is_none(),
+            "a replaced terminal does not keep an old version"
+        );
+    }
+    rig.hub
+        .client_versions
+        .lock()
+        .unwrap()
+        .retain_runs(&std::collections::HashSet::new());
+    assert!(
+        rig.hub
+            .client_versions
+            .lock()
+            .unwrap()
+            .unverified(&run)
+            .is_none(),
+        "a deleted run's entry is dropped"
+    );
+}

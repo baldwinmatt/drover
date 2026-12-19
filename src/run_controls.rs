@@ -202,6 +202,9 @@ pub struct ClientInfo {
     pub name: String,
     pub version: String,
 }
+const MAX_CLIENT_TEXT: usize = 32;
+const UNRECOGNISED: &str = "an unrecognised version";
+
 /// One exact CLI version whose native Exit was verified live.
 pub struct VerifiedClient {
     pub cli: &'static str,
@@ -253,10 +256,33 @@ impl ClientInfo {
             .map(|v| v.cli_version)
     }
 
-    /// Why Exit is off for a CLI whose reported version is not in
-    /// [`VERIFIED_CLIENTS`]: the installed version, the verified ones and what
-    /// the owner can do now.
-    pub fn unverified_reason(&self, cli: &str) -> String {
+    /// The client's own text is never shown as reported: a name or version
+    /// longer than 32 characters, or with anything but ASCII letters, digits
+    /// and `.-+_ `, is replaced by `UNRECOGNISED`. Applied when it is first
+    /// recorded and again before it is worded into a reason.
+    pub fn sanitized(&self) -> Self {
+        let clean = |text: &str| {
+            if text.chars().count() <= MAX_CLIENT_TEXT
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-+_ ".contains(c))
+            {
+                text.to_owned()
+            } else {
+                UNRECOGNISED.to_owned()
+            }
+        };
+        Self {
+            name: clean(&self.name),
+            version: clean(&self.version),
+        }
+    }
+
+    /// Why a control is off for a CLI whose reported version is not in
+    /// [`VERIFIED_CLIENTS`]: the version it reported, the verified ones and
+    /// what the owner can do now.
+    pub fn unverified_reason(&self, cli: &str, action: Action) -> String {
+        let seen = self.sanitized().version;
         let label = VERIFIED_CLIENTS
             .iter()
             .find(|v| v.cli == cli)
@@ -266,9 +292,17 @@ impl ClientInfo {
             .filter(|v| v.cli == cli)
             .map(|v| v.client_version)
             .collect();
+        let (off, verb) = match action {
+            Action::Exit => ("Exit", "exit it"),
+            Action::Interrupt => ("Interrupt", "interrupt it"),
+        };
+        let reported = if seen == UNRECOGNISED {
+            format!("{label} reported {UNRECOGNISED}")
+        } else {
+            format!("{label} reported version {seen}")
+        };
         format!(
-            "Exit is off: {label} {} is installed, but Drover has verified Exit only on {label} {} (exact versions). Open the pane to exit it there, or Archive the run to clear it (Archive closes nothing). Adding a version needs the owner's acceptance run.",
-            self.version,
+            "{off} is off: {reported}, but Drover has verified only {label} {} (exact versions). Open the pane to {verb} there, or Archive the run to clear it (Archive closes nothing). Adding a version needs the owner's acceptance run.",
             verified.join(", ")
         )
     }
@@ -374,20 +408,40 @@ impl VersionProof {
         self.identity.process == other.identity.process && self.client != other.client
     }
 }
+#[derive(Debug, Clone)]
+struct SeenClient {
+    client: ClientInfo,
+    pane_id: Option<String>,
+    terminal_id: Option<String>,
+}
 #[derive(Default)]
 pub struct VersionRegistry {
     proofs: std::collections::HashMap<String, VersionProof>,
     /// The version a run's CLI reported when it is not in [`VERIFIED_CLIENTS`].
     /// It grants nothing; it only lets the disabled reason name that version.
-    unverified: std::collections::HashMap<String, ClientInfo>,
+    unverified: std::collections::HashMap<String, SeenClient>,
     conflicts: std::collections::HashSet<crate::process_identity::ProcessIdentity>,
 }
 impl VersionRegistry {
-    pub fn observe_unverified(&mut self, run_id: &str, client: ClientInfo) {
-        self.unverified.insert(run_id.into(), client);
+    /// Remember what an unverified client reported for this run, bound to the
+    /// pane and terminal it reported from.
+    pub fn observe_unverified(&mut self, run: &Run, client: &ClientInfo) {
+        self.unverified.insert(
+            run.id.clone(),
+            SeenClient {
+                client: client.sanitized(),
+                pane_id: run.pane_id.clone(),
+                terminal_id: run.terminal_id.clone(),
+            },
+        );
     }
+    /// What an unverified client reported, only while the run is still in the
+    /// pane and terminal it reported from.
     pub fn unverified(&self, run: &Run) -> Option<ClientInfo> {
-        self.unverified.get(&run.id).cloned()
+        self.unverified
+            .get(&run.id)
+            .filter(|seen| seen.pane_id == run.pane_id && seen.terminal_id == run.terminal_id)
+            .map(|seen| seen.client.clone())
     }
     pub fn observe(&mut self, proof: VersionProof) {
         self.unverified.remove(&proof.run_id);
@@ -412,10 +466,11 @@ impl VersionRegistry {
             .filter(|proof| proof.valid_for(run).is_ok())
             .cloned()
     }
-    pub fn retain_runs(&mut self, runs: &[Run]) {
-        self.proofs.retain(|id, _| runs.iter().any(|r| r.id == *id));
-        self.unverified
-            .retain(|id, _| runs.iter().any(|r| r.id == *id));
+    /// Forget runs that no longer exist. Takes their ids so a caller need not
+    /// hold the store while it holds this registry.
+    pub fn retain_runs(&mut self, ids: &std::collections::HashSet<String>) {
+        self.proofs.retain(|id, _| ids.contains(id));
+        self.unverified.retain(|id, _| ids.contains(id));
         self.conflicts.retain(|process| {
             crate::process_identity::ProcessIdentity::read(process.pid)
                 .is_ok_and(|live| live == *process)
@@ -498,6 +553,20 @@ pub(crate) fn capability_on_platform(
     action: Action,
     os: &str,
 ) -> Capability {
+    capability_seen(run, pane, proof, action, os, None)
+}
+
+/// [`capability_on_platform`] that also knows the version an unverified client
+/// reported, so a run with no proof says which version it is. `seen` only
+/// words the reason; it never enables anything.
+pub(crate) fn capability_seen(
+    run: &Run,
+    pane: Option<&Pane>,
+    proof: Option<&VersionProof>,
+    action: Action,
+    os: &str,
+    seen: Option<&ClientInfo>,
+) -> Capability {
     if !measured_platform(os) {
         return Capability::disabled(
             "Native controls have not been live-verified on this operating system. Open the pane",
@@ -529,6 +598,9 @@ pub(crate) fn capability_on_platform(
         return Capability::disabled("Running CLI version could not be verified for this adopted conversation. Open the pane");
     }
     let Some(proof) = proof else {
+        if let Some(seen) = seen {
+            return Capability::disabled(seen.unverified_reason(&run.cli, action));
+        }
         return Capability::disabled(
             "Running CLI version could not be verified for this conversation. Open the pane",
         );
@@ -1040,7 +1112,16 @@ mod tests {
                 name: v.client_name.into(),
                 version: "9.9.9".into(),
             }
-            .unverified_reason(v.cli);
+            .unverified_reason(v.cli, Action::Exit);
+            assert!(
+                !ClientInfo {
+                    name: v.client_name.into(),
+                    version: "9.9.9".into()
+                }
+                .unverified_reason(v.cli, Action::Interrupt)
+                .contains("Exit"),
+                "the Interrupt row never says Exit"
+            );
             assert!(
                 reason.contains("9.9.9"),
                 "names the installed version: {reason}"
@@ -1054,6 +1135,93 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    /// A client's own text is never echoed: it is bounded and plain before it
+    /// is stored or worded into a reason.
+    #[test]
+    fn a_clients_version_text_is_sanitised_before_it_is_stored_or_shown() {
+        let hostile = [
+            "9.9.9\u{1b}[31mRED\u{1b}[0m".to_string(),
+            "1.0\u{7}\n\r\0".to_string(),
+            "<script>alert(1)</script>".to_string(),
+            "9".repeat(10 * 1024),
+            "é2.0".to_string(),
+        ];
+        for text in hostile {
+            let client = ClientInfo {
+                name: "claude-code".into(),
+                version: text.clone(),
+            };
+            let kept = client.sanitized();
+            assert_eq!(
+                kept.version,
+                UNRECOGNISED,
+                "{:?}",
+                &text[..text.len().min(20)]
+            );
+            let reason = client.unverified_reason("claude", Action::Exit);
+            assert!(
+                reason.len() < 400,
+                "the reason is bounded: {}",
+                reason.len()
+            );
+            assert!(
+                reason.chars().all(|c| !c.is_control()),
+                "no control characters survive: {reason:?}"
+            );
+            assert!(reason.contains("Claude Code reported an unrecognised version"));
+        }
+        let ok = ClientInfo {
+            name: "claude-code".into(),
+            version: "2.1.351-beta.1+x_y z".into(),
+        };
+        assert_eq!(ok.sanitized(), ok, "plain versions are kept as reported");
+        let limit = ClientInfo {
+            name: "n".into(),
+            version: "1".repeat(33),
+        };
+        assert_eq!(
+            limit.sanitized().version,
+            UNRECOGNISED,
+            "33 characters is too long"
+        );
+    }
+
+    /// A reported version only words the reason: Exit stays off and no
+    /// verified-table row is added for it.
+    #[test]
+    fn an_unverified_version_words_the_reason_and_enables_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let mut run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        run.status = RunStatus::Running;
+        run.agent_session = Some("native".into());
+        let pane = Pane {
+            pane_id: "p".into(),
+            workspace_id: None,
+            tab_id: None,
+            terminal_id: Some("t".into()),
+            focused: false,
+            agent_status: Some("idle".into()),
+            agent: Some("claude".into()),
+            agent_session: Some("native".into()),
+            cwd: None,
+        };
+        let seen = ClientInfo {
+            name: "claude-code".into(),
+            version: "2.1.351".into(),
+        };
+        for action in [Action::Exit, Action::Interrupt] {
+            let cap = capability_seen(&run, Some(&pane), None, action, "macos", Some(&seen));
+            assert!(!cap.enabled && cap.method.is_none());
+            assert!(cap.reason.contains("2.1.351") && cap.reason.contains("2.1.336"));
+            assert_eq!(cap.reason.contains("Exit is off"), action == Action::Exit);
+        }
+        let no_seen = capability_seen(&run, Some(&pane), None, Action::Exit, "macos", None);
+        assert!(no_seen.reason.contains("could not be verified"));
     }
 
     /// Versions the owner has seen but not yet proved stay out of the table

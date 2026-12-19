@@ -931,10 +931,9 @@ impl Hub {
         let mut store = self.store.lock().unwrap();
         self.validate_deletion_records(&store.data, &expected.target, &runs, blockers)?;
         store.delete_records(expected, confirmation, &runs)?;
-        self.client_versions
-            .lock()
-            .unwrap()
-            .retain_runs(&store.data.runs);
+        let ids = store.data.runs.iter().map(|r| r.id.clone()).collect();
+        drop(store);
+        self.client_versions.lock().unwrap().retain_runs(&ids);
         Ok(())
     }
     pub(super) fn deletion_error(

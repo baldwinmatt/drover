@@ -34,7 +34,6 @@ impl Hub {
         peer_pid: u32,
         peer_uid: u32,
     ) -> Result<()> {
-        let _guard = self.interactions.lock().await;
         let run = self.recorded_run(&hello.run_id)?;
         anyhow::ensure!(
             run.host == LOCAL_HOST && !run.adopted && run.exited_ms.is_none(),
@@ -45,6 +44,24 @@ impl Hub {
             .exe
             .to_str()
             .context("Unparseable bridge executable path")?;
+        if hello.client.verified_version(&run.cli).is_none() {
+            // A client outside the verified table gets no proof, so it needs no
+            // host read and no interaction lock: only the same peer and process
+            // checks, then its sanitised version is remembered to word the reason.
+            anyhow::ensure!(
+                hello.bridge.pid == peer_pid
+                    && hello.bridge.uid == peer_uid
+                    && hello.bridge.parent == hello.native.pid
+                    && hello.native.native_kind() == Some(run.cli.as_str()),
+                "Unverified native MCP peer"
+            );
+            hello.bridge.ensure_current()?;
+            hello.native.ensure_foreground(executable)?;
+            self.note_unverified_client(&run, &hello.client);
+            anyhow::bail!("Native MCP client version has not been live-verified");
+        }
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(&hello.run_id)?;
         // Check actual OS ancestry/foreground before a delayed startup handshake
         // may associate itself with the current native conversation.
         anyhow::ensure!(
@@ -76,14 +93,6 @@ impl Hub {
             .iter()
             .find(|r| r.id == run.id)
             .context("unknown run")?;
-        if hello.client.verified_version(&run.cli).is_none() {
-            // Remembered only to name the version in the disabled reason; it
-            // proves nothing and enables nothing.
-            let mut versions = self.client_versions.lock().unwrap();
-            versions.retain_runs(&store.data.runs);
-            versions.observe_unverified(&run.id, hello.client);
-            anyhow::bail!("Native MCP client version has not been live-verified");
-        }
         let proof = crate::run_controls::VersionProof::bind(
             hello, current, peer_pid, peer_uid, executable,
         )?;
@@ -93,10 +102,33 @@ impl Hub {
         if current.native_session.as_ref() != Some(&native) {
             store.update_run(&run.id, |r| r.native_session = Some(native))?;
         }
+        let ids = store.data.runs.iter().map(|r| r.id.clone()).collect();
+        drop(store);
         let mut versions = self.client_versions.lock().unwrap();
-        versions.retain_runs(&store.data.runs);
+        versions.retain_runs(&ids);
         versions.observe(proof);
         Ok(())
+    }
+
+    /// Remember the version an unverified client reported, only to word the
+    /// disabled reason. It proves nothing and enables nothing.
+    pub(super) fn note_unverified_client(
+        &self,
+        run: &Run,
+        client: &crate::run_controls::ClientInfo,
+    ) {
+        let ids = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .runs
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let mut versions = self.client_versions.lock().unwrap();
+        versions.retain_runs(&ids);
+        versions.observe_unverified(run, client);
     }
     pub(super) async fn run_controls(&self, id: &str) -> Result<crate::run_controls::View> {
         let _guard = self.interactions.lock().await;
@@ -106,6 +138,7 @@ impl Hub {
         run: &Run,
         pane: Option<&Pane>,
         proof: Option<&crate::run_controls::VersionProof>,
+        seen: Option<&crate::run_controls::ClientInfo>,
         action: crate::run_controls::Action,
     ) -> crate::run_controls::Capability {
         // Native proof needs a live foreground CLI process, which no test has,
@@ -115,7 +148,7 @@ impl Hub {
         #[cfg(test)]
         if ENABLE_UNPROVEN_CONTROLS.get() {
             let capability =
-                crate::run_controls::capability_on_platform(run, pane, proof, action, "macos");
+                crate::run_controls::capability_seen(run, pane, proof, action, "macos", seen);
             if !capability.enabled
                 && pane.is_some()
                 && capability.reason.contains("could not be verified")
@@ -128,7 +161,7 @@ impl Hub {
             }
             return capability;
         }
-        crate::run_controls::capability(run, pane, proof, action)
+        crate::run_controls::capability_seen(run, pane, proof, action, std::env::consts::OS, seen)
     }
     pub(super) async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
         use crate::run_controls::{Action, Identity, View};
@@ -160,6 +193,7 @@ impl Hub {
                 store.data.typing_hold(&run.id),
             )
         };
+        let seen = self.client_versions.lock().unwrap().unverified(&run);
         let gated = |action, hold: Option<crate::state::InputHold>| {
             if uncertain_prompt {
                 return crate::run_controls::Capability {
@@ -168,15 +202,8 @@ impl Hub {
                     reason: "Reconcile uncertain input before another control action".into(),
                 };
             }
-            let mut capability = Self::control_capability(&run, pane, proof.as_ref(), action);
-            if !capability.enabled
-                && proof.is_none()
-                && capability.reason.contains("could not be verified")
-            {
-                if let Some(client) = self.client_versions.lock().unwrap().unverified(&run) {
-                    capability.reason = client.unverified_reason(&run.cli);
-                }
-            }
+            let capability =
+                Self::control_capability(&run, pane, proof.as_ref(), seen.as_ref(), action);
             match hold {
                 // No other input may be typed behind input that is still being
                 // delivered or settling. Only a control that would otherwise be

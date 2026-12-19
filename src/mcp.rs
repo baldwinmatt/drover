@@ -589,6 +589,7 @@ pub async fn serve_scoped_with_context(
                 // to name it in the Exit reason.
                 if native.native_kind().is_some() {
                     let b = bridge.clone();
+                    let pause = hello_interval(&client, native.native_kind());
                     reporter.0 = Some(tokio::spawn(async move {
                         let hello = crate::run_controls::ClientHello {
                             run_id: b.run.clone(),
@@ -610,7 +611,7 @@ pub async fn serve_scoped_with_context(
                                 }),
                             )
                             .await;
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            tokio::time::sleep(pause).await;
                         }
                     }));
                 }
@@ -851,6 +852,17 @@ fn launch_setup_with_context(
         }
         _ => anyhow::bail!("unsupported agent CLI {cli}"),
     }
+}
+
+/// How often a bridge repeats its read-only client hello: every 2 seconds for a
+/// verified client, and no more than once a minute for one the hub cannot verify
+/// (its first hello already told the hub, and retrying does it no good).
+pub(crate) fn hello_interval(
+    client: &crate::run_controls::ClientInfo,
+    cli: Option<&str>,
+) -> std::time::Duration {
+    let verified = cli.is_some_and(|cli| client.verified_version(cli).is_some());
+    std::time::Duration::from_secs(if verified { 2 } else { 60 })
 }
 
 #[cfg(test)]
@@ -1469,5 +1481,35 @@ mod tests {
             assert_eq!(mode, 0o600, "{}: {mode:o}", file.display());
             assert_ne!(std::fs::read_to_string(file).unwrap(), "old");
         }
+    }
+
+    /// A verified client keeps the 2 second cadence; one the hub cannot verify
+    /// says so once and then retries no more than once a minute.
+    #[test]
+    fn an_unverified_bridge_retries_at_most_once_a_minute() {
+        use crate::run_controls::{ClientInfo, VERIFIED_CLIENTS};
+        let v = &VERIFIED_CLIENTS[0];
+        let verified = ClientInfo {
+            name: v.client_name.into(),
+            version: v.client_version.into(),
+        };
+        assert_eq!(
+            hello_interval(&verified, Some(v.cli)),
+            std::time::Duration::from_secs(2)
+        );
+        let newer = ClientInfo {
+            name: v.client_name.into(),
+            version: "9.9.9".into(),
+        };
+        assert_eq!(
+            hello_interval(&newer, Some(v.cli)),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            hello_interval(&verified, None),
+            std::time::Duration::from_secs(60)
+        );
+        // In the first 10 seconds an unverified bridge sends one hello, not five.
+        assert!(10 / hello_interval(&newer, Some(v.cli)).as_secs().max(1) <= 1);
     }
 }

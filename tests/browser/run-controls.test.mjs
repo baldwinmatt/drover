@@ -85,7 +85,7 @@ try {
  {let reason='';for(let i=0;i<100&&!/0\.177\.4/.test(reason);i++){await pause(100);reason=(await controls('unverified')).controls.exit.reason;}
   const u=(await controls('unverified')).controls;
   assert(!u.exit.enabled&&!u.interrupt.enabled,'an unverified version enables nothing');
-  assert.match(u.exit.reason,/0\.177\.4 is installed/,'names the installed version');assert.match(u.exit.reason,/verified Exit only on Codex 0\.173\.0/,'names the verified versions');
+  assert.match(u.exit.reason,/reported version 0\.177\.4/,'names the reported version');assert.match(u.exit.reason,/verified only Codex 0\.173\.0/,'names the verified versions');
   assert.match(u.exit.reason,/Open the pane/,'remedy: open the pane');assert.match(u.exit.reason,/Archive the run/,'remedy: archive');assert.match(u.exit.reason,/owner's acceptance run/,'extending the table is the owner\'s');
   assert(!u.identity.process,'no process proof is bound for an unverified version');
   assert(!(await send('unverified','unverified-exit','exit',u.identity)).ok,'Exit is refused');
@@ -93,7 +93,7 @@ try {
   await page.waitForSelector('[data-exit-reason]');
   const header=await page.$eval('[data-exit-reason]',e=>({text:e.innerText,insideControls:!!e.closest('[data-native-controls]'),beforeControls:!!(document.querySelector('[data-native-controls]')?e.compareDocumentPosition(document.querySelector('[data-native-controls]'))&Node.DOCUMENT_POSITION_FOLLOWING:true)}));
   assert(!header.insideControls,'the reason is on the run header, not only inside Conversation controls');assert(header.beforeControls,'the header reason comes before the controls panel');
-  assert.match(header.text,/Exit is off: Codex 0\.177\.4 is installed/);
+  assert.match(header.text,/Exit is off: Codex reported version 0\.177\.4/);
   assert(!existsSync(log)||!readFileSync(log,'utf8').includes('term_unverified'),'nothing was sent to the unverified run');
   await navigate('run:normal');}
  const attested=async id=>{for(let i=0;i<100;i++){const v=(await controls(id)).controls;if(v.identity.process)return v;await pause(100);}assert.fail('no process-bound proof for '+id);};
