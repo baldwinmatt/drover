@@ -584,10 +584,10 @@ pub async fn serve_scoped_with_context(
                         .unwrap_or(Value::Null),
                 ),
             ) {
-                if native
-                    .native_kind()
-                    .is_some_and(|cli| client.verified_version(cli).is_some())
-                {
+                // Any native client reports its version; the hub alone judges it
+                // against the verified table and remembers an unverified one only
+                // to name it in the Exit reason.
+                if native.native_kind().is_some() {
                     let b = bridge.clone();
                     reporter.0 = Some(tokio::spawn(async move {
                         let hello = crate::run_controls::ClientHello {

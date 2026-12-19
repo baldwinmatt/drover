@@ -202,14 +202,75 @@ pub struct ClientInfo {
     pub name: String,
     pub version: String,
 }
+/// One exact CLI version whose native Exit was verified live.
+pub struct VerifiedClient {
+    pub cli: &'static str,
+    /// The CLI's name as shown to people.
+    pub label: &'static str,
+    /// What its MCP `initialize` reports as `clientInfo.name`.
+    pub client_name: &'static str,
+    /// What its MCP `initialize` reports as `clientInfo.version`.
+    pub client_version: &'static str,
+    /// How the process proof records it (see [`Identity::cli_version`]).
+    pub cli_version: &'static str,
+}
+
+/// The one table of verified native CLI versions. The MCP bridge, the version
+/// proof and the Exit capability with its disabled reason all read it. Add a
+/// version only after the owner's acceptance run passes on it
+/// (`tests/acceptance/local.mjs`; see `docs/cli-compatibility.md`).
+pub const VERIFIED_CLIENTS: &[VerifiedClient] = &[
+    VerifiedClient {
+        cli: "claude",
+        label: "Claude Code",
+        client_name: "claude-code",
+        client_version: "2.1.336",
+        cli_version: "2.1.336 (Claude Code)",
+    },
+    VerifiedClient {
+        cli: "codex",
+        label: "Codex",
+        client_name: "codex-mcp-client",
+        client_version: "0.173.0",
+        cli_version: "codex-cli 0.173.0",
+    },
+    VerifiedClient {
+        cli: "opencode",
+        label: "OpenCode",
+        client_name: "opencode",
+        client_version: "2.4.2",
+        cli_version: "opencode v2.4.2",
+    },
+];
+
 impl ClientInfo {
     pub fn verified_version(&self, cli: &str) -> Option<&'static str> {
-        match (cli, self.name.as_str(), self.version.as_str()) {
-            ("claude", "claude-code", "2.1.336") => Some("2.1.336 (Claude Code)"),
-            ("codex", "codex-mcp-client", "0.173.0") => Some("codex-cli 0.173.0"),
-            ("opencode", "opencode", "2.4.2") => Some("opencode v2.4.2"),
-            _ => None,
-        }
+        VERIFIED_CLIENTS
+            .iter()
+            .find(|v| {
+                v.cli == cli && v.client_name == self.name && v.client_version == self.version
+            })
+            .map(|v| v.cli_version)
+    }
+
+    /// Why Exit is off for a CLI whose reported version is not in
+    /// [`VERIFIED_CLIENTS`]: the installed version, the verified ones and what
+    /// the owner can do now.
+    pub fn unverified_reason(&self, cli: &str) -> String {
+        let label = VERIFIED_CLIENTS
+            .iter()
+            .find(|v| v.cli == cli)
+            .map_or(cli, |v| v.label);
+        let verified: Vec<&str> = VERIFIED_CLIENTS
+            .iter()
+            .filter(|v| v.cli == cli)
+            .map(|v| v.client_version)
+            .collect();
+        format!(
+            "Exit is off: {label} {} is installed, but Drover has verified Exit only on {label} {} (exact versions). Open the pane to exit it there, or Archive the run to clear it (Archive closes nothing). Adding a version needs the owner's acceptance run.",
+            self.version,
+            verified.join(", ")
+        )
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,10 +377,20 @@ impl VersionProof {
 #[derive(Default)]
 pub struct VersionRegistry {
     proofs: std::collections::HashMap<String, VersionProof>,
+    /// The version a run's CLI reported when it is not in [`VERIFIED_CLIENTS`].
+    /// It grants nothing; it only lets the disabled reason name that version.
+    unverified: std::collections::HashMap<String, ClientInfo>,
     conflicts: std::collections::HashSet<crate::process_identity::ProcessIdentity>,
 }
 impl VersionRegistry {
+    pub fn observe_unverified(&mut self, run_id: &str, client: ClientInfo) {
+        self.unverified.insert(run_id.into(), client);
+    }
+    pub fn unverified(&self, run: &Run) -> Option<ClientInfo> {
+        self.unverified.get(&run.id).cloned()
+    }
     pub fn observe(&mut self, proof: VersionProof) {
+        self.unverified.remove(&proof.run_id);
         let id = proof.identity.process.as_ref().expect("bound process");
         if self.conflicts.contains(id) {
             return;
@@ -343,6 +414,8 @@ impl VersionRegistry {
     }
     pub fn retain_runs(&mut self, runs: &[Run]) {
         self.proofs.retain(|id, _| runs.iter().any(|r| r.id == *id));
+        self.unverified
+            .retain(|id, _| runs.iter().any(|r| r.id == *id));
         self.conflicts.retain(|process| {
             crate::process_identity::ProcessIdentity::read(process.pid)
                 .is_ok_and(|live| live == *process)
@@ -482,12 +555,9 @@ pub(crate) fn capability_on_platform(
     {
         return Capability::disabled("Exit requires a verified idle agent with no native approval; interrupt first in the pane");
     }
-    let verified = matches!(
-        (run.cli.as_str(), version),
-        ("codex", "codex-cli 0.173.0")
-            | ("claude", "2.1.336 (Claude Code)")
-            | ("opencode", "opencode v2.4.2")
-    );
+    let verified = VERIFIED_CLIENTS
+        .iter()
+        .any(|v| v.cli == run.cli && v.cli_version == version);
     if !verified {
         return Capability::disabled(format!(
             "Exit has not been live-verified for {} {}; open the pane",
@@ -931,6 +1001,77 @@ mod tests {
             bridge_executable: "/synthetic/drover".into(),
         }
     }
+    /// The bridge check, the version proof and the Exit capability read one
+    /// table: every row enables Exit, and the version beside it does not.
+    #[test]
+    fn one_table_drives_the_bridge_check_the_proof_and_the_exit_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        for v in VERIFIED_CLIENTS {
+            let client = ClientInfo {
+                name: v.client_name.into(),
+                version: v.client_version.into(),
+            };
+            assert_eq!(client.verified_version(v.cli), Some(v.cli_version));
+            let mut run = store.create_run(&w.id, v.cli, "/tmp", "demo").unwrap();
+            run.status = RunStatus::Running;
+            run.agent_session = Some("native".into());
+            let pane = Pane {
+                pane_id: "p".into(),
+                workspace_id: None,
+                tab_id: None,
+                terminal_id: Some("t".into()),
+                focused: false,
+                agent_status: Some("idle".into()),
+                agent: Some(v.cli.into()),
+                agent_session: Some("native".into()),
+                cwd: None,
+            };
+            let proof = policy_proof(&run, v.cli_version);
+            assert!(
+                capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos")
+                    .enabled,
+                "{} is in the table, so Exit is on",
+                v.cli_version
+            );
+            let reason = ClientInfo {
+                name: v.client_name.into(),
+                version: "9.9.9".into(),
+            }
+            .unverified_reason(v.cli);
+            assert!(
+                reason.contains("9.9.9"),
+                "names the installed version: {reason}"
+            );
+            assert!(
+                reason.contains(v.client_version),
+                "names the verified one: {reason}"
+            );
+            assert!(
+                reason.contains("Open the pane") && reason.contains("Archive"),
+                "{reason}"
+            );
+        }
+    }
+
+    /// Versions the owner has seen but not yet proved stay out of the table
+    /// until the owner's acceptance run (`tests/acceptance/local.mjs`) passes.
+    #[test]
+    fn versions_awaiting_the_owners_acceptance_run_are_not_verified() {
+        for (cli, name, version) in [
+            ("claude", "claude-code", "2.1.351"),
+            ("codex", "codex-mcp-client", "0.177.4"),
+        ] {
+            let client = ClientInfo {
+                name: name.into(),
+                version: version.into(),
+            };
+            assert_eq!(client.verified_version(cli), None);
+        }
+    }
+
     #[test]
     fn unmeasured_operating_systems_cannot_admit_native_control_proof() {
         assert!(measured_platform("macos"));

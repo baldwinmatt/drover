@@ -152,6 +152,12 @@ setInterval(()=>{for(const element of document.querySelectorAll('[data-auto-clos
 
 function runObservationContent(r){return `Last verified native detail observation: ${observationTime(runObservations.get(r.id))}. Agent report: ${observationTime(r.reported_ms)}. ${['browser','hub'].includes(connection.scope)?'These are last-known observations; current run state is unknown.':''}`;}
 function updateRunObservation(id){const element=document.querySelector(`[data-run-observation="${CSS.escape(id)}"]`),run=runOf(id);if(element&&run)element.innerHTML=runObservationContent(run);}
+// A run that cannot Exit says why on its header, not only inside Conversation controls.
+function exitReasonNote(r) {
+ const view=controlViews.get(r.id);
+ if(!view?.exit||view.exit.enabled||view.exited_ms||r.exited_ms||r.status!=='running')return '';
+ return `<p class="muted" data-exit-reason>${esc(view.exit.reason)}</p>`;
+}
 function runPanel(r) {
   const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
@@ -160,6 +166,7 @@ function runPanel(r) {
    ${archiveControls(r)}<p data-run-observation="${esc(r.id)}">${runObservationContent(r)}</p><button class="b" data-refresh-run-observation="${esc(r.id)}">Re-check run observation</button><details><summary>Run diagnostics</summary><p class="mono" data-run-id>${esc(r.id)}</p></details>
    <form class="card" data-run-name="${esc(r.id)}">${kindSelect('run-kind:'+r.id,r.agent_kind)}${field('run-name:'+r.id,'Custom run name (empty restores derived name)',r.custom_name ?? '')}<button class="b">Save run name</button></form>
    <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
+   ${exitReasonNote(r)}
    <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
    ${r.completion_outcome||r.completed_ms?`<p data-completion-outcome="${esc(r.completion_outcome??'unverified')}" class="${r.completion_problem?'warn':'muted'}">Completion outcome: ${r.completion_verified?'Succeeded (current conversation attested)':r.completion_outcome==='failed'?'Failed':r.completion_outcome==='blocked'?'Blocked':'Unverified; auto-close remains disabled'}</p>`:''}
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}

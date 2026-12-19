@@ -76,6 +76,14 @@ impl Hub {
             .iter()
             .find(|r| r.id == run.id)
             .context("unknown run")?;
+        if hello.client.verified_version(&run.cli).is_none() {
+            // Remembered only to name the version in the disabled reason; it
+            // proves nothing and enables nothing.
+            let mut versions = self.client_versions.lock().unwrap();
+            versions.retain_runs(&store.data.runs);
+            versions.observe_unverified(&run.id, hello.client);
+            anyhow::bail!("Native MCP client version has not been live-verified");
+        }
         let proof = crate::run_controls::VersionProof::bind(
             hello, current, peer_pid, peer_uid, executable,
         )?;
@@ -160,7 +168,15 @@ impl Hub {
                     reason: "Reconcile uncertain input before another control action".into(),
                 };
             }
-            let capability = Self::control_capability(&run, pane, proof.as_ref(), action);
+            let mut capability = Self::control_capability(&run, pane, proof.as_ref(), action);
+            if !capability.enabled
+                && proof.is_none()
+                && capability.reason.contains("could not be verified")
+            {
+                if let Some(client) = self.client_versions.lock().unwrap().unverified(&run) {
+                    capability.reason = client.unverified_reason(&run.cli);
+                }
+            }
             match hold {
                 // No other input may be typed behind input that is still being
                 // delivered or settling. Only a control that would otherwise be

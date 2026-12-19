@@ -23,6 +23,10 @@ Only the measured macOS host cell is admissible. Linux and other operating syste
 
 Native MCP metadata observed without model work prompts: Claude `claude-code` / `2.1.336`, Codex `codex-mcp-client` / `0.173.0`, OpenCode `opencode` / `2.4.2`. Unknown names/versions stay disabled.
 
+The table above is one table in code (`VERIFIED_CLIENTS` in `src/run_controls.rs`). The MCP bridge, the version proof and the Exit check with its disabled reason all read it, so a version is either in all of them or none. Adding a version needs the owner's acceptance run (`tests/acceptance/local.mjs`, one CLI per run); see [CLI compatibility](cli-compatibility.md).
+
+**When the CLI's version is not in the table**, Exit and Interrupt stay disabled and nothing is sent. The MCP bridge still reports the version its CLI announces, and the hub keeps it in memory only to say what it is. The reason names it, for example "Exit is off: Codex 0.177.4 is installed, but Drover has verified Exit only on Codex 0.173.0 (exact versions). Open the pane to exit it there, or Archive the run to clear it (Archive closes nothing). Adding a version needs the owner's acceptance run." [Archive](archive-and-delete.md) is one action with warnings; it never exits or closes anything. The same reason, or whichever reason applies, is shown on the run header (`data-exit-reason`) for any running run whose Exit is off, so it is visible without opening Conversation controls.
+
 The local checks used isolated named Herdr sessions and separately installed upstream CLIs. Codex was observed working with its native “esc to interrupt” indicator and idle after Escape. All three local `/exit` commands returned to the same shell without closing the pane. Claude’s resumed usage-limit menu was detected as blocked; it was not answered. That test tab was closed during cleanup, and no automatic continuation was left running. No claim is made that pasting `! sleep 30` through Herdr selects a token-free shell mode.
 
 ## Exit closes the pane

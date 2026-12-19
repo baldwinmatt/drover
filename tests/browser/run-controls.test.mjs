@@ -18,7 +18,7 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-const targets={normal:['w1:p1','term_a'],adopted:['w1:p1','term_a'],lost:['w1:p2','term_lost'],delayed:['w1:p2','term_lost'],approval:['w1:p3','term_approval'],exec:['w1:p4','term_exec'],natural:['w1:p5','term_natural'],lost_interrupt:['w1:p6','term_interrupt']};
+const targets={normal:['w1:p1','term_a'],adopted:['w1:p1','term_a'],lost:['w1:p2','term_lost'],delayed:['w1:p2','term_lost'],approval:['w1:p3','term_approval'],exec:['w1:p4','term_exec'],natural:['w1:p5','term_natural'],lost_interrupt:['w1:p6','term_interrupt'],unverified:['w1:p7','term_unverified']};
 const snapshot=(status='idle',terminal)=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>({pane_id,terminal_id:terminal??recorded,agent:'codex',agent_session:'sess-1',agent_status:status}))}));snapshot();
 const setPane=pane=>{const live=JSON.parse(readFileSync(panes,'utf8'));live.panes=live.panes.filter(p=>p.pane_id!==pane.pane_id);live.panes.push(pane);writeFileSync(panes,JSON.stringify(live));};
 const runs=Object.keys(targets).map((id,i)=>({id,workstream_id:'w',cli:'codex',cwd:dir,status:'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:targets[id][0],terminal_id:targets[id][1],agent_session:'sess-1',created_ms:i+1,adopted:id==='adopted',source_request_id:'preserved-claim-'+id}));
@@ -48,8 +48,8 @@ let hub,browser,page;const bridges=[],nativeClients=[];
 // The native client is explicitly synthetic; measured upstream evidence is separate.
 const nativeBin=join(dir,'native');mkdirSync(nativeBin);
 execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
-const startNative=async(ids,pane='w1:p1')=>{
- const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
+const startNative=async(ids,pane='w1:p1',extraEnv={})=>{
+ const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir,...extraEnv}});nativeClients.push(manager);
  return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n'))resolve(JSON.parse(line.split('\n')[0]).pid);});});
 };
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
@@ -80,6 +80,22 @@ try {
   let view=(await controls('normal')).controls;assert(!view.exit.enabled,'tested executable on hub PATH cannot authorize an unverified running process');assert.match(view.exit.reason,/version.*verif/i);
  await mcp('normal',{message:'Version codex-cli 0.173.0'});snapshot();assert(!(await controls('normal')).controls.exit.enabled,'arbitrary tool text is not version proof');
  await startNative(['normal','adopted']);const nativePid=await startNative(['lost','delayed'],'w1:p2');await startNative(['approval'],'w1:p3');await startNative(['lost_interrupt'],'w1:p6');
+ // A CLI version not in the verified table (Codex 0.177.4 is the owner's, still awaiting their acceptance run).
+ await startNative(['unverified'],'w1:p7',{D19_CLIENT_VERSION:'0.177.4'});
+ {let reason='';for(let i=0;i<100&&!/0\.177\.4/.test(reason);i++){await pause(100);reason=(await controls('unverified')).controls.exit.reason;}
+  const u=(await controls('unverified')).controls;
+  assert(!u.exit.enabled&&!u.interrupt.enabled,'an unverified version enables nothing');
+  assert.match(u.exit.reason,/0\.177\.4 is installed/,'names the installed version');assert.match(u.exit.reason,/verified Exit only on Codex 0\.173\.0/,'names the verified versions');
+  assert.match(u.exit.reason,/Open the pane/,'remedy: open the pane');assert.match(u.exit.reason,/Archive the run/,'remedy: archive');assert.match(u.exit.reason,/owner's acceptance run/,'extending the table is the owner\'s');
+  assert(!u.identity.process,'no process proof is bound for an unverified version');
+  assert(!(await send('unverified','unverified-exit','exit',u.identity)).ok,'Exit is refused');
+  await navigate('run:unverified');
+  await page.waitForSelector('[data-exit-reason]');
+  const header=await page.$eval('[data-exit-reason]',e=>({text:e.innerText,insideControls:!!e.closest('[data-native-controls]'),beforeControls:!!(document.querySelector('[data-native-controls]')?e.compareDocumentPosition(document.querySelector('[data-native-controls]'))&Node.DOCUMENT_POSITION_FOLLOWING:true)}));
+  assert(!header.insideControls,'the reason is on the run header, not only inside Conversation controls');assert(header.beforeControls,'the header reason comes before the controls panel');
+  assert.match(header.text,/Exit is off: Codex 0\.177\.4 is installed/);
+  assert(!existsSync(log)||!readFileSync(log,'utf8').includes('term_unverified'),'nothing was sent to the unverified run');
+  await navigate('run:normal');}
  const attested=async id=>{for(let i=0;i<100;i++){const v=(await controls(id)).controls;if(v.identity.process)return v;await pause(100);}assert.fail('no process-bound proof for '+id);};
  view=await attested('normal');assert(view.exit.enabled,JSON.stringify(view));assert(!view.interrupt.enabled);
  assert(!(await controls('adopted')).controls.exit.enabled,'adopted conversations have no launch-bound proof');
