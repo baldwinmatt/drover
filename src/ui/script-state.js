@@ -199,7 +199,15 @@ function banner(msg, tone, hint) {
   $('banner-dismiss').hidden = !msg || t === 'bad';
   $('banner-more').hidden = !h && $('banner-dismiss').hidden;
 }
-$('banner-dismiss').addEventListener('click', () => banner(''));
+// Dismiss hides the button that had focus, so focus moves to the detail pane rather than the body.
+$('banner-dismiss').addEventListener('click', () => { banner(''); const d = $('detail'); if (d) { d.tabIndex = -1; d.focus({ preventScroll: true }); } });
+// The owner's next click clears an amber or blue banner. Red persists until settled, the busy
+// notice stays until its action ends, and Dismiss does its own clearing.
+function clearTransientBanner(target) {
+  const el = $('banner');
+  if (el.hidden || el.dataset.tone === 'bad' || el.textContent === BUSY_NOTICE || $('banner-more').contains(target)) return;
+  banner('');
+}
 
 const PRIORITIES = ['now', 'next', 'later', 'parked'];
 const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
@@ -321,6 +329,7 @@ const needTone = n => n.kind === 'map' ? (n.map.unavailable ? 'bad' : 'info') : 
 const worstTone = items => items.some(n => needTone(n) === 'bad') ? 'bad' : items.some(n => needTone(n) === 'warn') ? 'warn' : items.length ? 'info' : 'muted';
 // `reported` clears when `completion_needs_attention` turns false: a new verified success report,
 // a resume (which resets the outcome) or archiving the run; there is no separate acknowledgement.
+const CLEARS_DEFAULT = 'it is resolved or you act on it';
 const CLEARS = { finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;

@@ -693,7 +693,8 @@ async fn refuse_foreign_hub(value: &Installation) -> Result<()> {
 }
 
 /// Why `doctor --fix` must not refresh this state's service PATH (uninstall,
-/// then install), or `None` when it may. Read-only: it never changes the unit.
+/// then install), or `None` when it may. It never changes the unit, but it is not
+/// strictly read-only: taking the hub lock to test it can create the lock file.
 pub async fn path_refresh_blocker(layout: &Layout) -> Option<String> {
     path_refresh_blocker_with(
         layout,

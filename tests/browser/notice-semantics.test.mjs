@@ -39,6 +39,16 @@ try {
  // Dismiss clears an amber banner and its hint; a red banner has no usable Dismiss.
  await show(canceled);await page.click('#banner-dismiss');b=await read();assert.equal(b.hidden,true);assert.equal(b.text,'');assert.equal(b.hint,'');assert.equal(b.tone,null);assert.equal(b.dismissHidden,true);
  await show('Outcome unknown. x');assert.equal((await read()).dismissHidden,true);
+ // Dismiss hands focus to the detail pane instead of dropping it to the body.
+ await show(canceled);await page.click('#banner-dismiss');assert.equal(await page.evaluate(()=>document.activeElement?.id),'detail','focus after Dismiss');
+ // The owner's next click clears an amber or blue banner; red persists, and so does the busy notice.
+ await show(canceled);await page.evaluate(()=>document.body.click());b=await read();assert.equal(b.hidden,true,'blue banner clears on the next click');assert.equal(b.tone,null);
+ await show('Something odd','warn','Try again later.');await page.evaluate(()=>document.body.click());b=await read();assert.equal(b.hidden,true,'amber banner clears on the next click');assert.equal(b.hint,'');
+ await show('Outcome unknown. x');await page.evaluate(()=>document.body.click());b=await read();assert.equal(b.hidden,false,'red banner persists');assert.equal(b.tone,'bad');
+ await show('Still finishing the previous request; try again when this message clears.','warn');await page.evaluate(()=>document.body.click());b=await read();assert.equal(b.hidden,false,'the busy notice stays until its action ends');
+ await page.evaluate(()=>{document.querySelector('#banner-dismiss').click();banner('');});
+ // Clicking Dismiss itself is not an extra action and does not break the dismissal.
+ await show(canceled);await page.click('#banner-dismiss');assert.equal((await read()).hidden,true);
  // Settling clears red: banner('') resets everything.
  await show('');b=await read();assert.equal(b.hidden,true);assert.equal(b.tone,null);assert.equal(b.hintHidden,true);
  // Connection block keeps working and stays red.
@@ -75,6 +85,8 @@ try {
  const clears=k=>result[k].rows[0].match(/<div class="clears">([^<]+)</)[1];
  assert.match(clears('reported'),/verified success|archive/i,'reported clears on a verified success report, resume or archive (completion_needs_attention)');
  assert.match(clears('saved'),/delivery/);assert.match(clears('uncertain'),/acknowledge/);assert.match(clears('question'),/answer/);
+ const unknownKind=await page.evaluate(()=>attentionRow({id:'x',kind:'brand_new_kind',q:{text:'Something new'}},'attention'));
+ const unknownClears=unknownKind.match(/<div class="clears">([^<]*)</)?.[1]??'';assert.match(unknownClears,/^Clears when \S/,'an unknown kind still says when it clears');assert.doesNotMatch(unknownClears,/undefined/);
  assert.equal(result.heading.startsWith('◉ Needs you · '),true,'heading text unchanged');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed',proof:'real hub and Chrome for banner behaviour; synthetic in-page data for Needs-you tones'}));

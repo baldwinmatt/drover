@@ -1286,7 +1286,8 @@ impl RefreshProbe for SystemProbe {
         crate::service::path_refresh_blocker(layout).await
     }
     async fn installed(&self, layout: &crate::paths::Layout) -> bool {
-        // An installation that cannot be verified is not known to be gone.
+        // An installation that cannot be verified is not known to be gone, so the
+        // caller words that case as "not known to be removed", never "still installed".
         !matches!(crate::service::installation(layout), Ok(None))
     }
 }
@@ -1554,7 +1555,9 @@ pub async fn execute<R: FixRunner, P: RefreshProbe>(
             }
             continue;
         }
-        // Only now, for a fix that will really run, read the service state.
+        // Only now, for a fix that will really run, read the service state. This
+        // check and the uninstall below are not atomic: the service can change in
+        // between (a hub started or the unit removed), and nothing re-checks it.
         if let Some(layout) = &fix.recheck {
             if let Some(reason) = probe.blocker(layout).await {
                 let _ = writeln!(err, "$ {}\n  skipped, {reason}", commands.join("\n$ "));
@@ -1584,7 +1587,7 @@ pub async fn execute<R: FixRunner, P: RefreshProbe>(
                 } else {
                     let _ = writeln!(
                         err,
-                        "  not run: the first command failed; the service is still installed"
+                        "  not run: the first command failed; the service is not known to be removed"
                     );
                 }
             }
@@ -3011,6 +3014,23 @@ mod tests {
             }
         }
         #[tokio::test]
+        async fn the_system_probe_calls_only_a_verifiably_absent_installation_gone() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let layout = crate::paths::Layout::standalone(dir.path());
+            // No manifest: verifiably not installed.
+            assert!(!SystemProbe.installed(&layout).await);
+            // A manifest that cannot be verified is not known to be gone.
+            let manifest = dir.path().join("service.json");
+            std::fs::write(&manifest, "not json").unwrap();
+            std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                crate::service::installation(&layout).is_err(),
+                "the fixture must be unverifiable, not absent"
+            );
+            assert!(SystemProbe.installed(&layout).await);
+        }
+        #[tokio::test]
         async fn a_failed_uninstall_that_left_the_service_installed_stops_before_install() {
             let context = refresh_context();
             let probe = Probe {
@@ -3030,7 +3050,8 @@ mod tests {
             assert_eq!(runner.calls().len(), 1, "{err}");
             assert_eq!(*probe.installed_calls.lock().unwrap(), 1);
             assert!(err.contains("failed (exit 1)"), "{err}");
-            assert!(err.contains("the service is still installed"), "{err}");
+            assert!(err.contains("not known to be removed"), "{err}");
+            assert!(!err.contains("is still installed"), "{err}");
             assert!(!err.contains("FAILED"), "{err}");
             assert!(checks.iter().all(|c| c.check != "service PATH refresh"));
         }
