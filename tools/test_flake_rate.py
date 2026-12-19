@@ -3,8 +3,10 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 spec = importlib.util.spec_from_file_location('flake_rate', pathlib.Path(__file__).with_name('flake-rate.py'))
@@ -48,6 +50,81 @@ if n % 2:
         report = flake.measure(self.command('import time; time.sleep(30)'), 'fake', runs=1, load=0, cwd=self.dir.name, timeout=1)
         self.assertEqual(report['tests']['fake'], {'passes': 0, 'failures': 1})
         self.assertEqual(report['failure_reasons'], {'timeout after 1s': 1})
+
+    def test_timeout_kills_the_whole_process_group(self):
+        marker = pathlib.Path(self.dir.name) / 'child.pid'
+        body = f'''
+import pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path({str(marker)!r}).write_text(str(child.pid))
+time.sleep(60)
+'''
+        flake.measure(self.command(body), 'fake', runs=1, load=0, cwd=self.dir.name, timeout=2)
+        pid = int(marker.read_text())
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, 9)
+        self.fail('child of a timed-out suite still running')
+
+    def test_checks_array_is_reported_per_check(self):
+        body = 'import json; print("noise"); print(json.dumps({"ok": True, "checks": ["a", "b"]}))'
+        report = flake.measure(self.command(body), 'fake', runs=2, load=0, cwd=self.dir.name)
+        self.assertEqual(report['tests']['fake'], {'passes': 2, 'failures': 0})
+        self.assertEqual(report['tests']['a'], {'passes': 2, 'missing': 0})
+        self.assertEqual(report['tests']['b'], {'passes': 2, 'missing': 0})
+
+    def test_failed_run_counts_no_checks(self):
+        body = f'''
+import json, pathlib, sys
+p = pathlib.Path({str(self.counter)!r})
+n = int(p.read_text()) if p.exists() else 0
+p.write_text(str(n + 1))
+if n == 0:
+    sys.stderr.write("Error: boom\\n"); sys.exit(1)
+print(json.dumps({{"checks": ["a"]}}))
+'''
+        report = flake.measure(self.command(body), 'fake', runs=2, load=0, cwd=self.dir.name)
+        self.assertEqual(report['tests']['fake'], {'passes': 1, 'failures': 1})
+        self.assertEqual(report['tests']['a'], {'passes': 1, 'missing': 1})
+
+    def test_timeout_text_in_output_is_not_a_tool_timeout(self):
+        self.assertEqual(flake.failure_reason('retry timeout after 5s\n'), 'retry timeout after 5s')
+
+    def test_invalid_runs_and_load_exit_1(self):
+        for argv in (['--suite', 'x', '--runs', '0'], ['--suite', 'x', '--load', '-1']):
+            with self.assertRaises(SystemExit) as caught:
+                flake.parse_args(argv)
+            self.assertEqual(caught.exception.code, 1)
+
+    def test_preflight_names_missing_binary_and_modules(self):
+        root = pathlib.Path(self.dir.name)
+        with self.assertRaises(SystemExit) as caught:
+            flake.preflight(root)
+        self.assertEqual(caught.exception.code, 1)
+        
+        (root / 'target/debug').mkdir(parents=True)
+        (root / 'target/debug/drover').write_text('')
+        with self.assertRaises(SystemExit) as caught:
+            flake.preflight(root)
+        (root / 'tests/browser/node_modules').mkdir(parents=True)
+        flake.preflight(root)
+
+    def test_dirty_flag_follows_the_working_tree(self):
+        repo = pathlib.Path(self.dir.name) / 'repo'
+        repo.mkdir()
+        run = lambda *a: subprocess.run(['git', *a], cwd=repo, check=True, capture_output=True)
+        run('init', '-q')
+        run('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x')
+        self.assertFalse(flake.git_dirty(repo))
+        (repo / 'f').write_text('x')
+        self.assertTrue(flake.git_dirty(repo))
+        report = flake.measure(self.command('pass'), 'fake', runs=1, load=0, cwd=self.dir.name)
+        self.assertIn('dirty', report)
 
     def test_load_workers_start_and_stop(self):
         workers = flake.start_load(3)

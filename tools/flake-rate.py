@@ -6,30 +6,40 @@ Usage:
 
 Runs `node <suite>.test.mjs` in tests/browser the given number of times while
 `--load` busy-loop processes compete for the CPU, then prints JSON on stdout:
-per-test pass and failure counts, the failure reasons grouped by their first
-assertion line, and the run numbers that failed. A browser suite file is one
-test here; the runner does not retry, so there are no retries to count.
+the suite's own pass and failure counts, a per-check pass count for suites
+that end with a JSON line holding a `checks` array, the failure reasons grouped
+by their first error line, the run numbers that failed, and `dirty` (true when
+the working tree had uncommitted changes). The runner does not retry, so there
+are no retries to count. A timed-out run has its whole process group killed.
 Progress goes to stderr. The exit status is 0 whatever the pass rate, because
-this tool measures; it is 2 for an unknown suite.
+this tool measures; it is 1 for bad arguments, an unknown suite, or a missing
+debug binary or tests/browser/node_modules.
 """
 import argparse
 import datetime
 import json
+import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-REASON = re.compile(r'(?:\w*Error[^\n:]*:|first_failure|timeout)[^\n]*')
+REASON = re.compile(r'\w*Error[^\n:]*:[^\n]*')
 BUSY = 'while True: pass'
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
 
 
 def suite_command(suite, root=ROOT):
     root = pathlib.Path(root)
     cwd = root / 'tests/browser'
     if not (cwd / f'{suite}.test.mjs').is_file():
-        sys.exit(f'unknown suite {suite!r}: no tests/browser/{suite}.test.mjs')
+        fail(f'unknown suite {suite!r}: no tests/browser/{suite}.test.mjs')
     return ['node', f'{suite}.test.mjs'], cwd
 
 
@@ -47,20 +57,37 @@ def stop_load(workers):
 def failure_reason(output):
     for line in output.splitlines():
         found = REASON.search(line)
-        if found and 'first_failure' not in found.group(0):
+        if found:
             return found.group(0).strip()
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     return lines[-1][:200] if lines else 'no output'
 
 
+def checks_of(output):
+    """The `checks` array of the last JSON line the suite printed, if any."""
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                checks = json.loads(line).get('checks')
+            except (ValueError, AttributeError):
+                return []
+            return [str(c) for c in checks] if isinstance(checks, list) else []
+    return []
+
+
 def run_once(command, cwd, timeout):
+    """Return (ok, reason, checks). The suite runs in its own process group so a timeout cannot leak Chrome or the hub."""
+    child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        out, err = child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False, f'timeout after {timeout}s'
-    if done.returncode == 0:
-        return True, ''
-    return False, failure_reason(done.stderr + '\n' + done.stdout)
+        os.killpg(child.pid, signal.SIGKILL)
+        child.communicate()
+        return False, f'timeout after {timeout}s', []
+    if child.returncode == 0:
+        return True, '', checks_of(out)
+    return False, failure_reason(err + '\n' + out), []
 
 
 def git_commit():
@@ -68,14 +95,29 @@ def git_commit():
     return done.stdout.strip() or 'unknown'
 
 
+def git_dirty(root=ROOT):
+    done = subprocess.run(['git', 'status', '--porcelain'], cwd=root, capture_output=True, text=True)
+    return bool(done.stdout.strip())
+
+
+def preflight(root=ROOT):
+    root = pathlib.Path(root)
+    if not (root / 'target/debug/drover').is_file():
+        fail('missing target/debug/drover: run `cargo build --locked` first')
+    if not (root / 'tests/browser/node_modules').is_dir():
+        fail('missing tests/browser/node_modules: run `npm ci` in tests/browser first')
+
+
 def measure(command, name, runs, load, cwd, timeout=300):
-    passes, failures, reasons = 0, [], {}
+    passes, failures, reasons, checks = 0, [], {}, {}
     workers = start_load(load)
     try:
         for number in range(1, runs + 1):
-            ok, reason = run_once(command, cwd, timeout)
+            ok, reason, done = run_once(command, cwd, timeout)
             if ok:
                 passes += 1
+                for check in dict.fromkeys(done):
+                    checks[check] = checks.get(check, 0) + 1
             else:
                 failures.append({'run': number, 'reason': reason})
                 reasons[reason] = reasons.get(reason, 0) + 1
@@ -88,20 +130,33 @@ def measure(command, name, runs, load, cwd, timeout=300):
         'load': load,
         'date': datetime.date.today().isoformat(),
         'commit': git_commit(),
-        'tests': {name: {'passes': passes, 'failures': len(failures)}},
+        'dirty': git_dirty(),
+        'tests': {name: {'passes': passes, 'failures': len(failures)}, **{c: {'passes': n, 'missing': runs - n} for c, n in checks.items() if c != name}},
         'failure_reasons': reasons,
         'failures': failures,
     }
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--suite', required=True, help='name of tests/browser/<suite>.test.mjs')
     parser.add_argument('--runs', type=int, default=20)
     parser.add_argument('--load', type=int, default=0, help='busy-loop processes to run alongside')
     parser.add_argument('--timeout', type=int, default=300, help='seconds per run')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.runs < 1:
+        fail('--runs must be at least 1')
+    if args.load < 0:
+        fail('--load must be 0 or more')
+    if args.timeout < 1:
+        fail('--timeout must be at least 1')
+    return args
+
+
+def main():
+    args = parse_args()
     command, cwd = suite_command(args.suite)
+    preflight()
     report = measure(command, args.suite, args.runs, args.load, cwd, args.timeout)
     print(json.dumps(report, indent=2))
 
