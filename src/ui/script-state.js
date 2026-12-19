@@ -130,6 +130,7 @@ function scopeLifecycle(item,kind) {
 }
 const staleOf=r=>r.stale??D.staleRuns?.[r.id], unverifiedOf=r=>r.unverified_archive??D.unverifiedArchives?.[r.id];
 const WARNING_LABELS={live_pane:'A live pane may still be running this agent',pane_identity_unclear:'The recorded pane now holds something else',host_unreachable:'Drover could not read the host',target_changed:'The recorded Herdr session is not the current target',session_unreachable:'The recorded Herdr session is not running',spoke_unreachable:'The host spoke is unreachable',launch_unproven:'Drover cannot prove no process started',unfinished:'The run has not reported completion',open_question:'Open questions',saved_answer:'Saved answers not yet delivered',pending_approval:'Pending approvals or controls',uncertain_input:'Input with uncertain delivery',map_claim:'A ticket claim stays held'};
+const overrideCodes=u=>(u.codes?.length?u.codes:[u.kind]).filter(Boolean);
 const warningLabel=code=>WARNING_LABELS[code]??code;
 // The confirmation lists every warning with what is left behind. Archive changes Drover's records only.
 function archiveWarningText(warnings) {
@@ -152,7 +153,7 @@ async function archiveConfirmed(url,body) {
 function unverifiedBanner(r) {
  const u=unverifiedOf(r);
  if(!u) return '';
- const codes=(u.codes?.length?u.codes:[u.kind]).filter(Boolean);
+ const codes=overrideCodes(u);
  const process=u.kind?`<p>Drover could not verify that this run's process is gone. A process may still be running in Herdr session <strong>${esc(u.recorded_session)}</strong> (current target ${esc(u.current_target)}). Close the pane in Herdr yourself if you want the process gone.</p><p class="muted">Evidence: ${esc(u.probe)}</p>`:'';
  return `<div class="card urgent" role="note" data-unverified-banner="${esc(r.id)}"><h4>${u.kind?'Archived unverified':'Archived with warnings'}</h4><p>Confirmed when archiving: ${codes.map(c=>`<span data-archive-override="${esc(c)}">${esc(warningLabel(c))}</span>`).join('; ')}. Drover changed its records only and never sent input to or closed a pane. Open questions and approvals stay recorded on this run; Restore returns them.</p>${process}</div>`;
 }
@@ -166,7 +167,7 @@ function scopeRuns(kind,id) {
 }
 function scopeStalePanel(item,kind) {
  const runs=scopeRuns(kind,item.id),stale=item.archive?[]:runs.filter(r=>staleOf(r)&&!r.archived_ms),marked=item.archive?runs.filter(r=>unverifiedOf(r)):[];
- return `${stale.length?`<div class="card urgent" data-scope-stale><h3>${stale.length} run${stale.length===1?'':'s'} cannot be verified</h3><p>Archive lists these runs and what it leaves behind, and you confirm the whole list in the same action. It changes Drover's records only.</p>${stale.map(r=>{const s=staleOf(r);return `<div data-stale-run="${esc(r.id)}"><p>${runReferenceLink(r.id)} · ${esc(s.reason)}</p><p class="muted">Evidence: ${esc(s.probe)}</p>${s.holds_claim?'<p>Holds a ticket claim; archive keeps it.</p>':''}</div>`;}).join('')}</div>`:''}${marked.length?`<div class="card urgent" role="note" data-scope-unverified-banner><h4>Archived with warnings</h4><p>Confirmed when archiving, for ${marked.length} run${marked.length===1?'':'s'}: ${marked.map(r=>`${runReferenceLink(r.id)} (${(unverifiedOf(r).codes?.length?unverifiedOf(r).codes:[unverifiedOf(r).kind]).filter(Boolean).map(warningLabel).map(esc).join(', ')}${unverifiedOf(r).recorded_session?`; session ${esc(unverifiedOf(r).recorded_session)}`:''})`).join(', ')}. A process may still be running for runs with a live or unverified pane. Drover changed its records only.</p></div>`:''}`;
+ return `${stale.length?`<div class="card urgent" data-scope-stale><h3>${stale.length} run${stale.length===1?'':'s'} cannot be verified</h3><p>Archive lists these runs and what it leaves behind, and you confirm the whole list in the same action. It changes Drover's records only.</p>${stale.map(r=>{const s=staleOf(r);return `<div data-stale-run="${esc(r.id)}"><p>${runReferenceLink(r.id)} · ${esc(s.reason)}</p><p class="muted">Evidence: ${esc(s.probe)}</p>${s.holds_claim?'<p>Holds a ticket claim; archive keeps it.</p>':''}</div>`;}).join('')}</div>`:''}${marked.length?`<div class="card urgent" role="note" data-scope-unverified-banner><h4>Archived with warnings</h4><p>Confirmed when archiving, for ${marked.length} run${marked.length===1?'':'s'}: ${marked.map(r=>{const u=unverifiedOf(r);return `${runReferenceLink(r.id)} (${overrideCodes(u).map(warningLabel).map(esc).join(', ')}${u.recorded_session?`; session ${esc(u.recorded_session)}`:''})`;}).join(', ')}. A process may still be running for runs with a live or unverified pane. Drover changed its records only.</p></div>`:''}`;
 }
 function archiveControls(r) {
  if(r.archived_ms) return `${unverifiedBanner(r)}<p>Archived · History, claims and ticket links are preserved.</p><button class="b" data-restore-run="${esc(r.id)}" ${scopeIsArchived(r.workstream_id)?'disabled title="Restore the parent project/workstream first"':''}>Restore</button>${deletionControls('run',r.id)}`;

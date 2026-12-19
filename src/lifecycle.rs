@@ -76,9 +76,7 @@ impl ArchiveWarning {
     /// `<run id>/<code>[:<n>]#<hash of the detail>`: the confirmation binds to
     /// what the owner read, so a changed detail or count is a different key.
     fn make_key(&self, count: Option<usize>) -> String {
-        let hash = self.detail.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+        let hash = fnv1a64(self.detail.as_bytes());
         let count = count.map(|n| format!(":{n}")).unwrap_or_default();
         format!(
             "{}/{}{count}#{:08x}",
@@ -87,6 +85,13 @@ impl ArchiveWarning {
             hash & 0xffff_ffff
         )
     }
+}
+
+/// FNV-1a 64-bit hash: a short, stable fingerprint, not a security boundary.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 impl ArchiveWarning {
@@ -98,19 +103,28 @@ impl ArchiveWarning {
 }
 
 impl StateData {
+    /// An approval or control request is open on the run.
+    fn approval_open(run: &Run) -> bool {
+        run.pending_native_approval() || run.awaiting_owner.is_some() || run.controls_unsettled()
+    }
+
+    /// Input whose delivery is uncertain is recorded for the run.
+    fn input_uncertain(&self, run: &Run) -> bool {
+        !run.unacknowledged_input_ids().is_empty() || self.unresolved_prompt(&run.id)
+    }
+
     /// The warnings that come from Drover's own records. Native pane state is
     /// the hub's to read. Reads records only.
     pub fn record_archive_warnings(&self, run: &Run) -> Vec<ArchiveWarning> {
         let mut out = Vec::new();
         let w = |code: &str, detail: &str| ArchiveWarning::new(run, code, detail);
-        if run.pending_native_approval() || run.awaiting_owner.is_some() || run.controls_unsettled()
-        {
+        if Self::approval_open(run) {
             out.push(w(
                 "pending_approval",
                 "An approval or control request is open. It stays recorded on the archived run and leaves the attention queue; Restore returns it.",
             ));
         }
-        if !run.unacknowledged_input_ids().is_empty() || self.unresolved_prompt(&run.id) {
+        if self.input_uncertain(run) {
             out.push(w(
                 "uncertain_input",
                 "Input whose delivery is uncertain stays recorded on the archived run; Restore returns it.",
@@ -211,12 +225,7 @@ impl StateData {
     pub fn archive_pending_blockers(&self, runs: &[Run]) -> Vec<ArchiveBlocker> {
         runs.iter()
             .filter_map(|r| {
-                let reason = if r.pending_native_approval()
-                    || r.awaiting_owner.is_some()
-                    || r.controls_unsettled()
-                    || !r.unacknowledged_input_ids().is_empty()
-                    || self.unresolved_prompt(&r.id)
-                {
+                let reason = if Self::approval_open(r) || self.input_uncertain(r) {
                     Some("Resolve pending approval or uncertain input")
                 } else if self
                     .questions

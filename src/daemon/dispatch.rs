@@ -1197,11 +1197,7 @@ impl Hub {
             {
                 Ok(archive::ScopeOutcome::Done) => Response::Done { ok: true },
                 Ok(archive::ScopeOutcome::NeedsAcknowledgement(warnings)) => {
-                    Response::ArchiveWarnings {
-                        ok: false,
-                        error: "Confirm the listed warnings to archive".into(),
-                        warnings,
-                    }
+                    archive_warnings(warnings)
                 }
                 Err(e) => err(e),
             },
@@ -1273,11 +1269,7 @@ impl Hub {
                     run: *run,
                 },
                 Ok(archive::ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
-                    Response::ArchiveWarnings {
-                        ok: false,
-                        error: "Confirm the listed warnings to archive".into(),
-                        warnings,
-                    }
+                    archive_warnings(warnings)
                 }
                 Err(e) => err(e),
             },
@@ -1736,5 +1728,14 @@ impl Hub {
                 }
             }
         }
+    }
+}
+
+/// Archive stopped for the owner: nothing changed, these warnings need confirming.
+fn archive_warnings(warnings: Vec<crate::lifecycle::ArchiveWarning>) -> Response {
+    Response::ArchiveWarnings {
+        ok: false,
+        error: "Confirm the listed warnings to archive".into(),
+        warnings,
     }
 }

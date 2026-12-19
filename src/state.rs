@@ -393,6 +393,12 @@ impl Run {
             )
     }
 
+    /// A claim the background sweep may release: pending, and not archived
+    /// (Archive never leads to a map edit; Restore lets the sweep act again).
+    pub fn releasable_claim(&self) -> bool {
+        self.archived_ms.is_none() && self.source_release_pending()
+    }
+
     pub fn completion_phase_started_ms(&self) -> u64 {
         self.continuations
             .iter()

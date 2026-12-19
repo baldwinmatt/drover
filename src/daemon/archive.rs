@@ -17,6 +17,20 @@ pub(super) struct Finding {
     pub evidence: Option<crate::state::ArchiveOverrides>,
 }
 
+/// The host pane snapshots read so far, one per host.
+#[derive(Default)]
+struct PaneSnapshots(HashMap<String, Result<Vec<Pane>, HerdrError>>);
+
+impl PaneSnapshots {
+    async fn read(&mut self, hub: &Hub, run: &Run) -> &Result<Vec<Pane>, HerdrError> {
+        if !self.0.contains_key(&run.host) {
+            let panes = hub.archive_panes(run).await;
+            self.0.insert(run.host.clone(), panes);
+        }
+        &self.0[&run.host]
+    }
+}
+
 /// What an archive attempt decided.
 pub(super) enum ArchiveOutcome {
     Archived(Box<Run>),
@@ -28,6 +42,16 @@ pub(super) enum ArchiveOutcome {
 pub(super) enum ScopeOutcome {
     Done,
     NeedsAcknowledgement(Vec<crate::lifecycle::ArchiveWarning>),
+}
+
+impl Finding {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+            evidence: None,
+        }
+    }
 }
 
 impl std::fmt::Display for Finding {
@@ -153,7 +177,7 @@ impl Hub {
     async fn stale_evidence(
         &self,
         run: &Run,
-    ) -> std::result::Result<Option<crate::state::ArchiveOverrides>, Finding> {
+    ) -> std::result::Result<Option<(&'static str, crate::state::ArchiveOverrides)>, Finding> {
         let panes = self.archive_panes(run).await;
         self.stale_evidence_with(run, &panes).await
     }
@@ -163,15 +187,10 @@ impl Hub {
         &self,
         run: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
-    ) -> std::result::Result<Option<crate::state::ArchiveOverrides>, Finding> {
-        let finding = |code, detail: String| Finding {
-            code,
-            detail,
-            evidence: None,
-        };
+    ) -> std::result::Result<Option<(&'static str, crate::state::ArchiveOverrides)>, Finding> {
         let Some(kind) = self.stale_kind(run, panes) else {
             if let (LOCAL_HOST, Err(e)) = (run.host.as_str(), panes) {
-                return Err(finding(
+                return Err(Finding::new(
                     "host_unreachable",
                     format!("the current Herdr state is unknown ({})", e.message),
                 ));
@@ -182,9 +201,9 @@ impl Hub {
             .herdr_target
             .as_ref()
             .ok_or_else(|| {
-                finding(
+                Finding::new(
                     "host_unreachable",
-                    "run target is uncertain; no fallback was attempted".into(),
+                    "run target is uncertain; no fallback was attempted",
                 )
             })?
             .session
@@ -199,7 +218,7 @@ impl Hub {
                 match self.herdr.snapshot_probe(&recorded).snapshot().await {
                     Ok(seen) => match matching_instance(run, &seen, &recorded) {
                         Ok(_) => {
-                            return Err(finding(
+                            return Err(Finding::new(
                                 "live_pane",
                                 format!("The recorded session '{recorded}' still shows this run's pane"),
                             ))
@@ -208,7 +227,7 @@ impl Hub {
                             "terminal absent from the recorded session".into()
                         }
                         Err(v) => {
-                            return Err(finding(
+                            return Err(Finding::new(
                                 "pane_identity_unclear",
                                 format!(
                                     "the recorded session '{recorded}' still shows this terminal ({})",
@@ -221,7 +240,7 @@ impl Hub {
                         "recorded session not running".into()
                     }
                     Err(e) => {
-                        return Err(finding(
+                        return Err(Finding::new(
                             "host_unreachable",
                             format!(
                                 "the recorded session '{recorded}' could not be read ({}), so Drover cannot tell whether its pane is gone",
@@ -232,40 +251,44 @@ impl Hub {
                 }
             }
         };
-        Ok(Some(crate::state::ArchiveOverrides {
-            codes: Vec::new(),
-            kind: kind.as_str().into(),
-            recorded_session: recorded,
-            current_target: self.current_session_label(run),
-            probe,
-            at_ms: crate::state::now_ms(),
-        }))
+        Ok(Some((
+            kind.as_str(),
+            crate::state::ArchiveOverrides {
+                codes: Vec::new(),
+                kind: kind.as_str().into(),
+                recorded_session: recorded,
+                current_target: self.current_session_label(run),
+                probe,
+                at_ms: crate::state::now_ms(),
+            },
+        )))
     }
 
     /// Everything native that stops Drover proving this run's process is gone,
     /// from read-only host state. Sends no input, closes no pane, calls no
     /// remote host. Empty means the pane is verified absent.
     async fn native_findings(&self, run: &Run) -> Vec<Finding> {
+        self.native_findings_in(run, &mut PaneSnapshots::default())
+            .await
+    }
+
+    /// [`Self::native_findings`] reading each host's panes at most once
+    /// through `snapshots`, so a scope archive reads a host once, not per run.
+    async fn native_findings_in(&self, run: &Run, snapshots: &mut PaneSnapshots) -> Vec<Finding> {
         let mut out = Vec::new();
-        let finding = |code, detail: String| Finding {
-            code,
-            detail,
-            evidence: None,
-        };
         let never_started_without_pane =
             run.proven_never_started() && run.pane_id.is_none() && run.terminal_id.is_none();
         if !never_started_without_pane
             && run.status != RunStatus::Running
             && !run.start_refused_before_input
         {
-            out.push(finding(
+            out.push(Finding::new(
                 "launch_unproven",
                 if run.status == RunStatus::Launching {
                     "The launch is still in progress and may start an agent in this run after it is archived."
                 } else {
                     "Drover cannot prove that no agent process started for this launch."
-                }
-                .into(),
+                },
             ));
             if run.terminal_id.is_none() {
                 return out;
@@ -276,27 +299,25 @@ impl Hub {
             return out;
         }
         if run.terminal_id.is_none() {
-            out.push(finding(
+            out.push(Finding::new(
                 "launch_unproven",
-                "No terminal was recorded for this run, so its process cannot be checked.".into(),
+                "No terminal was recorded for this run, so its process cannot be checked.",
             ));
             return out;
         }
         // One read serves both the staleness decision and the pane match.
-        let panes = self.archive_panes(run).await;
-        if self.stale_kind(run, &panes).is_some() {
-            match self.stale_evidence_with(run, &panes).await {
-                Ok(Some(evidence)) => out.push(Finding {
-                    code: crate::lifecycle::WARNING_CODES
-                        .iter()
-                        .find(|c| **c == evidence.kind)
-                        .copied()
-                        .unwrap_or("host_unreachable"),
-                    detail: format!(
-                        "A process may still be running in Herdr session '{}' (current target {}). {}",
-                        evidence.recorded_session, evidence.current_target, evidence.probe
-                    ),
-                    evidence: Some(evidence),
+        let panes = snapshots.read(self, run).await;
+        if self.stale_kind(run, panes).is_some() {
+            match self.stale_evidence_with(run, panes).await {
+                Ok(Some((code, evidence))) => out.push(Finding {
+                    evidence: Some(evidence.clone()),
+                    ..Finding::new(
+                        code,
+                        format!(
+                            "A process may still be running in Herdr session '{}' (current target {}). {}",
+                            evidence.recorded_session, evidence.current_target, evidence.probe
+                        ),
+                    )
                 }),
                 Ok(None) => {}
                 Err(f) => out.push(f),
@@ -306,7 +327,7 @@ impl Hub {
         let panes = match panes {
             Ok(panes) => panes,
             Err(e) => {
-                out.push(finding(
+                out.push(Finding::new(
                     "host_unreachable",
                     format!("Drover could not read the host's state ({})", e.message),
                 ));
@@ -316,23 +337,23 @@ impl Hub {
         let endpoint = match self.endpoint_for_run(run) {
             Ok(endpoint) => endpoint,
             Err(e) => {
-                out.push(finding("host_unreachable", format!("{e:#}")));
+                out.push(Finding::new("host_unreachable", format!("{e:#}")));
                 return out;
             }
         };
         let session = endpoint.session();
-        match matching_instance(run, &panes, &session) {
-            Ok(_) => out.push(finding(
+        match matching_instance(run, panes, &session) {
+            Ok(_) => out.push(Finding::new(
                 "live_pane",
-                "The run's pane is still open in Herdr. Archive does not close it; use Exit to stop the agent.".into(),
+                "The run's pane is still open in Herdr. Archive does not close it; use Exit to stop the agent.",
             )),
             Err(v) if v.terminal_absent => {}
             Err(_)
                 if run.exited_ms.is_some()
-                    && crate::verify::cli_absent_in_recorded_terminal(run, &panes, &session) => {}
+                    && crate::verify::cli_absent_in_recorded_terminal(run, panes, &session) => {}
             // A refused start left an idle shell; an agent started in it warns.
-            Err(_) if crate::verify::idle_shell_in_recorded_terminal(run, &panes, &session) => {}
-            Err(v) => out.push(finding("pane_identity_unclear", v.reason.to_string())),
+            Err(_) if crate::verify::idle_shell_in_recorded_terminal(run, panes, &session) => {}
+            Err(v) => out.push(Finding::new("pane_identity_unclear", v.reason.to_string())),
         }
         out
     }
@@ -394,9 +415,13 @@ impl Hub {
         let mut store = self.store.lock().unwrap();
         // A change during the asynchronous host read invalidates what it saw.
         Self::recheck_run_identity(&store, &run)?;
-        let current = store.data.runs.iter().find(|r| r.id == id).cloned();
-        let current = current.context("unknown run")?;
-        let (warnings, overrides) = self.collect_warnings(&store.data, &current, findings);
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == id)
+            .context("unknown run")?;
+        let (warnings, overrides) = self.collect_warnings(&store.data, current, findings);
         if warnings.iter().any(|w| !acknowledged.contains(&w.key)) {
             return Ok(ArchiveOutcome::NeedsAcknowledgement(warnings));
         }
@@ -421,21 +446,17 @@ impl Hub {
         use crate::lifecycle::ArchiveWarning;
         if findings.is_empty() && run.terminal_id.is_some() {
             if let Err(error) = self.validate_recorded_endpoint(data, run) {
-                findings.push(Finding {
-                    code: "host_unreachable",
-                    detail: format!("The recorded host changed while Drover read it ({error})"),
-                    evidence: None,
-                });
+                findings.push(Finding::new(
+                    "host_unreachable",
+                    format!("The recorded host changed while Drover read it ({error})"),
+                ));
             }
         }
-        let mut evidence = None;
-        let mut warnings: Vec<ArchiveWarning> = Vec::new();
-        for f in findings {
-            if evidence.is_none() {
-                evidence = f.evidence.clone();
-            }
-            warnings.push(ArchiveWarning::new(run, f.code, f.detail));
-        }
+        let evidence = findings.iter().find_map(|f| f.evidence.clone());
+        let mut warnings: Vec<ArchiveWarning> = findings
+            .into_iter()
+            .map(|f| ArchiveWarning::new(run, f.code, f.detail))
+            .collect();
         warnings.extend(data.record_archive_warnings(run));
         let overrides = (!warnings.is_empty()).then(|| {
             let mut o = evidence.unwrap_or_default();
@@ -762,8 +783,12 @@ impl Hub {
         };
         let mut findings: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
         if archived {
+            let mut snapshots = PaneSnapshots::default();
             for run in runs.iter().filter(|r| r.archived_ms.is_none()) {
-                findings.insert(run.id.clone(), self.native_findings(run).await);
+                findings.insert(
+                    run.id.clone(),
+                    self.native_findings_in(run, &mut snapshots).await,
+                );
             }
         }
         self.commit_scope_archive(scope, archived, acknowledged, runs, findings)
@@ -781,6 +806,7 @@ impl Hub {
         read: Vec<Run>,
         mut findings: BTreeMap<String, Vec<Finding>>,
     ) -> Result<ScopeOutcome> {
+        let read: BTreeMap<&str, &Run> = read.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut store = self.store.lock().unwrap();
         let runs = store.data.scope_runs(scope)?;
         let mut warnings = Vec::new();
@@ -788,16 +814,14 @@ impl Hub {
         if archived {
             for run in runs.iter().filter(|r| r.archived_ms.is_none()) {
                 let unchanged = read
-                    .iter()
-                    .find(|r| r.id == run.id)
+                    .get(run.id.as_str())
                     .is_some_and(|before| Self::same_identity(before, run));
                 let native = match findings.remove(&run.id) {
                     Some(native) if unchanged => native,
-                    _ => vec![Finding {
-                        code: "host_unreachable",
-                        detail: "This run changed or appeared while Drover was reading the host, so its process was not checked.".into(),
-                        evidence: None,
-                    }],
+                    _ => vec![Finding::new(
+                        "host_unreachable",
+                        "This run changed or appeared while Drover was reading the host, so its process was not checked.",
+                    )],
                 };
                 let (run_warnings, mark) = self.collect_warnings(&store.data, run, native);
                 if let Some(mark) = mark {

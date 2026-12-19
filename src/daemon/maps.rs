@@ -379,9 +379,8 @@ impl Hub {
                     .data
                     .runs
                     .iter()
-                    .filter(|run| run.source_release_pending())
                     // An archived run keeps its claim: Archive never leads to a map edit.
-                    .filter(|run| run.archived_ms.is_none())
+                    .filter(|run| run.releasable_claim())
                     .filter(|run| !run_map_archived(&store.data, run))
                 {
                     hosts
