@@ -41,20 +41,21 @@ try{
  assert.equal(await page.$$eval(section+' [data-report-count]',e=>e.length),1);assert.equal(await page.$eval(section+' [data-report-count]',e=>e.dataset.reportCount),'5');const times=await page.$$eval(section+' time',e=>e.map(e=>Date.parse(e.dateTime)));assert(times.every((t,i)=>i===0||times[i-1]>=t));
  // A new report may replace only the history section, independently of
  // the full view refresh. A pressed original run link must keep its identity.
+ // The page's two-second poll can re-render between the hit test and the press, which moves the link under the pointer. Stop it and drain the read in flight; the poll is re-armed after the release.
+ await page.evaluate(()=>clearInterval(timer));await page.waitForFunction(()=>refreshing===0);
  const pressedLink=section+` [data-sel="run:${adopted}"]`;
- await page.waitForSelector(pressedLink,{timeout:15000});await page.$eval(pressedLink,e=>e.scrollIntoView({block:'center'}));
- const pressedPoint=await page.$eval(pressedLink,e=>{const r=e.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};});
- assert.equal(await page.evaluate(({x,y})=>document.elementFromPoint(x,y)?.closest('[data-sel]')?.dataset.sel,pressedPoint),'run:'+adopted);
+ await page.waitForSelector(pressedLink,{timeout:15000});const pressedPoint=await page.$eval(pressedLink,e=>{e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return{x,y,hit:document.elementFromPoint(x,y)?.closest('[data-sel]')?.dataset.sel};});
+ assert.equal(pressedPoint.hit,'run:'+adopted);
  // Observe the node actually pressed; a legitimate pre-press poll can replace
  // the earlier queried node before the gesture begins.
  await page.evaluate(selector=>document.addEventListener('pointerdown',event=>{const link=event.target.closest(selector);if(link)link.dataset.pressWitness='original';},{capture:true,once:true}),pressedLink);
  await page.mouse.move(pressedPoint.x,pressedPoint.y);await page.mouse.down();assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','the actual pressed link must be witnessed before refresh');
  appendFileSync(ledgerFile(dir),JSON.stringify({id:'pressed-history-report',at_ms:Date.now(),kind:'status_reported',actor:'agent',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:run,artifact_id:null,reference:null,outcome:null})+'\n');
  await page.evaluate(()=>refreshHistory());await page.waitForFunction(()=>historyView.history?.entries.some(e=>e.report_count===6),{timeout:15000});assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','history replaced the pressed link');
- await page.mouse.up();await page.waitForSelector('#detail [data-status="running"]');assert.equal(await page.$eval('#detail [data-run-id]',e=>e.textContent),adopted);assert.equal(await page.evaluate(()=>sel),'run:'+adopted);
+ await page.mouse.up();await page.evaluate(()=>{clearInterval(timer);timer=setInterval(()=>refresh(false),2000);});await page.waitForSelector('#detail [data-status="running"]');assert.equal(await page.$eval('#detail [data-run-id]',e=>e.textContent),adopted);assert.equal(await page.evaluate(()=>sel),'run:'+adopted);
  await click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector(section);
  // Let the ordinary live-state refresh settle before changing only the ledger.
- await new Promise(r=>setTimeout(r,4200));
+ await page.evaluate(()=>refresh(true));await page.waitForFunction(()=>refreshing===0);
  const older=(await api('/workstreams/'+ws+'/history')).history.entries.find(e=>e.label.endsWith(' · Run launched')&&e.run_ids.includes(run));
  const olderLink=section+` [data-history-entry="${older.id}"] [data-sel="run:${run}"]`;
  await page.focus(olderLink);

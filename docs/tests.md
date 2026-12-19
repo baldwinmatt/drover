@@ -63,3 +63,18 @@ What is counted:
 Baseline: BASELINE_PLACEHOLDER
 
 The fixed sleeps, retry loops and wait budgets in `tests/` and `src/daemon/test_support.rs` were inventoried with file and line for the deterministic-tests slices. The inventory is kept locally by the maintainer, not in this repository.
+
+### Flaky browser suites (deterministic-tests slice 02)
+
+Measured on 2026-12-19 on a shared macOS machine whose load average was 95 to 155 from other work during the runs, with `python3 tools/flake-rate.py --suite <name> --runs N --load 16`. The ticket asked for 30 runs; under that machine load one `history` run took minutes, so the counts below are smaller and are evidence of a cause, not a rate. The `history` baseline was cut off at 9 runs.
+
+| Suite | Before (at `ea46a79`) | Cause found | After |
+|---|---|---|---|
+| `owner-prompt-delivery` | 2 of 5 passed; 3 `Node is detached from document` | `page.click` looked a button up, then a page re-render replaced it before the click. Now `activate`, which finds and clicks in one browser task. | 10 of 10 |
+| `history` | 7 of 9 passed; 1 `the actual pressed link must be witnessed before refresh`, 1 300 s timeout under load | The two-second poll re-rendered between the hit test and the real mouse press, moving the link. The scroll and hit test are now one browser task and the poll is stopped, with the read in flight drained, until the release. | 10 of 10 |
+| `auto-close` | 5 of 5 (no `ENOTEMPTY` seen) | Teardown removed the directory while the hub's Herdr stand-ins and native fixtures could still write. Now the hub and each native client manager run in their own process group, which is killed and awaited before the directory is removed; the 20-retry `rmSync` is gone. | 10 of 10 |
+| `run-controls`, `settings`, `continuations`, `desktop-layout` | 5 of 5 each | No failure reproduced, so nothing was changed. | not changed |
+
+Waits also replaced by state: `history` no longer sleeps 4.2 s for a poll and `owner-prompt-delivery` no longer sleeps 4.5 s after the delivered state; each forces `refresh(true)` and waits for `refreshing===0`. The remaining sleeps in `owner-prompt-delivery` (3.5 s, 6.5 s) prove that something does not happen and are not changed.
+
+Not fixed: the single `run-controls` failure ('verified continuing idle clears resolved approval') and the one-off `settings` and `continuations` detached-frame failures did not reproduce here. The `run-controls` check reads the state file right after a summary read, so if the hub's five-second Herdr call timed out under load the marker would stay set; that is unproven.

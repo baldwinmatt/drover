@@ -57,11 +57,11 @@ let hub,browser,page;const bridges=[],nativeClients=[];
 const nativeBin=join(dir,'native');mkdirSync(nativeBin);
 execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
 const startNative=async(ids,pane='w1:p1')=>{
- const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
+ const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{detached:true,stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
  return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n'))resolve(JSON.parse(line.split('\n')[0]).pid);});});
 };
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:stateFile(state),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{detached:true,stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:stateFile(state),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
 const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');};
 const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
 const archiveScope=async(kind,id)=>{const body={scope:{kind,id},archived:true};const first=await api('/scopes/lifecycle',body);return first.ok?first:api('/scopes/lifecycle',{...body,acknowledged:first.warnings.map(w=>w.key)});};
@@ -150,12 +150,12 @@ try {
   console.log(JSON.stringify({result:'passed',browser:await browser.version(),mode:'Controlled Herdr + actual Chrome/Unix MCP/native PTY fixture (not upstream capability proof)',timed:process.argv.includes('--timed'),checks:['explicit success attestation and legacy unknown refusal','non-prefix failed/blocked completed reports remain needs-attention','existing priority admission for reported outcomes','progress cancels attested success','closed controls cache refresh','default/project/workstream opt-in',process.argv.includes('--timed')?'actual sixty-second timed grace':'grace deadline and explicit Close now (timed path not run)','visible native Exit method','durable Keep open','explicit Close now','immutable duplicate confirmation','late question','question after durable Exit intent before input','pane replacement','fresh resolved Answer/hash','source change/new full grace','required review','source outage','restart cancellation/new full grace','lost reply no repeat','identity/history/claims/files retained','phone']}));
  }
 } finally {
- for(const child of [...nativeClients,...bridges]){
-  if(child.exitCode!==null||child.signalCode!==null)continue;
-  const done=new Promise(resolve=>child.once('exit',resolve));child.kill();await done;
- }
+ // Each native client manager and the hub lead their own process group, so one group kill reaches the fixtures and Herdr stand-ins they spawned. A manager's stdout pipe is inherited by those descendants, so its `close` event fires only once they have all gone; the hub is awaited by `exit`.
+ const groupExit=(child,event)=>{if(child.exitCode!==null||child.signalCode!==null)return;const done=new Promise(resolve=>child.once(event,resolve));try{process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}return done;};
+ await Promise.all(nativeClients.map(child=>groupExit(child,'close')));
+ for(const child of bridges){if(child.exitCode!==null||child.signalCode!==null)continue;const done=new Promise(resolve=>child.once('exit',resolve));child.kill();await done;}
  await browser?.close();
- await stop();
- // The hub's own children (Herdr stand-ins, the native fixtures) can still be writing into the directory when the hub exits; on a loaded machine that outlasts a few 50 ms retries. Node retries with a linear backoff (the delay grows with the attempt: 100, 200, 300 ms ...), so 20 retries wait about 21 s for a path that keeps failing, and a persistent failure still ends the `finally` rather than blocking it for minutes.
- rmSync(dir,{recursive:true,force:true,maxRetries:20,retryDelay:100});
+ if(hub)await groupExit(hub,'exit');
+ // The hub, its Herdr stand-ins and the native fixtures are all gone, so nothing can still write into the directory.
+ rmSync(dir,{recursive:true,force:true});
 }
