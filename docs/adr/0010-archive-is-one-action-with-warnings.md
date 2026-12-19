@@ -1,6 +1,6 @@
 # Archive is one action with acknowledged warnings
 
-Decided with the owner while building `archive-anything` (2026-12-19). Amends [ADR 0005](0005-exit-may-close-the-pane-after-a-verified-exit.md).
+Status: proposed. Built during `archive-anything` (2026-12-19) on the goal's own rule that Archive is available on every run; the owner has not yet confirmed the claim and open-question defaults (see `needs-owner.md`, items 1 and 2). Amends [ADR 0005](0005-exit-may-close-the-pane-after-a-verified-exit.md).
 
 Archive used to be several paths: **Archive**, **Archive anyway** for a gone run that had not reported completion, **Archive unverified** for a process Drover could not verify, and a separate refusal for open questions, approvals and uncertain input. The owner could not clear a run that no longer matched what Drover could prove.
 
@@ -19,7 +19,7 @@ Before, archiving a failed Map run retried the claim release first and refused u
 
 ## Considered options
 
-- **Keep some hard blockers (claims, open questions).** Rejected for now: the owner's rule is that Archive is available on every run. Recorded in `needs-owner.md` as reversible.
+- **Keep some hard blockers (claims, open questions).** Rejected for now: the goal says Archive is available on every run. Recorded in `needs-owner.md` as reversible.
 - **Archive and release the claim.** Rejected: Archive must not edit the map.
 
 ## Consequences
