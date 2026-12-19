@@ -43,3 +43,16 @@ LIVE_HERDR=1 DROVER_EVIDENCE_DIR=/absolute/private/evidence \
 The fixture creates its own short unique named session and empty workspace, records the returned workspace/pane IDs, and gives the hub a read-only adapter that permits only that session's snapshots. It previews work and records a synthetic owner answer; it starts no agent CLI and sends no pane input. This proves local map rendering and source safeguards with a real Herdr observation, without establishing native conversation controls, conversation forks, remote-host behavior or model compatibility. Startup stderr and the last readiness-probe error are saved when an evidence directory is supplied. The owned server is stopped on exit; preserve its session evidence and remove only its verified metadata without following the shared-agent socket symlink.
 
 `DROVER_BINARY=/absolute/path/to/drover` selects an explicitly built binary for the focused fixture. Keep its source revision and binary hash with the demo evidence. `CHROME_PATH` selects the installed Chrome/Chromium executable.
+
+## Flake rate
+
+`tools/flake-rate.py` measures how often one browser suite passes. It runs `node tests/browser/<suite>.test.mjs` the given number of times, optionally beside busy-loop processes that compete for the CPU, and prints JSON: per-test pass and failure counts, the failure reasons grouped by their first assertion line, and the run numbers that failed. A suite file counts as one test, and the browser runner does not retry, so the report has no retry count. Build first (`cargo build --locked`, `npm ci` in `tests/browser`).
+
+```sh
+python3 tools/flake-rate.py --suite desktop-layout --runs 20 --load 48 > flake.json
+# or, from tests/browser: npm run flake-rate -- --suite desktop-layout --runs 20 --load 48
+```
+
+Baseline, 2026-12-19 at `bdf08d0`, macOS, 20 runs with 48 busy loops: `desktop-layout` passed 20 of 20, no failures. The ~15% failure of "collapsed groups survive refresh" (review-0.1.1-followups 23) did not reproduce at this load, so the suite is not yet shown to be flaky by this measure. The test already stops the page's two-second poll before its explicit refreshes; a failure needs a heavier or longer run (raise `--runs`) to show. Treat 0 of 20 as "no failure seen", not as proof of determinism.
+
+The fixed sleeps, retry loops and wait budgets in `tests/` and `src/daemon/test_support.rs` are inventoried with file and line in `.scratch/deterministic-tests/inventory.md` (kept out of Git); slices 02-04 of the deterministic-tests spec are written from it.
