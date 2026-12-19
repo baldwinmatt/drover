@@ -602,9 +602,8 @@ fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
             format!("Design 1 [{}]", ids[1])
         ]
     );
-    // A later rename is a Drover-only edit: it sends nothing to Herdr, so no
-    // other tab (this run's own included) is touched.
-    let before = count(&r.spoke_log, "tab ");
+    // A later rename renames only this run's own recorded tab.
+    assert_eq!(count(&r.spoke_log, "tab rename"), 0);
     let (st, _) = post(
         &r.hub,
         &r.cookie,
@@ -616,8 +615,18 @@ fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
         run_view(&r.hub, &r.cookie, &ids[0])["custom_name"],
         "Security audit"
     );
-    assert_eq!(count(&r.spoke_log, "tab "), before);
-    assert_eq!(count(&r.spoke_log, "rename"), 0);
+    let calls = std::fs::read_to_string(&r.spoke_log).unwrap();
+    let renames: Vec<_> = calls.lines().filter(|l| l.contains("tab rename")).collect();
+    assert_eq!(
+        renames,
+        [format!("demo tab rename w1:t9 Security audit [{}]", ids[0])],
+        "{calls}"
+    );
+    assert_eq!(
+        count(&r.spoke_log, "tab create"),
+        2,
+        "no other tab is created"
+    );
 }
 
 #[test]

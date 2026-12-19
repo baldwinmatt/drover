@@ -430,6 +430,122 @@ fn renames_are_not_pushed_and_do_not_change_the_binding() {
     assert!(marker_of(label_before.as_str().unwrap()).starts_with("[drover:"));
 }
 
+// ---- Renaming a run renames only its own live Herdr tab ----
+
+/// A hub whose fake Herdr hands each new tab its own pane, with a snapshot
+/// listing every one, so several runs share one workspace.
+fn two_tab_hub(dir: &std::path::Path, extra: &[(&str, &str)]) -> (Hub, std::path::PathBuf) {
+    let log = dir.join("calls");
+    let counter = dir.join("tab-counter");
+    std::fs::write(&counter, "0").unwrap();
+    let panes = dir.join("panes.json");
+    write_pane_snapshot(
+        &panes,
+        r#"{"result":{"panes":[
+ {"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","tab_id":"w1:t9","agent_status":"idle","agent":"claude"},
+ {"pane_id":"w1:p91","terminal_id":"term_new1","workspace_id":"w1","tab_id":"w1:t91","agent_status":"idle","agent":"claude"}]}}"#,
+    )
+    .unwrap();
+    let mut env = vec![
+        ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ("FAKE_HERDR_TAB_COUNTER", counter.to_str().unwrap()),
+    ];
+    env.extend_from_slice(extra);
+    (start_with(dir, "demo", &env), log)
+}
+
+fn recorded_tab_label(dir: &std::path::Path, run: &str) -> String {
+    let state = state_json(dir);
+    let run = state["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == run)
+        .unwrap()
+        .clone();
+    run["tab_label"].as_str().unwrap().to_string()
+}
+
+fn rename_run(h: &Hub, cookie: &str, run: &str, name: &str) -> serde_json::Value {
+    let body = serde_json::json!({"agent_kind": "review", "custom_name": name}).to_string();
+    let (status, renamed) = post(h, cookie, &format!("/api/runs/{run}/name"), &body);
+    assert_eq!(status, 200, "{renamed}");
+    renamed
+}
+
+#[test]
+fn renaming_a_run_renames_only_its_recorded_live_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let cwd = dir.path().to_str().unwrap();
+    let (_, first) = launch(&h, &cookie, &ws, cwd);
+    let (_, second) = launch(&h, &cookie, &ws, cwd);
+    let (first, second) = (
+        first["run"]["id"].as_str().unwrap().to_string(),
+        second["run"]["id"].as_str().unwrap().to_string(),
+    );
+    assert_eq!(count(&log, "tab rename"), 0, "launching renames nothing");
+    let before = recorded_tab_label(dir.path(), &second);
+
+    rename_run(&h, &cookie, &second, "Security audit");
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let renames: Vec<_> = calls.lines().filter(|l| l.contains("tab rename")).collect();
+    assert_eq!(
+        renames,
+        [format!("demo tab rename w1:t91 Security audit [{second}]")],
+        "only the second run's recorded tab, by its own tab id: {calls}"
+    );
+    assert_eq!(
+        recorded_tab_label(dir.path(), &second),
+        format!("Security audit [{second}]")
+    );
+    assert_ne!(before, recorded_tab_label(dir.path(), &second));
+    assert!(!recorded_tab_label(dir.path(), &first).contains("Security"));
+}
+
+#[test]
+fn a_tab_rename_that_fails_never_fails_the_run_rename_or_moves_the_recorded_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[("FAKE_HERDR_TAB_RENAME", "fail")]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, launched) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = launched["run"]["id"].as_str().unwrap().to_string();
+    let before = recorded_tab_label(dir.path(), &run);
+
+    let renamed = rename_run(&h, &cookie, &run, "Security audit");
+
+    assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
+    assert_eq!(count(&log, "tab rename"), 1, "the rename was attempted");
+    assert_eq!(
+        recorded_tab_label(dir.path(), &run),
+        before,
+        "the recorded label follows only a rename that happened"
+    );
+}
+
+#[test]
+fn a_run_whose_pane_is_no_longer_its_recorded_terminal_renames_no_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, launched) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = launched["run"]["id"].as_str().unwrap().to_string();
+    // The recorded pane id now belongs to another terminal.
+    write_pane_snapshot(
+        &dir.path().join("panes.json"),
+        r#"{"result":{"panes":[{"pane_id":"w1:p9","terminal_id":"someone_else","workspace_id":"w1","tab_id":"w1:t9","agent":"claude"}]}}"#,
+    )
+    .unwrap();
+    rename_run(&h, &cookie, &run, "Security audit");
+    assert_eq!(count(&log, "tab rename"), 0);
+}
+
 // ---- Herdr workspace create journal, cycle 1 ----
 
 fn seed_workspace_intent(
@@ -882,6 +998,107 @@ fn an_older_spoke_gets_a_named_disabled_reason_and_the_run_still_launches() {
     assert_eq!(count(&spoke_log, "workspace create"), 0);
     assert_eq!(count(&spoke_log, "tab create --workspace w1 "), 1);
     assert!(state_json(&p.join("hub")).get("herdr_workspaces").is_none());
+}
+
+#[test]
+fn renaming_a_remote_run_renames_its_tab_through_the_spoke() {
+    let (r, ws) = connected_remote(&[]);
+    let cwd = r._dir.path().to_str().unwrap();
+    let run = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    let id = run["id"].as_str().unwrap().to_string();
+    assert_eq!(count(&r.spoke_log, "tab rename"), 0);
+    rename_run(&r.hub, &r.cookie, &id, "Security audit");
+    let calls = std::fs::read_to_string(&r.spoke_log).unwrap();
+    let renames: Vec<_> = calls.lines().filter(|l| l.contains("tab rename")).collect();
+    assert_eq!(
+        renames,
+        [format!("demo tab rename w1:t9 Security audit [{id}]")],
+        "{calls}"
+    );
+    assert_eq!(
+        recorded_tab_label(&r._dir.path().join("hub"), &id),
+        format!("Security audit [{id}]")
+    );
+}
+
+/// A stand-in for a spoke from before tab renames: the current protocol, but it
+/// answers `rename_tab` the way an older spoke answers an operation it does not
+/// know, and lists no `herdr-tab-rename` capability.
+fn write_no_tab_rename_shim(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("no-rename-drover.py");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys
+child = subprocess.Popen([{real:?}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+for line in sys.stdin:
+    op = json.loads(line).get("op", "")
+    if op == "rename_tab":
+        out = {{"ok": False, "error": {{"kind": "bad_request", "message": "bad request: unknown variant `rename_tab`, expected one of `hello`"}}}}
+        print(json.dumps(out), flush=True)
+        continue
+    child.stdin.write(line); child.stdin.flush()
+    reply = child.stdout.readline()
+    if op == "hello":
+        out = json.loads(reply)
+        out["data"]["capabilities"] = [c for c in out["data"]["capabilities"] if c != "herdr-tab-rename"]
+        reply = json.dumps(out) + "\n"
+    sys.stdout.write(reply); sys.stdout.flush()
+"#,
+            real = env!("CARGO_BIN_EXE_drover")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn a_spoke_without_tab_rename_leaves_the_tab_alone_and_the_rename_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let spoke_log = p.join("spoke-herdr.log");
+    let panes = p.join("panes.json");
+    write_pane_snapshot(&panes, launched_snapshot()).unwrap();
+    let spoke = start_spoke(
+        &p.join("spoke"),
+        &[
+            ("FAKE_HERDR_LOG", spoke_log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let shim = write_no_tab_rename_shim(p);
+    let hub = start_args(
+        &p.join("hub"),
+        "demo",
+        FAKE_HERDR,
+        &[("FAKE_HERDR_LOG", p.join("hub-herdr.log").to_str().unwrap())],
+        &[
+            "--host".into(),
+            "linux=fakehost".into(),
+            "--ssh-bin".into(),
+            FAKE_SSH.into(),
+            "--remote-drover".into(),
+            shim.to_str().unwrap().into(),
+            "--spoke-socket".into(),
+            spoke.socket.to_str().unwrap().into(),
+        ],
+    );
+    let cookie = login(&hub);
+    wait_host(&hub, &cookie, "the spoke to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = named_workstream(&hub, &cookie, "Alpha", "Feature");
+    let run = remote_launch_settled(&hub, &cookie, &ws, p.to_str().unwrap());
+    assert_eq!(run["status"], "running", "{run}");
+    let id = run["id"].as_str().unwrap().to_string();
+    let before = recorded_tab_label(&p.join("hub"), &id);
+    let renamed = rename_run(&hub, &cookie, &id, "Security audit");
+    assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
+    assert_eq!(count(&spoke_log, "tab rename"), 0);
+    assert_eq!(recorded_tab_label(&p.join("hub"), &id), before);
 }
 
 /// What the shim spoke does with `create_workspace`.

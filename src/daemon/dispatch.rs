@@ -1286,14 +1286,22 @@ impl Hub {
                 run_id,
                 agent_kind,
                 custom_name,
-            } => match self.store.lock().unwrap().name_run(
-                &run_id,
-                agent_kind,
-                custom_name.as_deref(),
-            ) {
-                Ok(run) => Response::Run { ok: true, run },
-                Err(e) => err(e),
-            },
+            } => {
+                let named = self.store.lock().unwrap().name_run(
+                    &run_id,
+                    agent_kind,
+                    custom_name.as_deref(),
+                );
+                match named {
+                    Ok(run) => {
+                        self.rename_live_tab(&run_id).await;
+                        // The recorded label may have followed the rename.
+                        let run = self.recorded_run(&run_id).unwrap_or(run);
+                        Response::Run { ok: true, run }
+                    }
+                    Err(e) => err(e),
+                }
+            }
             Request::RunSummariesV1 {
                 cursor,
                 limit,

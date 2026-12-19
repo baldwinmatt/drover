@@ -9,6 +9,9 @@
 # While the file $FAKE_HERDR_TRUST exists, `agent start` is blocked on Claude Code's
 # trust dialog, which `agent read` shows.
 # Every call is appended to $FAKE_HERDR_LOG when set.
+# `tab rename <tab id> <label>` succeeds; FAKE_HERDR_TAB_RENAME=fail refuses it. While the file
+# $FAKE_HERDR_TAB_COUNTER exists, the nth `tab create` (n from 0) answers pane w1:p9<n> (w1:p9 for 0),
+# tab w1:t9<n> and terminal term_new<n>, so a test can hold several runs in one workspace.
 # Workspaces live in the JSON file $FAKE_HERDR_WORKSPACES (snapshots list them, `workspace
 # create` adds one; a test edits the file to close one or change a label). Unset, a default
 # file is used (see below); set empty, the snapshot omits the required `workspaces` list, as a malformed Herdr would. FAKE_HERDR_NO_WORKSPACE_API=1
@@ -134,8 +137,22 @@ print(json.dumps({"result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","ter
 PYDIR
     exit $?
   fi
+  if [ -n "$FAKE_HERDR_TAB_COUNTER" ] && [ -f "$FAKE_HERDR_TAB_COUNTER" ]; then
+    python3 - "$FAKE_HERDR_TAB_COUNTER" <<'PYCOUNT'
+import json, sys
+path = sys.argv[1]
+n = int(open(path).read().strip() or "0")
+open(path, "w").write(str(n + 1))
+s = "" if n == 0 else str(n)
+print(json.dumps({"id": "cli:tab:create", "result": {"root_pane": {"pane_id": "w1:p9" + s, "tab_id": "w1:t9" + s, "terminal_id": "term_new" + s, "workspace_id": "w1"}, "type": "tab_created"}}))
+PYCOUNT
+    exit $?
+  fi
   echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
 ;;
+"tab rename")
+  if [ "$FAKE_HERDR_TAB_RENAME" = fail ]; then echo '{"error":{"code":"tab_not_found","message":"no such tab"}}' >&2; exit 1; fi
+  echo '{"result":{"type":"tab_renamed"}}' ;;
 "tab close") echo '{"result":{"type":"tab_closed"}}' ;;
 "pane close")
   # Removes the pane from the file named by $FAKE_HERDR_PANES, when there is one.
@@ -171,8 +188,9 @@ if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args[2]):
     reject("invalid_agent_name")
 if args[4] not in {"claude", "codex", "opencode"}:
     reject("invalid_agent_kind")
-# This fixture always creates its launch shell as w1:p9.
-if args[6] != "w1:p9":
+# This fixture creates its launch shell as w1:p9 (w1:p9<n> under FAKE_HERDR_TAB_COUNTER).
+import os
+if args[6] != "w1:p9" and not (os.environ.get("FAKE_HERDR_TAB_COUNTER") and re.fullmatch(r"w1:p9[1-9][0-9]*", args[6])):
     reject("pane_not_found")
 if not re.fullmatch(r"[0-9]{1,6}", args[8]) or not 3000 <= int(args[8]) <= 300000:
     reject("invalid_agent_timeout")

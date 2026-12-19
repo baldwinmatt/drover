@@ -388,6 +388,17 @@ impl HerdrClient {
             .map(|_| ())
     }
 
+    /// Give the tab `tab_id` a new label. Cosmetic and idempotent: repeating it
+    /// is harmless. A label starting with `-` follows `--` so Herdr reads it as text.
+    pub async fn rename_tab(&self, tab_id: &str, label: &str) -> Result<(), HerdrError> {
+        let mut args = vec!["tab", "rename", tab_id];
+        if label.starts_with('-') {
+            args.push("--");
+        }
+        args.push(label);
+        self.exec(&args, self.timeout).await.map(|_| ())
+    }
+
     /// Submit a new turn to an already verified idle agent. Never retried here.
     pub async fn prompt(&self, pane: &str, message: &str) -> Result<(), HerdrError> {
         self.exec(&["agent", "prompt", pane, message], self.timeout)

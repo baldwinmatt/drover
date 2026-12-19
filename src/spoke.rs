@@ -35,6 +35,7 @@ pub const CAPABILITIES: &[&str] = &[
     "hello-capabilities",
     "markview-sessions",
     "herdr-workspaces",
+    "herdr-tab-rename",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +112,12 @@ pub enum SpokeRequest {
     },
     FocusPane {
         pane: String,
+    },
+    /// Rename one Herdr tab by its id (capability `herdr-tab-rename`; additive,
+    /// ADR 0002). Cosmetic and idempotent.
+    RenameTab {
+        tab: String,
+        label: String,
     },
     /// What the spoke recorded for an earlier `request_id`.
     Outcome {
@@ -651,6 +658,17 @@ impl Spoke {
             SpokeRequest::FocusPane { pane } => {
                 SpokeReply::from(self.herdr.focus_pane(&pane).await)
             }
+            SpokeRequest::RenameTab { tab, label } => {
+                if tab.is_empty() || label.is_empty() || label.len() > MAX_WORKSPACE_LABEL {
+                    return SpokeReply::err(HerdrError {
+                        kind: "bad_request".into(),
+                        message: "tab rename needs a tab id and a label of at most 512 bytes; \
+                                  nothing was sent to Herdr"
+                            .into(),
+                    });
+                }
+                SpokeReply::from(self.herdr.rename_tab(&tab, &label).await)
+            }
             SpokeRequest::MarkviewOpen {
                 path,
                 review,
@@ -915,7 +933,8 @@ mod tests {
                 "hello-build",
                 "hello-capabilities",
                 "markview-sessions",
-                "herdr-workspaces"
+                "herdr-workspaces",
+                "herdr-tab-rename"
             ])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);

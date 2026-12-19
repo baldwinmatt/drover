@@ -153,7 +153,8 @@ fn tab_name(run: &Run) -> String {
 /// Drover UI shows, then the immutable run ID in brackets. The ID keeps the
 /// label unique (two runs may share a name) so an unconfirmed create can still
 /// be found by label; it is recorded in `Run::tab_label` because the name can
-/// change afterwards. Renaming a run does not rename a tab that exists.
+/// change afterwards. Renaming a run renames its live tab to this label
+/// (`Hub::rename_live_tab`) and moves the recorded label only once Herdr confirmed it.
 pub(super) fn launch_tab_label(run: &Run) -> String {
     format!("{} [{}]", tab_name(run), run.id)
 }

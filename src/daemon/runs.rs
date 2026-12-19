@@ -253,6 +253,71 @@ impl Hub {
             .with_context(|| format!("unknown run {id}"))
     }
 
+    /// After a run is renamed, give its own live Herdr tab the new label. The tab
+    /// is found by the recorded pane and terminal in a fresh snapshot, never by
+    /// title, so another tab with the same title is left alone. Cosmetic: every
+    /// failure is only reported on stderr and the rename stands. The recorded
+    /// label follows the live tab only after Herdr confirmed the rename, so an
+    /// unconfirmed create is still found by the label it was made with.
+    pub(super) async fn rename_live_tab(&self, run_id: &str) {
+        if let Err(why) = self.try_rename_live_tab(run_id).await {
+            eprintln!("could not rename the Herdr tab of run {run_id}: {why}");
+        }
+    }
+
+    async fn try_rename_live_tab(&self, run_id: &str) -> Result<(), String> {
+        let run = self.recorded_run(run_id).map_err(|e| e.to_string())?;
+        // A create that is in flight or unconfirmed has no settled tab: its
+        // recorded label is how the tab is looked up, so leave both alone.
+        if matches!(run.status, RunStatus::Launching | RunStatus::Unknown) {
+            return Ok(());
+        }
+        let (Some(pane), Some(terminal)) = (run.pane_id.clone(), run.terminal_id.clone()) else {
+            return Ok(());
+        };
+        let herdr = self.endpoint_for_run(&run).map_err(|e| e.to_string())?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| e.message.to_string())?;
+        let Some(tab) = panes
+            .iter()
+            .find(|p| p.pane_id == pane && p.terminal_id.as_deref() == Some(terminal.as_str()))
+            .and_then(|p| p.tab_id.clone())
+        else {
+            // The recorded pane is gone or is another terminal's now.
+            return Ok(());
+        };
+        let resumed =
+            super::continuation::resume_request(&run).is_some() && run.resume_tab_label.is_some();
+        let label = super::continuation::continuation_label(&run);
+        herdr
+            .rename_tab(
+                &tab,
+                &label,
+                crate::host::RequestIdentity {
+                    id: "rename-tab",
+                    spoke: run.spoke_id.as_deref(),
+                    session: &run.herdr_session,
+                    target: run.herdr_target.as_ref(),
+                },
+            )
+            .await
+            .map_err(|e| format!("{}: {}", e.kind, e.message))?;
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_run(run_id, |r| {
+                if resumed {
+                    r.resume_tab_label = Some(label.clone());
+                } else {
+                    r.tab_label = Some(label.clone());
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| format!("renamed, but the new label was not saved: {e:#}"))
+    }
+
     pub(super) fn set(&self, id: &str, f: impl FnOnce(&mut Run)) {
         // A poisoned lock still guards consistent data: runs are updated whole.
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());

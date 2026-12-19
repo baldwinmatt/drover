@@ -1622,6 +1622,32 @@ impl Herdr {
                 .map(|_| ()),
         }
     }
+
+    /// Rename one tab in the execution host's Herdr (capability
+    /// `herdr-tab-rename`). A spoke that predates it answers
+    /// `spoke_unsupported`, naming `rename_tab`. Cosmetic: callers never fail on it.
+    pub async fn rename_tab(
+        &self,
+        tab_id: &str,
+        label: &str,
+        identity: RequestIdentity<'_>,
+    ) -> Result<(), HerdrError> {
+        match self {
+            Herdr::Local(c) => c.rename_tab(tab_id, label).await,
+            Herdr::Remote(l) => l
+                .bound_call_as(
+                    SpokeRequest::RenameTab {
+                        tab: tab_id.into(),
+                        label: label.into(),
+                    },
+                    &identity,
+                    CALL_TIMEOUT,
+                    false,
+                )
+                .await
+                .map(|_| ()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2502,6 +2528,41 @@ done
             None,
             "the recorded protocol belongs to the old spoke"
         );
+    }
+
+    #[tokio::test]
+    async fn a_spoke_without_tab_rename_gives_spoke_unsupported_naming_the_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+ case "$line" in
+  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.0 · abc1234 · clean build","capabilities":["hello-build"]}}}}' ;;
+  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `rename_tab`, expected one of `hello`"}}}}' ;;
+ esac
+done
+"#,
+                crate::spoke::PROTOCOL
+            ),
+        );
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
+        let request = SpokeRequest::RenameTab {
+            tab: "w1:t1".into(),
+            label: "x [run_1]".into(),
+        };
+        let error = link
+            .call(request, false, CALL_TIMEOUT)
+            .await
+            .expect_err("an older spoke cannot rename");
+        assert_eq!(error.kind, "spoke_unsupported");
+        assert!(error.message.contains("`rename_tab`"), "{}", error.message);
+        assert!(error.message.contains("abc1234"), "{}", error.message);
+        assert!(!error.message.contains("herdr-tab-rename"));
     }
 
     #[tokio::test]
