@@ -45,7 +45,7 @@ writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Auth proj
 const binary=process.env.DROVER_BINARY??join(root,'target/debug/drover'),chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));assert(chrome);
 const port=await new Promise(resolve=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const n=s.address().port;s.close(()=>resolve(n));});}),origin=`http://127.0.0.1:${port}`;
 const env={...process.env,HOME:home,PATH:tools+':/usr/bin:/bin'};for(const k of ['HERDR_SESSION','HERDR_SOCKET_PATH','HERDR_MACHINE','OPENAI_API_KEY','CODEX_API_KEY','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN'])delete env[k];
-let lifecycle,browser,page,failed=false,dropConfirmation=false;const confirmations=[],errors=[],writes=[],blocked=[];
+let lifecycle,browser,page,failed=false,dropConfirmation=false,hold=null,abortRuns=false;const holdOverview=()=>{let release;hold=new Promise(r=>{release=r;});return()=>{hold=null;release();};};const confirmations=[],errors=[],writes=[],blocked=[];
 // Optional visual evidence of the real synthetic workflow, without changing its actions.
 const captureDesktopThemes=async(name,selectors)=>{
  const destination=process.env.DROVER_34_VISUAL_EVIDENCE;if(!destination)return;
@@ -57,7 +57,7 @@ try {
  lifecycle=await startSyntheticHub({binary:resolve(binary),stateDir:state,fixtureRoot:owned,listen:`127.0.0.1:${port}`,env});
  for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(origin+'/api/session')).ok)break;}catch{}assert(i<100&&lifecycle.child.exitCode===null,'owned hub startup');await new Promise(r=>setTimeout(r,100));}
  browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(String(e)));await page.setRequestInterception(true);
- page.on('request',guardRequest(errors,async request=>{if(request.method()==='POST')writes.push(new URL(request.url()).pathname);if(new URL(request.url()).pathname==='/api/authentication/confirm'&&request.method()==='POST'){
+ page.on('request',guardRequest(errors,async request=>{if(hold&&new URL(request.url()).pathname==='/api/overview')await hold;if(request.method()==='POST')writes.push(new URL(request.url()).pathname);if(abortRuns&&request.method()==='POST'&&new URL(request.url()).pathname==='/api/workstreams/w/runs')return request.respond({status:429,contentType:'application/json',body:JSON.stringify({error:'slow down'})});if(new URL(request.url()).pathname==='/api/authentication/confirm'&&request.method()==='POST'){
   confirmations.push(JSON.parse(request.postData()).confirmation_id);
   if(dropConfirmation){dropConfirmation=false;const response=await fetch(request.url(),{method:'POST',headers:request.headers(),body:request.postData()});assert(response.ok);await response.json();return request.abort('failed');}
  }await request.continue();}));
@@ -93,7 +93,7 @@ try {
   try{await page.emulateMediaFeatures([{name:'prefers-color-scheme',value:'light'}]);await shot('light');}finally{await page.emulateMediaFeatures([]);}
   assert(opened.visible);for(const label of ['Host / target','CLI / model','Checkout','Method / age','Probe context'])assert(opened.text.includes(label),label);if(prompt!==undefined)assert.equal(opened.prompt,prompt);
  };
- const launch=async()=>{await setValue(page,'[data-launch="w"] [data-key="cwd"]',owned);await setValue(page,'[data-launch="w"] [data-key="direct-prompt:w"]','Owned auth task');await page.focus('[data-launch="w"] button');await activate(page,'[data-launch="w"] button');await page.waitForSelector('#authentication-confirmation');};
+ const launch=async()=>{await setValue(page,'[data-launch="w"] [data-key="cwd"]',owned);await setValue(page,'[data-launch="w"] [data-key="direct-prompt:w"]','Owned auth task');await activate(page,'[data-launch="w"] button');await page.waitForSelector('#authentication-confirmation');};
  const attempt=async(path,body)=>{await page.evaluate((path,body)=>{window.authenticationAttempt=null;void post(path,body).then(value=>window.authenticationAttempt={ok:true,value}).catch(error=>window.authenticationAttempt={ok:false,error:error.message});},path,body);await page.waitForSelector('#authentication-confirmation');};
  const blockSignedOut=async(path,body)=>{const reply=page.waitForResponse(r=>new URL(r.url()).pathname==='/api'+path&&r.request().method()==='POST');await attempt(path,body);const response=await reply,value=await response.json();const row={path,status:response.status(),probe_status:value.authentication?.status,confirmation_id_present:typeof value.confirmation_id==='string',launch_anyway_present:!!(await page.$('[data-authentication-anyway]')),map_claim_present:readFileSync(mapTicket,'utf8').includes('Drover claim:')};blocked.push(row);if(process.env.DROVER_EVIDENCE_DIR){mkdirSync(process.env.DROVER_EVIDENCE_DIR,{recursive:true});writeFileSync(join(process.env.DROVER_EVIDENCE_DIR,'signed-out-admission-results.json'),JSON.stringify(blocked,null,2)+'\n');if(blocked.length===1)await page.screenshot({path:join(process.env.DROVER_EVIDENCE_DIR,'signed-out-blocked.png'),fullPage:true});}assert.equal(response.status(),400);assert.equal(value.authentication?.status,'signed_out');assert.equal(value.confirmation_id,null,'no opaque bypass ID for definitive signed-out');assert.match(await page.$eval('#authentication-confirmation',e=>e.innerText),/Signed out/);assert.equal(await page.$('[data-authentication-anyway]'),null,'known signed-out has no Launch anyway');if(blocked.length===1)await captureDesktopThemes('signed-out-blocked',['#authentication-confirmation pre','[data-authentication-cancel]']);await activate(page,'[data-authentication-cancel]');await page.waitForFunction(()=>window.authenticationAttempt!==null);};
  const cancelInconclusiveResume=async(path,body)=>{await attempt(path,body);assert.match(await page.$eval('#authentication-confirmation',e=>e.innerText),/Unable to determine/);assert(await page.$('[data-authentication-anyway]'));await activate(page,'[data-authentication-cancel]');await page.waitForFunction(()=>window.authenticationAttempt!==null);};
@@ -143,7 +143,87 @@ try {
  await page.evaluate(()=>go('ws:w'));await launch();writeFileSync(join(tools,'claude'),readFileSync(join(tools,'claude'),'utf8')+'\n# changed owned executable image\n');await activate(page,'[data-authentication-anyway]');await page.waitForFunction(()=>!document.querySelector('#authentication-confirmation'));await waitForRefusal(confirmations.at(-1));assert.equal((await page.evaluate(()=>api('/run-summaries/v1'))).runs.length,runsBeforeImage,'changed executable consent must not launch');
  if(resume){await attempt('/continuation-requests',{...resume,request_id:'auth-resume-unavailable-image'});assert.match(await page.$eval('#authentication-confirmation',e=>e.innerText),/CLI unavailable/);assert.equal(await page.$('[data-authentication-anyway]'),null,'unusable recorded image cannot be bypassed');await captureDesktopThemes('executable-unavailable-blocked',['#authentication-confirmation pre','[data-authentication-cancel]']);await activate(page,'[data-authentication-cancel]');await page.waitForFunction(()=>window.authenticationAttempt!==null);}
  // A stale refresh timeout is unknown, never a positive cached result.
- writeFileSync(mode,'slow');await page.evaluate(()=>api('/authentication/local?force=true'));await page.evaluate(()=>go('ws:w'));await launch();assert.match(await page.$eval('#authentication-confirmation',e=>e.innerText),/bound|Unable to determine/);await activate(page,'[data-authentication-cancel]');
+ writeFileSync(mode,'slow');await page.evaluate(()=>api('/authentication/local?force=true'));await page.evaluate(()=>go('ws:w'));await launch();assert.match(await page.$eval('#authentication-confirmation',e=>e.innerText),/bound|Unable to determine/);let releaseFirst=holdOverview();await activate(page,'[data-authentication-cancel]');
+
+ // 01/02 (launch click and focus). Real clicks; every assertion is on an observable outcome.
+ {const runs=()=>writes.filter(w=>w==='/api/workstreams/w/runs').length,settled=()=>page.waitForFunction(()=>actionBusy.size===0,{timeout:15000}),btn='[data-launch="w"] button',gone=()=>page.waitForFunction(()=>!document.querySelector('#authentication-confirmation'));
+  await gone();
+  const realClick=async sel=>{const at=await page.$eval(sel,e=>{const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};});await page.mouse.click(at.x,at.y);};
+  const until=async(f,what)=>{for(let i=0;!f();i++){assert(i<200,what);await new Promise(r=>setTimeout(r,25));}};
+  const onLaunchButton=()=>page.evaluate(()=>document.activeElement?.closest('form[data-launch="w"]')!==null&&document.activeElement.tagName==='BUTTON');
+  // The refresh after Cancel is held open (releaseFirst) while Launch is clicked again.
+  // 01: that click starts the launch (a POST is sent and the dialog reopens); it is not dropped.
+  let before=runs();await realClick(btn);
+  await page.waitForFunction(()=>document.querySelector('#authentication-confirmation'),{timeout:8000});
+  assert.equal(runs(),before+1,'a Launch click during the post-Cancel refresh sends the launch');
+  assert.equal(await page.evaluate(()=>lastLaunchOrigin),'w');
+  // Ownership: the first act's refresh ends while the second act is still running; the second keeps its busy hold and its origin.
+  releaseFirst();await page.waitForFunction(()=>refreshing===0);await page.evaluate(()=>new Promise(r=>setTimeout(r,0)));
+  assert.deepEqual(await page.evaluate(()=>[actionBusy.has('launch:w'),lastLaunchOrigin]),[true,'w'],'the first act ending does not release the second act key or origin');
+  // A keyless act does not overwrite the in-flight launch origin.
+  await page.evaluate(()=>act(async()=>{}));assert.equal(await page.evaluate(()=>lastLaunchOrigin),'w','a keyless act leaves the launch origin alone');
+  await activate(page,'[data-authentication-cancel]');await gone();
+  assert.equal(await page.evaluate(()=>lastLaunchOrigin),null,'the launch origin is cleared once consumed');
+  // 02: focus returns once to the launch button, survives a render, and a real dead-space click is not pulled back.
+  assert(await onLaunchButton(),'focus is on the launch button after the dialog closes');
+  await page.evaluate(()=>render());assert(await onLaunchButton(),'render keeps focus on the launch button');
+  await settled();
+  const dead=await page.$eval('[data-launch="w"]',f=>{const h=f.closest('fieldset').querySelector('h3').getBoundingClientRect();return {x:h.right-4,y:h.top+h.height/2};});
+  await page.mouse.click(dead.x,dead.y);
+  assert(await page.evaluate(()=>!document.activeElement?.closest('form[data-launch]')),'a real dead-space click moves focus off the launch button');
+  await page.evaluate(async()=>{render();await refresh(true);});
+  assert(await page.evaluate(()=>!document.activeElement?.closest('form[data-launch]')),'render and refresh do not pull focus back to the launch button after a dead-space click');
+  // 01 (unknown outcome): a lost launch reply keeps the key held; a second click sends no second POST and the notice stays until the action ends.
+  abortRuns=true;const releaseUnknown=holdOverview();before=runs();await realClick(btn);
+  await until(()=>runs()>before,'the first launch POST was sent');
+  await page.waitForFunction(()=>actionBusy.has('launch:w')&&refreshing>0);
+  await realClick(btn);
+  await page.waitForFunction(()=>/Still finishing the previous request/.test(document.getElementById('banner').textContent),{timeout:3000});
+  await page.evaluate(()=>render());
+  assert.match(await page.$eval('#banner',e=>e.textContent),/Still finishing the previous request/,'the busy notice persists across render until the action ends');
+  // An unrelated successful action does not clear the notice while the launch is still running.
+  await page.evaluate(()=>{window.unrelated=act(async()=>{},'x','delete:1');});
+  await page.waitForFunction(()=>refreshing>=2);
+  assert.match(await page.$eval('#banner',e=>e.textContent),/Still finishing the previous request/,'an unrelated action does not clear the busy notice');
+  assert.equal(runs(),before+1,'no second launch POST while the first outcome is unknown');
+  releaseUnknown();await page.evaluate(()=>window.unrelated);
+  await page.waitForFunction(()=>/Outcome unknown/.test(document.getElementById('banner').textContent),{timeout:8000});
+  assert.equal(runs(),before+1,'still exactly one launch POST');
+  abortRuns=false;await settled();
+  // 02 (fallback): when the opener and its launch form are gone, focus lands on the detail pane, with tabindex only while it holds focus.
+  await realClick(btn);await page.waitForSelector('#authentication-confirmation');
+  await page.evaluate(()=>document.querySelector('form[data-launch="w"]').remove());
+  await activate(page,'[data-authentication-cancel]');await gone();
+  assert(await page.evaluate(()=>document.activeElement===document.getElementById('detail')&&document.activeElement.getAttribute('tabindex')==='-1'),'focus falls back to the detail pane');
+  await page.evaluate(()=>document.activeElement.blur());
+  assert.equal(await page.$eval('#detail',e=>e.hasAttribute('tabindex')),false,'the transient tabindex is removed on blur');
+  await settled();
+  // The fallback leaves no tabindex or blur listener behind when #detail cannot take focus (hidden, as in the phone list layout).
+  await page.evaluate(()=>go('ws:w'));await page.waitForSelector(btn);
+  await realClick(btn);await page.waitForSelector('#authentication-confirmation');
+  await page.evaluate(()=>{document.querySelector('form[data-launch="w"]').remove();document.getElementById('detail').style.display='none';});
+  await activate(page,'[data-authentication-cancel]');await gone();
+  assert.equal(await page.$eval('#detail',e=>e.hasAttribute('tabindex')),false,'a fallback that could not focus leaves no tabindex behind');
+  await page.evaluate(()=>{document.getElementById('detail').style.display='';});await settled();
+  // A busy click's notice entry is dropped when the key is released early: the banner can clear again and the notice does not come back.
+  await page.evaluate(()=>go('ws:w'));await page.waitForFunction(()=>refreshing===0&&actionBusy.size===0);await launch();
+  await page.evaluate(()=>document.querySelector('[data-launch="w"] button').click());
+  assert.deepEqual(await page.evaluate(()=>[busyNotices.size,/Still finishing/.test(document.getElementById('banner').textContent)]),[1,true],'a click on the busy key shows the notice');
+  const releaseRefusal=holdOverview();
+  await activate(page,'[data-authentication-cancel]');await gone();
+  assert.equal(await page.evaluate(()=>busyNotices.size),0,'releasing the key early drops its notice entry');
+  releaseRefusal();await page.waitForFunction(()=>/Launch refused/.test(document.getElementById('banner').textContent)&&refreshing===0);
+  await page.evaluate(()=>act(async()=>{},'x','delete:2'));
+  assert.equal(await page.$eval('#banner',e=>e.textContent),'','the banner clears again after the refusal');
+  await page.evaluate(()=>act(async()=>{},'x','delete:3'));
+  assert.equal(await page.$eval('#banner',e=>e.textContent),'','no busy notice reappears with nothing in flight');
+  // A dialog opened from a non-launch control returns focus to that control and leaves another launch's origin alone.
+  await page.evaluate(()=>{const b=[...document.querySelectorAll('#detail button')].find(e=>!e.closest('form[data-launch]')&&e.offsetParent);b.id='other-opener';b.focus();lastLaunchOrigin='w';});
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'other-opener');
+  await attempt('/workstreams/w/runs',{agent_kind:null,cwd:owned,cli:null,host:null,prompt:'Owned auth task'});
+  await activate(page,'[data-authentication-cancel]');await gone();
+  assert.deepEqual(await page.evaluate(()=>[document.activeElement.id,lastLaunchOrigin]),['other-opener','w'],'a connected non-launch opener keeps focus and the in-flight launch origin survives');
+  await page.evaluate(()=>{lastLaunchOrigin=null;document.getElementById('other-opener').removeAttribute('id');});}
  writeFileSync(mode,'unknown');
  await page.evaluate(()=>go('settings:hub'));await page.waitForSelector('[data-authentication-check]');await activate(page,'[data-authentication-check]');await page.waitForSelector('[data-authentication-cli="opencode"]');assert.match(await page.$eval('[data-authentication-cli="opencode"]',e=>e.innerText),/Unable to determine/);assert.match(await page.$eval('[data-authentication-cli="codex"]',e=>e.innerText),/Unable to determine/);assert(!(await page.$eval('[data-authentication-panel]',e=>e.innerText)).includes('D26_PRIVATE_'));
  await page.setViewport({width:390,height:844});assert(await page.$eval('[data-authentication-panel]',e=>e.scrollWidth<=e.clientWidth));const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence){mkdirSync(evidence,{recursive:true});await page.screenshot({path:join(evidence,'authentication-phone.png'),fullPage:true});}

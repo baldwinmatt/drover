@@ -36,15 +36,29 @@ async function refresh(force) {
     } else connectionFailed(navigator.onLine?'hub':'browser'); } } finally {refreshing--;}
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden && !$('shell').hidden) void refresh(true);});
-const actionBusy = new Set();
+// Each act owns its busy key and launch origin through a token, so a call that released its key early cannot clear a newer call's hold.
+const actionBusy = new Map(), busyNotices = new Set();
+let launchOwner = null;
+const BUSY_NOTICE = 'Still finishing the previous request; try again when this message clears.';
 async function act(fn, refusal, key) {
   if(!mutationsAvailable()){showConnectionBlock();return false;}
-  if(key && actionBusy.has(key)) return false;
-  if(key) actionBusy.add(key);
+  // A click on a busy action is never silent: the notice stays until that action ends.
+  if(key && actionBusy.has(key)) {busyNotices.add(key);banner(BUSY_NOTICE,'warn');return false;}
+  const token = {}, owns = () => actionBusy.get(key) === token;
+  if(key) actionBusy.set(key, token);
+  if(key?.startsWith('launch:')) {lastLaunchOrigin = key.slice(7);launchOwner = token;}
   try {
-    try { await fn(); banner(''); } catch (err) { if (err.message === 'not authenticated'||err.mutationOutcome==='settled') return false; await refresh(true); banner(err.mutationOutcome==='unknown'?'Outcome unknown. The hub may have accepted this change. Nothing was resent. Read the current records or check the existing request before acting again. '+err.message:refusal + ': ' + err.message); return false; }
+    try { await fn(); if(!busyNotices.size) banner(''); } catch (err) {
+      if (err.message === 'not authenticated'||err.mutationOutcome==='settled') return false;
+      // Only a refusal known to have sent nothing (a canceled authentication review, a definitive 4xx) frees the key early; an unknown outcome keeps it held through the refresh.
+      if(key && err.definitive && err.mutationOutcome!=='unknown' && owns()) {actionBusy.delete(key);busyNotices.delete(key);}
+      await refresh(true); banner(err.mutationOutcome==='unknown'?'Outcome unknown. The hub may have accepted this change. Nothing was resent. Read the current records or check the existing request before acting again. '+err.message:refusal + ': ' + err.message); return false; }
     await refresh(true); return true;
-  } finally {if(key) actionBusy.delete(key);}
+  } finally {
+    if(key) {if(owns())actionBusy.delete(key);if(!actionBusy.has(key) && busyNotices.delete(key) && $('banner').textContent===BUSY_NOTICE)banner('');}
+    if(launchOwner === token) {launchOwner = null;lastLaunchOrigin = null;}
+    if(busyNotices.size && !$('banner').textContent)banner(BUSY_NOTICE,'warn');
+  }
 }
 
 // Diagnostic selection is navigation; it never saves settings or starts a run.
