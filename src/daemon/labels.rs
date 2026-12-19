@@ -6,21 +6,27 @@ mod tests;
 /// The most characters of a run's name shown in its Herdr tab label.
 const TAB_NAME_CHARS: usize = 48;
 
-/// A character a tab label must not carry: a control character or one of the
-/// common Unicode format characters (category Cf) that reorder or hide text.
-/// The set is spelled out so no Unicode table crate is needed, and it is not
-/// every Cf code point: the soft hyphen, the Arabic letter mark, the Mongolian
-/// vowel separator, zero-width characters and directional marks, bidi
-/// embeddings, overrides and isolates, the invisible operators and deprecated
-/// formatting characters, the byte order mark, the interlinear annotation marks
-/// and the tag characters. Not covered: the Arabic number and end-of-ayah marks
-/// (U+0600-0605, U+06DD), the Syriac abbreviation mark (U+070F) and similar.
+/// A character a tab label must not carry: a control character or a Unicode
+/// format character (category Cf) that reorders or hides text. The set is
+/// spelled out so no Unicode table crate is needed: the soft hyphen, the Arabic
+/// number signs and letter mark, the Syriac abbreviation mark, the Arabic
+/// extended marks, the Mongolian vowel separator, zero-width characters and
+/// directional marks, bidi embeddings, overrides and isolates, the invisible
+/// operators and deprecated formatting characters, the byte order mark, the
+/// interlinear annotation marks, the Kaithi and Egyptian hieroglyph format
+/// controls, the shorthand format controls, the musical symbol formatting
+/// characters and the tag characters.
 fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
                 | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
                 | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
@@ -29,31 +35,36 @@ fn invisible(c: char) -> bool {
                 | '\u{206A}'..='\u{206F}'
                 | '\u{FEFF}'
                 | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
                 | '\u{E0000}'..='\u{E007F}'
         )
 }
 
-/// The most characters removed after an escape's introducer. Beyond it the
-/// sequence is not one the terminal would act on, and removing more could eat
-/// the rest of the name.
+/// The most characters scanned for the terminator of a string escape (OSC,
+/// DCS, SOS, PM, APC). Beyond it the sequence is not one the terminal would act
+/// on, and removing more could eat the rest of the name. CSI and intermediate
+/// sequences have no such bound: they end at their final byte or at the first
+/// character that cannot belong to them.
 const MAX_ESCAPE_CHARS: usize = 32;
 
 /// The text without terminal escape sequences, so none of their parameters or
 /// payload is left behind as visible text: CSI (`ESC [` or the C1 `U+009B`,
 /// parameter and intermediate bytes, then a final byte), the string escapes
 /// OSC, DCS, SOS, PM and APC (`ESC ]`, `P`, `X`, `^`, `_` or their C1 forms, up
-/// to BEL or ST), and escapes with intermediates such as `ESC ( B`.
+/// to BEL or ST), escapes with intermediates such as `ESC ( B`, and bare
+/// two-byte escapes such as `ESC c`, `ESC 7`, `ESC =` and `ESC M`.
 ///
 /// What is not a complete escape is cut off, never swallowed whole:
 /// - A truncated or unterminated sequence costs only its introducer and what
 ///   was valid of it; the text after it stays.
-/// - A CSI or intermediate sequence whose parameters run past
-///   [`MAX_ESCAPE_CHARS`] loses the introducer and its first
-///   [`MAX_ESCAPE_CHARS`] parameter characters, and the rest of the parameters
-///   stays as visible text. A string escape with no terminator within that
-///   bound loses only its introducer, and its payload stays as text.
-/// - A bare two-byte escape with no intermediate (`ESC c`, `ESC 7`, `ESC =`,
-///   `ESC M`) loses only the `ESC`; its final character stays as text.
+/// - A CSI or intermediate sequence is consumed whole, however many parameter
+///   characters it has. A string escape with no terminator within
+///   [`MAX_ESCAPE_CHARS`] loses only its introducer, and its payload stays as
+///   text.
 fn without_terminal_escapes(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -68,6 +79,8 @@ fn without_terminal_escapes(text: &str) -> String {
                 Some('[') => ('[', i + 2),
                 Some(']' | 'P' | 'X' | '^' | '_') => (']', i + 2),
                 Some('\u{20}'..='\u{2f}') => ('(', i + 1),
+                // A bare two-byte escape (`ESC c`, `ESC 7`, `ESC =`, `ESC M`).
+                Some('\u{30}'..='\u{7e}') => ('\u{1b}', i + 2),
                 // A lone ESC, or one before a control or ordinary character.
                 _ => ('\u{1b}', i + 1),
             },
@@ -80,7 +93,7 @@ fn without_terminal_escapes(text: &str) -> String {
         let limit = (j + MAX_ESCAPE_CHARS).min(chars.len());
         match kind {
             '[' => {
-                while j < limit && ('\u{20}'..='\u{3f}').contains(&chars[j]) {
+                while j < chars.len() && ('\u{20}'..='\u{3f}').contains(&chars[j]) {
                     j += 1;
                 }
                 if j < chars.len() && ('\u{40}'..='\u{7e}').contains(&chars[j]) {
@@ -99,7 +112,7 @@ fn without_terminal_escapes(text: &str) -> String {
                 }
             }
             '(' => {
-                while j < limit && ('\u{20}'..='\u{2f}').contains(&chars[j]) {
+                while j < chars.len() && ('\u{20}'..='\u{2f}').contains(&chars[j]) {
                     j += 1;
                 }
                 if j < chars.len() && ('\u{30}'..='\u{7e}').contains(&chars[j]) {

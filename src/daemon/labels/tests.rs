@@ -23,9 +23,12 @@ fn a_tab_label_is_the_friendly_name_then_the_run_id_and_stays_bounded() {
         format!("Fix the bug [{}]", run.id)
     );
     // A whole CSI sequence goes (parameters, intermediates, final byte), in
-    // both the 7-bit and the C1 form; a lone ESC drops alone.
+    // both the 7-bit and the C1 form; a lone ESC (before a control character)
+    // drops alone.
     assert_eq!(
-        super::launch_tab_label(&named("a\u{1b}[1;38;5;196mb\u{1b}[2 qc\u{9b}0md\u{1b}e")),
+        super::launch_tab_label(&named(
+            "a\u{1b}[1;38;5;196mb\u{1b}[2 qc\u{9b}0md\u{1b}\u{7}e"
+        )),
         format!("abcde [{}]", run.id)
     );
     // Bidi controls, zero-width characters and the BOM go; the ID stays last.
@@ -99,12 +102,12 @@ fn tab_names_lose_every_escape_and_format_character_but_keep_the_text_after_a_br
     let far = format!("ab\u{1b}]{}\u{7}cd", "p".repeat(40));
     assert!(name(&far).ends_with("cd"), "{}", name(&far));
     assert!(name(&far).starts_with("ab"), "{}", name(&far));
-    // A parameter run longer than the bound is not swallowed whole.
+    // A CSI sequence is consumed whole however long its parameters run.
     let long = format!("a\u{1b}[{}mb", "1".repeat(100));
-    let kept = name(&long);
-    assert!(kept.starts_with("a111"), "{kept}");
-    assert_eq!(kept.chars().count(), 48);
-    assert!(label(&long).ends_with(&format!(" [{}]", run.id)));
+    assert_eq!(name(&long), "ab");
+    assert!(label(&long).starts_with("ab ["));
+    let intermediates = format!("a\u{1b}{}Bb", " ".repeat(40));
+    assert_eq!(name(&intermediates), "ab");
     // Format characters (category Cf) go, each of the added ranges once.
     assert_eq!(
         name("a\u{ad}b\u{61c}c\u{180e}d\u{200b}e\u{2060}f\u{2064}g\u{206a}h\u{206f}i\u{fff9}j\u{fffb}k\u{e0001}l\u{e007f}m\u{202a}n\u{2066}o"),
@@ -121,4 +124,57 @@ fn tab_names_lose_every_escape_and_format_character_but_keep_the_text_after_a_br
     let over = format!("\u{1b}[31m{}{}", "\u{e9}".repeat(49), "\u{200b}".repeat(10));
     assert_eq!(name(&over), format!("{}\u{2026}", "\u{e9}".repeat(47)));
     assert!(label(&over).ends_with(&format!(" [{}]", run.id)));
+}
+
+fn name_of(text: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    let ws = store.create_workstream(&project.id, "W").unwrap();
+    let mut run = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+    run.custom_name = Some(text.into());
+    super::tab_name(&run)
+}
+
+#[test]
+fn a_bare_two_byte_escape_is_dropped_completely() {
+    for escape in ["c", "7", "8", "=", ">", "M", "D", "E", "H", "\\"] {
+        assert_eq!(
+            name_of(&format!("a\u{1b}{escape}b")),
+            "ab",
+            "ESC {escape} keeps its final character"
+        );
+    }
+    // A lone ESC and one before a control character still drop alone.
+    assert_eq!(name_of("name\u{1b}"), "name");
+    assert_eq!(name_of("a\u{1b}\nb"), "a b");
+}
+
+#[test]
+fn a_format_character_outside_the_common_set_is_dropped() {
+    let all = [
+        '\u{0600}',
+        '\u{0605}',
+        '\u{06dd}',
+        '\u{070f}',
+        '\u{0890}',
+        '\u{0891}',
+        '\u{08e2}',
+        '\u{110bd}',
+        '\u{110cd}',
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{1bca0}',
+        '\u{1bca3}',
+        '\u{1d173}',
+        '\u{1d17a}',
+    ];
+    for c in all {
+        assert_eq!(
+            name_of(&format!("a{c}b")),
+            "ab",
+            "U+{:04X} survives",
+            c as u32
+        );
+    }
 }

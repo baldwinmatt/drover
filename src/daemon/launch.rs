@@ -675,24 +675,25 @@ impl Hub {
                 r.no_herdr_launch_attempt = no_herdr_launch_attempt;
             })
         };
+        // A resume continues a run whose first agent ran, so a refusal before
+        // anything reaches Herdr does not prove the run never started.
+        let is_resume = resume_request(&run).is_some();
+        let refuse = |detail: String| fail(detail, !is_resume);
         let herdr = match self.endpoint_for_run(&run) {
             Ok(h) => h,
-            Err(e) => return fail(format!("{e:#}"), true),
+            Err(e) => return refuse(format!("{e:#}")),
         };
         let remote = matches!(herdr, Herdr::Remote(_));
         let (workspace, grouping_note) = match self.workspace_placement(&run, &herdr).await {
             Placement::Workspace(id) => (id, String::new()),
-            Placement::Refused(reason) => return fail(reason, true),
+            Placement::Refused(reason) => return refuse(reason),
             Placement::Ungrouped(reason) => {
                 let workspace = match herdr.panes().await {
                     Ok(p) => p.into_iter().find_map(|p| p.workspace_id),
-                    Err(e) => return fail(format!("Herdr unavailable: {}", e.message), true),
+                    Err(e) => return refuse(format!("Herdr unavailable: {}", e.message)),
                 };
                 let Some(workspace) = workspace else {
-                    return fail(
-                        "the Herdr session has no workspace to launch into".into(),
-                        true,
-                    );
+                    return refuse("the Herdr session has no workspace to launch into".into());
                 };
                 (
                     workspace,
@@ -704,10 +705,10 @@ impl Hub {
             match herdr.prepare_run(&run).await {
                 Ok(args) => (args, Vec::new()),
                 Err(e) => {
-                    return fail(
-                        format!("could not prepare execution-host MCP: {}", e.message),
-                        true,
-                    )
+                    return refuse(format!(
+                        "could not prepare execution-host MCP: {}",
+                        e.message
+                    ))
                 }
             }
         } else {
@@ -718,7 +719,7 @@ impl Hub {
                 &run,
             ) {
                 Ok(setup) => setup,
-                Err(e) => return fail(format!("could not prepare MCP configuration: {e:#}"), true),
+                Err(e) => return refuse(format!("could not prepare MCP configuration: {e:#}")),
             }
         };
         if let Some(settings) = &run.launch {
@@ -766,14 +767,13 @@ impl Hub {
                     crate::herdr::LAUNCH_LINE_BUDGET
                 ),
             };
-            return fail(detail, true);
+            return refuse(detail);
         }
         let label = continuation_label(&run);
         // Recorded before the request: the name can change before an
         // unconfirmed create is looked up, and the lookup must use this label.
         // A label that cannot be saved refuses the launch, as after a lost
         // reply and a hub restart the tab would be looked up under another label.
-        let is_resume = resume_request(&run).is_some();
         let recorded = {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let before = store
@@ -802,11 +802,9 @@ impl Hub {
             saved
         };
         if let Err(e) = recorded {
-            return fail(
-                format!("the run state could not be saved ({e:#}); nothing was sent to Herdr"),
-                // A resume continues a run whose first agent did run.
-                !is_resume,
-            );
+            return refuse(format!(
+                "the run state could not be saved ({e:#}); nothing was sent to Herdr"
+            ));
         }
         let tab = match herdr
             .create_tab(

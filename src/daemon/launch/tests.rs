@@ -592,3 +592,239 @@ async fn live_herdr_workspace_proof() {
         String::from_utf8_lossy(&deleted.stdout)
     );
 }
+
+// ---- pre-Herdr refusals of a resume never prove the run never started ----
+
+/// A stored run: the first agent ran (it has a conversation), and for a resume
+/// its latest continuation is a resume request.
+fn refusal_case(hub: &Hub, resume: bool, edit: impl FnOnce(&mut Run)) -> Run {
+    let mut store = hub.store.lock().unwrap();
+    let project = store.create_project("P").unwrap();
+    let ws = store.create_workstream(&project.id, "W").unwrap();
+    let run = store.create_run(&ws.id, "claude", "/tmp", "none").unwrap();
+    store
+        .update_run(&run.id, |r| {
+            r.agent_session = Some("first-agent".into());
+            if resume {
+                r.continuations.push(
+                    serde_json::from_value(serde_json::json!({
+                        "request_id": "resume-1",
+                        "preview": {
+                            "action": "resume",
+                            "run_id": r.id,
+                            "settings": {
+                                "workflow_id": "", "workflow_revision": 0, "workflow_name": "",
+                                "host": "local", "cwd": "/tmp", "cli": "claude", "model": null,
+                                "instructions": "", "prompt": "", "final_prompt": ""
+                            },
+                            "target": {"backend": "tui", "session": "none", "socket": null, "machine": null},
+                            "spoke_id": null, "exited_ms": null, "native_session": null, "method": ""
+                        },
+                        "result_run_id": r.id,
+                        "at_ms": 1,
+                        "previous_pane": null, "previous_terminal": null,
+                        "previous_completed_ms": null,
+                        "previous_reported_status": null, "previous_reported_ms": null
+                    }))
+                    .unwrap(),
+                );
+            }
+            edit(r);
+        })
+        .unwrap();
+    store
+        .data
+        .runs
+        .iter()
+        .find(|r| r.id == run.id)
+        .unwrap()
+        .clone()
+}
+
+/// Launches a fresh run and a resume of one, each refused before anything
+/// reaches Herdr for the same reason. The fresh one is proven never started; the
+/// resume is not, because its first agent ran.
+async fn assert_refusal_proof(hub: &Hub, reason: &str, edit: impl Fn(&mut Run)) {
+    for resume in [false, true] {
+        let run = refusal_case(hub, resume, &edit);
+        hub.start_launch(run.clone()).await;
+        let after = hub.recorded_run(&run.id).unwrap();
+        assert_eq!(
+            after.status,
+            RunStatus::Failed,
+            "{reason}: {}",
+            after.detail
+        );
+        assert!(
+            after.detail.contains(reason),
+            "expected {reason:?} in {:?}",
+            after.detail
+        );
+        assert_eq!(
+            after.proven_never_started(),
+            !resume,
+            "{reason}: resume={resume}: a refused resume must not prove its first agent never ran"
+        );
+    }
+}
+
+fn herdr_script(dir: &std::path::Path, snapshot: &str) -> HerdrClient {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("herdr");
+    std::fs::write(&bin, format!("#!/bin/sh\necho '{snapshot}'\n")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    HerdrClient::fixture_script(&bin, "none")
+}
+
+#[tokio::test]
+async fn a_resume_refused_for_an_unusable_endpoint_is_not_proven_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    assert_refusal_proof(&hub, "unknown host", |r| r.host = "unconfigured".into()).await;
+}
+
+#[tokio::test]
+async fn a_resume_refused_by_workspace_placement_is_not_proven_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    // The Herdr binary does not exist, so placement refuses the launch.
+    let hub = hub(dir.path());
+    assert_refusal_proof(&hub, "Herdr unavailable", |_| {}).await;
+}
+
+#[tokio::test]
+async fn a_resume_refused_with_panes_unavailable_is_not_proven_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    // No workstream: placement is ungrouped and the pane list is needed.
+    assert_refusal_proof(&hub, "Herdr unavailable", |r| {
+        r.workstream_id = "workstream_gone".into()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_resume_refused_for_no_workspace_is_not_proven_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = hub(dir.path());
+    Arc::get_mut(&mut hub).unwrap().herdr = herdr_script(dir.path(), r#"{"panes":[]}"#);
+    assert_refusal_proof(&hub, "no workspace to launch into", |r| {
+        r.workstream_id = "workstream_gone".into()
+    })
+    .await;
+}
+
+const ONE_WORKSPACE: &str = r#"{"panes":[{"pane_id":"p0","workspace_id":"w1"}]}"#;
+
+#[tokio::test]
+async fn a_resume_refused_for_mcp_setup_is_not_proven_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = hub(dir.path());
+    {
+        let hub = Arc::get_mut(&mut hub).unwrap();
+        hub.herdr = herdr_script(dir.path(), ONE_WORKSPACE);
+        // A regular file where the MCP directory must be created.
+        std::fs::write(dir.path().join("mcp"), "not a directory").unwrap();
+    }
+    assert_refusal_proof(&hub, "could not prepare MCP configuration", |r| {
+        r.workstream_id = "workstream_gone".into()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_resume_refused_for_a_launch_line_over_the_limit_is_not_proven_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = hub(dir.path());
+    Arc::get_mut(&mut hub).unwrap().herdr = herdr_script(dir.path(), ONE_WORKSPACE);
+    assert_refusal_proof(&hub, "over the", |r| {
+        r.workstream_id = "workstream_gone".into();
+        r.launch = Some(crate::workflow::EffectiveLaunch {
+            agent_kind: Default::default(),
+            workstream_id: "workstream_gone".into(),
+            workflow_id: "frozen".into(),
+            workflow_revision: 1,
+            workflow_name: "F".into(),
+            host: LOCAL_HOST.into(),
+            cwd: "/tmp".into(),
+            cli: "claude".into(),
+            model: Some("m".repeat(200_000)),
+            instructions: String::new(),
+            prompt: "task".into(),
+            final_prompt: "task".into(),
+        });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_resume_refused_by_remote_mcp_preparation_is_not_proven_never_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    // A synthetic spoke: it answers the hello, lists one workspace, and refuses prepare_run.
+    let ssh = dir.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+ case "$line" in
+ *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"spoke-1","herdr_session":"remote","herdr_target":{{"backend":"tui","session":"remote","socket":null,"machine":null}}}}}}' ;;
+ *'"op":"panes"'*) printf '%s\n' '{{"ok":true,"data":[{{"pane_id":"p0","workspace_id":"w1","tab_id":null,"terminal_id":null,"focused":false,"agent_status":null,"agent":null,"agent_session":null,"cwd":null}}]}}' ;;
+ *'"op":"prepare_run"'*) printf '%s\n' '{{"ok":false,"error":{{"kind":"synthetic","message":"synthetic prepare failure"}}}}' ;;
+ *) printf '%s\n' '{{"ok":true,"data":null}}' ;;
+ esac
+done
+"#,
+            crate::spoke::PROTOCOL
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let target = crate::herdr::HerdrTarget::tui("remote");
+    {
+        let mut store = hub.store.lock().unwrap();
+        store.data.hosts.push(crate::state::HostRecord {
+            id: "far".into(),
+            target: "unused".into(),
+            spoke_id: Some("spoke-1".into()),
+            link_status: None,
+            herdr_target: Some(target.clone()),
+        });
+    }
+    let status = crate::host::LinkStatus {
+        herdr_target: Some(target.clone()),
+        state: crate::host::HostState::Connected,
+        detail: String::new(),
+        spoke_id: Some("spoke-1".into()),
+        herdr_session: Some("remote".into()),
+        last_seen_ms: Some(1),
+        down_since_ms: None,
+        outage: 0,
+        dismissed_outage: None,
+    };
+    hub.remotes.lock().unwrap().insert(
+        "far".into(),
+        crate::host::Link::new(
+            crate::host::RemoteConfig {
+                id: "far".into(),
+                target: "unused".into(),
+                ssh_bin: ssh.to_string_lossy().into_owned(),
+                remote_drover: "unused".into(),
+                spoke_socket: None,
+            },
+            Some("spoke-1".into()),
+            Some(status),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        ),
+    );
+    assert_refusal_proof(&hub, "could not prepare execution-host MCP", |r| {
+        r.host = "far".into();
+        r.spoke_id = Some("spoke-1".into());
+        r.herdr_target = Some(target.clone());
+        r.herdr_session = "remote".into();
+        r.workstream_id = "workstream_gone".into();
+    })
+    .await;
+}
