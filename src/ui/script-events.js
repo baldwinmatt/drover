@@ -2,7 +2,6 @@
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
-  clearTransientBanner(e.target);
   if((t=c('[data-scroll-section]'))) {const section=$(t.dataset.scrollSection);section?.scrollIntoView({block:'start'});section?.querySelector('input,select,textarea')?.focus({preventScroll:true});return;}
   if(c('[data-cancel-continuation]')){continuationPreview=null;return render();}
   if((t=c('[data-preview-continuation]'))){const id=t.dataset.previewContinuation,action=t.dataset.action;return act(async()=>{const value=await post('/runs/'+encodeURIComponent(id)+'/continuations/preview',{action});continuationPreview={request_id:crypto.randomUUID(),expected:value.continuation_preview};},'Continuation preview refused');}

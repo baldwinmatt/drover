@@ -1184,7 +1184,7 @@ pub struct Fix {
     /// (the PATH refresh: uninstall, then install).
     pub then: Option<Vec<String>>,
     /// State directory to re-probe when the first command fails, to learn
-    /// whether the service is still installed.
+    /// whether the service is known to be gone.
     pub recheck: Option<crate::paths::Layout>,
 }
 impl Fix {
@@ -1274,7 +1274,9 @@ pub trait RefreshProbe {
         &self,
         layout: &crate::paths::Layout,
     ) -> impl std::future::Future<Output = Option<String>> + Send;
-    /// Whether a service installation still exists for this state directory.
+    /// Whether the service installation is not known to be gone for this state
+    /// directory: `false` only when its absence is verified, so an installation
+    /// that cannot be verified reads as `true`.
     fn installed(
         &self,
         layout: &crate::paths::Layout,

@@ -199,15 +199,29 @@ function banner(msg, tone, hint) {
   $('banner-dismiss').hidden = !msg || t === 'bad';
   $('banner-more').hidden = !h && $('banner-dismiss').hidden;
 }
-// Dismiss hides the button that had focus, so focus moves to the detail pane rather than the body.
-$('banner-dismiss').addEventListener('click', () => { banner(''); const d = $('detail'); if (d) { d.tabIndex = -1; d.focus({ preventScroll: true }); } });
-// The owner's next click clears an amber or blue banner. Red persists until settled, the busy
-// notice stays until its action ends, and Dismiss does its own clearing.
+// Dismiss hides the button that had focus, so focus moves to the detail pane, or to the list
+// where the detail pane is hidden (phone layout), rather than the body. tabindex is only
+// held while the pane has focus.
+function focusAfterDismiss() {
+  for (const target of [$('detail'), $('rail')]) {
+    if (!target) continue;
+    target.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) { target.addEventListener('blur', () => target.removeAttribute('tabindex'), { once: true }); return; }
+    target.removeAttribute('tabindex');
+  }
+}
+$('banner-dismiss').addEventListener('click', () => { banner(''); focusAfterDismiss(); });
+// The owner's next click clears an amber or blue banner. It runs in the capture phase, before
+// any handler of the same click, so a banner that click itself raises (Cancel on the auth review)
+// is never cleared. Red persists until settled, the busy notice stays until its action ends, and
+// clicks inside the banner (selecting or copying it) and its Dismiss do not clear it.
 function clearTransientBanner(target) {
   const el = $('banner');
-  if (el.hidden || el.dataset.tone === 'bad' || el.textContent === BUSY_NOTICE || $('banner-more').contains(target)) return;
+  if (el.hidden || el.dataset.tone === 'bad' || el.textContent === BUSY_NOTICE || el.contains(target) || $('banner-more').contains(target)) return;
   banner('');
 }
+document.addEventListener('click', e => clearTransientBanner(e.target), true);
 
 const PRIORITIES = ['now', 'next', 'later', 'parked'];
 const byPriority = (a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);

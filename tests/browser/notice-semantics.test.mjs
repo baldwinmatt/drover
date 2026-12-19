@@ -39,8 +39,25 @@ try {
  // Dismiss clears an amber banner and its hint; a red banner has no usable Dismiss.
  await show(canceled);await page.click('#banner-dismiss');b=await read();assert.equal(b.hidden,true);assert.equal(b.text,'');assert.equal(b.hint,'');assert.equal(b.tone,null);assert.equal(b.dismissHidden,true);
  await show('Outcome unknown. x');assert.equal((await read()).dismissHidden,true);
+ // A REAL click on the auth review's Cancel: the dialog closes and its catch sets the blue banner
+ // inside the same click (microtasks drain between the button handler and the document listener), so
+ // clearing a banner that this click itself raised would hide the cancel notice.
+ await show('');await page.evaluate(()=>{const base={host:'local',target:{backend:'tui',session:'demo',socket:null,machine:null},context:'synthetic',observed_ms:Date.now(),method:'synthetic',login_command:'claude auth login',status:'signed_in'};void reviewAuthentication({error:'CLI reported signed in',operation:'Start a new direct conversation',confirmation_id:'synthetic-cancel',authentication:base,preview:{cli:'claude',model:null,cwd:'/synthetic',final_prompt:'Synthetic task'}}).catch(error=>{banner('Launch refused: '+error.message);});});
+ await page.waitForSelector('#authentication-confirmation');
+ {const at=await page.evaluate(()=>{const r=document.querySelector('[data-authentication-cancel]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};});await page.mouse.click(at.x,at.y);}
+ await page.waitForFunction(()=>!document.querySelector('#authentication-confirmation'));await pause(300);
+ b=await read();assert.equal(b.hidden,false,'a real click on Cancel keeps its own Launch canceled banner');assert.match(b.text,/Launch canceled/);assert.equal(b.tone,'info');await show('');
+ // Selecting or copying the message inside the banner does not clear it.
+ await show(canceled);await page.click('#banner');b=await read();assert.equal(b.hidden,false,'a click inside the banner keeps it');await show('');
  // Dismiss hands focus to the detail pane instead of dropping it to the body.
  await show(canceled);await page.click('#banner-dismiss');assert.equal(await page.evaluate(()=>document.activeElement?.id),'detail','focus after Dismiss');
+ assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('tabindex')),'-1','tabindex is held while the pane has focus');
+ await page.evaluate(()=>document.activeElement.blur());assert.equal(await page.$eval('#detail',e=>e.hasAttribute('tabindex')),false,'tabindex is removed on blur');
+ // Phone layout: #detail is hidden in list mode, so focus falls back to the list instead of the body.
+ await page.setViewport({width:600,height:800});await page.evaluate(()=>{$('shell').dataset.m='list';});assert.equal(await page.$eval('#detail',e=>getComputedStyle(e).display),'none','the phone list layout hides #detail');
+ await show(canceled);await page.click('#banner-dismiss');assert.equal(await page.evaluate(()=>document.activeElement?.id),'rail','focus falls back to the list on a phone');
+ await page.evaluate(()=>document.activeElement.blur());assert.equal(await page.$eval('#rail',e=>e.hasAttribute('tabindex')),false);
+ await page.setViewport({width:800,height:600});await page.evaluate(()=>{$('shell').dataset.m='detail';});
  // The owner's next click clears an amber or blue banner; red persists, and so does the busy notice.
  await show(canceled);await page.evaluate(()=>document.body.click());b=await read();assert.equal(b.hidden,true,'blue banner clears on the next click');assert.equal(b.tone,null);
  await show('Something odd','warn','Try again later.');await page.evaluate(()=>document.body.click());b=await read();assert.equal(b.hidden,true,'amber banner clears on the next click');assert.equal(b.hint,'');
