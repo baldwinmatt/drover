@@ -194,6 +194,13 @@ async function loadControls(id) {
  catch(error){controlViews.set(id,{error:error.message,read_ms:Date.now()});}
  finally{controlReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
 }
+// A cleared conversation: the archived run names its replacement, the new run its predecessor.
+function replacementNote(r) {
+ const link=id=>runReferenceLink(id);
+ if(r.replaced_by)return `<p data-conversation-replaced="${esc(r.replaced_by)}">Conversation replaced by ${link(r.replaced_by)}. This run is archived; its questions, approvals and ticket claims stay recorded here.</p>`;
+ if(r.replaces)return `<p class="muted" data-replaces-run="${esc(r.replaces)}">Continues in this pane after ${link(r.replaces)} was cleared.</p>`;
+ return '';
+}
 function exitClosureNote(r) {
  const c=r.exit_closure;if(!c)return '';
  const pane=c.pane==='closed'?'Pane closed after a verified Exit.':c.pane==='failed'?'Pane still open: close it in Herdr. Drover does not retry.':'Pane close was attempted and its result is unknown: check Herdr. Drover does not retry.';

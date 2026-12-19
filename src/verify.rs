@@ -34,6 +34,10 @@ pub struct Verification {
     /// even if the conversation inside changed: showing a pane sends no input.
     #[serde(default)]
     pub focusable: bool,
+    /// The pane, terminal and CLI match but the conversation id differs. The
+    /// one fact [`cleared_conversation`] may act on.
+    #[serde(default)]
+    pub conversation_changed: bool,
 }
 
 fn v(state: VerificationState, reason: &str) -> Verification {
@@ -43,6 +47,7 @@ fn v(state: VerificationState, reason: &str) -> Verification {
         terminal_absent: false,
         controls: Vec::new(),
         focusable: false,
+        conversation_changed: false,
     }
 }
 
@@ -74,6 +79,7 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
             terminal_absent: false,
             controls: vec!["focus".into()],
             focusable: true,
+            conversation_changed: false,
         },
     }
 }
@@ -168,6 +174,7 @@ pub fn matching_instance<'a>(
             Some(_) => {
                 return Err(Verification {
                     focusable: true,
+                    conversation_changed: true,
                     ..v(Reused, "the pane now holds a different agent session")
                 })
             }
@@ -175,6 +182,35 @@ pub fn matching_instance<'a>(
         }
     }
     Ok(live)
+}
+
+/// The live pane when a launched or adopted Claude Code run still owns its
+/// recorded pane, terminal and CLI on this host but the pane now reports a new
+/// conversation (the owner ran `/clear`). Any other mismatch, another CLI, a
+/// remote host, an exited or archived run is `None` and keeps its present reason.
+pub fn cleared_conversation<'a>(
+    run: &Run,
+    panes: &'a [Pane],
+    server_session: &str,
+) -> Option<&'a Pane> {
+    if run.host != crate::state::LOCAL_HOST
+        || run.cli != "claude"
+        || run.status != RunStatus::Running
+        || run.exited_ms.is_some()
+        || run.archived_ms.is_some()
+    {
+        return None;
+    }
+    let changed = matching_instance(run, panes, server_session)
+        .err()
+        .is_some_and(|why| why.conversation_changed);
+    changed
+        .then(|| {
+            panes
+                .iter()
+                .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+        })
+        .flatten()
 }
 
 pub fn unchecked(why: &str) -> Verification {
@@ -199,6 +235,8 @@ mod tests {
             native_approval_pending: false,
             exited_approval_dismissed_ms: None,
             archive_cascade: None,
+            replaced_by: None,
+            replaces: None,
             control_actions: Vec::new(),
             exited_ms: None,
             archived_ms: None,

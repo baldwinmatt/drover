@@ -76,3 +76,12 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing ru
 **Request IDs.** A terminal record that was pruned (see Privacy) no longer deduplicates its request ID, so a very late retry of an old ID would queue again. The browser mints a new ID after every definitive result, so this does not arise in normal use.
 
 Not part of this release: agent messaging, wakes, handoffs, discovery and watchers.
+
+## A cleared conversation is adopted in place
+
+When a local Claude Code run keeps its recorded pane, terminal and CLI but the pane reports a new conversation id (the owner ran `/clear` or started a new conversation), Drover treats it as the same pane starting a new conversation ([ADR 0006](adr/0006-a-cleared-conversation-is-adopted-in-place.md)). In one saved change it archives the old run and creates a new adopted run in the same workstream with the same agent kind, linked both ways. The archived run shows "Conversation replaced by" the new run; the new run names its predecessor and offers **Focus pane**. The hub records one `run_replaced` ledger event with both run ids, the pane and both conversation ids, never pane contents.
+
+- The old run's open questions, approvals, saved answers and ticket claims stay recorded on it; nothing is resolved, released or edited in a map. They do not block the archive: that conversation can never answer or resume them. This is a hub-initiated archive, so it is not an [Archive warning](archive-and-delete.md) the owner confirms.
+- Only Claude Code, only local, only with the same terminal. A changed terminal, Codex, OpenCode, a remote host, an exited or archived run, or a pane another live run already tracks keeps today's refusal and reason. Nothing is adopted twice, and a restart or repeated polls change nothing. If the save fails neither change is kept and the next observation tries again.
+- The new run has no Drover MCP bridge reports of its own, and Exit works on it only when its own process proof exists.
+- A late MCP status or artifact report that still carries the old run's identity is accepted and recorded on the archived run without restoring it. A late question is refused with "Restore the archived run before asking questions".

@@ -65,6 +65,7 @@ impl Hub {
                 terminal_absent: false,
                 controls: Vec::new(),
                 focusable: false,
+                conversation_changed: false,
             },
             Ok(endpoint) => match panes {
                 Ok(_) => verify(&run, presence.as_ref().unwrap(), &endpoint.session()),
@@ -177,6 +178,33 @@ impl Hub {
             Identity::of(&current, String::new()) == Identity::of(expected, String::new()),
             "Run identity changed during native observation"
         );
+        // The owner cleared the conversation in a pane Drover owns: the same
+        // pane, terminal and CLI now run a new conversation. Archive this run
+        // and adopt the new one in one saved change. Only an observation that
+        // may record state does this; a GET never does.
+        if may_record_exit {
+            if let (Some(endpoint), Ok(live)) = (&endpoint, panes) {
+                if self
+                    .validate_recorded_endpoint(&store.data, &current)
+                    .is_ok()
+                {
+                    if let Some(pane) =
+                        crate::verify::cleared_conversation(&current, live, &endpoint.session())
+                    {
+                        let tracked = store.data.runs.iter().any(|r| {
+                            r.id != current.id
+                                && r.archived_ms.is_none()
+                                && r.exited_ms.is_none()
+                                && tracks_local_pane(r, pane, &self.herdr.session)
+                        });
+                        if !tracked {
+                            let (old, _new) = store.replace_conversation(&current.id, pane)?;
+                            return Ok(old);
+                        }
+                    }
+                }
+            }
+        }
         let observation = endpoint
             .filter(|_| {
                 self.validate_recorded_endpoint(&store.data, &current)

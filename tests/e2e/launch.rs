@@ -957,17 +957,6 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     assert_eq!(st, 400);
     assert!(v["error"].as_str().unwrap().contains("refused"), "{v}");
 
-    // Same terminal and CLI but a different agent conversation: still reused
-    // with no controls, but focusable (ADR 0006). Showing a pane sends no input.
-    write_pane_snapshot(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
-    let rv = run_view(&h2, &cookie2, &id);
-    assert_eq!(rv["verification"]["state"], "reused");
-    assert_eq!(rv["verification"]["controls"], serde_json::json!([]));
-    assert_eq!(
-        post(&h2, &cookie2, &format!("/api/runs/{id}/focus"), "").0,
-        200
-    );
-
     // The agent left the pane: unverified. The pane vanished: gone.
     write_pane_snapshot(&panes, snapshot("term_a", "sess-1", "codex")).unwrap();
     assert_eq!(
@@ -987,11 +976,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
         .unwrap()
         .matches("agent focus")
         .count();
-    assert_eq!(
-        before + 1,
-        after,
-        "only the focusable same-terminal pane reaches Herdr; refused focuses must not"
-    );
+    assert_eq!(before, after, "refused focuses never reach Herdr");
 
     // Once the old pane is reused, the new occupant can be adopted as its own run.
     write_pane_snapshot(&panes, snapshot("term_other", "sess-9", "claude")).unwrap();
@@ -999,6 +984,71 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     let (st, v) = post(&h2, &cookie2, &ws2, r#"{"pane_id":"w1:p1"}"#);
     assert_eq!(st, 200, "{v}");
     assert_ne!(v["run"]["id"], id.as_str());
+}
+
+/// ADR 0006: the same pane, terminal and CLI on a new conversation is adopted
+/// in place; the old run is archived and linked, and nothing is repeated.
+#[test]
+fn a_cleared_conversation_is_adopted_in_place_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let panes = dir.path().join("panes.json");
+    write_pane_snapshot(&panes, snapshot("term_a", "sess-1", "claude")).unwrap();
+    let env = [
+        ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+        ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+    ];
+    let mut h = start_with(dir.path(), "demo", &env);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (st, v) = post(
+        &h,
+        &cookie,
+        &format!("/api/workstreams/{ws}/adopt"),
+        r#"{"pane_id":"w1:p1"}"#,
+    );
+    assert_eq!(st, 200, "{v}");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+
+    write_pane_snapshot(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
+    let mut next = serde_json::Value::Null;
+    for _ in 0..150 {
+        let old = run_view(&h, &cookie, &id);
+        if let Some(n) = old["replaced_by"].as_str() {
+            assert!(old["archived_ms"].is_number(), "{old}");
+            next = run_view(&h, &cookie, n);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(next["replaces"], id.as_str(), "the old run was replaced");
+    assert_eq!(next["workstream_id"], ws.as_str());
+    assert_eq!(next["adopted"], true);
+    assert_eq!(next["agent_session"], "sess-2");
+    assert_eq!(next["verification"]["state"], "verified");
+    assert_eq!(
+        next["verification"]["controls"],
+        serde_json::json!(["focus"])
+    );
+    let next_id = next["id"].as_str().unwrap().to_string();
+
+    // A hub restart finds both runs, replaces nothing again and adds no run.
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    let h2 = start_with(dir.path(), "demo", &env);
+    let cookie2 = login(&h2);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        run_view(&h2, &cookie2, &id)["replaced_by"],
+        next_id.as_str()
+    );
+    let runs = get(&h2, &cookie2, "/api/run-summaries/v1")["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 2, "{runs}");
+    let log = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !log.contains("pane close"),
+        "the replacement closes no pane"
+    );
 }
 
 #[test]

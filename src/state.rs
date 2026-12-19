@@ -267,6 +267,13 @@ pub struct Run {
     pub exited_approval_dismissed_ms: Option<u64>,
     #[serde(default)]
     pub archive_cascade: Option<String>,
+    /// The run that adopted this run's pane when its conversation was cleared.
+    /// Set together with the archive; Restore leaves it as history.
+    #[serde(default)]
+    pub replaced_by: Option<String>,
+    /// The run this one replaced: the previous conversation in the same pane.
+    #[serde(default)]
+    pub replaces: Option<String>,
     #[serde(default)]
     pub control_actions: Vec<crate::run_controls::Attempt>,
     #[serde(default)]
@@ -1767,6 +1774,8 @@ impl Store {
             native_approval_pending: false,
             exited_approval_dismissed_ms: None,
             archive_cascade: None,
+            replaced_by: None,
+            replaces: None,
             control_actions: Vec::new(),
             exited_ms: None,
             archived_ms: None,
@@ -2306,6 +2315,62 @@ impl Store {
             }
             this.save()?;
             Ok(this.data.runs[i].clone())
+        })
+    }
+
+    /// A cleared conversation: archive `old_id` and adopt the pane's new
+    /// conversation as a new run in the same workstream and kind, linked both
+    /// ways, in one saved change. If the save fails neither change is kept.
+    /// Open questions, approvals, claims and history stay on the archived run;
+    /// no blocker applies because that conversation can never resume.
+    pub fn replace_conversation(
+        &mut self,
+        old_id: &str,
+        pane: &crate::herdr::Pane,
+    ) -> Result<(Run, Run)> {
+        let old = self
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == old_id)
+            .cloned()
+            .context("unknown run")?;
+        anyhow::ensure!(
+            old.archived_ms.is_none() && old.exited_ms.is_none() && old.replaced_by.is_none(),
+            "run {old_id} is already closed or replaced"
+        );
+        self.transaction(|this| {
+            let mut run = this.build_run(
+                &old.workstream_id,
+                &old.cli,
+                pane.cwd.as_deref().unwrap_or(&old.cwd),
+                &old.herdr_session,
+                None,
+            )?;
+            run.agent_kind = old.agent_kind;
+            run.status = RunStatus::Running;
+            run.detail = "Adopted a cleared conversation".into();
+            run.adopted = true;
+            run.herdr_target = old.herdr_target.clone();
+            run.pane_id = old.pane_id.clone();
+            run.terminal_id = old.terminal_id.clone();
+            run.agent_session = pane.agent_session.clone();
+            run.replaces = Some(old.id.clone());
+            run.kind_number = this.allocate_kind_number(&run.workstream_id, run.agent_kind)?;
+            let new_id = run.id.clone();
+            let i = this
+                .data
+                .runs
+                .iter()
+                .position(|r| r.id == old_id)
+                .context("unknown run")?;
+            this.data.runs[i].archived_ms = Some(now_ms());
+            this.data.runs[i].archive_cascade = None;
+            this.data.runs[i].replaced_by = Some(new_id);
+            this.data.unverified_archives.remove(old_id);
+            this.data.runs.push(run.clone());
+            this.save()?;
+            Ok((this.data.runs[i].clone(), run))
         })
     }
 

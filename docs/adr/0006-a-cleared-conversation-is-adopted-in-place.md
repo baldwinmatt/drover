@@ -1,6 +1,6 @@
 # A cleared conversation is adopted in place
 
-Status: proposed (decided with the owner 2026-12-09; not built yet, see `.scratch/drover-pane-reuse/spec.md`).
+Status: accepted (decided with the owner 2026-12-09; built December 2026).
 
 Drover ties a run to one verified conversation. When the conversation id in a pane changes, the run is marked "the pane now holds a different agent session" and loses its controls, which leaves stale runs behind when the owner runs `/clear` and reuses the pane.
 
@@ -21,3 +21,4 @@ Drover ties a run to one verified conversation. When the conversation id in a pa
 
 - "One run is one conversation" no longer holds across a pane reuse: a pane may carry a chain of runs.
 - The new run is adopted and has no Drover MCP bridge reports of its own.
+- Late MCP reports from the cleared conversation are recorded on the archived run and do not restore it.

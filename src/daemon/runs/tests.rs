@@ -196,3 +196,243 @@ async fn a_rename_arriving_while_another_is_in_flight_waits_for_it() {
         .unwrap();
     assert!(h.tab_renames.lock().unwrap().is_empty());
 }
+
+/// A hub with one live Claude run in `w1:p1` / `term_a` on conversation `sess-1`.
+fn cleared_rig(cli: &str) -> (Arc<Hub>, tempfile::TempDir, Run) {
+    let dir = tempfile::tempdir().unwrap();
+    let h = crate::daemon::test_support::hub(dir.path());
+    let run = {
+        let mut store = h.store.lock().unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run(&workstream.id, cli, "/work", "none")
+            .unwrap();
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.agent_kind = crate::state::AgentKind::Review;
+                r.pane_id = Some("w1:p1".into());
+                r.terminal_id = Some("term_a".into());
+                r.agent_session = Some("sess-1".into());
+            })
+            .unwrap();
+        store.data.runs[0].clone()
+    };
+    (h, dir, run)
+}
+
+fn live_pane(agent: &str, terminal: &str, session: &str) -> Vec<Pane> {
+    vec![serde_json::from_value(serde_json::json!({
+        "pane_id": "w1:p1", "terminal_id": terminal, "agent": agent,
+        "agent_session": session, "agent_status": "idle", "focused": false, "cwd": "/work"
+    }))
+    .unwrap()]
+}
+
+fn observe(h: &Hub, panes: Vec<Pane>) {
+    h.record_attention_observation(LOCAL_HOST, &Ok(panes));
+}
+
+fn runs_of(h: &Hub) -> Vec<Run> {
+    h.store.lock().unwrap().data.runs.clone()
+}
+
+#[tokio::test]
+async fn a_cleared_claude_conversation_is_adopted_in_place_and_the_old_run_archived() {
+    let (h, dir, old) = cleared_rig("claude");
+    {
+        let mut store = h.store.lock().unwrap();
+        store.ask_question(&old.id, "Open question?", &[]).unwrap();
+        store
+            .update_run(&old.id, |r| {
+                r.native_approval_pending = true;
+                r.source_request_id = Some("held-claim".into());
+            })
+            .unwrap();
+    }
+    let before = h.store.lock().unwrap().data.clone();
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    let runs = runs_of(&h);
+    assert_eq!(runs.len(), 2, "one new run");
+    let (old_now, new) = (
+        runs.iter().find(|r| r.id == old.id).unwrap(),
+        runs.iter().find(|r| r.id != old.id).unwrap(),
+    );
+    assert!(old_now.archived_ms.is_some(), "the old run is archived");
+    assert_eq!(old_now.replaced_by.as_deref(), Some(new.id.as_str()));
+    assert_eq!(new.replaces.as_deref(), Some(old.id.as_str()));
+    assert_eq!(new.workstream_id, old.workstream_id);
+    assert_eq!(new.agent_kind, old.agent_kind);
+    assert!(new.adopted && new.status == RunStatus::Running);
+    assert_eq!(new.pane_id.as_deref(), Some("w1:p1"));
+    assert_eq!(new.terminal_id.as_deref(), Some("term_a"));
+    assert_eq!(new.agent_session.as_deref(), Some("sess-2"));
+    assert!(new.archived_ms.is_none() && new.source_request_id.is_none());
+
+    // Open question, approval and claim stay on the old run, nothing resolved.
+    {
+        let store = h.store.lock().unwrap();
+        let q = store
+            .data
+            .questions
+            .iter()
+            .find(|q| q.run_id == old.id)
+            .unwrap();
+        assert_eq!(q.status, crate::state::QuestionStatus::Waiting);
+        assert!(!store.data.questions.iter().any(|q| q.run_id == new.id));
+    }
+    assert!(old_now.native_approval_pending);
+    assert_eq!(old_now.source_request_id.as_deref(), Some("held-claim"));
+
+    // One ledger event names both runs, the pane and both conversations.
+    let after = h.store.lock().unwrap().data.clone();
+    let events = crate::ledger::changes(&before, &after);
+    let replaced: Vec<_> = events.iter().filter(|e| e.kind == "run_replaced").collect();
+    assert_eq!(
+        replaced.len(),
+        1,
+        "{:?}",
+        events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    let detail = replaced[0].outcome.clone().unwrap_or_default();
+    for want in [
+        old.id.as_str(),
+        new.id.as_str(),
+        "w1:p1",
+        "sess-1",
+        "sess-2",
+    ] {
+        assert!(detail.contains(want), "{want} in {detail}");
+    }
+    assert!(
+        !events.iter().any(|e| e.kind == "run_archived"),
+        "the replacement is the one event for the old run's archive"
+    );
+
+    // Repeated polls change nothing, and so does a restart.
+    let saved = std::fs::read(dir.path().join("state.json")).unwrap();
+    for _ in 0..3 {
+        observe(&h, live_pane("claude", "term_a", "sess-2"));
+    }
+    assert_eq!(runs_of(&h).len(), 2);
+    assert_eq!(std::fs::read(dir.path().join("state.json")).unwrap(), saved);
+    let reopened = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+    assert_eq!(reopened.data.runs.len(), 2);
+}
+
+#[tokio::test]
+async fn other_mismatches_and_other_runs_are_left_alone_with_their_reasons() {
+    // A changed terminal is a reused pane, never adopted.
+    let (h, _d, _) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_other", "sess-2"));
+    assert_eq!(runs_of(&h).len(), 1);
+    assert!(runs_of(&h)[0].archived_ms.is_none());
+    // Codex and OpenCode keep today's refusal.
+    for cli in ["codex", "opencode"] {
+        let (h, _d, _) = cleared_rig(cli);
+        observe(&h, live_pane(cli, "term_a", "sess-2"));
+        assert_eq!(runs_of(&h).len(), 1, "{cli}");
+        assert!(runs_of(&h)[0].archived_ms.is_none(), "{cli}");
+    }
+    // A remote run, an exited run and an archived run are untouched.
+    for edit in ["remote", "exited", "archived"] {
+        let (h, _d, run) = cleared_rig("claude");
+        h.store
+            .lock()
+            .unwrap()
+            .update_run(&run.id, |r| match edit {
+                "remote" => r.host = "other-host".into(),
+                "exited" => r.exited_ms = Some(1),
+                _ => r.archived_ms = Some(1),
+            })
+            .unwrap();
+        observe(&h, live_pane("claude", "term_a", "sess-2"));
+        assert_eq!(runs_of(&h).len(), 1, "{edit}");
+    }
+    // The agent left the pane: no replacement either.
+    let (h, _d, _) = cleared_rig("claude");
+    observe(&h, live_pane("codex", "term_a", "sess-2"));
+    assert_eq!(runs_of(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_pane_another_live_run_already_tracks_is_not_adopted_twice() {
+    let (h, _d, old) = cleared_rig("claude");
+    {
+        let mut store = h.store.lock().unwrap();
+        let other = store
+            .create_run(&old.workstream_id, "claude", "/work", "none")
+            .unwrap();
+        store
+            .update_run(&other.id, |r| {
+                r.status = RunStatus::Running;
+                r.pane_id = Some("w1:p1".into());
+                r.terminal_id = Some("term_a".into());
+                r.agent_session = Some("sess-2".into());
+            })
+            .unwrap();
+    }
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    assert_eq!(runs_of(&h).len(), 2, "no third run");
+    assert!(runs_of(&h).iter().all(|r| r.archived_ms.is_none()));
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_both_runs_unchanged() {
+    let (h, dir, old) = cleared_rig("claude");
+    let tmp = dir.path().join("state.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let before = runs_of(&h);
+    h.record_attention_observation(LOCAL_HOST, &Ok(live_pane("claude", "term_a", "sess-2")));
+    assert_eq!(
+        runs_of(&h),
+        before,
+        "neither the archive nor the new run was kept"
+    );
+    assert!(h.recorded_run(&old.id).unwrap().replaced_by.is_none());
+    std::fs::remove_dir(&tmp).unwrap();
+    // Once saving works the next poll does it, exactly once.
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    assert_eq!(runs_of(&h).len(), 2);
+}
+
+#[tokio::test]
+async fn a_late_report_to_the_replaced_run_is_recorded_without_restoring_it() {
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    h.store
+        .lock()
+        .unwrap()
+        .report_status(&old.id, "Late report from the cleared conversation")
+        .unwrap();
+    let run = h.recorded_run(&old.id).unwrap();
+    assert!(run.archived_ms.is_some(), "still archived");
+    assert_eq!(
+        run.reported_status.as_deref(),
+        Some("Late report from the cleared conversation")
+    );
+    assert_eq!(runs_of(&h).len(), 2, "no second replacement");
+}
+
+#[test]
+fn an_old_state_file_without_the_replacement_links_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    {
+        let mut store = crate::state::Store::open(&path).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        store.create_run(&w.id, "claude", "/work", "none").unwrap();
+    }
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for run in value["runs"].as_array_mut().unwrap() {
+        run.as_object_mut().unwrap().remove("replaced_by");
+        run.as_object_mut().unwrap().remove("replaces");
+    }
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let store = crate::state::Store::open(&path).unwrap();
+    assert_eq!(store.data.runs.len(), 1);
+    assert!(store.data.runs[0].replaced_by.is_none() && store.data.runs[0].replaces.is_none());
+}

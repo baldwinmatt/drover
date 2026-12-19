@@ -18,9 +18,11 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-const snapshot=(live=true,status='blocked')=>writeFileSync(panes,JSON.stringify({panes:live?[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:status}]:[]}));snapshot();
+let clearedSession='sess-c1';
+const snapshot=(live=true,status='blocked')=>writeFileSync(panes,JSON.stringify({panes:[...(live?[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:status}]:[]),{pane_id:'w1:p2',terminal_id:'term_c',agent:'claude',agent_session:clearedSession,agent_status:'idle',cwd:dir}]}));snapshot();
 const runs=['finished','unfinished','unknown','pending','failed'].map((id,i)=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:id==='unknown'?'unknown':id==='failed'?'failed':'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:i+1,source_request_id:'preserved-claim-'+id}));
-writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Run archive demo'}],runs}));
+runs.push({id:'cleared',workstream_id:'w2',agent_kind:'review',cli:'claude',cwd:dir,status:'running',detail:'Fixture cleared',herdr_session:'demo',pane_id:'w1:p2',terminal_id:'term_c',agent_session:'sess-c1',created_ms:9,source_request_id:'preserved-claim-cleared'});
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Lifecycle'}],workstreams:[{id:'w',project_id:'p',name:'Run archive demo'},{id:'w2',project_id:'p',name:'Cleared pane'}],runs}));
 let hub,browser,page;const bridges=[];
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
 const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
@@ -101,6 +103,23 @@ try {
  {const listed=await warned('pending','unfinished');assert(!listed.some(w=>['open_question','saved_answer'].includes(w.code)),'dismissed questions are not listed');assert((await archiveAll('pending')).ok);}
  await mcp('finished',{message:'Follow-up work'});assert.equal((await api('/run-summaries/v1')).runs.find(r=>r.id==='finished').completed_ms,null,'new progress clears completion');
  assert(!/agent (start|prompt|send-keys)|tab create/.test(readFileSync(log,'utf8')),'archive/restore executed native input');assert.deepEqual(errors,[]);
+ // A cleared conversation in a Drover-owned pane is adopted in place (ADR 0006).
+ {const inQueue=id=>page.evaluate(id=>queue().some(n=>JSON.stringify(n).includes('"'+id+'"')),id);
+  assert((await rpc({op:'ask_question',run_id:'cleared',text:'Cleared run question?',choices:[]})).ok);
+  await mcp('cleared',{message:'Cleared run finished',completed:true});await navigate('run:cleared');
+  await page.waitForFunction(()=>queue().some(n=>JSON.stringify(n).includes('"cleared"')));
+  clearedSession='sess-c2';snapshot();
+  let old;for(let i=0;!(old=(await api('/runs/cleared/detail/v1')).run).replaced_by;i++){assert(i<150,'the cleared conversation is replaced');await pause(100);}
+  assert(old.archived_ms,'the old run is archived');const next=(await api('/runs/'+old.replaced_by+'/detail/v1')).run;
+  assert.equal(next.replaces,'cleared');assert.equal(next.workstream_id,'w2');assert.equal(next.agent_kind,'review');assert(next.adopted);assert.equal(next.agent_session,'sess-c2');assert.equal(next.source_request_id??null,null);
+  assert.equal((await api('/questions')).questions.find(q=>q.run_id==='cleared').status,'waiting','the open question stays on the archived run');
+  assert.equal(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='cleared').source_request_id,'preserved-claim-cleared','the claim stays on the archived run');
+  await navigate('run:'+next.id);await page.waitForSelector('[data-focus="'+next.id+'"]');await page.waitForSelector('[data-replaces-run="cleared"]');
+  assert.equal(await inQueue('cleared'),false,'the replaced run left the queue');assert.equal(await inQueue(next.id),false,'the new run starts with nothing to acknowledge');
+  await navigate('run:cleared');await page.waitForSelector('[data-conversation-replaced="'+next.id+'"]');assert.match(await page.$eval('#detail',e=>e.innerText),/Conversation replaced by/);
+  await mcp('cleared',{message:'Late report from the cleared conversation'});assert((await api('/runs/cleared/detail/v1')).run.archived_ms,'a late report does not restore the archived run');
+  assert.equal((await api('/run-summaries/v1')).runs.filter(r=>r.id===next.id||r.id==='cleared').length,2,'repeated polls add no run');
+  assert(!/pane close|agent (start|prompt|send-keys)/.test(readFileSync(log,'utf8')),'the replacement sent no input and closed no pane');}
  // Dispatch one synthetic tracker ticket to prove real ticket links/claims survive.
  const checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
  const ticketPath=join(checkout,'issues/01-demo.md'),mapPath=join(checkout,'map.md');

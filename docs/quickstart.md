@@ -55,7 +55,7 @@ drover doctor --cli claude --socket /short/private/drover-state/hub.sock --run r
 - Even a prior report does not prove that the CLI remains attached now; ask the agent to report status to confirm current communication.
 - Doctor does not invoke agent tools or acknowledge answers.
 - A missing run, disconnected socket or absent integration receives a named remedy.
-- Use the generated per-run config; an adopted pane has no Drover MCP bridge.
+- Use the generated per-run config; an adopted pane has no Drover MCP bridge. If you `/clear` a Claude Code pane Drover owns, the cleared run is archived and the new conversation continues as a new adopted run in the same pane ([details](run-controls.md#a-cleared-conversation-is-adopted-in-place)).
 
 ## Other setups
 

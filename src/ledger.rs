@@ -525,7 +525,33 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 None,
             ));
         }
-        if old.is_some_and(|o| o.archived_ms != r.archived_ms) {
+        // A cleared conversation: one event covers the old run's archive and the
+        // new run. Ids and conversation ids only, never pane contents.
+        let replaced_now = old.is_some_and(|o| o.replaced_by != r.replaced_by);
+        if let (true, Some(new_id)) = (replaced_now, r.replaced_by.as_deref()) {
+            let successor = new.runs.iter().find(|n| n.id == new_id);
+            out.push(event(
+                new,
+                "run_replaced",
+                "drover",
+                EventContext {
+                    ws: Some(&r.workstream_id),
+                    project: None,
+                    run: Some(&r.id),
+                    artifact: None,
+                },
+                Some(format!(
+                    "{} replaced by {new_id}; pane {}; conversation {} to {}",
+                    r.id,
+                    r.pane_id.as_deref().unwrap_or("none"),
+                    r.agent_session.as_deref().unwrap_or("none"),
+                    successor
+                        .and_then(|n| n.agent_session.as_deref())
+                        .unwrap_or("none"),
+                )),
+            ));
+        }
+        if !replaced_now && old.is_some_and(|o| o.archived_ms != r.archived_ms) {
             let unverified = r.archived_ms.and(new.unverified_archives.get(&r.id));
             out.push(event(
                 new,
