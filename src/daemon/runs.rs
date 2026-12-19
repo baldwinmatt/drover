@@ -5,6 +5,17 @@ mod tests;
 
 /// A detached map's claims were released by the owner, and an archived map is
 /// frozen until Restore, so neither raises a claim reminder for its exited runs.
+/// The label a live-tab rename gives the run's tab, and whether it belongs in
+/// `resume_tab_label` (the latest continuation is a resume) or `tab_label`.
+/// Decided by the latest continuation alone, so a resume label is never written
+/// into `tab_label` and is recorded even when none was recorded before.
+fn renamed_label_slot(run: &Run) -> (String, bool) {
+    (
+        super::continuation::continuation_label(run),
+        super::continuation::resume_request(run).is_some(),
+    )
+}
+
 pub(super) fn claim_attention(data: &crate::state::StateData, run: &Run) -> bool {
     let quiet = matches!(
         run.source_preview.as_ref().map(|p| &p.source),
@@ -288,9 +299,7 @@ impl Hub {
             // The recorded pane is gone or is another terminal's now.
             return Ok(());
         };
-        let resumed =
-            super::continuation::resume_request(&run).is_some() && run.resume_tab_label.is_some();
-        let label = super::continuation::continuation_label(&run);
+        let (label, resumed) = renamed_label_slot(&run);
         herdr
             .rename_tab(
                 &tab,

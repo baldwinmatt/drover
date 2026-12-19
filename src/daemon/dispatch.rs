@@ -1294,9 +1294,9 @@ impl Hub {
                 );
                 match named {
                     Ok(run) => {
-                        self.rename_live_tab(&run_id).await;
-                        // The recorded label may have followed the rename.
-                        let run = self.recorded_run(&run_id).unwrap_or(run);
+                        // Cosmetic, so the reply never waits for Herdr or a spoke.
+                        let hub = Arc::clone(self);
+                        tokio::spawn(async move { hub.rename_live_tab(&run_id).await });
                         Response::Run { ok: true, run }
                     }
                     Err(e) => err(e),

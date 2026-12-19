@@ -152,6 +152,21 @@ PYCOUNT
 ;;
 "tab rename")
   if [ "$FAKE_HERDR_TAB_RENAME" = fail ]; then echo '{"error":{"code":"tab_not_found","message":"no such tab"}}' >&2; exit 1; fi
+  # Like the label parser the hub must not trust: a label starting with `-` is read as an
+  # option unless it follows `--`. Whatever the real Herdr does is unproven (see docs).
+  python3 - "$@" <<'PYRENAME' || exit $?
+import json, sys
+args = sys.argv[3:]
+tab, rest = args[0], args[1:]
+if rest[:1] == ["--"]:
+    rest = rest[1:]
+elif rest and rest[0].startswith("-"):
+    print(json.dumps({"error": {"code": "invalid_params", "message": "unknown option: " + rest[0]}}), file=sys.stderr)
+    sys.exit(2)
+if tab.startswith("-") or not rest:
+    print(json.dumps({"error": {"code": "invalid_params", "message": "bad tab rename arguments"}}), file=sys.stderr)
+    sys.exit(2)
+PYRENAME
   echo '{"result":{"type":"tab_renamed"}}' ;;
 "tab close") echo '{"result":{"type":"tab_closed"}}' ;;
 "pane close")

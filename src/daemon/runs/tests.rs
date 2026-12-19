@@ -1,4 +1,57 @@
 use crate::daemon::test_support::hub;
+
+fn run_with_continuation(action: &str, request: &str) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+    let project = store.create_project("P").unwrap();
+    let ws = store.create_workstream(&project.id, "W").unwrap();
+    let mut run = store.create_run(&ws.id, "codex", "/tmp", "demo").unwrap();
+    run.continuations.push(
+        serde_json::from_value(serde_json::json!({
+            "request_id": request,
+            "preview": {
+                "action": action,
+                "run_id": run.id,
+                "settings": {
+                    "workflow_id": "", "workflow_revision": 0, "workflow_name": "",
+                    "host": "local", "cwd": "/tmp", "cli": "codex", "model": null,
+                    "instructions": "", "prompt": "", "final_prompt": ""
+                },
+                "target": {"backend": "tui", "session": "demo", "socket": null, "machine": null},
+                "spoke_id": null, "exited_ms": null, "native_session": null, "method": ""
+            },
+            "result_run_id": run.id,
+            "at_ms": 1,
+            "previous_pane": null, "previous_terminal": null,
+            "previous_completed_ms": null,
+            "previous_reported_status": null, "previous_reported_ms": null
+        }))
+        .unwrap(),
+    );
+    run
+}
+
+#[test]
+fn a_rename_updates_the_label_slot_of_the_latest_continuation_alone() {
+    // A resume with no recorded resume label still goes to `resume_tab_label`.
+    let mut run = run_with_continuation("resume", "req-1");
+    assert!(run.resume_tab_label.is_none());
+    let (label, resumed) = super::renamed_label_slot(&run);
+    assert!(resumed);
+    assert_eq!(
+        label,
+        format!("{} [{}] resume req-1", run.display_name(), run.id)
+    );
+    // A later launch-again continuation goes back to `tab_label`, with no suffix.
+    run = run_with_continuation("launch_again", "req-2");
+    run.resume_tab_label = Some("older resume label".into());
+    let (label, resumed) = super::renamed_label_slot(&run);
+    assert!(!resumed);
+    assert!(!label.contains(" resume "), "{label}");
+    // No continuation at all.
+    run.continuations.clear();
+    assert!(!super::renamed_label_slot(&run).1);
+}
 use crate::daemon::*;
 
 #[tokio::test]

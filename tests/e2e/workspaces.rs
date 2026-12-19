@@ -467,6 +467,18 @@ fn recorded_tab_label(dir: &std::path::Path, run: &str) -> String {
     run["tab_label"].as_str().unwrap().to_string()
 }
 
+/// The tab rename runs after the reply, so tests wait for its effect.
+fn wait_recorded_label(dir: &std::path::Path, run: &str, wanted: &str) {
+    wait_until("the recorded tab label to follow the rename", || {
+        recorded_tab_label(dir, run) == wanted
+    });
+}
+
+/// Nothing to wait for: give a rename that must NOT happen time to show itself.
+fn let_a_rename_not_happen() {
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
 fn rename_run(h: &Hub, cookie: &str, run: &str, name: &str) -> serde_json::Value {
     let body = serde_json::json!({"agent_kind": "review", "custom_name": name}).to_string();
     let (status, renamed) = post(h, cookie, &format!("/api/runs/{run}/name"), &body);
@@ -491,6 +503,7 @@ fn renaming_a_run_renames_only_its_recorded_live_tab() {
     let before = recorded_tab_label(dir.path(), &second);
 
     rename_run(&h, &cookie, &second, "Security audit");
+    wait_recorded_label(dir.path(), &second, &format!("Security audit [{second}]"));
 
     let calls = std::fs::read_to_string(&log).unwrap();
     let renames: Vec<_> = calls.lines().filter(|l| l.contains("tab rename")).collect();
@@ -520,7 +533,10 @@ fn a_tab_rename_that_fails_never_fails_the_run_rename_or_moves_the_recorded_labe
     let renamed = rename_run(&h, &cookie, &run, "Security audit");
 
     assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
-    assert_eq!(count(&log, "tab rename"), 1, "the rename was attempted");
+    wait_until("the rename to be attempted", || {
+        count(&log, "tab rename") == 1
+    });
+    let_a_rename_not_happen();
     assert_eq!(
         recorded_tab_label(dir.path(), &run),
         before,
@@ -543,7 +559,149 @@ fn a_run_whose_pane_is_no_longer_its_recorded_terminal_renames_no_tab() {
     )
     .unwrap();
     rename_run(&h, &cookie, &run, "Security audit");
+    let_a_rename_not_happen();
     assert_eq!(count(&log, "tab rename"), 0);
+}
+
+#[test]
+fn a_label_starting_with_a_dash_is_sent_after_the_double_dash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, launched) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = launched["run"]["id"].as_str().unwrap().to_string();
+    for name in ["--help", "-x"] {
+        rename_run(&h, &cookie, &run, name);
+        let wanted = format!("{name} [{run}]");
+        wait_recorded_label(dir.path(), &run, &wanted);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|l| l == format!("demo tab rename w1:t9 -- {wanted}")),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
+fn a_run_still_launching_is_not_renamed_in_its_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[("FAKE_HERDR_TAB_DELAY", "3")]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let body = serde_json::json!({"cwd": dir.path()}).to_string();
+    let (status, started) = post(&h, &cookie, &format!("/api/workstreams/{ws}/runs"), &body);
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["run"]["status"], "launching");
+    let run = started["run"]["id"].as_str().unwrap().to_string();
+    rename_run(&h, &cookie, &run, "Security audit");
+    let_a_rename_not_happen();
+    assert_eq!(run_view(&h, &cookie, &run)["status"], "launching");
+    assert_eq!(count(&log, "tab rename"), 0);
+}
+
+#[test]
+fn a_run_whose_tab_create_is_unconfirmed_is_not_renamed_in_its_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[("FAKE_HERDR_TAB_RESULT", "bad_output")]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, launched) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(launched["run"]["status"], "unknown", "{launched}");
+    let run = launched["run"]["id"].as_str().unwrap().to_string();
+    let before = recorded_tab_label(dir.path(), &run);
+    rename_run(&h, &cookie, &run, "Security audit");
+    let_a_rename_not_happen();
+    assert_eq!(count(&log, "tab rename"), 0);
+    assert_eq!(recorded_tab_label(dir.path(), &run), before);
+}
+
+#[test]
+fn a_remote_herdr_that_refuses_the_rename_keeps_the_run_rename_and_the_old_label() {
+    let (r, ws) = connected_remote(&[("FAKE_HERDR_TAB_RENAME", "fail")]);
+    let cwd = r._dir.path().to_str().unwrap();
+    let run = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    let id = run["id"].as_str().unwrap().to_string();
+    let hub_dir = r._dir.path().join("hub");
+    let before = recorded_tab_label(&hub_dir, &id);
+    let renamed = rename_run(&r.hub, &r.cookie, &id, "Security audit");
+    assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
+    wait_until("the refused rename to reach the spoke's Herdr", || {
+        count(&r.spoke_log, "tab rename") == 1
+    });
+    let_a_rename_not_happen();
+    assert_eq!(recorded_tab_label(&hub_dir, &id), before);
+}
+
+#[test]
+fn a_remote_label_starting_with_a_dash_goes_through_the_spoke_after_the_double_dash() {
+    let (r, ws) = connected_remote(&[]);
+    let cwd = r._dir.path().to_str().unwrap();
+    let run = remote_launch_settled(&r.hub, &r.cookie, &ws, cwd);
+    let id = run["id"].as_str().unwrap().to_string();
+    let hub_dir = r._dir.path().join("hub");
+    for name in ["--help", "-x"] {
+        rename_run(&r.hub, &r.cookie, &id, name);
+        let wanted = format!("{name} [{id}]");
+        wait_recorded_label(&hub_dir, &id, &wanted);
+        let calls = std::fs::read_to_string(&r.spoke_log).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|l| l == format!("demo tab rename w1:t9 -- {wanted}")),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
+fn a_hung_spoke_never_delays_the_run_rename_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let spoke_log = p.join("spoke-herdr.log");
+    let panes = p.join("panes.json");
+    write_pane_snapshot(&panes, launched_snapshot()).unwrap();
+    let spoke = start_spoke(
+        &p.join("spoke"),
+        &[
+            ("FAKE_HERDR_LOG", spoke_log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    let shim = write_no_tab_rename_shim_mode(p, "hang");
+    let hub = start_args(
+        &p.join("hub"),
+        "demo",
+        FAKE_HERDR,
+        &[("FAKE_HERDR_LOG", p.join("hub-herdr.log").to_str().unwrap())],
+        &[
+            "--host".into(),
+            "linux=fakehost".into(),
+            "--ssh-bin".into(),
+            FAKE_SSH.into(),
+            "--remote-drover".into(),
+            shim.to_str().unwrap().into(),
+            "--spoke-socket".into(),
+            spoke.socket.to_str().unwrap().into(),
+        ],
+    );
+    let cookie = login(&hub);
+    wait_host(&hub, &cookie, "the spoke to connect", |h| {
+        h["state"] == "connected"
+    });
+    let ws = named_workstream(&hub, &cookie, "Alpha", "Feature");
+    let run = remote_launch_settled(&hub, &cookie, &ws, p.to_str().unwrap());
+    let id = run["id"].as_str().unwrap().to_string();
+    let started = Instant::now();
+    let renamed = rename_run(&hub, &cookie, &id, "Security audit");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the reply waited {:?} for a hung spoke",
+        started.elapsed()
+    );
+    assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
 }
 
 // ---- Herdr workspace create journal, cycle 1 ----
@@ -1008,6 +1166,11 @@ fn renaming_a_remote_run_renames_its_tab_through_the_spoke() {
     let id = run["id"].as_str().unwrap().to_string();
     assert_eq!(count(&r.spoke_log, "tab rename"), 0);
     rename_run(&r.hub, &r.cookie, &id, "Security audit");
+    wait_recorded_label(
+        &r._dir.path().join("hub"),
+        &id,
+        &format!("Security audit [{id}]"),
+    );
     let calls = std::fs::read_to_string(&r.spoke_log).unwrap();
     let renames: Vec<_> = calls.lines().filter(|l| l.contains("tab rename")).collect();
     assert_eq!(
@@ -1025,6 +1188,11 @@ fn renaming_a_remote_run_renames_its_tab_through_the_spoke() {
 /// answers `rename_tab` the way an older spoke answers an operation it does not
 /// know, and lists no `herdr-tab-rename` capability.
 fn write_no_tab_rename_shim(dir: &std::path::Path) -> std::path::PathBuf {
+    write_no_tab_rename_shim_mode(dir, "unknown")
+}
+
+/// `mode` "unknown" answers `rename_tab` like an older spoke; "hang" never answers it.
+fn write_no_tab_rename_shim_mode(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("no-rename-drover.py");
     std::fs::write(
@@ -1035,6 +1203,10 @@ import json, subprocess, sys
 child = subprocess.Popen([{real:?}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 for line in sys.stdin:
     op = json.loads(line).get("op", "")
+    if op == "rename_tab" and {mode:?} == "hang":
+        import time
+        time.sleep(30)
+        continue
     if op == "rename_tab":
         out = {{"ok": False, "error": {{"kind": "bad_request", "message": "bad request: unknown variant `rename_tab`, expected one of `hello`"}}}}
         print(json.dumps(out), flush=True)
@@ -1047,7 +1219,8 @@ for line in sys.stdin:
         reply = json.dumps(out) + "\n"
     sys.stdout.write(reply); sys.stdout.flush()
 "#,
-            real = env!("CARGO_BIN_EXE_drover")
+            real = env!("CARGO_BIN_EXE_drover"),
+            mode = mode
         ),
     )
     .unwrap();
@@ -1097,6 +1270,7 @@ fn a_spoke_without_tab_rename_leaves_the_tab_alone_and_the_rename_stands() {
     let before = recorded_tab_label(&p.join("hub"), &id);
     let renamed = rename_run(&hub, &cookie, &id, "Security audit");
     assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
+    let_a_rename_not_happen();
     assert_eq!(count(&spoke_log, "tab rename"), 0);
     assert_eq!(recorded_tab_label(&p.join("hub"), &id), before);
 }

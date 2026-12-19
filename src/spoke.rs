@@ -659,12 +659,19 @@ impl Spoke {
                 SpokeReply::from(self.herdr.focus_pane(&pane).await)
             }
             SpokeRequest::RenameTab { tab, label } => {
-                if tab.is_empty() || label.is_empty() || label.len() > MAX_WORKSPACE_LABEL {
+                if tab.is_empty()
+                    || tab.starts_with('-')
+                    || tab.chars().any(char::is_control)
+                    || label.is_empty()
+                    || label.len() > MAX_WORKSPACE_LABEL
+                    || label.chars().any(char::is_control)
+                {
                     return SpokeReply::err(HerdrError {
                         kind: "bad_request".into(),
-                        message: "tab rename needs a tab id and a label of at most 512 bytes; \
-                                  nothing was sent to Herdr"
-                            .into(),
+                        message:
+                            "tab rename needs a tab id not starting with `-` and a label of 1 to \
+                                  512 bytes without control characters; nothing was sent to Herdr"
+                                .into(),
                     });
                 }
                 SpokeReply::from(self.herdr.rename_tab(&tab, &label).await)
@@ -917,6 +924,35 @@ mod tests {
                 }
                 result => return result,
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_rename_outside_the_bounds_is_refused_before_herdr() {
+        let dir = tempfile::tempdir().unwrap();
+        let spoke = reopen(dir.path()).unwrap();
+        let long = "x".repeat(MAX_WORKSPACE_LABEL + 1);
+        for (tab, label) in [
+            ("", "ok"),
+            ("-t", "ok"),
+            ("w1:t\u{7}1", "ok"),
+            ("w1:t1", ""),
+            ("w1:t1", long.as_str()),
+            ("w1:t1", "a\0b"),
+            ("w1:t1", "a\u{1b}[31mb"),
+            ("w1:t1", "a\nb"),
+        ] {
+            let reply = spoke
+                .handle(SpokeRequest::RenameTab {
+                    tab: tab.into(),
+                    label: label.into(),
+                })
+                .await;
+            let error = reply
+                .error
+                .unwrap_or_else(|| panic!("{tab:?} {label:?} was accepted"));
+            assert_eq!(error.kind, "bad_request", "{tab:?} {label:?}");
+            assert!(error.message.contains("nothing was sent to Herdr"));
         }
     }
 

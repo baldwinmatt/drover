@@ -615,6 +615,9 @@ fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
         run_view(&r.hub, &r.cookie, &ids[0])["custom_name"],
         "Security audit"
     );
+    wait_until("the tab rename after the reply", || {
+        count(&r.spoke_log, "tab rename") == 1
+    });
     let calls = std::fs::read_to_string(&r.spoke_log).unwrap();
     let renames: Vec<_> = calls.lines().filter(|l| l.contains("tab rename")).collect();
     assert_eq!(
