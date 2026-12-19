@@ -551,12 +551,20 @@ impl Hub {
                         .filter(|w| !matches!(w.code.as_str(), "unfinished" | "map_claim"))
                         .collect();
                     if !left.is_empty() || !acknowledged.is_empty() {
-                        return Some(
-                            left.iter()
-                                .map(|w| w.detail.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        );
+                        let what: Vec<&str> = left
+                            .iter()
+                            .map(|w| match w.code.as_str() {
+                                "open_question" => "open questions",
+                                "saved_answer" => "saved answers",
+                                "pending_approval" => "pending approvals",
+                                "uncertain_input" => "uncertain input",
+                                _ => "a warning",
+                            })
+                            .collect();
+                        return Some(format!(
+                            "Archive it yourself to confirm: {}",
+                            what.join(", ")
+                        ));
                     }
                     acknowledged = warnings.iter().map(|w| w.key.clone()).collect();
                 }
