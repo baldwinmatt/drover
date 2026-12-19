@@ -7,7 +7,7 @@ import {loginWhenReady} from './login.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync,chmodSync,copyFileSync,renameSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
-import {tmpdir} from 'node:os';
+import os,{tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
@@ -51,23 +51,28 @@ if args[2:4] in [['agent','prompt'],['agent','send-keys']] and not Path(os.envir
  Path(os.environ['FAKE_HERDR_PANES']).write_text(json.dumps(data))
 sys.exit(result.returncode)
 `);chmodSync(wrapper,0o755);
-let hub,browser,page;const bridges=[],nativeClients=[],hubs=[],nativePids=[];
+let hub,browser,page;const bridges=[],nativeClients=[],hubs=[];
 // Process groups are the cleanup unit. The hub and each native-client manager are spawned `detached`, so each leads its own group and a group kill reaches the Herdr stand-ins and bridges it spawned. The native fixture itself is NOT in its manager's group: the manager runs it under `pty.fork()`, which starts a new session, so its pid (printed by the manager) is recorded in `nativePids` and killed explicitly.
-const killGroup=child=>{try{process.kill(-child.pid,'SIGKILL');}catch{}};
-const killAll=()=>{for(const child of [...hubs,...nativeClients])killGroup(child);for(const pid of nativePids){try{process.kill(pid,'SIGKILL');}catch{}}};
-// A detached group no longer receives the terminal's Ctrl-C, so a killed or interrupted runner must reap them itself.
-process.on('exit',killAll);for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{killAll();process.exit(1);});
+// A pid or group id is never signalled once its leader has exited, because the OS may then reuse it for an unrelated process. Two rules keep that true. (1) `track` registers a synchronous `exit` listener that kills the leader's group in the same tick the exit is reported, which is the only moment after exit that the group id is provably ours: POSIX does not reuse a process-group id while any member is alive, and if none is left the kill finds no group. (2) Everything later (`killAll`, from `finally` or a signal) kills only leaders whose `exitCode` and `signalCode` are still null, and a PTY fixture's pid is forgotten as soon as its manager exits.
+const alive=child=>child.exitCode===null&&child.signalCode===null;
+const kill=(pid,signal='SIGKILL')=>{try{process.kill(pid,signal);}catch{}};
+const track=(child,list)=>{list.push(child);child.once('exit',()=>kill(-child.pid));return child;};
+const fixtures=new Map();
+let killedAll=false;
+const killAll=()=>{if(killedAll)return;killedAll=true;for(const child of [...hubs,...nativeClients])if(alive(child))kill(-child.pid);for(const [manager,pid] of fixtures)if(alive(manager))kill(pid);};
+// A detached group no longer receives the terminal's Ctrl-C, so a killed or interrupted runner must reap them itself, and report the signal as a shell does (128 + number).
+process.on('exit',killAll);for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{killAll();process.exit(128+os.constants.signals[signal]);});
 const leaderGone=(child,event,what)=>child.exitCode!==null||child.signalCode!==null?Promise.resolve():new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('teardown: '+what+' did not exit within 10 s of SIGKILL')),10000);child.once(event,()=>{clearTimeout(timer);resolve();});});
 // A real PTY, native parent and Unix MCP transport exercise process admission.
 // The native client is explicitly synthetic; measured upstream evidence is separate.
 const nativeBin=join(dir,'native');mkdirSync(nativeBin);
 execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
 const startNative=async(ids,pane='w1:p1')=>{
- const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{detached:true,stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});nativeClients.push(manager);
- return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n')){const pid=JSON.parse(line.split('\n')[0]).pid;nativePids.push(pid);resolve(pid);}});});
+ const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{detached:true,stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});track(manager,nativeClients);
+ return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n')){const pid=JSON.parse(line.split('\n')[0]).pid;fixtures.set(manager,pid);manager.once('exit',()=>fixtures.delete(manager));resolve(pid);}});});
 };
-const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}if(hub)killGroup(hub);};
-const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{detached:true,stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:stateFile(state),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});hubs.push(hub);for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
+const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
+const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{detached:true,stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:stateFile(state),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});track(hub,hubs);for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};
 const login=async()=>{await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');};
 const api=(path,body)=>page.evaluate(async(p,b)=>{const r=await fetch('/api'+p,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return {ok:r.ok,...await r.json()};},path,body);
 const archiveScope=async(kind,id)=>{const body={scope:{kind,id},archived:true};const first=await api('/scopes/lifecycle',body);return first.ok?first:api('/scopes/lifecycle',{...body,acknowledged:first.warnings.map(w=>w.key)});};

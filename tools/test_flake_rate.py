@@ -160,6 +160,37 @@ flake.measure({suite!r}, "fake", runs=1, load=2, cwd={self.dir.name!r})
             os.kill(p, 9)
         self.assertEqual(alive, [], 'processes left running after SIGTERM')
 
+    def test_sigterm_right_after_start_leaves_no_worker_and_exits_nonzero(self):
+        driver = pathlib.Path(self.dir.name) / 'driver2.py'
+        driver.write_text(f'''
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("flake_rate", {str(pathlib.Path(flake.__file__))!r})
+flake = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(flake)
+import time
+start = flake.start_load
+def slow(count):
+    workers = start(count)
+    time.sleep(0.6)  # a signal arriving here is the window under test
+    return workers
+flake.start_load = slow
+print("ready", flush=True)
+flake.measure([sys.executable, "-c", "import time; time.sleep(60)"], "fake", runs=1, load=6, cwd={self.dir.name!r})
+''')
+        for delay in (0.05, 0.2, 0.4, 0.8):
+            child = subprocess.Popen([sys.executable, str(driver)], stdout=subprocess.PIPE, text=True)
+            child.stdout.readline()
+            time.sleep(delay)
+            child.terminate()
+            code = child.wait(timeout=15)
+            tag = f'flake-rate-load-{child.pid}'
+            time.sleep(0.3)
+            left = subprocess.run(['pgrep', '-f', tag], capture_output=True, text=True).stdout.split()
+            for pid in left:
+                os.kill(int(pid), 9)
+            self.assertEqual(left, [], f'workers left after SIGTERM at delay {delay}')
+            self.assertNotEqual(code, 0, f'exit code after SIGTERM at delay {delay}')
+
     @staticmethod
     def is_running(pid):
         try:

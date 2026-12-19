@@ -16,6 +16,7 @@ this tool measures; it is 1 for bad arguments, an unknown suite, or a missing
 debug binary or tests/browser/node_modules.
 """
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -28,6 +29,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REASON = re.compile(r'\w*Error[^\n:]*:[^\n]*')
 BUSY = 'while True: pass'
+SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
 def fail(message):
@@ -44,7 +46,8 @@ def suite_command(suite, root=ROOT):
 
 
 def start_load(count):
-    return [subprocess.Popen([sys.executable, '-c', BUSY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(count)]
+    tag = f'flake-rate-load-{os.getpid()}'  # lets a process listing tell this run's workers apart
+    return [subprocess.Popen([sys.executable, '-c', BUSY, tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(count)]
 
 
 def stop_load(workers):
@@ -86,8 +89,22 @@ def kill_group(child):
         pass
 
 
+@contextlib.contextmanager
+def signals_blocked():
+    """Hold SIGTERM and SIGINT until the block ends, so a signal cannot land between a spawn and recording it."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def cleanup_and_exit(number, frame):
-    """On SIGTERM or SIGINT stop the busy-loop workers and the suite's process group, then exit."""
+    """On SIGTERM or SIGINT stop the busy-loop workers and the suite's process group, then exit 128 + signal.
+
+    Further signals are ignored while cleaning up, so a second one cannot skip stopping the workers."""
+    for each in SIGNALS:
+        signal.signal(each, signal.SIG_IGN)
     if CURRENT['child'] is not None:
         kill_group(CURRENT['child'])
     stop_load(CURRENT['workers'])
@@ -96,8 +113,9 @@ def cleanup_and_exit(number, frame):
 
 def run_once(command, cwd, timeout):
     """Return (ok, reason, checks). The suite runs in its own process group so a timeout cannot leak Chrome or the hub."""
-    child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    CURRENT['child'] = child
+    with signals_blocked():
+        child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        CURRENT['child'] = child
     try:
         out, err = child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -133,10 +151,12 @@ def preflight(root=ROOT):
 
 def measure(command, name, runs, load, cwd, timeout=300):
     passes, failures, reasons, checks = 0, [], {}, {}
-    workers = start_load(load)
-    CURRENT['workers'] = workers
-    previous = {n: signal.signal(n, cleanup_and_exit) for n in (signal.SIGTERM, signal.SIGINT)}
+    previous = {n: signal.signal(n, cleanup_and_exit) for n in SIGNALS}
+    workers = []
     try:
+        with signals_blocked():
+            workers = start_load(load)
+            CURRENT['workers'] = workers
         for number in range(1, runs + 1):
             ok, reason, done = run_once(command, cwd, timeout)
             if ok:
