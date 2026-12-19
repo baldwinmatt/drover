@@ -151,6 +151,14 @@ PYCOUNT
   echo '{"id":"cli:tab:create","result":{"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","terminal_id":"term_new","workspace_id":"w1"},"type":"tab_created"}}'
 ;;
 "tab rename")
+  # While the file $FAKE_HERDR_RENAME_HOLD exists, a rename whose arguments contain the file's
+  # text waits (at most 8 s), so a test can overlap two renames.
+  if [ -n "$FAKE_HERDR_RENAME_HOLD" ] && [ -f "$FAKE_HERDR_RENAME_HOLD" ]; then
+    hold_for=$(cat "$FAKE_HERDR_RENAME_HOLD"); waited=0
+    case "$*" in *"$hold_for"*)
+      while [ -f "$FAKE_HERDR_RENAME_HOLD" ] && [ "$waited" -lt 80 ]; do sleep 0.1; waited=$((waited + 1)); done;;
+    esac
+  fi
   if [ "$FAKE_HERDR_TAB_RENAME" = fail ]; then echo '{"error":{"code":"tab_not_found","message":"no such tab"}}' >&2; exit 1; fi
   # Like the label parser the hub must not trust: a label starting with `-` is read as an
   # option unless it follows `--`. Whatever the real Herdr does is unproven (see docs).

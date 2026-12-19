@@ -198,6 +198,7 @@ pub async fn run_configured(
         reconcile_retries: Default::default(),
         absences: Default::default(),
         source_launches: Default::default(),
+        tab_renames: Default::default(),
         source_observations: Mutex::new(HashMap::new()),
         local_map_reads: Arc::default(),
         active_waits: Mutex::new(HashMap::new()),

@@ -112,6 +112,8 @@ struct Hub {
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
     absences: crate::run_controls::AbsenceTracker,
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One lock per run with a live-tab rename in flight (entries leave when idle).
+    tab_renames: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     source_observations: MapObservationLocks,
     local_map_reads: Arc<Mutex<HashSet<String>>>,
     active_waits: Mutex<HashMap<String, usize>>,

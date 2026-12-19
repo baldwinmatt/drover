@@ -3,8 +3,6 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-/// A detached map's claims were released by the owner, and an archived map is
-/// frozen until Restore, so neither raises a claim reminder for its exited runs.
 /// The label a live-tab rename gives the run's tab, and whether it belongs in
 /// `resume_tab_label` (the latest continuation is a resume) or `tab_label`.
 /// Decided by the latest continuation alone, so a resume label is never written
@@ -16,6 +14,8 @@ fn renamed_label_slot(run: &Run) -> (String, bool) {
     )
 }
 
+/// A detached map's claims were released by the owner, and an archived map is
+/// frozen until Restore, so neither raises a claim reminder for its exited runs.
 pub(super) fn claim_attention(data: &crate::state::StateData, run: &Run) -> bool {
     let quiet = matches!(
         run.source_preview.as_ref().map(|p| &p.source),
@@ -270,9 +270,28 @@ impl Hub {
     /// failure is only reported on stderr and the rename stands. The recorded
     /// label follows the live tab only after Herdr confirmed the rename, so an
     /// unconfirmed create is still found by the label it was made with.
+    ///
+    /// Renames of one run run one at a time and each works out its label from the
+    /// run's current state once it holds the lock, so overlapping renames end with
+    /// the tab and the recorded label on the latest name.
     pub(super) async fn rename_live_tab(&self, run_id: &str) {
-        if let Err(why) = self.try_rename_live_tab(run_id).await {
-            eprintln!("could not rename the Herdr tab of run {run_id}: {why}");
+        let lock = self
+            .tab_renames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(run_id.to_string())
+            .or_default()
+            .clone();
+        {
+            let _turn = lock.lock().await;
+            if let Err(why) = self.try_rename_live_tab(run_id).await {
+                eprintln!("could not rename the Herdr tab of run {run_id}: {why}");
+            }
+        }
+        // Idle: nobody else holds or waits on this run's lock (map + ours).
+        let mut locks = self.tab_renames.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(run_id);
         }
     }
 
@@ -300,6 +319,14 @@ impl Hub {
             return Ok(());
         };
         let (label, resumed) = renamed_label_slot(&run);
+        let recorded = if resumed {
+            &run.resume_tab_label
+        } else {
+            &run.tab_label
+        };
+        if recorded.as_deref() == Some(label.as_str()) {
+            return Ok(());
+        }
         herdr
             .rename_tab(
                 &tab,

@@ -586,6 +586,46 @@ fn a_label_starting_with_a_dash_is_sent_after_the_double_dash() {
 }
 
 #[test]
+fn overlapping_renames_of_one_run_end_on_the_latest_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("rename-hold");
+    let (h, log) = two_tab_hub(
+        dir.path(),
+        &[("FAKE_HERDR_RENAME_HOLD", hold.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, launched) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = launched["run"]["id"].as_str().unwrap().to_string();
+    // The first rename's Herdr call is held open while the second is requested.
+    std::fs::write(&hold, "First").unwrap();
+    rename_run(&h, &cookie, &run, "First name");
+    wait_until("the first rename to reach Herdr", || {
+        count(&log, "tab rename") == 1
+    });
+    rename_run(&h, &cookie, &run, "Second name");
+    // Unserialised, the second rename would finish now and the first, released
+    // afterwards, would put the stale name back.
+    let_a_rename_not_happen();
+    std::fs::remove_file(&hold).unwrap();
+    let wanted = format!("Second name [{run}]");
+    wait_recorded_label(dir.path(), &run, &wanted);
+    let_a_rename_not_happen();
+    assert_eq!(recorded_tab_label(dir.path(), &run), wanted);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let last = calls
+        .lines()
+        .rev()
+        .find(|l| l.contains("tab rename"))
+        .unwrap();
+    assert_eq!(
+        last,
+        format!("demo tab rename w1:t9 {wanted}"),
+        "the tab's last rename: {calls}"
+    );
+}
+
+#[test]
 fn a_run_still_launching_is_not_renamed_in_its_tab() {
     let dir = tempfile::tempdir().unwrap();
     let (h, log) = two_tab_hub(dir.path(), &[("FAKE_HERDR_TAB_DELAY", "3")]);
@@ -694,14 +734,16 @@ fn a_hung_spoke_never_delays_the_run_rename_reply() {
     let ws = named_workstream(&hub, &cookie, "Alpha", "Feature");
     let run = remote_launch_settled(&hub, &cookie, &ws, p.to_str().unwrap());
     let id = run["id"].as_str().unwrap().to_string();
-    let started = Instant::now();
-    let renamed = rename_run(&hub, &cookie, &id, "Security audit");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the reply waited {:?} for a hung spoke",
-        started.elapsed()
-    );
-    assert_eq!(renamed["run"]["custom_name"], "Security audit", "{renamed}");
+    for name in ["Security audit", "Second audit"] {
+        let started = Instant::now();
+        let renamed = rename_run(&hub, &cookie, &id, name);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the reply to {name:?} waited {:?} for a hung spoke",
+            started.elapsed()
+        );
+        assert_eq!(renamed["run"]["custom_name"], name, "{renamed}");
+    }
 }
 
 // ---- Herdr workspace create journal, cycle 1 ----
