@@ -15,6 +15,7 @@ pub mod host;
 pub mod http;
 pub mod ledger;
 pub mod lifecycle;
+pub mod log;
 pub mod mcp;
 pub mod migrate;
 pub mod paths;

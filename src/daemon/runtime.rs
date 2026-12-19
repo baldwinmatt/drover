@@ -144,6 +144,11 @@ pub async fn run_configured(
     remotes: Vec<RemoteConfig>,
     settings: crate::settings::Settings,
 ) -> Result<()> {
+    // The state tier is the parent of the MCP directory. Logging is best effort.
+    if let Some(dir) = mcp.dir.parent() {
+        crate::log::init(dir);
+        crate::log::Event::new(crate::log::Level::Info, "hub_start").emit();
+    }
     let mut store = store;
     let config = settings.effective();
     store.data.launch_defaults = config.defaults.clone();

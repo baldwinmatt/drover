@@ -34,6 +34,14 @@ Subprocesses have a five-second bound, with at most 64 KiB stdout and 4 KiB stde
 
 `GET /api/diagnostics/<configured-host-id>` is authenticated and returns `{ "ok": true, "diagnostics": { "checks": [], "totals": {}, "observed_ms": 0 } }` using the same check model. The host route has a 30-second overall bound. The browser retains snapshots only for their host/settings/target context and validates totals against the returned outcomes. An environment not visible to this process is never described as the owner's interactive shell. Service PATH comparisons inspect captured installation metadata and verified executable locations in the invoking process; they do not source shell profiles or query/change the native service manager.
 
+## Hub log
+
+The hub writes one JSON object per line to `hub.log` in the state tier directory (machine state, disposable like `state.json`). The fields are fixed: `ts` (Unix milliseconds), `level` (`info`, `warn`, `error`), `event` (a fixed event name) and, when present, `code` (a fixed code), `run_id`, `action_id` and `host`. IDs are cut to letters, digits and `_ . : -` and 64 characters; anything else is logged as `invalid`. The API has no free-text field, so question, answer, prompt and pane text, paths and tokens cannot reach the file; a test asks a question, answers it, sends an owner prompt and searches the log for those strings and the login token. The only event so far is `hub_start`; the run lifecycle events and the spoke correlation ID come in later slices.
+
+At 5 MiB `hub.log` is renamed to `hub.log.1` (replacing the previous one) and a new `hub.log` starts, so at most about 10 MiB is kept. Logging never fails or slows a request: a write error is swallowed and counted, and reported once on stderr; logging resumes when the directory is writable again.
+
+`drover doctor --state-dir <dir>` adds a `hub log` check: Pass when the state directory accepts a create and an append (a scratch file `hub.log.probe`, removed again, and an append-mode open of an existing `hub.log` that writes nothing), Warn when it does not. It never reads the log. Nothing is reported for a state directory that does not exist yet.
+
 ## Verification
 
 ```sh

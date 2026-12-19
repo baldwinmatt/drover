@@ -1794,3 +1794,119 @@ mod owner_prompts {
         assert!(reply.contains("dropped"), "{reply}");
     }
 }
+
+// ---- Hub log: privacy and failure isolation ----
+
+/// Every line of `hub.log`, which the hub writes into its state directory.
+fn hub_log(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("state/hub.log")).unwrap_or_default()
+}
+
+#[test]
+fn the_hub_log_never_holds_question_answer_prompt_or_token_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("herdr.log");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run_id = v["run"]["id"].as_str().unwrap().to_string();
+    let cfg = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state/mcp")
+        .join(format!("{run_id}.json"));
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+    mcp.send(
+        "initialize",
+        serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+    );
+    mcp.recv();
+    writeln!(
+        mcp.child.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    const QUESTION: &str = "PRIVATE-QUESTION-zebra-4471";
+    const ANSWER: &str = "PRIVATE-ANSWER-walrus-9082";
+    const PROMPT: &str = "PRIVATE-PROMPT-heron-5530";
+    let id = mcp.tool_send(
+        "drover_ask_question",
+        serde_json::json!({"question":QUESTION}),
+    );
+    let q = wait_for_question(&h, &cookie);
+    let qid = q["id"].as_str().unwrap().to_string();
+    let (status, _) = post(
+        &h,
+        &cookie,
+        &format!("/api/questions/{qid}/answer"),
+        &serde_json::json!({"answer":ANSWER}).to_string(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(mcp.recv()["id"], id);
+    // An owner prompt through the hub (accepted or refused, its text reached the hub).
+    post(
+        &h,
+        &cookie,
+        &format!("/api/runs/{run_id}/owner-prompts"),
+        &serde_json::json!({"request_id":"log-privacy-1","content":PROMPT}).to_string(),
+    );
+    let token = std::fs::read_to_string(dir.path().join("state/auth-token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(!token.is_empty());
+    let text = hub_log(dir.path());
+    assert!(
+        text.contains("\"event\":\"hub_start\""),
+        "the log must exist for this test to mean anything: {text:?}"
+    );
+    for needle in [
+        QUESTION,
+        ANSWER,
+        PROMPT,
+        token.as_str(),
+        cookie.as_str(),
+        "zebra",
+        "walrus",
+        "heron",
+    ] {
+        assert!(
+            !text.contains(needle),
+            "{needle} reached the hub log: {text}"
+        );
+    }
+    // Every line is one JSON object with the fixed shape.
+    for line in text.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(value["ts"].is_u64() && value["level"].is_string() && value["event"].is_string());
+    }
+}
+
+#[test]
+fn an_unwritable_hub_log_never_stops_the_hub_and_doctor_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the log belongs: every append fails.
+    std::fs::create_dir_all(dir.path().join("state/hub.log")).unwrap();
+    let h = start_with(dir.path(), "demo", &[]);
+    let cookie = login(&h);
+    let ws = workstream(&h, &cookie);
+    let (status, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v["run"]["status"], "running",
+        "the hub serves normally: {v}"
+    );
+    let checks = doctor_output(&["--state-dir", dir.path().to_str().unwrap()]);
+    let check = diagnostic(&checks, "hub log");
+    assert_eq!(check["outcome"], "warn", "{check}");
+    assert!(
+        check["detail"].as_str().unwrap().contains("not writable"),
+        "{check}"
+    );
+}

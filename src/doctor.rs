@@ -714,6 +714,37 @@ fn service_environment(layout: &crate::paths::Layout, configured_herdr: &str) ->
     }
     checks
 }
+/// Whether the hub log (`hub.log` in the state tier) can be created and appended
+/// to. A create/append probe on a scratch file; the log's contents are never read.
+/// Nothing is reported for a state directory that does not exist yet.
+pub fn log_checks(layout: &crate::paths::Layout) -> Vec<Check> {
+    match crate::log::writable(&layout.state) {
+        None => Vec::new(),
+        Some(Ok(())) => vec![result(
+            "hub log",
+            Outcome::Pass,
+            format!(
+                "{} is writable",
+                layout.state.join(crate::log::FILE).display()
+            ),
+            "Create and append probe on a scratch file; log contents are never read",
+            None,
+        )],
+        Some(Err(error)) => vec![result(
+            "hub log",
+            Outcome::Warn,
+            format!(
+                "{} is not writable ({error}); the hub runs without logging",
+                layout.state.join(crate::log::FILE).display()
+            ),
+            "Create and append probe on a scratch file; log contents are never read",
+            Some(format!(
+                "make {} writable by the user that runs the hub",
+                layout.state.display()
+            )),
+        )],
+    }
+}
 /// Read-only checks of where Drover keeps its files: a legacy one-directory
 /// layout, the configuration and registry files, and a lost `state.json`.
 /// Nothing is created.
@@ -931,6 +962,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     );
     checks.extend(layout_checks(o.state_dir.as_deref()));
     let layout = crate::paths::Layout::resolve(o.state_dir.clone(), crate::paths::state_dir_env());
+    checks.extend(log_checks(&layout));
     checks.extend(inspect_service_environment(&layout, &o.herdr_bin).await);
     if let Some(socket) = o.socket {
         let result = tokio::time::timeout(

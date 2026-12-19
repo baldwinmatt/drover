@@ -30,6 +30,8 @@ drover doctor --cli claude --checkout /absolute/project/checkout
 drover open --state-dir /short/private/drover-state
 ```
 
+The hub keeps a small JSON-lines log at `hub.log` in its state directory (see [Hub log](diagnostics.md#hub-log)); `drover doctor` tells you if it cannot be written, and the hub runs fine without it.
+
 ## First run
 
 The browser opens an authenticated loopback UI. Repeating `drover open` reuses this selected hub. See [browser login and startup](startup.md) for SSH access, the browser-opening fallback, manual token recovery, session cookies and the security rules the hub enforces.
