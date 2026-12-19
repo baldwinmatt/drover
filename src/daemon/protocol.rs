@@ -291,8 +291,9 @@ pub enum Request {
     SetScopeArchived {
         scope: crate::lifecycle::Scope,
         archived: bool,
+        /// Keys of the warnings the owner confirmed (see `ArchiveWarning::key`).
         #[serde(default)]
-        anyway: bool,
+        acknowledged: Vec<String>,
     },
     ObserveMcpClient {
         hello: crate::run_controls::ClientHello,
@@ -323,22 +324,12 @@ pub enum Request {
         action: crate::run_controls::Action,
         expected: crate::run_controls::Identity,
     },
+    /// Archive a run. Warnings are never refusals: without the keys of every
+    /// warning in `acknowledged`, nothing changes and the list is returned.
     ArchiveRun {
         run_id: String,
         #[serde(default)]
-        anyway: bool,
-    },
-    /// Archive a run whose process cannot be verified, after the owner
-    /// acknowledged that it may still be running. Changes records only.
-    ArchiveRunUnverified {
-        run_id: String,
-    },
-    /// The scope form of [`Request::ArchiveRunUnverified`].
-    ArchiveScopeUnverified {
-        scope: crate::lifecycle::Scope,
-        /// The owner's separate Archive anyway for the scope's other runs.
-        #[serde(default)]
-        anyway: bool,
+        acknowledged: Vec<String>,
     },
     RestoreRun {
         run_id: String,
@@ -517,7 +508,7 @@ pub struct RunView {
     /// Set while the run was archived without verifying its process, even after
     /// Restore: the process may still be running.
     #[serde(default)]
-    pub unverified_archive: Option<Box<crate::state::UnverifiedArchive>>,
+    pub unverified_archive: Option<Box<crate::state::ArchiveOverrides>>,
     /// Request IDs of owner prompts with unknown, undismissed delivery. No bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_prompt_unknown: Vec<String>,
@@ -691,6 +682,12 @@ pub enum Response {
         ok: bool,
         deletion_preview: crate::deletion::Preview,
     },
+    /// Archive changed nothing: the owner must confirm these warnings first.
+    ArchiveWarnings {
+        ok: bool,
+        error: String,
+        warnings: Vec<crate::lifecycle::ArchiveWarning>,
+    },
     ScopeLifecycle {
         ok: bool,
         blockers: Vec<crate::lifecycle::ArchiveBlocker>,
@@ -737,7 +734,7 @@ pub enum Response {
         stale_runs: BTreeMap<String, StaleNotice>,
         /// Runs archived without verification, by run ID, kept across Restore.
         #[serde(default)]
-        unverified_archives: BTreeMap<String, crate::state::UnverifiedArchive>,
+        unverified_archives: BTreeMap<String, crate::state::ArchiveOverrides>,
     },
     HostWarningDismissed {
         ok: bool,

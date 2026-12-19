@@ -958,38 +958,59 @@ fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
     }
     let h = start_bin(dir.path(), "demo", stub.to_str().unwrap(), &[]);
     let cookie = login(&h);
-    let (status, body) = post(&h, &cookie, "/api/runs/stale/archive", r#"{"anyway":true}"#);
-    assert_ne!(status, 200, "plain archive refuses: {body}");
+    // Archive lists the warnings and changes nothing until the same action repeats with their keys.
+    let (status, listed) = post(&h, &cookie, "/api/runs/stale/archive", r#"{}"#);
+    assert_eq!(status, 400, "no confirmation, no archive: {listed}");
+    let codes: Vec<&str> = listed["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"target_changed"), "{listed}");
+    let keys: Vec<_> = listed["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["key"].clone())
+        .collect();
+    // One warning left out is still not confirmed.
     let (status, body) = post(
         &h,
         &cookie,
         "/api/runs/stale/archive",
-        r#"{"unverified_ack":true}"#,
-    );
-    assert_eq!(
-        status, 400,
-        "the acknowledgement does not silently drop anyway: {body}"
-    );
-    let (status, body) = post(
-        &h,
-        &cookie,
-        "/api/scopes/lifecycle",
-        r#"{"scope":{"kind":"workstream","id":"w"},"archived":false,"unverified_ack":true}"#,
+        &serde_json::json!({ "acknowledged": &keys[..1] }).to_string(),
     );
     assert_eq!(status, 400, "{body}");
+    assert!(body["warnings"].is_array(), "{body}");
     let (status, body) = post(
         &h,
         &cookie,
         "/api/runs/stale/archive",
-        r#"{"anyway":true,"unverified_ack":true}"#,
+        &serde_json::json!({ "acknowledged": keys }).to_string(),
     );
     assert_eq!(status, 200, "{body}");
     assert!(body["run"]["archived_ms"].is_number(), "{body}");
+    // The scope form lists the remaining run and archives atomically on confirmation.
+    let (status, listed) = post(
+        &h,
+        &cookie,
+        "/api/scopes/lifecycle",
+        r#"{"scope":{"kind":"workstream","id":"w"},"archived":true}"#,
+    );
+    assert_eq!(status, 400, "{listed}");
+    let keys: Vec<_> = listed["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["key"].clone())
+        .collect();
+    assert!(!keys.is_empty(), "{listed}");
     let (status, body) = post(
         &h,
         &cookie,
         "/api/scopes/lifecycle",
-        r#"{"scope":{"kind":"workstream","id":"w"},"archived":true,"anyway":true,"unverified_ack":true}"#,
+        &serde_json::json!({"scope":{"kind":"workstream","id":"w"},"archived":true,"acknowledged":keys}).to_string(),
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["ok"], true, "{body}");

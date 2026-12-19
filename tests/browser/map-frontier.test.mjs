@@ -64,7 +64,7 @@ try {
  const ordered=await page.evaluate(map=>{const saved=D;try {const m=structuredClone(mapOf(map));D={...D,planning:{...D.planning,maps:[m]},runs:[],questions:[{id:'older-question',status:'waiting',asked_ms:1,text:'Fixture'}],artifact_data:{attention:[]},hosts:[{id:'fixture-host',warning:true,down_since_ms:0}],panes:{}};return needs().map(n=>n.id);}finally{D=saved;}},map);
  assert.deepEqual(ordered,['map:'+map,'q:older-question','h:fixture-host'],'project now outranks next; host warnings remain last');
  await api('/projects/'+project+'/priority',{priority:'next'});await open();
- await api('/scopes/lifecycle',{scope:{kind:'project',id:project},archived:true,anyway:true});await open();assert.equal((await mapNeeds()).all.length,0);
+ {const body={scope:{kind:'project',id:project},archived:true},first=await api('/scopes/lifecycle',body);if(!first.ok)await api('/scopes/lifecycle',{...body,acknowledged:first.warnings.map(w=>w.key)});}await open();assert.equal((await mapNeeds()).all.length,0);
  await api('/scopes/lifecycle',{scope:{kind:'project',id:project},archived:false,anyway:true});await open();assert.equal((await mapNeeds()).all[0].ms,originalAge);
  await page.click('#workspace-attention .qrow[data-sel="map:'+map+'"]');await page.waitForSelector('[data-map-summary]');
 

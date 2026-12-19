@@ -545,11 +545,17 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 },
                 // Session names and the probe result only; never pane contents or prompts.
                 {
-                    let detail = |u: &crate::state::UnverifiedArchive| {
-                        format!(
-                            "{}; recorded session {}; current target {}; probe: {}",
-                            u.kind, u.recorded_session, u.current_target, u.probe
-                        )
+                    let detail = |u: &crate::state::ArchiveOverrides| {
+                        // Fixed codes first: what the owner overrode.
+                        let codes = format!("overrides: {}", u.all_codes().join(","));
+                        if u.kind.is_empty() {
+                            codes
+                        } else {
+                            format!(
+                                "{codes}; {}; recorded session {}; current target {}; probe: {}",
+                                u.kind, u.recorded_session, u.current_target, u.probe
+                            )
+                        }
                     };
                     match (r.archived_ms, new.unverified_archives.get(&r.id)) {
                         (Some(_), Some(u)) => Some(detail(u)),

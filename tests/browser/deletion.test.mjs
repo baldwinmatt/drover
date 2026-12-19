@@ -31,7 +31,7 @@ const rpc=op=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocket(
 const navigate=id=>page.evaluate(async id=>{await refresh(true);go(id);},id),click=s=>activate(page,s);
 const target=(kind,id)=>({kind,id}),preview=async(kind,id)=>(await api('/deletions/preview',{target:target(kind,id)}));
 const remove=p=>api('/deletions',{expected:p,confirmation:p.confirmation});
-const archive=async(kind,id)=>(await api('/scopes/lifecycle',{scope:{kind,id},archived:true,anyway:true}));
+const archive=async(kind,id)=>{const body={scope:{kind,id},archived:true};const first=await api('/scopes/lifecycle',body);return first.ok?first:api('/scopes/lifecycle',{...body,acknowledged:first.warnings.map(w=>w.key)});};
 try {
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(10000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();
  const activeRefusal=await preview('project','p');assert.equal(activeRefusal.ok,false,'archive is required');for(const id of ['p','w','w2','one','two'])assert(activeRefusal.blockers.some(b=>b.target.id===id),JSON.stringify(activeRefusal));assert(activeRefusal.blockers.filter(b=>/live pane/i.test(b.reason)).length>=2,'all live descendants included alongside archive blockers');

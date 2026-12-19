@@ -190,17 +190,37 @@ impl CompletionIdentity {
     }
 }
 
-/// Why Drover could not verify the process of an archived run. It holds the
-/// recorded session, the current target and the read-only probe result, never
-/// pane contents or prompts.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UnverifiedArchive {
-    /// `target_changed`, `session_unreachable` or `spoke_unreachable`.
+/// What the owner acknowledged when archiving a run: the fixed warning codes
+/// (see [`crate::lifecycle::ArchiveWarning`]) and, when Drover could not verify
+/// the run's process, the evidence it had. Names of sessions and the probe
+/// result only, never pane contents or prompts. Kept across Restore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveOverrides {
+    /// Every warning code the owner confirmed. Empty in records written before
+    /// every override was recorded; read them through [`Self::all_codes`].
+    #[serde(default)]
+    pub codes: Vec<String>,
+    /// `target_changed`, `session_unreachable` or `spoke_unreachable` when the
+    /// process could not be verified; empty otherwise.
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub recorded_session: String,
+    #[serde(default)]
     pub current_target: String,
+    #[serde(default)]
     pub probe: String,
     pub at_ms: u64,
+}
+
+impl ArchiveOverrides {
+    /// The confirmed codes, including the one an older record implies by its kind.
+    pub fn all_codes(&self) -> Vec<String> {
+        if self.codes.is_empty() && !self.kind.is_empty() {
+            return vec![self.kind.clone()];
+        }
+        self.codes.clone()
+    }
 }
 
 /// What happened to the pane after a verified Exit. `Closing` is saved before
@@ -748,7 +768,7 @@ pub struct StateData {
     /// Runs archived without verifying their process, by run ID. Kept on
     /// Restore so the warning and blocker return; removed with the run.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub unverified_archives: std::collections::BTreeMap<String, UnverifiedArchive>,
+    pub unverified_archives: std::collections::BTreeMap<String, ArchiveOverrides>,
     #[serde(default)]
     pub continuation_receipts: std::collections::BTreeMap<String, crate::continuation::Receipt>,
     #[serde(default)]
@@ -2246,33 +2266,16 @@ impl Store {
         })
     }
     /// Archive changes only visibility; retain the whole run and all linked records.
+    /// This guarded form refuses open questions, approvals and uncertain input;
+    /// the hub's acknowledged archive uses [`Self::set_run_archived_overrides`].
     pub fn set_run_archived(&mut self, id: &str, archived: bool, anyway: bool) -> Result<Run> {
-        self.set_run_archived_unverified(id, archived, anyway, None)
-    }
-
-    /// `unverified` records that the owner archived without verifying the process.
-    /// A verified archive clears an earlier mark; Restore keeps it.
-    pub fn set_run_archived_unverified(
-        &mut self,
-        id: &str,
-        archived: bool,
-        anyway: bool,
-        unverified: Option<UnverifiedArchive>,
-    ) -> Result<Run> {
         let i = self
             .data
             .runs
             .iter()
             .position(|r| r.id == id)
             .context("unknown run")?;
-        if !archived {
-            self.data
-                .ensure_active_workstream(&self.data.runs[i].workstream_id)?;
-        }
-        if self.data.runs[i].archived_ms.is_some() == archived {
-            return Ok(self.data.runs[i].clone());
-        }
-        if archived {
+        if archived && self.data.runs[i].archived_ms.is_none() {
             anyhow::ensure!(
                 !self.data.runs[i].pending_native_approval()
                     && self.data.runs[i].awaiting_owner.is_none()
@@ -2294,11 +2297,37 @@ impl Store {
             );
             anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || self.data.runs[i].proven_never_started() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
         }
+        self.set_run_archived_overrides(id, archived, None)
+    }
+
+    /// Archive or restore without the warning guards: the caller has already
+    /// listed every warning and the owner confirmed it. `overrides` records
+    /// what was confirmed; a plain archive clears an earlier record and Restore
+    /// keeps it. Open questions and approvals stay recorded on the run.
+    pub fn set_run_archived_overrides(
+        &mut self,
+        id: &str,
+        archived: bool,
+        overrides: Option<ArchiveOverrides>,
+    ) -> Result<Run> {
+        let i = self
+            .data
+            .runs
+            .iter()
+            .position(|r| r.id == id)
+            .context("unknown run")?;
+        if !archived {
+            self.data
+                .ensure_active_workstream(&self.data.runs[i].workstream_id)?;
+        }
+        if self.data.runs[i].archived_ms.is_some() == archived {
+            return Ok(self.data.runs[i].clone());
+        }
         self.transaction(|this| {
             this.data.runs[i].archived_ms = archived.then(now_ms);
             this.data.runs[i].archive_cascade = None;
             if archived {
-                match unverified {
+                match overrides {
                     Some(mark) => this.data.unverified_archives.insert(id.to_string(), mark),
                     None => this.data.unverified_archives.remove(id),
                 };

@@ -734,11 +734,25 @@ fn deletion_retires_remote_capabilities_after_durable_commit_and_reconciles_lost
     let config = r._dir.path().join("spoke/mcp").join(format!("{id}.json"));
     let mut mcp = McpClient::from_config(config.to_str().unwrap());
     std::fs::write(&r.panes, r#"{"result":{"panes":[]}}"#).unwrap();
+    // Archive lists what it leaves behind; the same action repeats with those keys.
+    let (status, listed) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/runs/{id}/archive"),
+        r#"{}"#,
+    );
+    assert_eq!(status, 400, "{listed}");
+    let keys: Vec<_> = listed["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["key"].clone())
+        .collect();
     let (status, body) = post(
         &r.hub,
         &r.cookie,
         &format!("/api/runs/{id}/archive"),
-        r#"{"anyway":true}"#,
+        &serde_json::json!({ "acknowledged": keys }).to_string(),
     );
     assert_eq!(status, 200, "{body}");
     let target = serde_json::json!({"kind":"run","id":id});

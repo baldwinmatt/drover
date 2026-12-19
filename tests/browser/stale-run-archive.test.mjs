@@ -46,31 +46,39 @@ try {
  // The blocking run, reason, evidence and available actions show on every level before any click.
  await navigate('run:stale');await page.waitForSelector('[data-stale-run="stale"]');
  let text=await page.$eval('[data-stale-run="stale"]',e=>e.textContent);
- assert(text.includes('drover-demo')&&text.includes('default'),text);assert(text.includes('Archive unverified'),text);
- assert(await page.$('[data-archive-unverified="stale"]'),'run page offers Archive unverified');
- for(const id of ['ws:w','proj:p']){await navigate(id);await page.waitForSelector('[data-scope-stale] [data-stale-run="stale"]');text=await page.$eval('[data-scope-stale]',e=>e.textContent);assert(text.includes('drover-demo'),text);assert(await page.$('[data-archive-scope-unverified]'),id);}
+ assert(text.includes('drover-demo')&&text.includes('default'),text);assert(text.includes('Archive'),text);
+ assert(await page.$('[data-archive-run="stale"]'),'run page offers the one Archive action');
+ assert.equal(await page.$('[data-archive-unverified]'),null,'no separate Archive unverified path');
+ for(const id of ['ws:w','proj:p']){await navigate(id);await page.waitForSelector('[data-scope-stale] [data-stale-run="stale"]');text=await page.$eval('[data-scope-stale]',e=>e.textContent);assert(text.includes('drover-demo'),text);assert(await page.$('[data-scope-lifecycle]'),id);assert.equal(await page.$('[data-archive-scope-unverified]'),null,id);}
  // The acknowledgement modal warns a process may still be running; cancelling changes nothing.
  await navigate('run:stale');const dialogs=[];let accept=false;page.on('dialog',async d=>{dialogs.push(d.message());await (accept?d.accept():d.dismiss());});
- await activate(page,'[data-archive-unverified="stale"]');await pause(300);
- assert.equal(dialogs.length,1);assert(dialogs[0].includes('may still be running')&&dialogs[0].includes('drover-demo'),dialogs[0]);
+ await activate(page,'[data-archive-run="stale"]');await pause(300);
+ assert.equal(dialogs.length,1);assert(dialogs[0].includes('may still be running')&&dialogs[0].includes('drover-demo'),dialogs[0]);assert(dialogs[0].includes('closes no pane')&&/may still be running/i.test(dialogs[0]),dialogs[0]);
+ assert.equal(await page.$('[data-unverified-banner="stale"]'),null,'cancelling changes nothing');
  // Archive: records only. Evidence is one read-only snapshot of the recorded session.
- accept=true;await activate(page,'[data-archive-unverified="stale"]');assert.equal(dialogs.length,2);
+ accept=true;await activate(page,'[data-archive-run="stale"]');await page.waitForSelector('[data-restore-run="stale"]');assert.equal(dialogs.length,2);
  await navigate('run:stale');await page.waitForSelector('[data-unverified-banner="stale"]');
  text=await page.$eval('[data-unverified-banner="stale"]',e=>e.textContent);assert(text.includes('may still be running')&&text.includes('drover-demo'),text);
  await page.waitForSelector('[data-restore-run="stale"]');
  for(const call of calls())assert(/^--session (drover-demo|default) api snapshot$/.test(call),`only read-only snapshots: ${call}`);
  // Archive the project so the containing scope shows the persistent banner too.
- await navigate('proj:p');await page.waitForSelector('[data-scope-stale] [data-stale-run="stale2"]');await activate(page,'[data-archive-scope-unverified]');await page.waitForFunction(()=>!!D.projects.find(p=>p.id==='p').archive);assert.equal(dialogs.length,3);assert(dialogs[2].includes('may still be running'),dialogs[2]);
+ await navigate('proj:p');await page.waitForSelector('[data-scope-stale] [data-stale-run="stale2"]');await activate(page,'[data-scope-lifecycle="p"]');await page.waitForFunction(()=>!!D.projects.find(p=>p.id==='p').archive);assert.equal(dialogs.length,3);assert(dialogs[2].includes('may still be running'),dialogs[2]);
  for(const id of ['proj:p','ws:w']){await navigate(id);await page.waitForSelector('[data-scope-unverified-banner]');assert((await page.$eval('[data-scope-unverified-banner]',e=>e.textContent)).includes('may still be running'));}
  // Deletion stays archive-then-delete and lists what needs separate handling.
  await navigate('proj:p');await activate(page,'[data-delete-preview="p"]');await page.waitForSelector('[data-unverified-run="stale"]');
  text=await page.$eval('[data-deletion-preview]',e=>e.textContent);assert(text.includes('drover-demo')&&text.includes('does not stop or close anything'),text);
  // Restore re-imposes the unverified state and blocker: the run is stale again and keeps its warning.
- assert((await api('/scopes/lifecycle',{scope:{kind:'project',id:'p'},archived:false,anyway:false})).ok);
+ assert((await api('/scopes/lifecycle',{scope:{kind:'project',id:'p'},archived:false})).ok);
  assert((await api('/runs/stale/restore',{})).ok);
  await navigate('run:stale');await page.waitForSelector('[data-stale-run="stale"]');await page.waitForSelector('[data-unverified-banner="stale"]');
  await navigate('ws:w');await page.waitForSelector('[data-scope-stale] [data-stale-run="stale"]');
- assert.equal((await api('/runs/stale/archive',{anyway:true})).ok,false,'plain Archive still refuses a stale run');
+ {const again=await api('/runs/stale/archive',{});assert.equal(again.ok,false,'Restore brings the warnings back: archiving lists them again');assert(again.warnings.some(w=>w.code==='target_changed'));}
+ // An open question is a warning too: it stays recorded on the archived run, leaves the attention queue, and Restore returns it.
+ assert((await rpc({op:'ask_question',run_id:'stale',text:'Keep going?',choices:[]})).ok);
+ await navigate('run:stale');await page.waitForFunction(()=>allNeeds().some(n=>n.run?.id==='stale'&&n.kind==='question'));
+ dialogs.length=0;await activate(page,'[data-archive-run="stale"]');await page.waitForSelector('[data-restore-run="stale"]');assert(/open question/i.test(dialogs[0]),dialogs[0]);
+ assert.equal(await page.evaluate(()=>allNeeds().some(n=>n.run?.id==='stale')),false,'archived run leaves the attention queue');assert.equal((await api('/questions')).questions.filter(q=>q.run_id==='stale'&&q.status==='waiting').length,1,'question still recorded');
+ assert((await api('/runs/stale/restore',{})).ok);await navigate('run:stale');await page.waitForFunction(()=>allNeeds().some(n=>n.run?.id==='stale'&&n.kind==='question'));
  assert.deepEqual(errors,[]);
  for(const call of calls())assert(/^--session (drover-demo|default) api snapshot$/.test(call),`no mutating call: ${call}`);
  console.log('stale-run-archive browser suite passed (synthetic)');

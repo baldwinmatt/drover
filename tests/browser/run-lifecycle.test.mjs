@@ -30,29 +30,32 @@ const rpc=(op)=>new Promise((resolve,reject)=>{const socket=net.connect(hubSocke
 const mcp=(run,args)=>new Promise((resolve,reject)=>{const child=spawn(join(root,'target/debug/drover'),['mcp','--socket',hubSocket(state),'--run',run],{stdio:['pipe','pipe','inherit']});bridges.push(child);let buffer='';child.stdout.on('data',d=>{buffer+=d;if(buffer.includes('\n')){const response=JSON.parse(buffer.split('\n')[0]);child.kill();response.error||response.result?.isError?reject(Error(JSON.stringify(response))):resolve(response);}});child.on('error',reject);child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'drover_report_status',arguments:args}})+'\n');});
 const navigate=async id=>page.evaluate(async id=>{await refresh(true);go(id);},id);
 const click=selector=>activate(page,selector);
+const runOfState=id=>JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id===id&&r.archived_ms)??null;
+const warned=async(id,code)=>{const r=await api('/runs/'+id+'/archive',{});assert.equal(r.ok,false,id+' needs confirmation');assert((r.warnings??[]).some(w=>w.code===code),id+' lists '+code+': '+JSON.stringify(r.warnings??r));return r.warnings;};
+const archiveAll=async id=>{const first=await api('/runs/'+id+'/archive',{});return first.ok?first:api('/runs/'+id+'/archive',{acknowledged:first.warnings.map(w=>w.key)});};
 try {
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(10000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();
  await mcp('finished',{message:'Task complete',completed:true});assert((await api('/run-summaries/v1')).runs.find(r=>r.id==='finished').completed_ms);
- await navigate('run:finished');assert.match(await page.$eval('[data-archive-blocker]',e=>e.innerText),/live pane|pending/i);
- assert.equal((await api('/runs/finished/archive',{})).ok,false,'completion cannot override live pane/native approval');
+ await navigate('run:finished');await warned('finished','live_pane');
+ // Completion does not hide a live pane: the confirmation lists it and cancelling changes nothing.
+ let shown=[];page.on('dialog',async d=>{shown.push(d.message());await d.dismiss();});await click('[data-archive-run="finished"]');await pause(300);assert.equal(shown.length,1);assert.match(shown[0],/live pane/i);assert.match(shown[0],/closes no pane/);assert.equal(runOfState('finished'),null);page.removeAllListeners('dialog');
  assert((await rpc({op:'ask_question',run_id:'pending',text:'Owner choice?',choices:[]})).ok);
  // Resolve the native request in the same verified conversation before it exits.
  // Ticket 19 retains unresolved native requests after disappearance.
  snapshot(true,'idle');await api('/run-summaries/v1');assert.equal(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.some(r=>r.native_approval_pending),false,'same-conversation idle durably resolves native requests before disappearance');
  snapshot(false);await navigate('run:finished');await page.waitForSelector('[data-archive-run="finished"]');
  // The authoritative server refuses even if a client retained an enabled control.
- writeFileSync(outage,'down');assert.equal((await api('/runs/finished/archive',{})).ok,false);await navigate('run:finished');assert.match(await page.$eval('[data-archive-blocker]',e=>e.innerText),/unknown/i);rmSync(outage);
- assert.equal((await api('/runs/unknown/archive',{anyway:true})).ok,false,'unknown launch is not gone');
- assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'pending question survives disappearance');
- const q=(await api('/questions')).questions[0];await api('/questions/'+q.id+'/answer',{answer:'Yes'});assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'saved undelivered answer blocks');
- await navigate('run:pending');await page.waitForFunction(()=>document.querySelector('[data-archive-blocker]')?.innerText.includes('retrieve the saved answer'),{timeout:2000});
- await navigate('run:unknown');await page.waitForFunction(()=>document.querySelector('[data-archive-blocker]')?.innerText.includes('local launch outcome'),{timeout:2000});
- await navigate('run:failed');await page.waitForFunction(()=>document.querySelector('[data-archive-blocker]')?.innerText.includes('failed launches'),{timeout:2000});
- await navigate('run:unfinished');assert.match(await page.$eval('#detail',e=>e.innerText),/gone.*not.*completion|not reported completion/i);assert.equal((await api('/runs/unfinished/archive',{})).ok,false);
- let dialogs=0;page.on('dialog',async dialog=>{dialogs++;assert.match(dialog.message(),/Gone is not finished/);await dialog.accept();});await click('[data-archive-run="unfinished"]');await page.waitForSelector('[data-restore-run="unfinished"]');assert.equal(dialogs,1);
+ // A host outage is a warning, not a refusal: the host's state cannot be read.
+ writeFileSync(outage,'down');await warned('finished','host_unreachable');rmSync(outage);
+ await warned('unknown','launch_unproven');
+ await warned('pending','open_question');
+ const q=(await api('/questions')).questions[0];await api('/questions/'+q.id+'/answer',{answer:'Yes'});await warned('pending','saved_answer');
+ await warned('failed','launch_unproven');
+ await navigate('run:unfinished');assert.match(await page.$eval('#detail',e=>e.innerText),/Archive changes Drover.s records only/);await warned('unfinished','unfinished');
+ let dialogs=0;page.on('dialog',async dialog=>{dialogs++;assert.match(dialog.message(),/not reported completion/);await dialog.accept();});await click('[data-archive-run="unfinished"]');await page.waitForSelector('[data-restore-run="unfinished"]');assert.equal(dialogs,1);
  await rpc({op:'report_artifact',run_id:'finished',report_id:'preserved-doc',reference:{kind:'url',url:'https://example.com/result'},group:'doc',title:'Preserved result',handoff:false});
  const before=(await api('/run-summaries/v1')).runs.find(r=>r.id==='finished');const artifacts=JSON.stringify((await api('/artifacts')).artifact_data);
- await navigate('run:finished');await click('[data-archive-run="finished"]');await page.waitForSelector('[data-restore-run="finished"]');assert.equal(dialogs,1,'reported completion archives in one click');
+ await navigate('run:finished');await click('[data-archive-run="finished"]');await page.waitForSelector('[data-restore-run="finished"]');assert.equal(dialogs,1,'a finished, gone run has nothing to confirm');
  await navigate('ws:w');assert.equal(await page.$('#detail [data-run="finished"]'),null);assert.equal(await page.$('#detail [data-run="unfinished"]'),null);assert(await page.$('#detail [data-run="pending"]'));assert.match(await page.$eval('#detail',e=>e.innerText),/Archived \(2\)/);
  await click('#detail [data-run-group="ws:w:Archived"]');await page.waitForSelector('#detail [data-run="finished"]');if(evidence){await page.$eval('#detail [data-run-group="ws:w:Archived"]',e=>e.scrollIntoView({block:'center'}));await page.screenshot({path:join(evidence,'archive-desktop.png')});}
  await page.reload();await page.waitForSelector('#detail [data-run="finished"]');
@@ -88,14 +91,14 @@ try {
  await click('[data-confirm-question-dismissal="'+q.id+'"]');
  await page.waitForSelector('[data-question="'+q.id+'"][data-status="dismissed"]');
  assert.match(await page.$eval('[data-question="'+q.id+'"]',e=>e.innerText),/Answer: Yes/);
- assert.equal((await api('/runs/pending/archive',{anyway:true})).ok,false,'an open question batch still blocks archive');
+ await warned('pending','open_question');
  const batchDismiss='[data-dismiss-batch="'+batchId+'"]';await navigate('run:pending');await page.waitForSelector(batchDismiss);
  await click(batchDismiss);await page.waitForSelector('[data-batch-dismissal]');await click('[data-cancel-question-dismissal]');assert.equal(await page.$('[data-batch-dismissal]'),null);
  await click(batchDismiss);await click('[data-confirm-batch-dismissal="'+batchId+'"]');
  await page.waitForFunction(id=>D.questions.filter(q=>q.batch_id===id).every(q=>q.status==='dismissed'),{},batchId);
  assert.equal(await page.$(batchDismiss),null,'no control once the batch is closed');
  await stop();await start();await login();assert((await api('/questions')).questions.filter(q=>q.batch_id===batchId).every(q=>q.status==='dismissed'),'batch dismissal persists across restart');
- assert((await api('/runs/pending/archive',{anyway:true})).ok,'dismissed question does not block archive');
+ {const listed=await warned('pending','unfinished');assert(!listed.some(w=>['open_question','saved_answer'].includes(w.code)),'dismissed questions are not listed');assert((await archiveAll('pending')).ok);}
  await mcp('finished',{message:'Follow-up work'});assert.equal((await api('/run-summaries/v1')).runs.find(r=>r.id==='finished').completed_ms,null,'new progress clears completion');
  assert(!/agent (start|prompt|send-keys)|tab create/.test(readFileSync(log,'utf8')),'archive/restore executed native input');assert.deepEqual(errors,[]);
  // Dispatch one synthetic tracker ticket to prove real ticket links/claims survive.
@@ -111,7 +114,7 @@ try {
  await mcp(dispatched,{message:'Synthetic task finished',completed:true});
  const claim=readFileSync(ticketPath,'utf8'),mapText=readFileSync(mapPath,'utf8');assert.match(claim,/Status: claimed/);
  const source=(await api('/runs/'+dispatched+'/detail/v1')).run.source_preview;snapshot(false);
- assert((await api('/runs/'+dispatched+'/archive',{})).ok);assert((await api('/runs/'+dispatched+'/restore',{})).ok);
+ assert((await archiveAll(dispatched)).ok);assert((await api('/runs/'+dispatched+'/restore',{})).ok);
  await navigate('run:'+dispatched);assert.match(await page.$eval('#detail',e=>e.innerText),/From map ticket 1/);
  assert.deepEqual((await api('/runs/'+dispatched+'/detail/v1')).run.source_preview,source);
  if(evidence)await page.screenshot({path:join(evidence,'restored-ticket.png'),fullPage:true});

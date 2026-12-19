@@ -26,7 +26,106 @@ pub struct ArchiveBlocker {
     pub reason: String,
 }
 
+/// Something Archive leaves behind. The owner confirms the whole list in the
+/// same action; none of these is a refusal. Codes are fixed: they are what the
+/// ledger records, never pane contents or prompts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveWarning {
+    pub run_id: String,
+    pub run_name: String,
+    pub code: String,
+    /// What is left behind, for the confirmation.
+    pub detail: String,
+    /// `<run id>/<code>`: what the owner echoes back to confirm this warning.
+    pub key: String,
+}
+
+/// Every code an archive can record.
+pub const WARNING_CODES: &[&str] = &[
+    "live_pane",
+    "pane_identity_unclear",
+    "host_unreachable",
+    "target_changed",
+    "session_unreachable",
+    "spoke_unreachable",
+    "launch_unproven",
+    "unfinished",
+    "open_question",
+    "saved_answer",
+    "pending_approval",
+    "uncertain_input",
+    "map_claim",
+];
+
+impl ArchiveWarning {
+    pub fn new(run: &Run, code: &str, detail: impl Into<String>) -> Self {
+        debug_assert!(WARNING_CODES.contains(&code), "unknown warning code {code}");
+        Self {
+            run_id: run.id.clone(),
+            run_name: run.display_name(),
+            code: code.into(),
+            detail: detail.into(),
+            key: format!("{}/{code}", run.id),
+        }
+    }
+}
+
 impl StateData {
+    /// The warnings that come from Drover's own records. Native pane state is
+    /// the hub's to read. Reads records only.
+    pub fn record_archive_warnings(&self, run: &Run) -> Vec<ArchiveWarning> {
+        let mut out = Vec::new();
+        let w = |code: &str, detail: &str| ArchiveWarning::new(run, code, detail);
+        if run.pending_native_approval() || run.awaiting_owner.is_some() || run.controls_unsettled()
+        {
+            out.push(w(
+                "pending_approval",
+                "An approval or control request is open. It stays recorded on the archived run and leaves the attention queue; Restore returns it.",
+            ));
+        }
+        if !run.unacknowledged_input_ids().is_empty() || self.unresolved_prompt(&run.id) {
+            out.push(w(
+                "uncertain_input",
+                "Input whose delivery is uncertain stays recorded on the archived run; Restore returns it.",
+            ));
+        }
+        let open = |status: QuestionStatus| {
+            self.questions
+                .iter()
+                .filter(|q| q.run_id == run.id && q.status == status)
+                .count()
+        };
+        let (waiting, saved) = (
+            open(QuestionStatus::Waiting),
+            open(QuestionStatus::AnswerSaved),
+        );
+        if waiting > 0 {
+            out.push(w(
+                "open_question",
+                &format!("{waiting} open question(s) stay recorded on the archived run and leave the attention queue; Restore returns them."),
+            ));
+        }
+        if saved > 0 {
+            out.push(w(
+                "saved_answer",
+                &format!("{saved} saved answer(s) have not reached the agent. They stay recorded and are not delivered while the run is archived; Restore returns them."),
+            ));
+        }
+        if run.archived_ms.is_none() && run.completed_ms.is_none() && !run.proven_never_started() {
+            out.push(w(
+                "unfinished",
+                "The run has not reported completion. Its unfinished history is preserved.",
+            ));
+        }
+        if run.holds_ticket_claim() {
+            out.push(w(
+                "map_claim",
+                "The run holds a ticket claim. Archive keeps it and does not edit the map; the ticket stays claimed until you free it there.",
+            ));
+        }
+        out
+    }
+
     pub fn ensure_active_project(&self, id: &str) -> Result<()> {
         let p = self
             .projects
@@ -85,7 +184,7 @@ impl StateData {
         &self,
         runs: &[Run],
         anyway: bool,
-        unverified: &std::collections::BTreeMap<String, crate::state::UnverifiedArchive>,
+        unverified: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
     ) -> Vec<ArchiveBlocker> {
         runs.iter()
             .filter_map(|r| {
@@ -163,7 +262,32 @@ impl Store {
         archived: bool,
         anyway: bool,
         checked_runs: &[Run],
-        unverified: &std::collections::BTreeMap<String, crate::state::UnverifiedArchive>,
+        unverified: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
+    ) -> Result<()> {
+        self.commit_scope_archive(scope, archived, Some(anyway), checked_runs, unverified)
+    }
+
+    /// Archive a scope after the hub listed every warning and the owner
+    /// confirmed them. `overrides` holds what was confirmed, by run ID.
+    pub fn set_scope_archived_acknowledged(
+        &mut self,
+        scope: &Scope,
+        archived: bool,
+        checked_runs: &[Run],
+        overrides: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
+    ) -> Result<()> {
+        self.commit_scope_archive(scope, archived, None, checked_runs, overrides)
+    }
+
+    /// `guard` is `Some(anyway)` for the guarded form that refuses open
+    /// questions and approvals, and `None` when the owner acknowledged them.
+    fn commit_scope_archive(
+        &mut self,
+        scope: &Scope,
+        archived: bool,
+        guard: Option<bool>,
+        checked_runs: &[Run],
+        unverified: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
     ) -> Result<()> {
         let existing = self.data.scope_archive(scope)?.cloned();
         if let Scope::Workstream(id) = scope {
@@ -180,9 +304,10 @@ impl Store {
                 runs == checked_runs,
                 "Descendants changed during archive verification; refresh and reconcile first"
             );
-            let blockers = self
-                .data
-                .archive_pending_blockers_with(&runs, anyway, unverified);
+            let blockers = guard.map_or_else(Vec::new, |anyway| {
+                self.data
+                    .archive_pending_blockers_with(&runs, anyway, unverified)
+            });
             ensure!(
                 blockers.is_empty(),
                 "Archive blocked: {}",

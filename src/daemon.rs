@@ -66,7 +66,8 @@ use runs::claim_attention;
 mod settings;
 
 mod sources;
-use sources::{without_release_diagnostic, ReleaseOutcome};
+#[cfg(test)]
+use sources::ReleaseOutcome;
 
 mod trust;
 use trust::{local_trust_keys, trust_id};

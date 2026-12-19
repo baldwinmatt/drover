@@ -828,32 +828,17 @@ async fn delete_records(State(app): State<Shared>, Json(b): Json<DeleteRecordsBo
 struct ScopeLifecycleBody {
     scope: crate::lifecycle::Scope,
     archived: bool,
+    /// Keys of the warnings the owner confirmed.
     #[serde(default)]
-    anyway: bool,
-    /// The owner acknowledged that a process may still be running.
-    #[serde(default)]
-    unverified_ack: bool,
+    acknowledged: Vec<String>,
 }
 async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycleBody>) -> Response {
-    if b.unverified_ack {
-        if !b.archived {
-            return bad_request("unverified_ack applies only when archiving");
-        }
-        return forward(
-            &app,
-            Request::ArchiveScopeUnverified {
-                scope: b.scope,
-                anyway: b.anyway,
-            },
-        )
-        .await;
-    }
     forward(
         &app,
         Request::SetScopeArchived {
             scope: b.scope,
             archived: b.archived,
-            anyway: b.anyway,
+            acknowledged: b.acknowledged,
         },
     )
     .await
@@ -861,28 +846,20 @@ async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycle
 
 #[derive(Deserialize)]
 struct ArchiveBody {
+    /// Keys of the warnings the owner confirmed.
     #[serde(default)]
-    anyway: bool,
-    #[serde(default)]
-    unverified_ack: bool,
+    acknowledged: Vec<String>,
 }
 async fn archive_run(
     State(app): State<Shared>,
     Path(id): Path<String>,
     Json(b): Json<ArchiveBody>,
 ) -> Response {
-    if b.unverified_ack {
-        // The run is unfinished, so the owner sends Archive anyway with the acknowledgement.
-        if !b.anyway {
-            return bad_request("unverified_ack needs anyway: the run is unfinished");
-        }
-        return forward(&app, Request::ArchiveRunUnverified { run_id: id }).await;
-    }
     forward(
         &app,
         Request::ArchiveRun {
             run_id: id,
-            anyway: b.anyway,
+            acknowledged: b.acknowledged,
         },
     )
     .await
@@ -1905,8 +1882,8 @@ mod tests {
         let hash = page.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
             (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
         });
-        assert_eq!(page.len(), 290522);
-        assert_eq!(hash, 0x2162_d817_f504_9b1e);
+        assert_eq!(page.len(), 286504);
+        assert_eq!(hash, 0x98dc762c098ddcb7);
     }
 
     #[tokio::test]

@@ -131,16 +131,31 @@ function scopeLifecycle(item,kind) {
  return `<p>${item.archive?'Archived · ':''}History, claims and source files are preserved. Archive never exits or closes panes; use Exit on a live agent.</p>${scopeStalePanel(item,kind)}<button class="b" data-scope-lifecycle="${esc(item.id)}" data-kind="${kind}" data-archived="${!item.archive}" ${parent?'disabled title="Restore the project first"':''}>${item.archive?'Restore':'Archive '+kind+'…'}</button>${item.archive?deletionControls(kind,item.id):''}${parent?'<p class="muted">Restore the project before this workstream.</p>':''}${blockers.length?`<div class="card urgent" data-scope-blockers><h3>Last archive attempt was blocked</h3>${blockers.map(b=>`<p>${runReferenceLink(b.run_id)} · ${esc(b.reason)}</p>`).join('')}</div>`:''}`;
 }
 const staleOf=r=>r.stale??D.staleRuns?.[r.id], unverifiedOf=r=>r.unverified_archive??D.unverifiedArchives?.[r.id];
+const WARNING_LABELS={live_pane:'A live pane may still be running this agent',pane_identity_unclear:'The recorded pane now holds something else',host_unreachable:'Drover could not read the host',target_changed:'The recorded Herdr session is not the current target',session_unreachable:'The recorded Herdr session is not running',spoke_unreachable:'The host spoke is unreachable',launch_unproven:'Drover cannot prove no process started',unfinished:'The run has not reported completion',open_question:'Open questions',saved_answer:'Saved answers not yet delivered',pending_approval:'Pending approvals or controls',uncertain_input:'Input with uncertain delivery',map_claim:'A ticket claim stays held'};
+const warningLabel=code=>WARNING_LABELS[code]??code;
+// The confirmation lists every warning with what is left behind. Archive changes Drover's records only.
+function archiveWarningText(warnings) {
+ return 'Archive changes Drover\'s records only: it sends no input to and closes no pane, and it never edits a map or releases a ticket. Confirm what it leaves behind:\n\n'+warnings.map(w=>'• '+w.run_name+' · '+warningLabel(w.code)+'. '+w.detail).join('\n')+'\n\nArchive anyway?';
+}
+// One action: Archive lists the warnings, the owner confirms them, and the same request repeats with their keys.
+async function archiveConfirmed(url,body) {
+ try {return await post(url,body);}
+ catch(error) {
+  if(!error.warnings?.length) throw error;
+  if(!confirm(archiveWarningText(error.warnings))) return;
+  return post(url,{...body,acknowledged:error.warnings.map(w=>w.key)});
+ }
+}
 function unverifiedBanner(r) {
  const u=unverifiedOf(r);
- return u?`<div class="card urgent" role="note" data-unverified-banner="${esc(r.id)}"><h4>Archived unverified</h4><p>Drover could not verify that this run's process is gone. A process may still be running in Herdr session <strong>${esc(u.recorded_session)}</strong> (current target ${esc(u.current_target)}). Drover changed its records only and never sent input to or closed a pane. Close the pane in Herdr yourself if you want the process gone.</p><p class="muted">Evidence: ${esc(u.probe)}</p></div>`:'';
+ if(!u) return '';
+ const codes=(u.codes?.length?u.codes:[u.kind]).filter(Boolean);
+ const process=u.kind?`<p>Drover could not verify that this run's process is gone. A process may still be running in Herdr session <strong>${esc(u.recorded_session)}</strong> (current target ${esc(u.current_target)}). Close the pane in Herdr yourself if you want the process gone.</p><p class="muted">Evidence: ${esc(u.probe)}</p>`:'';
+ return `<div class="card urgent" role="note" data-unverified-banner="${esc(r.id)}"><h4>${u.kind?'Archived unverified':'Archived with warnings'}</h4><p>Confirmed when archiving: ${codes.map(c=>`<span data-archive-override="${esc(c)}">${esc(warningLabel(c))}</span>`).join('; ')}. Drover changed its records only and never sent input to or closed a pane. Open questions and approvals stay recorded on this run; Restore returns them.</p>${process}</div>`;
 }
 function staleNotice(r) {
  const s=staleOf(r);
  return `<div class="card urgent" data-stale-run="${esc(r.id)}"><h4>Cannot verify this run</h4><p>${esc(s.reason)}.</p><p class="muted" data-stale-probe>Evidence: ${esc(s.probe)}</p>${s.holds_claim?'<p data-stale-claim>This run holds a ticket claim. Archive keeps the claim; map Markdown is not edited.</p>':''}<ul>${s.actions.map(a=>`<li>${esc(a)}</li>`).join('')}</ul></div>`;
-}
-function staleControls(r) {
- return `${staleNotice(r)}<button class="b" data-archive-unverified="${esc(r.id)}" data-session="${esc(staleOf(r).recorded_session)}">Archive unverified…</button>`;
 }
 function scopeRuns(kind,id) {
  const ids=new Set(kind==='project'?D.workstreams.filter(w=>w.project_id===id).map(w=>w.id):[id]);
@@ -148,26 +163,11 @@ function scopeRuns(kind,id) {
 }
 function scopeStalePanel(item,kind) {
  const runs=scopeRuns(kind,item.id),stale=item.archive?[]:runs.filter(r=>staleOf(r)&&!r.archived_ms),marked=item.archive?runs.filter(r=>unverifiedOf(r)):[];
- const attempted=(scopeBlockers.get(kind+':'+item.id)??[]).some(b=>b.reason.includes('Archive unverified'));
- return `${stale.length||attempted?`<div class="card urgent" data-scope-stale><h3>${stale.length?`${stale.length} run${stale.length===1?'':'s'} cannot be verified`:'Runs cannot be verified'}</h3><p>Archive is blocked until the owner archives these runs unverified or closes their panes in Herdr. Archive unverified changes Drover's records only; live runs, open questions and pending approvals still block.</p>${stale.map(r=>{const s=staleOf(r);return `<div data-stale-run="${esc(r.id)}"><p>${runReferenceLink(r.id)} · ${esc(s.reason)}</p><p class="muted">Evidence: ${esc(s.probe)}</p>${s.holds_claim?'<p>Holds a ticket claim; archive keeps it.</p>':''}</div>`;}).join('')}<button class="b" data-archive-scope-unverified="${esc(item.id)}" data-kind="${kind}">Archive ${kind} unverified…</button></div>`:''}${marked.length?`<div class="card urgent" role="note" data-scope-unverified-banner><h4>Archived with unverified runs</h4><p>A process may still be running for ${marked.length} run${marked.length===1?'':'s'}: ${marked.map(r=>`${runReferenceLink(r.id)} (session ${esc(unverifiedOf(r).recorded_session)})`).join(', ')}. Drover changed its records only.</p></div>`:''}`;
+ return `${stale.length?`<div class="card urgent" data-scope-stale><h3>${stale.length} run${stale.length===1?'':'s'} cannot be verified</h3><p>Archive lists these runs and what it leaves behind, and you confirm the whole list in the same action. It changes Drover's records only.</p>${stale.map(r=>{const s=staleOf(r);return `<div data-stale-run="${esc(r.id)}"><p>${runReferenceLink(r.id)} · ${esc(s.reason)}</p><p class="muted">Evidence: ${esc(s.probe)}</p>${s.holds_claim?'<p>Holds a ticket claim; archive keeps it.</p>':''}</div>`;}).join('')}</div>`:''}${marked.length?`<div class="card urgent" role="note" data-scope-unverified-banner><h4>Archived with warnings</h4><p>Confirmed when archiving, for ${marked.length} run${marked.length===1?'':'s'}: ${marked.map(r=>`${runReferenceLink(r.id)} (${(unverifiedOf(r).codes?.length?unverifiedOf(r).codes:[unverifiedOf(r).kind]).filter(Boolean).map(warningLabel).map(esc).join(', ')}${unverifiedOf(r).recorded_session?`; session ${esc(unverifiedOf(r).recorded_session)}`:''})`).join(', ')}. A process may still be running for runs with a live or unverified pane. Drover changed its records only.</p></div>`:''}`;
 }
 function archiveControls(r) {
  if(r.archived_ms) return `${unverifiedBanner(r)}<p>Archived · History, claims and ticket links are preserved.</p><button class="b" data-restore-run="${esc(r.id)}" ${scopeIsArchived(r.workstream_id)?'disabled title="Restore the parent project/workstream first"':''}>Restore</button>${deletionControls('run',r.id)}`;
- const pending=D.questions.filter(q=>q.run_id===r.id&&questionOpen(q));
- let reason;
- if(pending.some(q=>q.status==='waiting')) reason='Answer the pending questions and let the original agent retrieve the answers before archiving.';
- else if(pending.length) reason='The original agent needs to retrieve the saved answer before you can archive. If the run stopped, resume it if possible.';
- else if(r.native_blocked||r.native_request_pending||r.awaiting_owner||unacknowledgedInputs(r).length||promptUnknown(r)) reason='Resolve pending approvals or uncertain input first.';
- else if(r.proven_never_started&&r.claim_release_pending) return `<p class="muted" data-archive-blocker>The ticket claim has not been released yet, and Drover keeps retrying. If the host, spoke or checkout is gone for good, Archive anyway abandons the claim; the ticket stays claimed in its map until you free it there.</p><button class="b" data-archive-run="${esc(r.id)}" data-anyway="true">Archive anyway…</button>`;
- else if(r.proven_never_started) return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="false">Archive</button>`;
- else if(r.status==='failed') reason='Archive is unavailable for failed launches.';
- else if(r.status==='unknown') reason=r.host==='local'?'Drover could not verify the local launch outcome. Archive is unavailable for this run.':'Reconnect the original spoke so Drover can check the launch outcome.';
- else if(r.status==='launching') reason='Wait for Drover to reconcile the launch outcome.';
- else if(r.verification.state==='verified') reason='A live pane blocks archive. Open the pane to finish or exit it.';
- else if(staleOf(r)) return `${unverifiedBanner(r)}${staleControls(r)}`;
- else if(r.verification.state!=='gone') reason='Host or run state is unknown. '+r.verification.reason;
- if(reason) return `<p class="muted" data-archive-blocker>${esc(reason)}</p><button class="b" disabled>Archive</button>`;
- return `<button class="b" data-archive-run="${esc(r.id)}" data-anyway="${!r.completed_ms}">${r.completed_ms?'Archive':'Archive anyway…'}</button>${r.completed_ms?'':'<p class="muted">The pane is gone, but this run has not reported completion. Archive anyway preserves its unfinished history and claim.</p>'}`;
+ return `${unverifiedBanner(r)}${staleOf(r)?staleNotice(r):''}<p class="muted">Archive changes Drover's records only. It lists anything it leaves behind (a live process, open questions, a ticket claim) and you confirm the list in the same action.</p><button class="b" data-archive-run="${esc(r.id)}">Archive…</button>`;
 }
 const ago = (ms) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd'; };
 const lnk = (s, label, readingKey) => `<a class="lnk" href="#${esc(s)}" data-sel="${esc(s)}"${readingKey?` data-reading-key="${esc(readingKey)}"`:''}>${esc(label)}</a>`;

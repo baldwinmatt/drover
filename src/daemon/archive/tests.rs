@@ -1,17 +1,68 @@
 use super::*;
 use crate::daemon::test_support::{failed_map_run, hub, PromptRig};
+use crate::lifecycle::ArchiveWarning;
 
-#[tokio::test]
-async fn scope_archive_admits_only_confirmed_nonlaunch_without_any_pane_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut h = hub(dir.path());
-    Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::new(
+/// Archive without confirming anything: what the owner would be shown. If there is
+/// nothing to confirm the run is archived, as it would be in the product.
+async fn listed(hub: &Hub, id: &str) -> Vec<ArchiveWarning> {
+    match hub.archive_run(id, &[]).await.unwrap() {
+        ArchiveOutcome::NeedsAcknowledgement(warnings) => warnings,
+        ArchiveOutcome::Archived(_) => Vec::new(),
+    }
+}
+
+fn keys(warnings: &[ArchiveWarning]) -> Vec<String> {
+    warnings.iter().map(|w| w.key.clone()).collect()
+}
+
+fn codes(warnings: &[ArchiveWarning]) -> Vec<&str> {
+    warnings.iter().map(|w| w.code.as_str()).collect()
+}
+
+/// List, then confirm every listed warning in the same action.
+async fn archive_confirmed(hub: &Hub, id: &str) -> Run {
+    let warnings = listed(hub, id).await;
+    match hub.archive_run(id, &keys(&warnings)).await.unwrap() {
+        ArchiveOutcome::Archived(run) => *run,
+        ArchiveOutcome::NeedsAcknowledgement(w) => panic!("still unconfirmed: {w:?}"),
+    }
+}
+
+async fn scope_list(hub: &Hub, scope: &crate::lifecycle::Scope) -> Vec<ArchiveWarning> {
+    match hub.set_scope_archived_with(scope, true, &[]).await.unwrap() {
+        ScopeOutcome::NeedsAcknowledgement(w) => w,
+        ScopeOutcome::Done => Vec::new(),
+        ScopeOutcome::Blocked(b) => panic!("blocked: {b:?}"),
+    }
+}
+
+async fn scope_confirm(hub: &Hub, scope: &crate::lifecycle::Scope) {
+    let warnings = scope_list(hub, scope).await;
+    match hub
+        .set_scope_archived_with(scope, true, &keys(&warnings))
+        .await
+        .unwrap()
+    {
+        ScopeOutcome::Done => {}
+        _ => panic!("scope archive did not complete"),
+    }
+}
+
+fn fake_herdr() -> HerdrClient {
+    HerdrClient::new(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/fake-herdr.sh")
             .to_str()
             .unwrap(),
         "demo",
-    );
+    )
+}
+
+#[tokio::test]
+async fn a_failed_launch_without_evidence_is_listed_then_archived_in_one_confirmed_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = hub(dir.path());
+    Arc::get_mut(&mut h).unwrap().herdr = fake_herdr();
     let (scope, run_id) = {
         let mut s = h.store.lock().unwrap();
         s.data.local_herdr_target = Some(h.herdr.target());
@@ -22,59 +73,46 @@ async fn scope_archive_admits_only_confirmed_nonlaunch_without_any_pane_identity
             .unwrap();
         (crate::lifecycle::Scope::Project(p.id), r.id)
     };
-    let blockers = h.set_scope_archived(&scope, true, true).await.unwrap();
-    assert_eq!(blockers.len(), 1);
-    assert_eq!(blockers[0].run_id, run_id);
+    let warnings = scope_list(&h, &scope).await;
+    assert!(
+        codes(&warnings).contains(&"launch_unproven"),
+        "{warnings:?}"
+    );
+    assert!(warnings.iter().all(|w| w.run_id == run_id));
     assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_none());
+    scope_confirm(&h, &scope).await;
+    assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_some());
+    let overrides = h.store.lock().unwrap().data.unverified_archives[&run_id].clone();
+    assert!(overrides.codes.contains(&"launch_unproven".to_string()));
+    // Restore, then a proven non-launch needs no confirmation at all.
+    h.set_scope_archived_with(&scope, false, &[]).await.unwrap();
     h.store
         .lock()
         .unwrap()
         .update_run(&run_id, |r| r.no_herdr_launch_attempt = true)
         .unwrap();
-    assert!(h
-        .set_scope_archived(&scope, true, true)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(scope_list(&h, &scope).await.is_empty());
     assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_some());
-    h.set_scope_archived(&scope, false, false).await.unwrap();
-    {
-        let mut s = h.store.lock().unwrap();
-        s.update_run(&run_id, |r| {
+    h.set_scope_archived_with(&scope, false, &[]).await.unwrap();
+    // A recorded pane makes it a live-pane question again, still a warning.
+    h.store
+        .lock()
+        .unwrap()
+        .update_run(&run_id, |r| {
             r.pane_id = Some("w1:p1".into());
             r.terminal_id = Some("term_a".into());
         })
         .unwrap();
-    }
-    assert!(!h
-        .set_scope_archived(&scope, true, true)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_none());
-    {
-        let mut s = h.store.lock().unwrap();
-        s.update_run(&run_id, |r| {
-            r.status = RunStatus::Unknown;
-            r.pane_id = None;
-            r.terminal_id = None;
-        })
-        .unwrap();
-    }
-    assert!(!h
-        .set_scope_archived(&scope, true, true)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(!scope_list(&h, &scope).await.is_empty());
     assert!(h.store.lock().unwrap().data.runs[0].archived_ms.is_none());
 }
 
 #[tokio::test]
-async fn archive_accepts_failed_launches_only_with_recorded_non_launch_evidence() {
+async fn archive_lists_unproven_launches_and_archives_proven_ones_directly() {
     use crate::planning::SourceStage;
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
-    let (failed, refused) = {
+    let (failed, unproven) = {
         let mut store = hub.store.lock().unwrap();
         let project = store.create_project("Archive").unwrap();
         let workstream = store.create_workstream(&project.id, "Runs").unwrap();
@@ -104,19 +142,30 @@ async fn archive_accepts_failed_launches_only_with_recorded_non_launch_evidence(
     hub.fail_before_source_launch(&failed, anyhow::anyhow!("Starting save failed"))
         .await
         .unwrap();
-    for id in refused {
-        assert!(hub.archive_run(&id, true).await.is_err());
+    for id in unproven {
+        let warnings = listed(&hub, &id).await;
+        assert!(
+            codes(&warnings).contains(&"launch_unproven"),
+            "{warnings:?}"
+        );
+        assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+        assert!(archive_confirmed(&hub, &id).await.archived_ms.is_some());
     }
-    assert!(hub
-        .archive_run(&failed, false)
-        .await
+    let ArchiveOutcome::Archived(run) = hub.archive_run(&failed, &[]).await.unwrap() else {
+        panic!("a proven non-launch needs no confirmation")
+    };
+    assert!(run.archived_ms.is_some());
+    assert!(!hub
+        .store
+        .lock()
         .unwrap()
-        .archived_ms
-        .is_some());
+        .data
+        .unverified_archives
+        .contains_key(&failed));
 }
 
 #[tokio::test]
-async fn archive_requires_proof_that_the_recorded_terminal_is_absent() {
+async fn a_pane_that_cannot_be_matched_is_a_warning_not_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("herdr");
     std::fs::write(
@@ -151,20 +200,16 @@ echo '{"panes":[{"pane_id":"w2:p2","terminal_id":"moved"}]}'
             create(None, Some("absent")),
         )
     };
-    for (id, reason) in [
-        (moved, "different pane ID"),
-        (legacy, "no terminal was recorded"),
+    for (id, code) in [
+        (&moved, "pane_identity_unclear"),
+        (&legacy, "launch_unproven"),
+        (&absent, "unfinished"),
     ] {
-        let error = hub.archive_run(&id, true).await.unwrap_err();
-        assert!(error.to_string().contains(reason), "{error:#}");
-        assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+        let warnings = listed(&hub, id).await;
+        assert!(codes(&warnings).contains(&code), "{id}: {warnings:?}");
+        assert!(hub.recorded_run(id).unwrap().archived_ms.is_none());
+        assert!(archive_confirmed(&hub, id).await.archived_ms.is_some());
     }
-    assert!(hub
-        .archive_run(&absent, true)
-        .await
-        .unwrap()
-        .archived_ms
-        .is_some());
 }
 
 #[tokio::test]
@@ -196,7 +241,7 @@ async fn slow_archive_snapshot_does_not_block_pane_interactions() {
     };
     let archive = tokio::spawn({
         let hub = hub.clone();
-        async move { hub.archive_run(&id, true).await }
+        async move { hub.archive_run(&id, &[]).await.map(|_| ()) }
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         while !entered.exists() {
@@ -217,6 +262,8 @@ async fn slow_archive_snapshot_does_not_block_pane_interactions() {
         "archive snapshot blocked the unrelated trust request"
     );
 }
+
+// ---- Archive of runs whose target cannot be verified (R12, synthetic) ----
 
 // ---- Archive of runs whose target cannot be verified (R12, synthetic) ----
 
@@ -289,44 +336,42 @@ fn calls(log: &Path) -> Vec<String> {
 }
 
 /// Every logged call is a read-only `api snapshot`: no agent, pane, tab or
-/// workspace call ever reaches either session. The recorded session is read once.
+/// workspace call ever reaches either session. The recorded session is read once per attempt (list, then confirm).
 fn assert_only_recorded_snapshots(log: &Path) {
     assert_only_snapshots(log);
     let recorded = calls(log)
         .iter()
         .filter(|c| c.starts_with("--session drover-demo"))
         .count();
-    assert!(recorded <= 1, "{:?}", calls(log));
+    assert!(recorded <= 2, "{:?}", calls(log));
 }
 
 #[tokio::test]
-async fn stale_target_refuses_with_one_specific_blocker_and_never_calls_herdr() {
+async fn a_stale_target_is_listed_with_its_evidence_and_only_snapshots_are_read() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, log) = stale_hub(dir.path(), "default", "down", "live");
     let (project, run) = stale_run(&hub, "drover-demo");
-    let error = hub.archive_run(&run, true).await.unwrap_err().to_string();
-    assert!(error.contains("Archive unverified"), "{error}");
+    let warnings = listed(&hub, &run).await;
+    let stale = warnings
+        .iter()
+        .find(|w| w.code == "target_changed")
+        .unwrap();
     assert!(
-        error.contains("drover-demo") && error.contains("default"),
-        "{error}"
+        stale.detail.contains("drover-demo") && stale.detail.contains("default"),
+        "{stale:?}"
     );
+    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
     let workstream = hub.store.lock().unwrap().data.workstreams[0].id.clone();
     for scope in [
         crate::lifecycle::Scope::Workstream(workstream),
         crate::lifecycle::Scope::Project(project),
     ] {
-        let blockers = hub.set_scope_archived(&scope, true, true).await.unwrap();
-        assert_eq!(blockers.len(), 1, "{blockers:?}");
-        assert_eq!(blockers[0].run_id, run);
-        assert!(blockers[0].reason.contains("drover-demo"), "{blockers:?}");
-        assert!(
-            blockers[0].reason.contains("Archive unverified"),
-            "{blockers:?}"
-        );
+        let listed = scope_list(&hub, &scope).await;
+        assert!(codes(&listed).contains(&"target_changed"), "{listed:?}");
+        assert!(listed.iter().all(|w| w.run_id == run));
     }
     // The replacement session reports a pane with the same IDs: it is only read.
     assert_only_snapshots(&log);
-    assert!(!calls(&log).iter().any(|c| c.contains("drover-demo")));
     let view = hub
         .view(hub.recorded_run(&run).unwrap(), &Ok(Vec::new()))
         .await;
@@ -337,7 +382,7 @@ async fn stale_target_refuses_with_one_specific_blocker_and_never_calls_herdr() 
 }
 
 #[tokio::test]
-async fn archive_unverified_changes_records_only_and_reads_only_the_recorded_session() {
+async fn an_unverified_archive_changes_records_only_and_reads_only_the_recorded_session() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, log) = stale_hub(dir.path(), "default", "down", "live");
     let (_, run) = stale_run(&hub, "drover-demo");
@@ -350,7 +395,7 @@ async fn archive_unverified_changes_records_only_and_reads_only_the_recorded_ses
         q.id
     };
     let before = hub.recorded_run(&run).unwrap();
-    let archived = hub.archive_run_unverified(&run).await.unwrap();
+    let archived = archive_confirmed(&hub, &run).await;
     assert!(archived.archived_ms.is_some());
     let mut unchanged = archived.clone();
     unchanged.archived_ms = None;
@@ -359,6 +404,7 @@ async fn archive_unverified_changes_records_only_and_reads_only_the_recorded_ses
         let store = hub.store.lock().unwrap();
         let mark = &store.data.unverified_archives[&run];
         assert_eq!(mark.kind, "target_changed");
+        assert!(mark.codes.contains(&"target_changed".to_string()));
         assert_eq!(mark.recorded_session, "drover-demo");
         assert_eq!(mark.current_target, "default");
         assert_eq!(mark.probe, "recorded session not running");
@@ -366,14 +412,8 @@ async fn archive_unverified_changes_records_only_and_reads_only_the_recorded_ses
         assert!(store.question(&question).is_some());
     }
     assert_only_recorded_snapshots(&log);
-    assert_eq!(
-        calls(&log)
-            .iter()
-            .filter(|c| c.starts_with("--session drover-demo"))
-            .count(),
-        1
-    );
-    // Restore re-imposes the blocker and keeps the unverified warning.
+    // Restore brings the warning back: the stale notice returns, the override
+    // record stays, and archiving again lists the warning again.
     let restored = hub
         .store
         .lock()
@@ -382,48 +422,39 @@ async fn archive_unverified_changes_records_only_and_reads_only_the_recorded_ses
         .unwrap();
     assert!(restored.archived_ms.is_none());
     let view = hub.view(restored, &Ok(Vec::new())).await;
-    assert!(view.stale.is_some(), "blocker returns after Restore");
+    assert!(view.stale.is_some(), "warning returns after Restore");
     assert_eq!(
         view.unverified_archive.unwrap().recorded_session,
         "drover-demo"
     );
-    assert!(hub.archive_run(&run, true).await.is_err());
+    assert!(codes(&listed(&hub, &run).await).contains(&"target_changed"));
 }
 
 #[tokio::test]
-async fn archive_unverified_never_applies_when_a_live_matching_pane_is_seen() {
+async fn a_live_pane_is_a_warning_and_archive_never_touches_it() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, log) = stale_hub(dir.path(), "default", "live", "live");
     let (project, run) = stale_run(&hub, "drover-demo");
-    let error = hub
-        .archive_run_unverified(&run)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("live pane"), "{error}");
+    let warnings = listed(&hub, &run).await;
+    assert!(codes(&warnings).contains(&"live_pane"), "{warnings:?}");
     assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
-    let blockers = hub
-        .set_scope_archived_with(&crate::lifecycle::Scope::Project(project), true, true, true)
-        .await
-        .unwrap();
-    assert_eq!(blockers.len(), 1, "{blockers:?}");
-    assert!(blockers[0].reason.contains("live pane"), "{blockers:?}");
-    assert!(hub
-        .store
-        .lock()
-        .unwrap()
-        .data
-        .unverified_archives
-        .is_empty());
+    let scope = crate::lifecycle::Scope::Project(project);
+    assert!(codes(&scope_list(&hub, &scope).await).contains(&"live_pane"));
+    scope_confirm(&hub, &scope).await;
+    let store = hub.store.lock().unwrap();
+    assert!(store.data.unverified_archives[&run]
+        .codes
+        .contains(&"live_pane".to_string()));
+    drop(store);
     assert_only_snapshots(&log);
 }
 
 #[tokio::test]
-async fn a_current_but_unreachable_session_is_archived_only_for_server_not_running() {
+async fn an_unreachable_session_or_unreadable_host_is_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, _) = stale_hub(dir.path(), "default", "down", "down");
     let (_, run) = stale_run(&hub, "default");
-    let archived = hub.archive_run_unverified(&run).await.unwrap();
+    let archived = archive_confirmed(&hub, &run).await;
     assert!(archived.archived_ms.is_some());
     {
         let store = hub.store.lock().unwrap();
@@ -431,17 +462,17 @@ async fn a_current_but_unreachable_session_is_archived_only_for_server_not_runni
         assert_eq!(mark.kind, "session_unreachable");
         assert_eq!(mark.recorded_session, "default");
     }
-    // Any other Herdr failure stays unknown: no acknowledgement covers it.
+    // Any other Herdr failure is also listed, under its own code.
     let other = tempfile::tempdir().unwrap();
     let (hub, _) = stale_hub(other.path(), "default", "down", "other");
     let (_, run) = stale_run(&hub, "default");
-    let error = hub
-        .archive_run_unverified(&run)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("state is unknown"), "{error}");
+    let warnings = listed(&hub, &run).await;
+    assert!(
+        codes(&warnings).contains(&"host_unreachable"),
+        "{warnings:?}"
+    );
     assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+    assert!(archive_confirmed(&hub, &run).await.archived_ms.is_some());
 }
 
 #[tokio::test]
@@ -463,7 +494,7 @@ async fn remote_run_with_a_gone_spoke_is_archived_without_any_call() {
     let stale = view.stale.unwrap();
     assert_eq!(stale.kind, StaleKind::SpokeUnreachable);
     assert_eq!(stale.probe, "not checked: spoke unreachable");
-    let archived = hub.archive_run_unverified(&run).await.unwrap();
+    let archived = archive_confirmed(&hub, &run).await;
     assert!(archived.archived_ms.is_some());
     let store = hub.store.lock().unwrap();
     assert_eq!(
@@ -479,7 +510,7 @@ async fn remote_run_with_a_gone_spoke_is_archived_without_any_call() {
 }
 
 #[tokio::test]
-async fn scope_archive_unverified_archives_stale_runs_but_a_live_run_still_blocks() {
+async fn a_scope_archive_is_atomic_and_every_warning_must_be_confirmed() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, log) = stale_hub(dir.path(), "default", "down", "live");
     let (project, stale) = stale_run(&hub, "drover-demo");
@@ -497,44 +528,40 @@ async fn scope_archive_unverified_archives_stale_runs_but_a_live_run_still_block
             .id
     };
     let scope = crate::lifecycle::Scope::Project(project);
-    let blockers = hub
-        .set_scope_archived_with(&scope, true, true, true)
-        .await
-        .unwrap();
-    assert_eq!(blockers.len(), 1, "{blockers:?}");
-    assert_eq!(blockers[0].run_id, live);
-    assert!(hub.recorded_run(&stale).unwrap().archived_ms.is_none());
-    // Without the live pane the whole scope archives, and the mark survives.
-    hub.store
+    let warnings = scope_list(&hub, &scope).await;
+    assert!(warnings.iter().any(|w| w.run_id == stale));
+    assert!(warnings.iter().any(|w| w.run_id == live));
+    // Confirming only one run's warnings archives nothing.
+    let only_stale: Vec<String> = warnings
+        .iter()
+        .filter(|w| w.run_id == stale)
+        .map(|w| w.key.clone())
+        .collect();
+    assert!(matches!(
+        hub.set_scope_archived_with(&scope, true, &only_stale)
+            .await
+            .unwrap(),
+        ScopeOutcome::NeedsAcknowledgement(_)
+    ));
+    assert!(hub
+        .store
         .lock()
         .unwrap()
-        .update_run(&live, |r| r.terminal_id = Some("t-other".into()))
-        .unwrap();
-    let std::result::Result::Ok(blockers) =
-        hub.set_scope_archived_with(&scope, true, true, true).await
-    else {
-        panic!("scope archive failed")
-    };
-    // A different terminal in the current session is not this run's pane, but
-    // still unreconciled: it keeps blocking, so nothing is archived yet.
-    assert_eq!(blockers.len(), 1, "{blockers:?}");
-    hub.store
-        .lock()
-        .unwrap()
-        .update_run(&live, |r| {
-            r.pane_id = None;
-            r.terminal_id = Some("absent".into());
-        })
-        .unwrap();
-    let blockers = hub
-        .set_scope_archived_with(&scope, true, true, true)
-        .await
-        .unwrap();
-    assert!(blockers.is_empty(), "{blockers:?}");
+        .data
+        .runs
+        .iter()
+        .all(|r| r.archived_ms.is_none()));
+    // Confirming the whole list archives the whole scope at once.
+    assert!(matches!(
+        hub.set_scope_archived_with(&scope, true, &keys(&warnings))
+            .await
+            .unwrap(),
+        ScopeOutcome::Done
+    ));
     let store = hub.store.lock().unwrap();
-    assert!(store.data.unverified_archives.contains_key(&stale));
-    assert!(!store.data.unverified_archives.contains_key(&live));
     assert!(store.data.runs.iter().all(|r| r.archived_ms.is_some()));
+    assert!(store.data.unverified_archives.contains_key(&stale));
+    assert!(store.data.unverified_archives.contains_key(&live));
     drop(store);
     assert_only_snapshots(&log);
 }
@@ -547,25 +574,6 @@ fn assert_only_snapshots(log: &Path) {
             "{call}"
         );
     }
-}
-
-#[tokio::test]
-async fn an_acknowledgement_never_covers_open_questions() {
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, _) = stale_hub(dir.path(), "default", "down", "live");
-    let (project, run) = stale_run(&hub, "drover-demo");
-    hub.store
-        .lock()
-        .unwrap()
-        .ask_question(&run, "still open?", &[])
-        .unwrap();
-    assert!(hub.archive_run_unverified(&run).await.is_err());
-    let blockers = hub
-        .set_scope_archived_with(&crate::lifecycle::Scope::Project(project), true, true, true)
-        .await
-        .unwrap();
-    assert!(!blockers.is_empty());
-    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
 }
 
 #[tokio::test]
@@ -588,11 +596,7 @@ async fn deleting_an_unverified_archived_scope_lists_what_needs_separate_handlin
     let target = crate::deletion::Target::Project(project.clone());
     // Archive first, then delete: a stale scope cannot be deleted directly.
     assert!(hub.preview_deletion(&target).await.is_err());
-    let blockers = hub
-        .set_scope_archived_with(&crate::lifecycle::Scope::Project(project), true, true, true)
-        .await
-        .unwrap();
-    assert!(blockers.is_empty(), "{blockers:?}");
+    scope_confirm(&hub, &crate::lifecycle::Scope::Project(project)).await;
     let preview = hub.preview_deletion(&target).await.unwrap();
     assert_eq!(preview.unverified_runs.len(), 1);
     assert_eq!(preview.unverified_runs[0].recorded_session, "drover-demo");
@@ -612,28 +616,182 @@ async fn deleting_an_unverified_archived_scope_lists_what_needs_separate_handlin
 }
 
 #[tokio::test]
-async fn the_ledger_records_sessions_and_probe_but_no_pane_contents() {
+async fn the_ledger_records_every_override_by_fixed_code_and_no_pane_contents() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, _) = stale_hub(dir.path(), "default", "down", "live");
     let (_, run) = stale_run(&hub, "drover-demo");
+    hub.store
+        .lock()
+        .unwrap()
+        .ask_question(&run, "SECRET-QUESTION-TEXT?", &[])
+        .unwrap();
     let before = hub.store.lock().unwrap().data.clone();
-    hub.archive_run_unverified(&run).await.unwrap();
+    archive_confirmed(&hub, &run).await;
     let after = hub.store.lock().unwrap().data.clone();
     let events = crate::ledger::changes(&before, &after);
     let event = events
         .iter()
         .find(|e| e.kind == "run_archived_unverified")
-        .expect("unverified archive event");
+        .expect("override archive event");
     let outcome = event.outcome.as_deref().unwrap();
+    for code in ["target_changed", "open_question", "unfinished"] {
+        assert!(outcome.contains(code), "{outcome}");
+    }
     assert!(
         outcome.contains("drover-demo") && outcome.contains("default"),
         "{outcome}"
     );
-    assert!(
-        outcome.contains("recorded session not running"),
-        "{outcome}"
-    );
+    assert!(!outcome.contains("SECRET"), "{outcome}");
     assert!(!events.iter().any(|e| e.kind == "run_archived"));
+    // A run with only a recorded-state override still records its code.
+    let dir2 = tempfile::tempdir().unwrap();
+    let rig = PromptRig::new("idle");
+    let _ = dir2;
+    let before = rig.hub.store.lock().unwrap().data.clone();
+    archive_confirmed(&rig.hub, &rig.run).await;
+    let after = rig.hub.store.lock().unwrap().data.clone();
+    let events = crate::ledger::changes(&before, &after);
+    let outcome = events
+        .iter()
+        .find(|e| e.kind == "run_archived_unverified")
+        .and_then(|e| e.outcome.clone())
+        .unwrap();
+    assert!(outcome.contains("live_pane"), "{outcome}");
+}
+
+#[tokio::test]
+async fn open_questions_and_approvals_stay_recorded_on_the_archived_run_and_return_on_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+    let (_, run) = stale_run(&hub, "default");
+    let (waiting, saved) = {
+        let mut store = hub.store.lock().unwrap();
+        let waiting = store.ask_question(&run, "still open?", &[]).unwrap().id;
+        let saved = store.ask_question(&run, "answered?", &[]).unwrap().id;
+        store.answer_question(&saved, "yes").unwrap();
+        store
+            .update_run(&run, |r| r.native_approval_pending = true)
+            .unwrap();
+        (waiting, saved)
+    };
+    let questions = hub.store.lock().unwrap().data.questions.clone();
+    let warnings = listed(&hub, &run).await;
+    for code in ["open_question", "saved_answer", "pending_approval"] {
+        assert!(codes(&warnings).contains(&code), "{code}: {warnings:?}");
+    }
+    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+    archive_confirmed(&hub, &run).await;
+    {
+        let store = hub.store.lock().unwrap();
+        assert_eq!(store.data.questions, questions, "recorded, not resolved");
+        assert!(store.question(&waiting).is_some() && store.question(&saved).is_some());
+        assert!(store.data.runs[0].native_approval_pending);
+    }
+    let restored = hub
+        .store
+        .lock()
+        .unwrap()
+        .set_run_archived(&run, false, false)
+        .unwrap();
+    assert!(restored.archived_ms.is_none());
+    let store = hub.store.lock().unwrap();
+    assert!(store
+        .data
+        .questions
+        .iter()
+        .all(|q| q.status.is_open() || q.status == QuestionStatus::Delivered));
+    assert_eq!(
+        store.data.questions, questions,
+        "Restore returns them as they were"
+    );
+    assert!(store.data.runs[0].native_approval_pending);
+}
+
+#[tokio::test]
+async fn archive_sends_no_input_closes_no_pane_and_leaves_the_map_file_untouched() {
+    let rig = PromptRig::new("idle");
+    let map = rig.dir.path().join("map.md");
+    let issue = "# Map\nType: map\nStatus: claimed\n";
+    std::fs::write(&map, issue).unwrap();
+    let before = std::fs::read(&map).unwrap();
+    let held = failed_map_run(&rig.hub, "local");
+    rig.hub
+        .store
+        .lock()
+        .unwrap()
+        .update_run(&held, |r| {
+            if let Some(preview) = r.source_preview.as_mut() {
+                if let crate::planning::RunSource::Map { source, .. } = &mut preview.source {
+                    source.checkout = rig.dir.path().to_str().unwrap().into();
+                    source.path = "map.md".into();
+                }
+            }
+        })
+        .unwrap();
+    // A live pane, an open question and a map claim: each is listed.
+    let live = listed(&rig.hub, &rig.run).await;
+    assert!(codes(&live).contains(&"live_pane"), "{live:?}");
+    let claim = listed(&rig.hub, &held).await;
+    assert!(codes(&claim).contains(&"map_claim"), "{claim:?}");
+    archive_confirmed(&rig.hub, &rig.run).await;
+    let run = archive_confirmed(&rig.hub, &held).await;
+    assert!(run.archived_ms.is_some());
+    assert!(!run.claim_abandoned, "the claim is kept, not abandoned");
+    assert!(
+        run.holds_ticket_claim(),
+        "the claim stays listed on the run"
+    );
+    assert!(rig.sends().is_empty(), "no input sent: {:?}", rig.sends());
+    assert_eq!(rig.closes(), 0, "no pane closed");
+    let calls = std::fs::read_to_string(rig.dir.path().join("calls")).unwrap_or_default();
+    assert!(calls.trim().is_empty(), "the fake Herdr saw: {calls}");
+    assert_eq!(
+        std::fs::read(&map).unwrap(),
+        before,
+        "map file byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_unverified_archived_scope_needs_its_own_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+    let (project, run) = stale_run(&hub, "drover-demo");
+    let scope = crate::lifecycle::Scope::Project(project.clone());
+    scope_confirm(&hub, &scope).await;
+    let preview = hub
+        .preview_deletion(&crate::deletion::Target::Project(project))
+        .await
+        .unwrap();
+    assert!(hub.delete_records(&preview, "wrong").await.is_err());
+    assert!(hub.recorded_run(&run).is_ok(), "nothing was deleted");
+    hub.delete_records(&preview, &preview.confirmation)
+        .await
+        .unwrap();
+    assert!(hub.recorded_run(&run).is_err());
+}
+
+#[tokio::test]
+async fn routes_that_could_reach_a_stale_run_never_address_the_replacement_session_pane() {
+    // The replacement session `default` shows a pane with the stale run's IDs.
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, log) = stale_hub(dir.path(), "default", "down", "live");
+    let (_, run) = stale_run(&hub, "drover-demo");
+    let question = hub
+        .store
+        .lock()
+        .unwrap()
+        .ask_question(&run, "open?", &[])
+        .unwrap()
+        .id;
+    assert!(hub.focus(&run).await.is_err());
+    assert!(!listed(&hub, &run).await.is_empty());
+    assert!(hub.dismiss_question(&question).await.is_err());
+    let controls = hub.run_controls(&run).await;
+    assert!(controls.map_or(true, |c| !c.exit.enabled && !c.interrupt.enabled));
+    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+    // Nothing but read-only snapshots ran: no agent, pane, tab or workspace call.
+    assert_only_snapshots(&log);
 }
 
 fn remote_link(hub: &Hub, id: &str, state: crate::host::HostState, target: Option<&str>) {
@@ -678,141 +836,6 @@ fn remote_stale_run(hub: &Hub) -> String {
         })
         .unwrap();
     run
-}
-
-#[tokio::test]
-async fn the_scope_acknowledgement_covers_only_stale_runs_not_gone_unfinished_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
-    let (project, stale) = stale_run(&hub, "drover-demo");
-    let ws = hub.recorded_run(&stale).unwrap().workstream_id;
-    // Verified gone in the current session, but never reported completion.
-    let gone = {
-        let mut store = hub.store.lock().unwrap();
-        let run = store.create_run(&ws, "claude", "/tmp", "default").unwrap();
-        store
-            .update_run(&run.id, |r| {
-                r.status = RunStatus::Running;
-                r.pane_id = Some("w9:p9".into());
-                r.terminal_id = Some("gone".into());
-            })
-            .unwrap()
-            .id
-    };
-    let scope = crate::lifecycle::Scope::Project(project);
-    // The acknowledgement alone leaves the ordinary run's own guard in place.
-    let blockers = hub
-        .set_scope_archived_with(&scope, true, false, true)
-        .await
-        .unwrap();
-    assert_eq!(blockers.len(), 1, "{blockers:?}");
-    assert_eq!(blockers[0].run_id, gone);
-    assert!(hub.recorded_run(&stale).unwrap().archived_ms.is_none());
-    // With the owner's separate Archive anyway both archive; only the stale run is marked.
-    let blockers = hub
-        .set_scope_archived_with(&scope, true, true, true)
-        .await
-        .unwrap();
-    assert!(blockers.is_empty(), "{blockers:?}");
-    let store = hub.store.lock().unwrap();
-    assert!(store.data.unverified_archives.contains_key(&stale));
-    assert!(!store.data.unverified_archives.contains_key(&gone));
-}
-
-#[tokio::test]
-async fn a_recorded_session_error_other_than_server_not_running_blocks_unverified_archive() {
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, _) = stale_hub(dir.path(), "default", "other", "empty");
-    let (project, run) = stale_run(&hub, "drover-demo");
-    let error = hub.archive_run_unverified(&run).await.unwrap_err();
-    assert!(error.to_string().contains("could not be read"), "{error:#}");
-    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
-    let blockers = hub
-        .set_scope_archived_with(&crate::lifecycle::Scope::Project(project), true, true, true)
-        .await
-        .unwrap();
-    assert_eq!(blockers.len(), 1, "{blockers:?}");
-    assert!(hub
-        .store
-        .lock()
-        .unwrap()
-        .data
-        .unverified_archives
-        .is_empty());
-}
-
-#[tokio::test]
-async fn only_a_gone_or_rebound_spoke_or_a_changed_connected_target_allows_remote_unverified_archive(
-) {
-    use crate::host::HostState::{Connected, Connecting};
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, log) = stale_hub(dir.path(), "default", "live", "live");
-    let run = remote_stale_run(&hub);
-    // A momentary disconnect of the pinned spoke is not a gone spoke.
-    remote_link(&hub, "mac-mini", Connecting, Some("drover-demo"));
-    assert!(hub.archive_run_unverified(&run).await.is_err());
-    // A connected spoke with no reported target proves nothing.
-    remote_link(&hub, "mac-mini", Connected, None);
-    assert!(hub.archive_run_unverified(&run).await.is_err());
-    // A connected spoke on the same target is verifiable, not stale.
-    remote_link(&hub, "mac-mini", Connected, Some("drover-demo"));
-    assert!(hub.archive_run_unverified(&run).await.is_err());
-    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
-    // A connected spoke now on another target is a changed target.
-    remote_link(&hub, "mac-mini", Connected, Some("other-session"));
-    let archived = hub.archive_run_unverified(&run).await.unwrap();
-    assert!(archived.archived_ms.is_some());
-    assert!(calls(&log).is_empty(), "no remote or local call");
-}
-
-#[tokio::test]
-async fn routes_that_could_reach_a_stale_run_never_address_the_replacement_session_pane() {
-    // The replacement session `default` shows a pane with the stale run's IDs.
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, log) = stale_hub(dir.path(), "default", "down", "live");
-    let (_, run) = stale_run(&hub, "drover-demo");
-    let question = hub
-        .store
-        .lock()
-        .unwrap()
-        .ask_question(&run, "open?", &[])
-        .unwrap()
-        .id;
-    assert!(hub.focus(&run).await.is_err());
-    assert!(hub.archive_run(&run, true).await.is_err());
-    assert!(hub.dismiss_question(&question).await.is_err());
-    let controls = hub.run_controls(&run).await;
-    assert!(controls.map_or(true, |c| !c.exit.enabled && !c.interrupt.enabled));
-    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
-    // Nothing but read-only snapshots ran: no agent, pane, tab or workspace call.
-    assert_only_snapshots(&log);
-    assert!(
-        !calls(&log).iter().any(|c| c.contains("drover-demo")),
-        "the recorded session is only read when the owner archives unverified"
-    );
-}
-
-#[tokio::test]
-async fn deleting_an_unverified_archived_scope_needs_its_own_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
-    let (project, run) = stale_run(&hub, "drover-demo");
-    let scope = crate::lifecycle::Scope::Project(project.clone());
-    assert!(hub
-        .set_scope_archived_with(&scope, true, true, true)
-        .await
-        .unwrap()
-        .is_empty());
-    let preview = hub
-        .preview_deletion(&crate::deletion::Target::Project(project))
-        .await
-        .unwrap();
-    assert!(hub.delete_records(&preview, "wrong").await.is_err());
-    assert!(hub.recorded_run(&run).is_ok(), "nothing was deleted");
-    hub.delete_records(&preview, &preview.confirmation)
-        .await
-        .unwrap();
-    assert!(hub.recorded_run(&run).is_err());
 }
 
 #[tokio::test]
@@ -916,7 +939,7 @@ async fn an_archive_blocker_leaves_the_exited_run_unarchived_with_its_reason() {
     assert!(run.archived_ms.is_none());
     let closure = run.exit_closure.unwrap();
     assert_eq!(closure.pane, crate::state::PaneClose::Closed);
-    assert!(closure.archive_blocked.unwrap().contains("questions"));
+    assert!(closure.archive_blocked.unwrap().contains("question"));
 }
 
 #[tokio::test]
@@ -926,11 +949,11 @@ async fn an_archived_unverified_run_stays_archived_and_loses_its_unverified_mark
         .store
         .lock()
         .unwrap()
-        .set_run_archived_unverified(
+        .set_run_archived_overrides(
             &rig.run,
             true,
-            true,
-            Some(crate::state::UnverifiedArchive {
+            Some(crate::state::ArchiveOverrides {
+                codes: vec!["target_changed".into()],
                 kind: "target_changed".into(),
                 recorded_session: "x".into(),
                 current_target: "y".into(),
@@ -1046,11 +1069,48 @@ async fn background_attention_stays_in_the_queue_when_saving_fails() {
 }
 
 #[tokio::test]
-async fn never_started_archive_waits_for_the_ticket_claim_release() {
+async fn a_never_started_run_with_an_unreleased_claim_lists_it_and_archive_keeps_the_claim() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let id = failed_map_run(&hub, "offline-host");
-    let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
-    assert!(error.contains("claim"), "{error}");
+    let warnings = listed(&hub, &id).await;
+    assert_eq!(codes(&warnings), ["map_claim"], "{warnings:?}");
     assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
+    let run = archive_confirmed(&hub, &id).await;
+    assert!(run.archived_ms.is_some());
+    assert!(
+        run.holds_ticket_claim(),
+        "the claim stays on the archived run"
+    );
+    assert!(!run.claim_abandoned);
+}
+
+#[tokio::test]
+async fn only_a_gone_or_rebound_spoke_or_a_changed_connected_target_is_evidence_for_a_remote_run() {
+    use crate::host::HostState::{Connected, Connecting};
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, log) = stale_hub(dir.path(), "default", "live", "live");
+    let run = remote_stale_run(&hub);
+    // A momentary disconnect, a connected spoke with no target and a connected
+    // spoke on the same target prove nothing: no stale evidence is recorded.
+    for (state, target) in [
+        (Connecting, Some("drover-demo")),
+        (Connected, None),
+        (Connected, Some("drover-demo")),
+    ] {
+        remote_link(&hub, "mac-mini", state, target);
+        let warnings = listed(&hub, &run).await;
+        assert!(
+            !codes(&warnings)
+                .iter()
+                .any(|c| ["target_changed", "spoke_unreachable"].contains(c)),
+            "{warnings:?}"
+        );
+    }
+    // A connected spoke now on another target is a changed target.
+    remote_link(&hub, "mac-mini", Connected, Some("other-session"));
+    let warnings = listed(&hub, &run).await;
+    assert!(codes(&warnings).contains(&"target_changed"), "{warnings:?}");
+    assert!(archive_confirmed(&hub, &run).await.archived_ms.is_some());
+    assert!(calls(&log).is_empty(), "no remote or local call");
 }

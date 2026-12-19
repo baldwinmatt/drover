@@ -448,26 +448,30 @@ async fn exhausted_local_map_read_capacity_marks_the_map_unavailable() {
 }
 
 #[tokio::test]
-async fn a_permanently_unreleasable_claim_is_abandoned_only_by_an_explicit_owner_archive() {
-    // F2b #2: a dropped host (or replaced spoke, or deleted checkout) can
-    // never confirm the release; the owner must still be able to archive.
+async fn an_unreleasable_claim_is_listed_and_kept_when_the_owner_archives() {
+    // F2b #2: a dropped host can never confirm the release; the owner can still
+    // archive. Archive keeps the claim: it never releases or abandons it.
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let id = failed_map_run(&hub, "offline-host");
-    let error = hub.archive_run(&id, false).await.unwrap_err().to_string();
-    assert!(error.contains("cannot be released"), "{error}");
-    assert!(error.contains("Archive anyway"), "{error}");
+    let archive::ArchiveOutcome::NeedsAcknowledgement(warnings) =
+        hub.archive_run(&id, &[]).await.unwrap()
+    else {
+        panic!("a held claim needs confirmation")
+    };
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, "map_claim");
     assert!(hub.recorded_run(&id).unwrap().archived_ms.is_none());
-    let run = hub.archive_run(&id, true).await.unwrap();
+    let archive::ArchiveOutcome::Archived(run) = hub
+        .archive_run(&id, &[warnings[0].key.clone()])
+        .await
+        .unwrap()
+    else {
+        panic!("confirmed")
+    };
     assert!(run.archived_ms.is_some());
-    assert!(run.claim_abandoned);
-    assert!(!run.source_release_pending());
-    assert!(
-        run.detail.contains("Claim abandoned by owner"),
-        "{}",
-        run.detail
-    );
-    assert!(run.detail.contains("unknown host"), "{}", run.detail);
+    assert!(run.holds_ticket_claim());
+    assert!(!run.claim_abandoned);
 }
 
 #[tokio::test]

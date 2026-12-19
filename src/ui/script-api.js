@@ -28,7 +28,7 @@ async function api(path, opts = {}) {
   if(!res.ok && body?.authentication && body?.preview){if(attempt)settleMutation(attempt.id);return reviewAuthentication(body);}
   if (!res.ok) {
     const error=new Error((body && body.error) || res.statusText);
-    error.status=res.status;error.blockers=body?.blockers;
+    error.status=res.status;error.blockers=body?.blockers;error.warnings=body?.warnings;
     error.definitive=res.status>=400 && res.status<500 && ![408,429].includes(res.status);
     if(attempt) {
       if(error.definitive){error.mutationOutcome='refused';settleMutation(attempt.id);}else markMutationFailure(attempt,error);

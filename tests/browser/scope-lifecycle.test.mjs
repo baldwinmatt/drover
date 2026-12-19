@@ -33,26 +33,29 @@ const click=selector=>activate(page,selector);
 try {
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(10000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();
  page.on('dialog',d=>d.accept());
- const lifecycle=(kind,id,archived=true)=>api('/scopes/lifecycle',{scope:{kind,id},archived,anyway:true});
- await navigate('proj:p');await click('[data-scope-lifecycle="p"]');await page.waitForSelector('[data-scope-blockers] [data-sel="run:finished"]');
- assert.equal((await lifecycle('project','p')).ok,false,'live panes block whole project');
+ // Archive lists warnings and changes nothing until the owner confirms the whole list in the same action.
+ const lifecycle=(kind,id,archived=true)=>api('/scopes/lifecycle',{scope:{kind,id},archived});
+ const lifecycleAll=async(kind,id)=>{const first=await lifecycle(kind,id);return first.ok?first:api('/scopes/lifecycle',{scope:{kind,id},archived:true,acknowledged:first.warnings.map(w=>w.key)});};
+ const warnsOf=(r,run,code)=>{assert.equal(r.ok,false,'needs confirmation');assert((r.warnings??[]).some(w=>w.run_id===run&&w.code===code),run+' lists '+code+': '+JSON.stringify(r.warnings??r));};
+ warnsOf(await lifecycle('project','p'),'finished','live_pane');
+ assert.equal(readRegistry(state).projects[0].archive??null,null,'nothing archived before confirmation');
  // Resolve the native requests in the same pinned conversations before exit.
  // Unresolved requests intentionally survive disappearance in ticket 19.
  snapshot(true,'idle');await api('/run-summaries/v1');assert.equal(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.some(r=>r.native_approval_pending),false,'same-conversation idle durably resolves descendant native requests before disappearance');
  // Keep the pending run's actual pinned conversation working until delivery;
  // an absent/exited agent cannot truthfully acknowledge a saved answer.
  snapshot(false,'working',true);
- assert.equal((await lifecycle('project','p')).ok,false,'unknown run blocks whole project');
+ warnsOf(await lifecycle('project','p'),'unknown','launch_unproven');
  // Make unknown outcome explicitly reconciled in a fresh isolated fixture.
  await stop();let data=JSON.parse(readFileSync(stateFile(state),'utf8'));data.runs.find(r=>r.id==='unknown').status='running';writeFileSync(stateFile(state),JSON.stringify(data));await start();await login();
  const q=await rpc({op:'ask_question',run_id:'pending',text:'Owner?',choices:[]});assert(q.ok);
- const waitingBlocked=await lifecycle('project','p');assert.equal(waitingBlocked.ok,false,'pending questions block whole project');assert(waitingBlocked.blockers.some(b=>b.run_id==='pending'&&/questions|answers/.test(b.reason)),'pending-question blocker remains explicit alongside live-pane blockers');
+ warnsOf(await lifecycle('project','p'),'pending','open_question');
  await api('/questions/'+q.question.id+'/answer',{answer:'Yes'});
- const savedBlocked=await lifecycle('project','p');assert.equal(savedBlocked.ok,false,'saved answers block whole project');assert(savedBlocked.blockers.some(b=>b.run_id==='pending'&&/questions|answers/.test(b.reason)),'saved-answer blocker remains explicit alongside live-pane blockers');
+ warnsOf(await lifecycle('project','p'),'pending','saved_answer');
  assert((await rpc({op:'ack_delivery',run_id:'pending',question_id:q.question.id})).ok);
  snapshot(false); // Delivery was acknowledged while live; now observe actual absence.
 
- assert((await api('/runs/finished/archive',{anyway:true})).ok);
+ {const first=await api('/runs/finished/archive',{});assert((first.ok?first:await api('/runs/finished/archive',{acknowledged:first.warnings.map(w=>w.key)})).ok);}
  const oldClaim=(await api('/runs/unfinished/detail/v1')).run.source_request_id;
  await navigate('ws:w');await click('[data-scope-lifecycle="w"]');await page.waitForFunction(()=>D.workstreams.find(w=>w.id==='w').archive);
  assert.equal(await page.$eval('[data-launch] button',e=>e.matches(':disabled')),true);
@@ -65,7 +68,7 @@ try {
  const nested=readRegistry(state).workstreams[0].archive;
  // Prior independently archived workstream must survive a project archive/restore.
  const newWs=(await api('/projects/p/workstreams',{name:'Other'})).workstream;assert(newWs);
- assert((await lifecycle('project','p')).ok);
+ assert((await lifecycleAll('project','p')).ok);
  assert.equal((await lifecycle('workstream','w',false)).ok,false);
  await navigate('proj:p');await page.waitForSelector('[data-scope-lifecycle="p"][data-archived="false"]');
  if(evidence)await page.screenshot({path:join(evidence,'project-archived.png'),fullPage:true});
@@ -95,7 +98,7 @@ try {
  const claim=readFileSync(ticketPath,'utf8'),mapText=readFileSync(mapPath,'utf8');assert.match(claim,/Status: claimed/);
  const nativeCalls=()=>readFileSync(log,'utf8').split('\n').filter(line=>/agent (start|prompt|send-keys)|tab create/.test(line));
  const nativeBefore=nativeCalls();
- assert((await lifecycle('project','p')).ok);
+ assert((await lifecycleAll('project','p')).ok);
  const refused=await api('/source-launches/preview',{request:{kind:'map',map_id:registered.map.id,ticket:3},options:{}});assert.equal(refused.ok,false);assert.match(refused.error,/Restore.*archived/i);
  await navigate('proj:p');assert.equal(await page.evaluate(()=>allNeeds().some(n=>n.kind==='map')),false,'archived maps leave attention');
  assert((await lifecycle('project','p',false)).ok);
@@ -119,7 +122,7 @@ try {
   await startLive();await login();
   assert.equal((await lifecycle('project','live-p')).ok,false,'actual shell pane cannot prove agent absence');
   herdr('tab','close',tab.tab_id);
-  assert((await lifecycle('project','live-p')).ok,'fresh real Herdr absence permits archive');
+  assert((await lifecycleAll('project','live-p')).ok,'fresh real Herdr absence permits archive');
   await navigate('proj:live-p');await page.waitForSelector('[data-scope-lifecycle="live-p"][data-archived="false"]');
   if(evidence)await page.screenshot({path:join(evidence,'real-herdr-archive.png'),fullPage:true});
   assert((await lifecycle('project','live-p',false)).ok);

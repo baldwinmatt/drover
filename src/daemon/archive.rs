@@ -8,6 +8,36 @@ pub(super) enum TerminalAbsence {
     GoneOrExitedShell,
 }
 
+/// Something native that Archive could not rule out. Becomes a warning.
+#[derive(Debug)]
+pub(super) struct Finding {
+    pub code: &'static str,
+    pub detail: String,
+    /// Read-only evidence when the process could not be verified.
+    pub evidence: Option<crate::state::ArchiveOverrides>,
+}
+
+/// What an archive attempt decided.
+pub(super) enum ArchiveOutcome {
+    Archived(Box<Run>),
+    /// Nothing changed: the owner must confirm these warnings first.
+    NeedsAcknowledgement(Vec<crate::lifecycle::ArchiveWarning>),
+}
+
+/// What a scope archive decided.
+pub(super) enum ScopeOutcome {
+    Done,
+    Blocked(Vec<crate::lifecycle::ArchiveBlocker>),
+    NeedsAcknowledgement(Vec<crate::lifecycle::ArchiveWarning>),
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for Finding {}
+
 const SPOKE_NOT_CHECKED: &str = "not checked: spoke unreachable";
 
 /// A verified exit is finished (pane closed, run archived) only while it is this recent.
@@ -96,7 +126,7 @@ impl Hub {
             probe,
             holds_claim: run.holds_ticket_claim(),
             actions: vec![
-                "Archive unverified: changes Drover's records only; a process may still be running"
+                "Archive: changes Drover's records only; a process may still be running; you confirm that in the same action"
                     .into(),
                 "Close the pane yourself in Herdr if you want the process gone".into(),
             ],
@@ -105,9 +135,18 @@ impl Hub {
 
     /// Read-only evidence for archiving a run without verifying its process.
     /// `Ok(None)` means the run is verifiable and the normal checks apply.
-    /// An error means a live matching pane was seen, which no acknowledgement
-    /// overrides. Never sends input to or closes any pane.
-    async fn stale_evidence(&self, run: &Run) -> Result<Option<crate::state::UnverifiedArchive>> {
+    /// An error is a live matching pane, an unclear identity or an unreadable
+    /// session: each is a warning of its own. Never sends input to or closes
+    /// any pane.
+    async fn stale_evidence(
+        &self,
+        run: &Run,
+    ) -> std::result::Result<Option<crate::state::ArchiveOverrides>, Finding> {
+        let finding = |code, detail: String| Finding {
+            code,
+            detail,
+            evidence: None,
+        };
         let panes = if run.host == LOCAL_HOST {
             self.host_panes(&run.host).await
         } else {
@@ -119,17 +158,22 @@ impl Hub {
         };
         let Some(kind) = self.stale_kind(run, &panes) else {
             if let (LOCAL_HOST, Err(e)) = (run.host.as_str(), &panes) {
-                anyhow::bail!(
-                    "the current Herdr state is unknown ({}); retry when it answers",
-                    e.message
-                );
+                return Err(finding(
+                    "host_unreachable",
+                    format!("the current Herdr state is unknown ({})", e.message),
+                ));
             }
             return Ok(None);
         };
         let recorded = run
             .herdr_target
             .as_ref()
-            .context("run target is uncertain; no fallback was attempted")?
+            .ok_or_else(|| {
+                finding(
+                    "host_unreachable",
+                    "run target is uncertain; no fallback was attempted".into(),
+                )
+            })?
             .session
             .clone();
         let probe = match kind {
@@ -141,34 +185,145 @@ impl Hub {
             StaleKind::TargetChanged => {
                 match self.herdr.snapshot_probe(&recorded).snapshot().await {
                     Ok(seen) => match matching_instance(run, &seen, &recorded) {
-                        Ok(_) => anyhow::bail!(
-                            "live pane. The recorded session '{recorded}' still shows this run's pane; open the pane to finish or exit it"
-                        ),
+                        Ok(_) => {
+                            return Err(finding(
+                                "live_pane",
+                                format!("The recorded session '{recorded}' still shows this run's pane"),
+                            ))
+                        }
                         Err(v) if v.terminal_absent => {
                             "terminal absent from the recorded session".into()
                         }
-                        Err(v) => anyhow::bail!(
-                            "reconcile run identity first: the recorded session '{recorded}' still shows this terminal ({})",
-                            v.reason
-                        ),
+                        Err(v) => {
+                            return Err(finding(
+                                "pane_identity_unclear",
+                                format!(
+                                    "the recorded session '{recorded}' still shows this terminal ({})",
+                                    v.reason
+                                ),
+                            ))
+                        }
                     },
                     Err(e) if e.kind == crate::herdr::SERVER_NOT_RUNNING => {
                         "recorded session not running".into()
                     }
-                    Err(e) => anyhow::bail!(
-                        "the recorded session '{recorded}' could not be read ({}), so Drover cannot tell whether its pane is gone; retry when it answers",
-                        e.kind
-                    ),
+                    Err(e) => {
+                        return Err(finding(
+                            "host_unreachable",
+                            format!(
+                                "the recorded session '{recorded}' could not be read ({}), so Drover cannot tell whether its pane is gone",
+                                e.kind
+                            ),
+                        ))
+                    }
                 }
             }
         };
-        Ok(Some(crate::state::UnverifiedArchive {
+        Ok(Some(crate::state::ArchiveOverrides {
+            codes: Vec::new(),
             kind: kind.as_str().into(),
             recorded_session: recorded,
             current_target: self.current_session_label(run),
             probe,
             at_ms: crate::state::now_ms(),
         }))
+    }
+
+    /// Everything native that stops Drover proving this run's process is gone,
+    /// from read-only host state. Sends no input, closes no pane, calls no
+    /// remote host. Empty means the pane is verified absent.
+    async fn native_findings(&self, run: &Run) -> Vec<Finding> {
+        let mut out = Vec::new();
+        let finding = |code, detail: String| Finding {
+            code,
+            detail,
+            evidence: None,
+        };
+        let never_started_without_pane =
+            run.proven_never_started() && run.pane_id.is_none() && run.terminal_id.is_none();
+        if !never_started_without_pane
+            && run.status != RunStatus::Running
+            && !run.start_refused_before_input
+        {
+            out.push(finding(
+                "launch_unproven",
+                "Drover cannot prove that no agent process started for this launch.".into(),
+            ));
+            if run.terminal_id.is_none() {
+                return out;
+            }
+        }
+        if never_started_without_pane {
+            // Recorded proof that nothing started, and no pane to look for.
+            return out;
+        }
+        if run.terminal_id.is_none() {
+            out.push(finding(
+                "launch_unproven",
+                "No terminal was recorded for this run, so its process cannot be checked.".into(),
+            ));
+            return out;
+        }
+        let panes = if run.host == LOCAL_HOST {
+            self.host_panes(&run.host).await
+        } else {
+            Err(HerdrError {
+                kind: "host_unreachable".into(),
+                message: SPOKE_NOT_CHECKED.into(),
+            })
+        };
+        if self.stale_kind(run, &panes).is_some() {
+            match self.stale_evidence(run).await {
+                Ok(Some(evidence)) => out.push(Finding {
+                    code: crate::lifecycle::WARNING_CODES
+                        .iter()
+                        .find(|c| **c == evidence.kind)
+                        .copied()
+                        .unwrap_or("host_unreachable"),
+                    detail: format!(
+                        "A process may still be running in Herdr session '{}' (current target {}). {}",
+                        evidence.recorded_session, evidence.current_target, evidence.probe
+                    ),
+                    evidence: Some(evidence),
+                }),
+                Ok(None) => {}
+                Err(f) => out.push(f),
+            }
+            return out;
+        }
+        // Verifiable: read the host through its own endpoint (remote runs use their spoke).
+        let panes = match self.host_panes(&run.host).await {
+            Ok(panes) => panes,
+            Err(e) => {
+                out.push(finding(
+                    "host_unreachable",
+                    format!("Drover could not read the host's state ({})", e.message),
+                ));
+                return out;
+            }
+        };
+        let endpoint = match self.endpoint_for_run(run) {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                out.push(finding("host_unreachable", format!("{e:#}")));
+                return out;
+            }
+        };
+        let session = endpoint.session();
+        match matching_instance(run, &panes, &session) {
+            Ok(_) => out.push(finding(
+                "live_pane",
+                "The run's pane is still open in Herdr. Archive does not close it; use Exit to stop the agent.".into(),
+            )),
+            Err(v) if v.terminal_absent => {}
+            Err(_)
+                if run.exited_ms.is_some()
+                    && crate::verify::cli_absent_in_recorded_terminal(run, &panes, &session) => {}
+            // A refused start left an idle shell; an agent started in it warns.
+            Err(_) if crate::verify::idle_shell_in_recorded_terminal(run, &panes, &session) => {}
+            Err(v) => out.push(finding("pane_identity_unclear", v.reason.to_string())),
+        }
+        out
     }
 
     /// Verify terminal absence or an explicitly allowed durably exited shell.
@@ -208,108 +363,68 @@ impl Hub {
         }
     }
 
-    pub(super) async fn archive_run(&self, id: &str, anyway: bool) -> Result<Run> {
-        let release_pending = {
-            let store = self.store.lock().unwrap();
-            let run = store
-                .data
-                .runs
-                .iter()
-                .find(|r| r.id == id)
-                .context("unknown run")?;
-            run.proven_never_started() && run.source_release_pending()
-        };
-        let mut permanent = None;
-        if release_pending {
-            // Hiding the run would hide the retained-claim diagnostic with it.
-            if let ReleaseOutcome::Retained {
-                message,
-                permanent: true,
-            } = self.release_failed_source(id).await
-            {
-                permanent = Some(message);
-            }
-        }
-        // A refused start left an idle shell tab: archiving must not hide an
-        // agent someone started in it.
-        let refused = self
-            .store
-            .lock()
-            .unwrap()
-            .data
-            .runs
-            .iter()
-            .find(|r| r.id == id)
-            .filter(|r| r.start_refused_before_input && r.archived_ms.is_none())
-            .cloned();
-        if let Some(run) = refused {
-            self.check_terminal_absence(&run, TerminalAbsence::GoneOrExitedShell)
-                .await
-                .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?;
-        }
-        let run = {
-            let mut store = self.store.lock().unwrap();
-            let run = store
-                .data
-                .runs
-                .iter()
-                .find(|r| r.id == id)
-                .context("unknown run")?;
-            if run.proven_never_started() {
-                if run.source_release_pending() {
-                    let Some(reason) = permanent else {
-                        anyhow::bail!(
-                            "Archive refused: the ticket claim has not been released yet. {}",
-                            run.detail
-                        );
-                    };
-                    anyhow::ensure!(
-                        anyway,
-                        "Archive refused: the ticket claim cannot be released ({reason}). Choose Archive anyway to abandon the claim; the ticket stays claimed in its map until you free it there"
-                    );
-                    // The owner's explicit choice: record it, then archive.
-                    let previous = run.clone();
-                    store.update_run(id, |r| {
-                        r.claim_abandoned = true;
-                        r.detail = format!(
-                            "{} Claim abandoned by owner: {reason}",
-                            without_release_diagnostic(&r.detail)
-                        );
-                    })?;
-                    return match store.set_run_archived(id, true, anyway) {
-                        Ok(run) => Ok(run),
-                        Err(error) => {
-                            let _ = store.update_run(id, |r| *r = previous);
-                            Err(error)
-                        }
-                    };
-                }
-                return store.set_run_archived(id, true, anyway);
-            }
-            run.clone()
-        };
+    /// Archive one run. Every reason Drover cannot prove the run is finished
+    /// and gone is a warning, never a refusal: the owner confirms the list in
+    /// the same action by echoing each warning's key in `acknowledged`.
+    /// Without that, nothing changes and the list comes back. Archive reads host
+    /// state only: it sends no input, closes no pane and never releases or
+    /// edits a map ticket.
+    pub(super) async fn archive_run(
+        &self,
+        id: &str,
+        acknowledged: &[String],
+    ) -> Result<ArchiveOutcome> {
+        let run = self.recorded_run(id)?;
         if run.archived_ms.is_some() {
-            return Ok(run);
+            return Ok(ArchiveOutcome::Archived(Box::new(run)));
         }
-        anyhow::ensure!(
-            run.status == RunStatus::Running,
-            "Archive refused: run state is unknown or not reconciled"
-        );
-        if let Err(error) = self
-            .check_terminal_absence(&run, TerminalAbsence::GoneOrExitedShell)
-            .await
-        {
-            anyhow::bail!("Archive refused: {error:#}{}", self.stale_hint(&run).await);
-        }
+        let findings = self.native_findings(&run).await;
         let _guard = self.interactions.lock().await;
-        // A host rebind during the read cannot establish absence for the old spoke.
-        self.endpoint_for_run(&run)?;
-        // Re-read under the state lock after the asynchronous host check. Questions
-        // arriving during that check must still block the archive.
         let mut store = self.store.lock().unwrap();
+        // A change during the asynchronous host read invalidates what it saw.
         Self::recheck_run_identity(&store, &run)?;
-        self.validate_recorded_endpoint(&store.data, &run)?;
-        store.set_run_archived(id, true, anyway)
+        let current = store.data.runs.iter().find(|r| r.id == id).cloned();
+        let current = current.context("unknown run")?;
+        let (warnings, overrides) = Self::collect_warnings(&store.data, &current, findings);
+        if warnings.is_empty() {
+            // Verified absence: the recorded endpoint must still be the one read.
+            self.validate_recorded_endpoint(&store.data, &run)?;
+        }
+        if warnings.iter().any(|w| !acknowledged.contains(&w.key)) {
+            return Ok(ArchiveOutcome::NeedsAcknowledgement(warnings));
+        }
+        Ok(ArchiveOutcome::Archived(Box::new(
+            store.set_run_archived_overrides(id, true, overrides)?,
+        )))
+    }
+
+    /// Native findings and record warnings for one run, and what to record
+    /// when the owner confirms them.
+    fn collect_warnings(
+        data: &crate::state::StateData,
+        run: &Run,
+        findings: Vec<Finding>,
+    ) -> (
+        Vec<crate::lifecycle::ArchiveWarning>,
+        Option<crate::state::ArchiveOverrides>,
+    ) {
+        use crate::lifecycle::ArchiveWarning;
+        let mut evidence = None;
+        let mut warnings: Vec<ArchiveWarning> = Vec::new();
+        for f in findings {
+            if evidence.is_none() {
+                evidence = f.evidence.clone();
+            }
+            warnings.push(ArchiveWarning::new(run, f.code, f.detail));
+        }
+        warnings.extend(data.record_archive_warnings(run));
+        let overrides = (!warnings.is_empty()).then(|| {
+            let mut o = evidence.unwrap_or_default();
+            o.codes = warnings.iter().map(|w| w.code.clone()).collect();
+            o.at_ms = crate::state::now_ms();
+            o
+        });
+        (warnings, overrides)
     }
 
     /// After a verified Exit: close the run's pane once, then archive the run
@@ -407,11 +522,7 @@ impl Hub {
             } else if run.archived_ms.is_some() {
                 None
             } else {
-                let anyway = !(run.proven_never_started() && run.source_release_pending());
-                self.archive_run(&id, anyway)
-                    .await
-                    .err()
-                    .map(|error| format!("{error:#}"))
+                self.archive_after_exit(&id).await
             };
             let saved = self
                 .store
@@ -420,6 +531,35 @@ impl Hub {
                 .settle_exit_closure(&id, closed, &detail, blocked);
             if let Err(error) = saved {
                 eprintln!("could not record the pane close outcome: {error:#}");
+            }
+        }
+    }
+
+    /// The archive step of a verified Exit. The exit already shows the process
+    /// is gone, so an unreported completion and a held ticket claim are
+    /// confirmed here; open questions, approvals and uncertain input are not:
+    /// the owner decides those, so the run stays exited with the reason shown.
+    async fn archive_after_exit(&self, id: &str) -> Option<String> {
+        let mut acknowledged = Vec::new();
+        loop {
+            match self.archive_run(id, &acknowledged).await {
+                Err(error) => return Some(format!("{error:#}")),
+                Ok(ArchiveOutcome::Archived(_)) => return None,
+                Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
+                    let left: Vec<_> = warnings
+                        .iter()
+                        .filter(|w| !matches!(w.code.as_str(), "unfinished" | "map_claim"))
+                        .collect();
+                    if !left.is_empty() || !acknowledged.is_empty() {
+                        return Some(
+                            left.iter()
+                                .map(|w| w.detail.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    }
+                    acknowledged = warnings.iter().map(|w| w.key.clone()).collect();
+                }
             }
         }
     }
@@ -470,50 +610,6 @@ impl Hub {
                 (!gone).then(|| detail.to_string()),
             );
         }
-    }
-
-    /// What the owner can do about a run whose process cannot be verified.
-    async fn stale_hint(&self, run: &Run) -> String {
-        let panes = if run.host == LOCAL_HOST {
-            self.host_panes(&run.host).await
-        } else {
-            Err(HerdrError {
-                kind: "host_unreachable".into(),
-                message: SPOKE_NOT_CHECKED.into(),
-            })
-        };
-        match self.stale_notice(run, &panes) {
-            Some(notice) => format!(
-                ". {}; Archive unverified changes Drover's records only, and a process may still be running",
-                notice.reason
-            ),
-            None => String::new(),
-        }
-    }
-
-    /// Archive a run whose target or session cannot be verified, after the
-    /// owner acknowledged that a process may still be running. Evidence is one
-    /// read-only snapshot; no input is sent to and no pane is closed.
-    pub(super) async fn archive_run_unverified(&self, id: &str) -> Result<Run> {
-        let run = self.recorded_run(id)?;
-        if run.archived_ms.is_some() {
-            return Ok(run);
-        }
-        anyhow::ensure!(
-            run.status == RunStatus::Running || run.start_refused_before_input,
-            "Archive refused: run state is unknown or not reconciled"
-        );
-        let _guard = self.interactions.lock().await;
-        let evidence = self
-            .stale_evidence(&run)
-            .await
-            .map_err(|error| anyhow::anyhow!("Archive refused: {error:#}"))?
-            .context(
-                "Archive refused: this run can be verified; use Archive instead of Archive unverified",
-            )?;
-        let mut store = self.store.lock().unwrap();
-        Self::recheck_run_identity(&store, &run)?;
-        store.set_run_archived_unverified(id, true, true, Some(evidence))
     }
 
     pub(super) fn recheck_run_identity(store: &Store, run: &Run) -> Result<()> {
@@ -610,77 +706,58 @@ impl Hub {
         Ok(())
     }
 
-    pub(super) async fn set_scope_archived(
-        &self,
-        scope: &crate::lifecycle::Scope,
-        archived: bool,
-        anyway: bool,
-    ) -> Result<Vec<crate::lifecycle::ArchiveBlocker>> {
-        self.set_scope_archived_with(scope, archived, anyway, false)
-            .await
-    }
-
-    /// `acknowledged` is the owner's choice to archive runs whose process cannot
-    /// be verified. It never covers a live matching pane or a pending question.
+    /// Archive or restore a workstream or project. Archive follows the same
+    /// rules as [`Self::archive_run`] for every descendant, atomically: either
+    /// every warning is confirmed and the whole scope is archived, or nothing
+    /// changes. Restore restores only what this action archived.
     pub(super) async fn set_scope_archived_with(
         &self,
         scope: &crate::lifecycle::Scope,
         archived: bool,
-        anyway: bool,
-        acknowledged: bool,
-    ) -> Result<Vec<crate::lifecycle::ArchiveBlocker>> {
+        acknowledged: &[String],
+    ) -> Result<ScopeOutcome> {
         let _guard = self.interactions.lock().await;
         let runs = {
             let mut store = self.store.lock().unwrap();
             // Repeated requests reconcile the recorded action without a fresh mutation.
             if store.data.scope_archive(scope)?.is_some() == archived {
-                store.set_scope_archived(scope, archived, anyway, &[])?;
-                return Ok(Vec::new());
+                store.set_scope_archived(scope, archived, true, &[])?;
+                return Ok(ScopeOutcome::Done);
             }
             store.data.scope_runs(scope)?
         };
-        let mut blockers = Vec::new();
-        let mut unverified = BTreeMap::new();
+        let mut findings: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
         if archived {
-            for run in &runs {
-                let Err(error) = self.verify_archive_absence(run).await else {
-                    continue;
-                };
-                if acknowledged {
-                    match self.stale_evidence(run).await {
-                        Ok(Some(evidence)) => {
-                            unverified.insert(run.id.clone(), evidence);
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(live) => {
-                            blockers.push(crate::lifecycle::ArchiveBlocker {
-                                run_id: run.id.clone(),
-                                reason: format!("Archive refused: {live:#}"),
-                            });
-                            continue;
-                        }
-                    }
-                }
-                blockers.push(crate::lifecycle::ArchiveBlocker {
-                    run_id: run.id.clone(),
-                    reason: format!("Archive refused: {error:#}{}", self.stale_hint(run).await),
-                });
+            for run in runs.iter().filter(|r| r.archived_ms.is_none()) {
+                findings.insert(run.id.clone(), self.native_findings(run).await);
             }
         }
         let mut store = self.store.lock().unwrap();
+        let mut warnings = Vec::new();
+        let mut overrides = BTreeMap::new();
         if archived {
-            // The absence check already named any run it refused; the endpoint
-            // check would only repeat that reason for the same run.
-            let refused: HashSet<String> = blockers.iter().map(|b| b.run_id.clone()).collect();
-            blockers.extend(store.data.archive_pending_blockers_with(
-                &store.data.scope_runs(scope)?,
-                anyway,
-                &unverified,
-            ));
+            for run in runs.iter().filter(|r| r.archived_ms.is_none()) {
+                let current = store
+                    .data
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run.id)
+                    .cloned()
+                    .unwrap_or_else(|| run.clone());
+                let (run_warnings, mark) = Self::collect_warnings(
+                    &store.data,
+                    &current,
+                    findings.remove(&run.id).unwrap_or_default(),
+                );
+                if let Some(mark) = mark {
+                    overrides.insert(run.id.clone(), mark);
+                }
+                warnings.extend(run_warnings);
+            }
+            let mut blockers = Vec::new();
             for run in runs
                 .iter()
-                .filter(|r| !unverified.contains_key(&r.id) && !refused.contains(&r.id))
+                .filter(|r| r.archived_ms.is_none() && !overrides.contains_key(&r.id))
             {
                 if let Err(error) = self.validate_recorded_endpoint(&store.data, run) {
                     blockers.push(crate::lifecycle::ArchiveBlocker {
@@ -689,12 +766,15 @@ impl Hub {
                     });
                 }
             }
+            if !blockers.is_empty() {
+                return Ok(ScopeOutcome::Blocked(blockers));
+            }
+            if warnings.iter().any(|w| !acknowledged.contains(&w.key)) {
+                return Ok(ScopeOutcome::NeedsAcknowledgement(warnings));
+            }
         }
-        if !blockers.is_empty() {
-            return Ok(blockers);
-        }
-        store.set_scope_archived_unverified(scope, archived, anyway, &runs, &unverified)?;
-        Ok(Vec::new())
+        store.set_scope_archived_acknowledged(scope, archived, &runs, &overrides)?;
+        Ok(ScopeOutcome::Done)
     }
 
     /// Collect every known native blocker before taking the final state lock.
@@ -727,7 +807,7 @@ impl Hub {
                     }
                     Ok(None) => {}
                     Err(live) => {
-                        blockers.push(crate::deletion::Blocker::run(run, live));
+                        blockers.push(crate::deletion::Blocker::run(run, anyhow::Error::new(live)));
                         continue;
                     }
                 }

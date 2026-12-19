@@ -1190,15 +1190,30 @@ impl Hub {
             Request::SetScopeArchived {
                 scope,
                 archived,
-                anyway,
-            } => match self.set_scope_archived(&scope, archived, anyway).await {
-                Ok(blockers) => Response::ScopeLifecycle {
-                    ok: blockers.is_empty(),
-                    error: (!blockers.is_empty()).then(|| {
-                        "Archive blocked; open the listed runs to resolve these items".into()
-                    }),
+                acknowledged,
+            } => match self
+                .set_scope_archived_with(&scope, archived, &acknowledged)
+                .await
+            {
+                Ok(archive::ScopeOutcome::Done) => Response::ScopeLifecycle {
+                    ok: true,
+                    error: None,
+                    blockers: Vec::new(),
+                },
+                Ok(archive::ScopeOutcome::Blocked(blockers)) => Response::ScopeLifecycle {
+                    ok: false,
+                    error: Some(
+                        "Archive blocked; open the listed runs to resolve these items".into(),
+                    ),
                     blockers,
                 },
+                Ok(archive::ScopeOutcome::NeedsAcknowledgement(warnings)) => {
+                    Response::ArchiveWarnings {
+                        ok: false,
+                        error: "Confirm the listed warnings to archive".into(),
+                        warnings,
+                    }
+                }
                 Err(e) => err(e),
             },
             Request::ObserveMcpClient { .. } => err(anyhow::anyhow!(
@@ -1260,32 +1275,23 @@ impl Hub {
                 Ok(controls) => Response::RunControls { ok: true, controls },
                 Err(e) => err(e),
             },
-            Request::ArchiveRun { run_id, anyway } => match self.archive_run(&run_id, anyway).await
-            {
-                Ok(run) => Response::Run { ok: true, run },
+            Request::ArchiveRun {
+                run_id,
+                acknowledged,
+            } => match self.archive_run(&run_id, &acknowledged).await {
+                Ok(archive::ArchiveOutcome::Archived(run)) => Response::Run {
+                    ok: true,
+                    run: *run,
+                },
+                Ok(archive::ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
+                    Response::ArchiveWarnings {
+                        ok: false,
+                        error: "Confirm the listed warnings to archive".into(),
+                        warnings,
+                    }
+                }
                 Err(e) => err(e),
             },
-            Request::ArchiveRunUnverified { run_id } => {
-                match self.archive_run_unverified(&run_id).await {
-                    Ok(run) => Response::Run { ok: true, run },
-                    Err(e) => err(e),
-                }
-            }
-            Request::ArchiveScopeUnverified { scope, anyway } => {
-                match self
-                    .set_scope_archived_with(&scope, true, anyway, true)
-                    .await
-                {
-                    Ok(blockers) => Response::ScopeLifecycle {
-                        ok: blockers.is_empty(),
-                        error: (!blockers.is_empty()).then(|| {
-                            "Archive blocked; open the listed runs to resolve these items".into()
-                        }),
-                        blockers,
-                    },
-                    Err(e) => err(e),
-                }
-            }
             Request::RestoreRun { run_id } => match self
                 .store
                 .lock()
