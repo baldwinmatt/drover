@@ -3,7 +3,7 @@ installSyntheticAuthentication();
 // SYNTHETIC proof. A real hub process, the real /api owner-prompt routes, the
 // synthetic Herdr fixture and real Chrome. Nothing here is live Herdr or live-agent evidence.
 import puppeteer from 'puppeteer-core';
-import {activate} from './actions.mjs';
+import {activate,clickStable} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
 import {freePort,tempDir,writeExecutable} from './fixture.mjs';
 import {spawn} from 'node:child_process';
@@ -124,7 +124,7 @@ try {
  const card=(id,st)=>`[data-owner-prompt="${id}"]${st?`[data-owner-prompt-state="${st}"]`:''}`;
  for(const id of ['ed-a','ed-b'])assert.equal((await apiPost('',{request_id:id,content:'body '+id})).ok,true);
  await page.waitForSelector(card('ed-a','queued'));await page.waitForSelector(card('ed-b','queued'));
- const openEditor=async id=>{await activate(page,`[data-edit-prompt][data-request="${id}"]`);await page.waitForSelector(`${card(id)} textarea`);await page.evaluate(sel=>{const t=document.querySelector(sel);t.focus();t.value='typing in '+t.closest('[data-owner-prompt]').dataset.ownerPrompt;t.dispatchEvent(new Event('input',{bubbles:true}));t.setSelectionRange(4,4);},`${card(id)} textarea`);};
+ const openEditor=async id=>{await clickStable(page,`[data-edit-prompt][data-request="${id}"]`);await page.waitForSelector(`${card(id)} textarea`);await page.evaluate(sel=>{const t=document.querySelector(sel);t.focus();t.value='typing in '+t.closest('[data-owner-prompt]').dataset.ownerPrompt;t.dispatchEvent(new Event('input',{bubbles:true}));t.setSelectionRange(4,4);},`${card(id)} textarea`);};
  const editorState=id=>page.evaluate(sel=>{const t=document.querySelector(sel);return t&&{value:t.value,focused:document.activeElement===t,caret:t.selectionStart};},`${card(id)} textarea`);
  // (a) Another prompt changes state while an editor is open: the list updates around it.
  await openEditor('ed-a');
@@ -132,7 +132,7 @@ try {
  await page.waitForSelector(card('ed-b','dropped'),{timeout:15000});
  assert.deepEqual(await editorState('ed-a'),{value:'typing in ed-a',focused:true,caret:4},'the open editor keeps text, focus and caret while the list refreshes');
  // (b) Drop with the editor open clears it and the list keeps refreshing.
- await activate(page,'[data-drop-prompt][data-request="ed-a"]');
+ await clickStable(page,'[data-drop-prompt][data-request="ed-a"]');
  await page.waitForSelector(card('ed-a','dropped'));
  assert.equal(await page.evaluate(()=>promptEditing.size),0,'dropping clears the open edit');
  assert.equal((await apiPost('',{request_id:'ed-c',content:'body ed-c'})).ok,true);
@@ -147,8 +147,7 @@ try {
  assert.equal(await page.$(`${card('ed-c')} [data-save-prompt-edit]`),null,'no live Save on a prompt that is no longer queued');
  snapshot('working');
  await page.waitForSelector(card('ed-c','delivered'),{timeout:20000});
- // Let the page take the delivered state before the next draft; an explicit refresh replaces waiting out the poll.
- await page.evaluate(()=>refresh(true));await page.waitForFunction(()=>refreshing===0);
+ // The old 4.5 s pause waited for the page to pick up the post-delivery state before a new draft; the next `readyToSend()` waits for exactly that (the Send button enabled by the hub's own gate).
 
  // Text typed while a send is in flight is a new draft and survives the send.
  await readyToSend();

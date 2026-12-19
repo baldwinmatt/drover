@@ -76,15 +76,36 @@ def checks_of(output):
     return []
 
 
+CURRENT = {'child': None, 'workers': []}
+
+
+def kill_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def cleanup_and_exit(number, frame):
+    """On SIGTERM or SIGINT stop the busy-loop workers and the suite's process group, then exit."""
+    if CURRENT['child'] is not None:
+        kill_group(CURRENT['child'])
+    stop_load(CURRENT['workers'])
+    sys.exit(128 + number)
+
+
 def run_once(command, cwd, timeout):
     """Return (ok, reason, checks). The suite runs in its own process group so a timeout cannot leak Chrome or the hub."""
     child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    CURRENT['child'] = child
     try:
         out, err = child.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGKILL)
+        kill_group(child)
         child.communicate()
         return False, f'timeout after {timeout}s', []
+    finally:
+        CURRENT['child'] = None
     if child.returncode == 0:
         return True, '', checks_of(out)
     return False, failure_reason(err + '\n' + out), []
@@ -113,6 +134,8 @@ def preflight(root=ROOT):
 def measure(command, name, runs, load, cwd, timeout=300):
     passes, failures, reasons, checks = 0, [], {}, {}
     workers = start_load(load)
+    CURRENT['workers'] = workers
+    previous = {n: signal.signal(n, cleanup_and_exit) for n in (signal.SIGTERM, signal.SIGINT)}
     try:
         for number in range(1, runs + 1):
             ok, reason, done = run_once(command, cwd, timeout)
@@ -125,6 +148,9 @@ def measure(command, name, runs, load, cwd, timeout=300):
                 reasons[reason] = reasons.get(reason, 0) + 1
             print(f'run {number}/{runs}: {"pass" if ok else "FAIL " + reason}', file=sys.stderr)
     finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        CURRENT['workers'] = []
         stop_load(workers)
     return {
         'suite': name,

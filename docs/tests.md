@@ -60,21 +60,27 @@ What is counted:
 - `failure_reasons` groups failed runs by the first `...Error: message` line, or the last output line; `failures` lists the run numbers. A timeout is recorded as `timeout after Ns`.
 - `date`, `commit` and `dirty` (true if the working tree had uncommitted changes). Record baselines from a clean tree.
 
-Baseline: BASELINE_PLACEHOLDER
-
 The fixed sleeps, retry loops and wait budgets in `tests/` and `src/daemon/test_support.rs` were inventoried with file and line for the deterministic-tests slices. The inventory is kept locally by the maintainer, not in this repository.
 
 ### Flaky browser suites (deterministic-tests slice 02)
 
-Measured on 2026-12-19 on a shared macOS machine whose load average was 95 to 155 from other work during the runs, with `python3 tools/flake-rate.py --suite <name> --runs N --load 16`. The ticket asked for 30 runs; under that machine load one `history` run took minutes, so the counts below are smaller and are evidence of a cause, not a rate. The `history` baseline was cut off at 9 runs.
+Measured on 2026-12-19 on a shared macOS machine, with `python3 tools/flake-rate.py --suite <name> --runs N --load 16`. Other lanes' browser runs were using the machine: the load average was 95 to 155 during the "before" runs (`uptime`) and 2 to 4 at the start of the "after" runs of the fix round, rising to over 160 later when other work started. The ticket asked for 30 runs; the counts are smaller. **The "after" counts are not comparable to the "before" counts and do not bound a flake rate:** the samples are small, the machine load differed, and 10 of 10 has a 95% lower bound of about 69%. They are evidence that a cause was removed, not that the rate is zero. Re-measure with 30 runs on a quiet machine before relying on them.
 
-| Suite | Before (at `ea46a79`) | Cause found | After |
+| Suite | Before (at `ea46a79`) | Cause | After |
 |---|---|---|---|
-| `owner-prompt-delivery` | 2 of 5 passed; 3 `Node is detached from document` | `page.click` looked a button up, then a page re-render replaced it before the click. Now `activate`, which finds and clicks in one browser task. | 10 of 10 |
-| `history` | 7 of 9 passed; 1 `the actual pressed link must be witnessed before refresh`, 1 300 s timeout under load | The two-second poll re-rendered between the hit test and the real mouse press, moving the link. The scroll and hit test are now one browser task and the poll is stopped, with the read in flight drained, until the release. | 10 of 10 |
-| `auto-close` | 5 of 5 (no `ENOTEMPTY` seen) | Teardown removed the directory while the hub's Herdr stand-ins and native fixtures could still write. Now the hub and each native client manager run in their own process group, which is killed and awaited before the directory is removed; the 20-retry `rmSync` is gone. | 10 of 10 |
+| `owner-prompt-delivery` | 2 of 5 passed; 3 `Node is detached from document` | Seen: `page.click` looked a button up, then a page re-render replaced it before the click. Now `clickStable`, which re-resolves the element on a detach and still uses a real pointer. | 10 of 10 (load 16, first round) |
+| `history` | 7 of 9 passed (cut off); 1 `the actual pressed link must be witnessed before refresh`, 1 300 s timeout | Reasoned from the failure: the two-second poll re-rendered between the hit test and the real mouse press. The scroll and hit test are one browser task, and the poll is stopped and its read drained until the release; the real `page.mouse` press is kept. | 10 of 10 (first round) |
+| `auto-close` | 5 of 5 (no `ENOTEMPTY` seen) | **Reasoned, not reproduced.** The one `ENOTEMPTY` was seen once in another lane. Teardown removed the directory while stand-ins or fixtures could still write. | 10 of 10 (first round) |
 | `run-controls`, `settings`, `continuations`, `desktop-layout` | 5 of 5 each | No failure reproduced, so nothing was changed. | not changed |
 
-Waits also replaced by state: `history` no longer sleeps 4.2 s for a poll and `owner-prompt-delivery` no longer sleeps 4.5 s after the delivered state; each forces `refresh(true)` and waits for `refreshing===0`. The remaining sleeps in `owner-prompt-delivery` (3.5 s, 6.5 s) prove that something does not happen and are not changed.
+What each converted wait observes, and what the old sleep guarded:
+- `history`, pressed link: the poll is stopped and `refreshing===0` before the link's position is read. I could not make this red on demand: leaving the poll running at 15 ms gave 3 of 3 passes. Its evidence is the baseline failure only.
+- `history`, before the ledger-only change: replaces a 4.2 s sleep that let earlier poll reads finish. The test now counts completed page refreshes and waits for two to finish after the section is shown. Proof it can fail: with the poll stopped, this wait ends in `TimeoutError: Waiting failed: 15000ms exceeded`. With this wait and the pressed-link poll stop both removed, 1 of 20 runs failed (`history-only refresh moved duplicate link focus`) at load 16 on a busy machine.
+- `owner-prompt-delivery`, after the delivered state: a 4.5 s pause was deleted. It guarded nothing the preceding wait for the `delivered` card does not already establish. With the hub's pane forced `blocked` there, the next steps fail with `TimeoutError: Waiting for selector [data-owner-prompt][data-owner-prompt-state="queued"] failed`, so the test still depends on that state.
+- `auto-close` teardown: the hub (every restart too) and each native-client manager lead their own process group and are killed together. The native fixture runs under `pty.fork()`, which starts its own session, so its pid is recorded and killed by pid. Waiting for a leader's exit is bounded at 10 s and fails loudly. Exit and SIGINT/SIGTERM handlers kill the groups if the runner dies.
 
-Not fixed: the single `run-controls` failure ('verified continuing idle clears resolved approval') and the one-off `settings` and `continuations` detached-frame failures did not reproduce here. The `run-controls` check reads the state file right after a summary read, so if the hub's five-second Herdr call timed out under load the marker would stay set; that is unproven.
+Fixed waits and loops that remain, not changed by this slice:
+- `owner-prompt-delivery`: `pause(3500)`, `pause(4500)` (line 119) and `pause(6500)`, which prove that something does not happen, and the `until` loop with a 100 ms pause.
+- `auto-close`: two `pause(2500)` negative-proof sleeps, the `phase` and `attested` loops (200 tries), the dispatch loops (100 tries), the race-entered loop with `pause(10)`, and the hub start-up loop with `pause(100)`.
+- `history`: the hub start-up and similar `waitFor*` budgets.
+- Not fixed: the single `run-controls` failure ('verified continuing idle clears resolved approval') and the one-off `settings` and `continuations` detached-frame failures did not reproduce here. The `run-controls` check reads the state file right after a summary read; if the hub's five-second Herdr call timed out under load the marker would stay set, which is unproven.

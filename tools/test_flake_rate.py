@@ -126,6 +126,49 @@ print(json.dumps({{"checks": ["a"]}}))
         report = flake.measure(self.command('pass'), 'fake', runs=1, load=0, cwd=self.dir.name)
         self.assertIn('dirty', report)
 
+    def test_sigterm_stops_load_workers_and_the_suite_group(self):
+        suite_pid = pathlib.Path(self.dir.name) / 'suite.pid'
+        suite = self.command(f'import os, pathlib, time; pathlib.Path({str(suite_pid)!r}).write_text(str(os.getpid())); time.sleep(60)')
+        driver = pathlib.Path(self.dir.name) / 'driver.py'
+        driver.write_text(f'''
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("flake_rate", {str(pathlib.Path(flake.__file__))!r})
+flake = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(flake)
+start = flake.start_load
+def traced(count):
+    workers = start(count)
+    print(" ".join(str(w.pid) for w in workers), flush=True)
+    return workers
+flake.start_load = traced
+flake.measure({suite!r}, "fake", runs=1, load=2, cwd={self.dir.name!r})
+''')
+        child = subprocess.Popen([sys.executable, str(driver)], stdout=subprocess.PIPE, text=True)
+        pids = [int(p) for p in child.stdout.readline().split()]
+        deadline = time.time() + 10
+        while not suite_pid.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        pids.append(int(suite_pid.read_text()))
+        child.terminate()
+        child.wait(timeout=10)
+        deadline = time.time() + 5
+        alive = pids
+        while alive and time.time() < deadline:
+            alive = [p for p in alive if self.is_running(p)]
+            time.sleep(0.1)
+        for p in alive:
+            os.kill(p, 9)
+        self.assertEqual(alive, [], 'processes left running after SIGTERM')
+
+    @staticmethod
+    def is_running(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        done = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+        return bool(done.stdout.strip()) and not done.stdout.strip().startswith('Z')
+
     def test_load_workers_start_and_stop(self):
         workers = flake.start_load(3)
         try:

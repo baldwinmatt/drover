@@ -52,10 +52,11 @@ try{
  await page.mouse.move(pressedPoint.x,pressedPoint.y);await page.mouse.down();assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','the actual pressed link must be witnessed before refresh');
  appendFileSync(ledgerFile(dir),JSON.stringify({id:'pressed-history-report',at_ms:Date.now(),kind:'status_reported',actor:'agent',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:run,artifact_id:null,reference:null,outcome:null})+'\n');
  await page.evaluate(()=>refreshHistory());await page.waitForFunction(()=>historyView.history?.entries.some(e=>e.report_count===6),{timeout:15000});assert.equal(await page.$eval(pressedLink,e=>e.dataset.pressWitness),'original','history replaced the pressed link');
- await page.mouse.up();await page.evaluate(()=>{clearInterval(timer);timer=setInterval(()=>refresh(false),2000);});await page.waitForSelector('#detail [data-status="running"]');assert.equal(await page.$eval('#detail [data-run-id]',e=>e.textContent),adopted);assert.equal(await page.evaluate(()=>sel),'run:'+adopted);
+ await page.mouse.up();await page.evaluate(()=>start());await page.waitForSelector('#detail [data-status="running"]');assert.equal(await page.$eval('#detail [data-run-id]',e=>e.textContent),adopted);assert.equal(await page.evaluate(()=>sel),'run:'+adopted);
  await click(`#rail [data-sel="ws:${ws}"]`);await page.waitForSelector(section);
- // Let the ordinary live-state refresh settle before changing only the ledger.
- await page.evaluate(()=>refresh(true));await page.waitForFunction(()=>refreshing===0);
+ // The old 4.2 s sleep let the poll's reads settle before the ledger-only change, so a read started earlier could not land after the focus. Wait for that state instead: count completed refreshes and let two finish after the section is shown, so the one in flight then has ended and a later one has run. This needs the poll alive, and times out if it is not.
+ await page.evaluate(()=>{if(window.refreshCompleted===undefined){window.refreshCompleted=0;const original=refresh;refresh=async(...args)=>{try{return await original(...args);}finally{window.refreshCompleted++;}};}});
+ const shown=await page.evaluate(()=>window.refreshCompleted);await page.waitForFunction(n=>window.refreshCompleted>=n+2&&refreshing===0,{timeout:15000},shown);
  const older=(await api('/workstreams/'+ws+'/history')).history.entries.find(e=>e.label.endsWith(' · Run launched')&&e.run_ids.includes(run));
  const olderLink=section+` [data-history-entry="${older.id}"] [data-sel="run:${run}"]`;
  await page.focus(olderLink);
