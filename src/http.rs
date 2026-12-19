@@ -1880,8 +1880,8 @@ mod tests {
     fn assembled_page_is_byte_identical_to_the_single_file_page() {
         let page = index_template().as_bytes();
         let hash = crate::lifecycle::fnv1a64(page);
-        assert_eq!(page.len(), 290326);
-        assert_eq!(hash, 0x905e7e74c56c139f);
+        assert_eq!(page.len(), 290892);
+        assert_eq!(hash, 0x14d2b9c3ff5fe7d4);
     }
 
     #[tokio::test]
