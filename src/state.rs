@@ -240,7 +240,7 @@ pub struct ExitClosure {
     pub pane: PaneClose,
     pub detail: String,
     pub at_ms: u64,
-    /// Why the run was left exited but not archived, when an archive blocker applied.
+    /// Why the run was left exited but not archived, when archiving needed the owner to confirm warnings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_blocked: Option<String>,
 }
@@ -2265,46 +2265,12 @@ impl Store {
             this.save()
         })
     }
-    /// Archive changes only visibility; retain the whole run and all linked records.
-    /// This guarded form refuses open questions, approvals and uncertain input;
-    /// the hub's acknowledged archive uses [`Self::set_run_archived_overrides`].
-    pub fn set_run_archived(&mut self, id: &str, archived: bool, anyway: bool) -> Result<Run> {
-        let i = self
-            .data
-            .runs
-            .iter()
-            .position(|r| r.id == id)
-            .context("unknown run")?;
-        if archived && self.data.runs[i].archived_ms.is_none() {
-            anyhow::ensure!(
-                !self.data.runs[i].pending_native_approval()
-                    && self.data.runs[i].awaiting_owner.is_none()
-                    && self.data.runs[i]
-                        .control_actions
-                        .iter()
-                        .all(|a| !a.unsettled())
-                    && self.data.runs[i].unacknowledged_input_ids().is_empty()
-                    && !self.data.unresolved_prompt(id),
-                "Resolve pending approvals and uncertain input before archiving"
-            );
-            anyhow::ensure!(
-                !self
-                    .data
-                    .questions
-                    .iter()
-                    .any(|q| q.run_id == id && q.status.is_open()),
-                "Answer pending questions and deliver saved answers before archiving this run"
-            );
-            anyhow::ensure!(self.data.runs[i].completed_ms.is_some() || self.data.runs[i].proven_never_started() || anyway, "Gone is not finished. Choose Archive anyway to preserve this unfinished run without executing it");
-        }
-        self.set_run_archived_overrides(id, archived, None)
-    }
-
-    /// Archive or restore without the warning guards: the caller has already
-    /// listed every warning and the owner confirmed it. `overrides` records
-    /// what was confirmed; a plain archive clears an earlier record and Restore
-    /// keeps it. Open questions and approvals stay recorded on the run.
-    pub fn set_run_archived_overrides(
+    /// Archive changes only visibility; retain the whole run and all linked
+    /// records. The caller (the hub) has already listed every warning and the
+    /// owner confirmed it, so nothing here refuses. `overrides` records what was
+    /// confirmed; a plain archive clears an earlier record and Restore keeps it.
+    /// Open questions and approvals stay recorded on the run.
+    pub fn set_run_archived(
         &mut self,
         id: &str,
         archived: bool,
@@ -4682,7 +4648,10 @@ mod tests {
             Some("PRIVATE_SHARED")
         );
         assert_eq!(saved.questions[1].status, QuestionStatus::Waiting);
-        assert!(s.set_run_archived(&run, true, false).is_err());
+        assert!(s
+            .data
+            .archive_warning_codes(&run)
+            .contains(&"open_question".to_string()));
         drop(s);
         let mut s = Store::open(state_path(dir.path())).unwrap();
         assert_eq!(
@@ -4853,28 +4822,37 @@ mod tests {
             r.source_request_id = Some("original-claim".into());
         })
         .unwrap();
-        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        assert!(s
+            .data
+            .archive_warning_codes(&r.id)
+            .contains(&"unfinished".to_string()));
         s.report_completion(&r.id, "Done", true).unwrap();
         let q = s.ask_question(&r.id, "Choose", &[]).unwrap();
-        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        assert!(s
+            .data
+            .archive_warning_codes(&r.id)
+            .contains(&"open_question".to_string()));
         s.answer_question(&q.id, "yes").unwrap();
-        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        assert!(s
+            .data
+            .archive_warning_codes(&r.id)
+            .contains(&"saved_answer".to_string()));
         s.confirm_delivery(&q.id).unwrap();
         let before = s.data.clone();
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
-        assert!(s.set_run_archived(&r.id, true, false).is_err());
+        assert!(s.set_run_archived(&r.id, true, None).is_err());
         assert_eq!(s.data, before);
         std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
-        s.set_run_archived(&r.id, true, false).unwrap();
+        s.set_run_archived(&r.id, true, None).unwrap();
         assert!(!s.begin_launch_prompt(&r.id, None).unwrap());
         assert!(s.begin_trust_decision(&r.id, "trust", true).is_err());
         let archived = s.data.runs[0].clone();
-        s.set_run_archived(&r.id, true, false).unwrap();
+        s.set_run_archived(&r.id, true, None).unwrap();
         assert_eq!(s.data.runs[0], archived, "repeated archive is idempotent");
         drop(s);
         let mut s = Store::open(&path).unwrap();
         assert_eq!(s.data.runs[0], archived);
-        s.set_run_archived(&r.id, false, false).unwrap();
+        s.set_run_archived(&r.id, false, None).unwrap();
         assert_eq!(s.data.runs, before.runs);
         assert_eq!(s.data.questions, before.questions);
         assert_eq!(s.data.planning, before.planning);

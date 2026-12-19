@@ -520,6 +520,42 @@ async fn the_release_sweep_selects_only_runs_with_a_claim_to_release() {
 }
 
 #[tokio::test]
+async fn archive_stops_the_release_sweep_and_restore_lets_it_act_again() {
+    // Archive never leads to a map edit: an archived run's claim is neither
+    // selected by the sweep nor released by a direct call.
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let id = failed_map_run(&hub, "local");
+    let selected = |hub: &Hub| {
+        hub.source_sweep_work(SourceSweep::ReleaseClaims)
+            .values()
+            .flatten()
+            .any(|r| *r == id)
+    };
+    assert!(selected(&hub), "release pending before archive");
+    let archive::ArchiveOutcome::NeedsAcknowledgement(warnings) =
+        hub.archive_run(&id, &[]).await.unwrap()
+    else {
+        panic!("a held claim needs confirmation")
+    };
+    let keys: Vec<String> = warnings.iter().map(|w| w.key.clone()).collect();
+    hub.archive_run(&id, &keys).await.unwrap();
+    assert!(!selected(&hub), "the sweep skips an archived run");
+    assert!(matches!(
+        hub.release_failed_source(&id).await,
+        ReleaseOutcome::NotApplicable
+    ));
+    let run = hub.recorded_run(&id).unwrap();
+    assert!(run.holds_ticket_claim(), "the claim stays held");
+    hub.store
+        .lock()
+        .unwrap()
+        .set_run_archived(&id, false, None)
+        .unwrap();
+    assert!(selected(&hub), "Restore lets the sweep act again");
+}
+
+#[tokio::test]
 async fn a_panicking_host_task_does_not_end_the_sweeper_or_stall_its_host() {
     // F2b #9.
     let mut tasks = tokio::task::JoinSet::new();

@@ -161,7 +161,8 @@ impl Hub {
             .runs
             .iter()
             .filter(|r| {
-                matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
+                r.archived_ms.is_none()
+                    && matches!(r.status, RunStatus::Launching | RunStatus::Unknown)
                     && matches!(
                         r.source_stage,
                         Some(
@@ -374,7 +375,9 @@ impl Hub {
         let Ok(run) = self.recorded_run(run_id) else {
             return ReleaseOutcome::NotApplicable;
         };
+        // An archived run keeps its claim: Archive never leads to a map edit.
         if run.status != RunStatus::Failed
+            || run.archived_ms.is_some()
             || run.source_stage == Some(crate::planning::SourceStage::Released)
         {
             return ReleaseOutcome::NotApplicable;

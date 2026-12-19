@@ -27,7 +27,6 @@ pub(super) enum ArchiveOutcome {
 /// What a scope archive decided.
 pub(super) enum ScopeOutcome {
     Done,
-    Blocked(Vec<crate::lifecycle::ArchiveBlocker>),
     NeedsAcknowledgement(Vec<crate::lifecycle::ArchiveWarning>),
 }
 
@@ -138,26 +137,40 @@ impl Hub {
     /// An error is a live matching pane, an unclear identity or an unreadable
     /// session: each is a warning of its own. Never sends input to or closes
     /// any pane.
+    /// The host's panes as Archive may read them: a local host through Herdr,
+    /// and a remote run never (no remote call is made).
+    async fn archive_panes(&self, run: &Run) -> Result<Vec<Pane>, HerdrError> {
+        if run.host == LOCAL_HOST {
+            self.host_panes(&run.host).await
+        } else {
+            Err(HerdrError {
+                kind: "host_unreachable".into(),
+                message: SPOKE_NOT_CHECKED.into(),
+            })
+        }
+    }
+
     async fn stale_evidence(
         &self,
         run: &Run,
+    ) -> std::result::Result<Option<crate::state::ArchiveOverrides>, Finding> {
+        let panes = self.archive_panes(run).await;
+        self.stale_evidence_with(run, &panes).await
+    }
+
+    /// [`Self::stale_evidence`] over a snapshot the caller already read.
+    async fn stale_evidence_with(
+        &self,
+        run: &Run,
+        panes: &Result<Vec<Pane>, HerdrError>,
     ) -> std::result::Result<Option<crate::state::ArchiveOverrides>, Finding> {
         let finding = |code, detail: String| Finding {
             code,
             detail,
             evidence: None,
         };
-        let panes = if run.host == LOCAL_HOST {
-            self.host_panes(&run.host).await
-        } else {
-            // A remote run is never probed from here; no remote call is made.
-            Err(HerdrError {
-                kind: "host_unreachable".into(),
-                message: SPOKE_NOT_CHECKED.into(),
-            })
-        };
-        let Some(kind) = self.stale_kind(run, &panes) else {
-            if let (LOCAL_HOST, Err(e)) = (run.host.as_str(), &panes) {
+        let Some(kind) = self.stale_kind(run, panes) else {
+            if let (LOCAL_HOST, Err(e)) = (run.host.as_str(), panes) {
                 return Err(finding(
                     "host_unreachable",
                     format!("the current Herdr state is unknown ({})", e.message),
@@ -247,7 +260,12 @@ impl Hub {
         {
             out.push(finding(
                 "launch_unproven",
-                "Drover cannot prove that no agent process started for this launch.".into(),
+                if run.status == RunStatus::Launching {
+                    "The launch is still in progress and may start an agent in this run after it is archived."
+                } else {
+                    "Drover cannot prove that no agent process started for this launch."
+                }
+                .into(),
             ));
             if run.terminal_id.is_none() {
                 return out;
@@ -264,16 +282,10 @@ impl Hub {
             ));
             return out;
         }
-        let panes = if run.host == LOCAL_HOST {
-            self.host_panes(&run.host).await
-        } else {
-            Err(HerdrError {
-                kind: "host_unreachable".into(),
-                message: SPOKE_NOT_CHECKED.into(),
-            })
-        };
+        // One read serves both the staleness decision and the pane match.
+        let panes = self.archive_panes(run).await;
         if self.stale_kind(run, &panes).is_some() {
-            match self.stale_evidence(run).await {
+            match self.stale_evidence_with(run, &panes).await {
                 Ok(Some(evidence)) => out.push(Finding {
                     code: crate::lifecycle::WARNING_CODES
                         .iter()
@@ -291,8 +303,7 @@ impl Hub {
             }
             return out;
         }
-        // Verifiable: read the host through its own endpoint (remote runs use their spoke).
-        let panes = match self.host_panes(&run.host).await {
+        let panes = match panes {
             Ok(panes) => panes,
             Err(e) => {
                 out.push(finding(
@@ -385,30 +396,38 @@ impl Hub {
         Self::recheck_run_identity(&store, &run)?;
         let current = store.data.runs.iter().find(|r| r.id == id).cloned();
         let current = current.context("unknown run")?;
-        let (warnings, overrides) = Self::collect_warnings(&store.data, &current, findings);
-        if warnings.is_empty() {
-            // Verified absence: the recorded endpoint must still be the one read.
-            self.validate_recorded_endpoint(&store.data, &run)?;
-        }
+        let (warnings, overrides) = self.collect_warnings(&store.data, &current, findings);
         if warnings.iter().any(|w| !acknowledged.contains(&w.key)) {
             return Ok(ArchiveOutcome::NeedsAcknowledgement(warnings));
         }
         Ok(ArchiveOutcome::Archived(Box::new(
-            store.set_run_archived_overrides(id, true, overrides)?,
+            store.set_run_archived(id, true, overrides)?,
         )))
     }
 
     /// Native findings and record warnings for one run, and what to record
-    /// when the owner confirms them.
+    /// when the owner confirms them. When the pane was verified absent, the
+    /// recorded endpoint must still be the one that was read; if it changed, that
+    /// is a `host_unreachable` warning, never a refusal.
     fn collect_warnings(
+        &self,
         data: &crate::state::StateData,
         run: &Run,
-        findings: Vec<Finding>,
+        mut findings: Vec<Finding>,
     ) -> (
         Vec<crate::lifecycle::ArchiveWarning>,
         Option<crate::state::ArchiveOverrides>,
     ) {
         use crate::lifecycle::ArchiveWarning;
+        if findings.is_empty() && run.terminal_id.is_some() {
+            if let Err(error) = self.validate_recorded_endpoint(data, run) {
+                findings.push(Finding {
+                    code: "host_unreachable",
+                    detail: format!("The recorded host changed while Drover read it ({error})"),
+                    evidence: None,
+                });
+            }
+        }
         let mut evidence = None;
         let mut warnings: Vec<ArchiveWarning> = Vec::new();
         for f in findings {
@@ -428,7 +447,7 @@ impl Hub {
     }
 
     /// After a verified Exit: close the run's pane once, then archive the run
-    /// unless an archive blocker applies. The pane close is saved before it is
+    /// unless the owner must confirm an Archive warning. The pane close is saved before it is
     /// attempted and is never repeated, whatever its outcome; an archived run
     /// stays archived and sheds its unverified mark.
     pub(crate) async fn finish_exits(&self) {
@@ -540,8 +559,18 @@ impl Hub {
     /// confirmed here; open questions, approvals and uncertain input are not:
     /// the owner decides those, so the run stays exited with the reason shown.
     async fn archive_after_exit(&self, id: &str) -> Option<String> {
+        let what = |w: &crate::lifecycle::ArchiveWarning| match w.code.as_str() {
+            "open_question" => "open questions",
+            "saved_answer" => "saved answers",
+            "pending_approval" => "pending approvals",
+            "uncertain_input" => "uncertain input",
+            "map_claim" => "a held ticket claim",
+            "unfinished" => "an unreported completion",
+            _ => "a warning",
+        };
         let mut acknowledged = Vec::new();
-        loop {
+        // A warning can appear between two reads; a few passes settle it.
+        for _ in 0..3 {
             match self.archive_run(id, &acknowledged).await {
                 Err(error) => return Some(format!("{error:#}")),
                 Ok(ArchiveOutcome::Archived(_)) => return None,
@@ -549,27 +578,19 @@ impl Hub {
                     let left: Vec<_> = warnings
                         .iter()
                         .filter(|w| !matches!(w.code.as_str(), "unfinished" | "map_claim"))
+                        .map(what)
                         .collect();
-                    if !left.is_empty() || !acknowledged.is_empty() {
-                        let what: Vec<&str> = left
-                            .iter()
-                            .map(|w| match w.code.as_str() {
-                                "open_question" => "open questions",
-                                "saved_answer" => "saved answers",
-                                "pending_approval" => "pending approvals",
-                                "uncertain_input" => "uncertain input",
-                                _ => "a warning",
-                            })
-                            .collect();
+                    if !left.is_empty() {
                         return Some(format!(
                             "Archive it yourself to confirm: {}",
-                            what.join(", ")
+                            left.join(", ")
                         ));
                     }
                     acknowledged = warnings.iter().map(|w| w.key.clone()).collect();
                 }
             }
         }
+        Some("Archive it yourself: the run kept changing while Drover archived it".into())
     }
 
     /// A `Closing` record older than a minute means the hub stopped mid-call.
@@ -729,7 +750,7 @@ impl Hub {
             let mut store = self.store.lock().unwrap();
             // Repeated requests reconcile the recorded action without a fresh mutation.
             if store.data.scope_archive(scope)?.is_some() == archived {
-                store.set_scope_archived(scope, archived, true, &[])?;
+                store.set_scope_archived(scope, archived, &[], &Default::default())?;
                 return Ok(ScopeOutcome::Done);
             }
             store.data.scope_runs(scope)?
@@ -741,47 +762,32 @@ impl Hub {
             }
         }
         let mut store = self.store.lock().unwrap();
+        // Everything below is judged under this lock, on the runs as they are
+        // now: a run that gained a warning, or appeared, since the preview is
+        // listed again instead of being archived on the old confirmation.
+        let runs = store.data.scope_runs(scope)?;
         let mut warnings = Vec::new();
         let mut overrides = BTreeMap::new();
         if archived {
             for run in runs.iter().filter(|r| r.archived_ms.is_none()) {
-                let current = store
-                    .data
-                    .runs
-                    .iter()
-                    .find(|r| r.id == run.id)
-                    .cloned()
-                    .unwrap_or_else(|| run.clone());
-                let (run_warnings, mark) = Self::collect_warnings(
-                    &store.data,
-                    &current,
-                    findings.remove(&run.id).unwrap_or_default(),
-                );
+                let native = findings.remove(&run.id).unwrap_or_else(|| {
+                    vec![Finding {
+                        code: "host_unreachable",
+                        detail: "This run appeared while Drover was reading the host, so its process was not checked.".into(),
+                        evidence: None,
+                    }]
+                });
+                let (run_warnings, mark) = self.collect_warnings(&store.data, run, native);
                 if let Some(mark) = mark {
                     overrides.insert(run.id.clone(), mark);
                 }
                 warnings.extend(run_warnings);
             }
-            let mut blockers = Vec::new();
-            for run in runs
-                .iter()
-                .filter(|r| r.archived_ms.is_none() && !overrides.contains_key(&r.id))
-            {
-                if let Err(error) = self.validate_recorded_endpoint(&store.data, run) {
-                    blockers.push(crate::lifecycle::ArchiveBlocker {
-                        run_id: run.id.clone(),
-                        reason: error.to_string(),
-                    });
-                }
-            }
-            if !blockers.is_empty() {
-                return Ok(ScopeOutcome::Blocked(blockers));
-            }
             if warnings.iter().any(|w| !acknowledged.contains(&w.key)) {
                 return Ok(ScopeOutcome::NeedsAcknowledgement(warnings));
             }
         }
-        store.set_scope_archived_acknowledged(scope, archived, &runs, &overrides)?;
+        store.set_scope_archived(scope, archived, &runs, &overrides)?;
         Ok(ScopeOutcome::Done)
     }
 

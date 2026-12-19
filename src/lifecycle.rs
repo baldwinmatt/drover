@@ -36,7 +36,9 @@ pub struct ArchiveWarning {
     pub code: String,
     /// What is left behind, for the confirmation.
     pub detail: String,
-    /// `<run id>/<code>`: what the owner echoes back to confirm this warning.
+    /// `<run id>/<code>`, or `<run id>/<code>:<n>` for a counted warning: what
+    /// the owner echoes back to confirm this warning. A changed count is a
+    /// different key, so the owner confirms what they saw.
     pub key: String,
 }
 
@@ -70,6 +72,14 @@ impl ArchiveWarning {
     }
 }
 
+impl ArchiveWarning {
+    /// Bind the confirmation to how many items the warning covers.
+    pub fn counted(mut self, n: usize) -> Self {
+        self.key = format!("{}:{n}", self.key);
+        self
+    }
+}
+
 impl StateData {
     /// The warnings that come from Drover's own records. Native pane state is
     /// the hub's to read. Reads records only.
@@ -100,16 +110,22 @@ impl StateData {
             open(QuestionStatus::AnswerSaved),
         );
         if waiting > 0 {
-            out.push(w(
-                "open_question",
-                &format!("{waiting} open question(s) stay recorded on the archived run and leave the attention queue; Restore returns them."),
-            ));
+            out.push(
+                w(
+                    "open_question",
+                    &format!("{waiting} open question(s) stay recorded on the archived run and leave the attention queue; Restore returns them."),
+                )
+                .counted(waiting),
+            );
         }
         if saved > 0 {
-            out.push(w(
-                "saved_answer",
-                &format!("{saved} saved answer(s) have not reached the agent. They stay recorded and are not delivered while the run is archived; Restore returns them."),
-            ));
+            out.push(
+                w(
+                    "saved_answer",
+                    &format!("{saved} saved answer(s) have not reached the agent. They stay recorded and are not delivered while the run is archived; Restore returns them."),
+                )
+                .counted(saved),
+            );
         }
         if run.archived_ms.is_none() && run.completed_ms.is_none() && !run.proven_never_started() {
             out.push(w(
@@ -173,22 +189,11 @@ impl StateData {
             .cloned()
             .collect())
     }
-    pub fn archive_pending_blockers(&self, runs: &[Run], anyway: bool) -> Vec<ArchiveBlocker> {
-        self.archive_pending_blockers_with(runs, anyway, &Default::default())
-    }
-
-    /// `unverified` names runs the owner acknowledged as unverifiable: only
-    /// they skip the "Gone is not finished" guard. Questions, approvals and
-    /// uncertain input still block them, and every other run keeps `anyway`.
-    pub fn archive_pending_blockers_with(
-        &self,
-        runs: &[Run],
-        anyway: bool,
-        unverified: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
-    ) -> Vec<ArchiveBlocker> {
+    /// What must be settled before records can be deleted. Archive itself never
+    /// refuses: it lists these as warnings (see [`Self::record_archive_warnings`]).
+    pub fn archive_pending_blockers(&self, runs: &[Run]) -> Vec<ArchiveBlocker> {
         runs.iter()
             .filter_map(|r| {
-                let anyway = anyway || unverified.contains_key(&r.id);
                 let reason = if r.pending_native_approval()
                     || r.awaiting_owner.is_some()
                     || r.controls_unsettled()
@@ -202,8 +207,6 @@ impl StateData {
                     .any(|q| q.run_id == r.id && q.status != QuestionStatus::Delivered)
                 {
                     Some("Answer pending questions and deliver saved answers")
-                } else if r.archived_ms.is_none() && r.completed_ms.is_none() && !anyway {
-                    Some("Gone is not finished; choose Archive anyway")
                 } else {
                     None
                 };
@@ -213,6 +216,21 @@ impl StateData {
                 })
             })
             .collect()
+    }
+
+    /// Codes of the record-based archive warnings for one run. Tests only.
+    #[cfg(test)]
+    pub fn archive_warning_codes(&self, run_id: &str) -> Vec<String> {
+        self.runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .map(|r| {
+                self.record_archive_warnings(r)
+                    .into_iter()
+                    .map(|w| w.code)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn scope_archive(&self, scope: &Scope) -> Result<Option<&Archive>> {
@@ -236,56 +254,16 @@ impl StateData {
 }
 
 impl Store {
-    /// `checked_runs` binds the transaction to the native absence checks. A new
-    /// descendant or a changed conversation invalidates the entire operation.
+    /// Archive or restore a scope after the hub listed every warning and the
+    /// owner confirmed them: nothing here refuses on a warning. `checked_runs`
+    /// binds the transaction to the hub's reads, so a new descendant or a changed
+    /// conversation invalidates the entire operation. `overrides` holds what was
+    /// confirmed, by run ID; other runs archived here have a plain archive, so
+    /// their record clears.
     pub fn set_scope_archived(
         &mut self,
         scope: &Scope,
         archived: bool,
-        anyway: bool,
-        checked_runs: &[Run],
-    ) -> Result<()> {
-        self.set_scope_archived_unverified(
-            scope,
-            archived,
-            anyway,
-            checked_runs,
-            &Default::default(),
-        )
-    }
-
-    /// `unverified` marks runs the owner archived without verifying their process,
-    /// keyed by run ID. Other runs archived here are verified, so their mark clears.
-    pub fn set_scope_archived_unverified(
-        &mut self,
-        scope: &Scope,
-        archived: bool,
-        anyway: bool,
-        checked_runs: &[Run],
-        unverified: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
-    ) -> Result<()> {
-        self.commit_scope_archive(scope, archived, Some(anyway), checked_runs, unverified)
-    }
-
-    /// Archive a scope after the hub listed every warning and the owner
-    /// confirmed them. `overrides` holds what was confirmed, by run ID.
-    pub fn set_scope_archived_acknowledged(
-        &mut self,
-        scope: &Scope,
-        archived: bool,
-        checked_runs: &[Run],
-        overrides: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
-    ) -> Result<()> {
-        self.commit_scope_archive(scope, archived, None, checked_runs, overrides)
-    }
-
-    /// `guard` is `Some(anyway)` for the guarded form that refuses open
-    /// questions and approvals, and `None` when the owner acknowledged them.
-    fn commit_scope_archive(
-        &mut self,
-        scope: &Scope,
-        archived: bool,
-        guard: Option<bool>,
         checked_runs: &[Run],
         unverified: &std::collections::BTreeMap<String, crate::state::ArchiveOverrides>,
     ) -> Result<()> {
@@ -303,19 +281,6 @@ impl Store {
             ensure!(
                 runs == checked_runs,
                 "Descendants changed during archive verification; refresh and reconcile first"
-            );
-            let blockers = guard.map_or_else(Vec::new, |anyway| {
-                self.data
-                    .archive_pending_blockers_with(&runs, anyway, unverified)
-            });
-            ensure!(
-                blockers.is_empty(),
-                "Archive blocked: {}",
-                blockers
-                    .iter()
-                    .map(|b| format!("{}: {}", b.run_id, b.reason))
-                    .collect::<Vec<_>>()
-                    .join("; ")
             );
         }
         let previous = self.data.clone();
@@ -394,10 +359,11 @@ mod tests {
 
     fn archive(s: &mut Store, scope: &Scope) {
         let runs = s.data.scope_runs(scope).unwrap();
-        s.set_scope_archived(scope, true, true, &runs).unwrap();
+        s.set_scope_archived(scope, true, &runs, &Default::default())
+            .unwrap();
     }
     #[test]
-    fn an_unknown_owner_prompt_blocks_scope_archive_until_dismissed() {
+    fn an_unknown_owner_prompt_is_an_archive_warning_until_dismissed() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(state_path(dir.path())).unwrap();
         let p = s.create_project("P").unwrap();
@@ -419,11 +385,15 @@ mod tests {
         });
         let scope = Scope::Workstream(w.id.clone());
         let runs = s.data.scope_runs(&scope).unwrap();
-        assert_eq!(s.data.archive_pending_blockers(&runs, true).len(), 1);
-        assert!(s.set_scope_archived(&scope, true, true, &runs).is_err());
-        assert!(s.data.workstreams[0].archive.is_none());
+        assert_eq!(s.data.archive_pending_blockers(&runs).len(), 1);
+        assert!(s
+            .data
+            .archive_warning_codes(&run.id)
+            .contains(&"uncertain_input".to_string()));
         s.data.deliveries[0].dismissed_ms = Some(1);
-        s.set_scope_archived(&scope, true, true, &runs).unwrap();
+        assert!(s.data.archive_warning_codes(&run.id).is_empty());
+        s.set_scope_archived(&scope, true, &runs, &Default::default())
+            .unwrap();
     }
     #[test]
     fn nested_cascades_restore_only_their_children_and_persist_provenance() {
@@ -435,26 +405,31 @@ mod tests {
         let b = s.create_workstream(&p.id, "B").unwrap();
         let individual = s.create_run(&a.id, "claude", "/tmp", "demo").unwrap();
         let cascading = s.create_run(&b.id, "claude", "/tmp", "demo").unwrap();
-        s.set_run_archived(&individual.id, true, true).unwrap();
+        s.set_run_archived(&individual.id, true, None).unwrap();
         archive(&mut s, &Scope::Workstream(a.id.clone()));
         let nested = s.data.workstreams[0].archive.clone();
         archive(&mut s, &Scope::Project(p.id.clone()));
         assert_eq!(s.data.workstreams[0].archive, nested);
         assert!(s
-            .set_scope_archived(&Scope::Workstream(a.id.clone()), false, false, &[])
+            .set_scope_archived(
+                &Scope::Workstream(a.id.clone()),
+                false,
+                &[],
+                &Default::default()
+            )
             .is_err());
-        assert!(s.set_run_archived(&cascading.id, false, false).is_err());
+        assert!(s.set_run_archived(&cascading.id, false, None).is_err());
         assert!(s.create_workstream(&p.id, "No").is_err());
         assert!(s.create_run(&b.id, "claude", "/tmp", "demo").is_err());
         drop(s);
         let mut s = Store::open(&path).unwrap();
-        s.set_scope_archived(&Scope::Project(p.id), false, false, &[])
+        s.set_scope_archived(&Scope::Project(p.id), false, &[], &Default::default())
             .unwrap();
         assert_eq!(s.data.workstreams[0].archive, nested);
         assert!(s.data.workstreams[1].archive.is_none());
         assert!(s.data.runs[0].archived_ms.is_some());
         assert!(s.data.runs[1].archived_ms.is_none());
-        s.set_scope_archived(&Scope::Workstream(a.id), false, false, &[])
+        s.set_scope_archived(&Scope::Workstream(a.id), false, &[], &Default::default())
             .unwrap();
         assert!(
             s.data.runs[0].archived_ms.is_some(),
@@ -463,7 +438,7 @@ mod tests {
         assert_eq!(s.data.runs[1].id, cascading.id);
     }
     #[test]
-    fn changed_descendants_pending_answers_and_failed_save_roll_back_whole_scope() {
+    fn changed_descendants_and_failed_save_roll_back_whole_scope() {
         let dir = tempfile::tempdir().unwrap();
         let path = state_path(dir.path());
         let mut s = Store::open(&path).unwrap();
@@ -474,16 +449,23 @@ mod tests {
         let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
         s.update_run(&r.id, |r| r.status = RunStatus::Running)
             .unwrap();
-        assert!(s.set_scope_archived(&scope, true, true, &stale).is_err());
+        let none = std::collections::BTreeMap::new();
+        assert!(s.set_scope_archived(&scope, true, &stale, &none).is_err());
         let checked = s.data.scope_runs(&scope).unwrap();
         let q = s.ask_question(&r.id, "Owner?", &[]).unwrap();
-        assert!(s.set_scope_archived(&scope, true, true, &checked).is_err());
+        assert!(s
+            .data
+            .archive_warning_codes(&r.id)
+            .contains(&"open_question".to_string()));
         s.answer_question(&q.id, "yes").unwrap();
-        assert!(s.set_scope_archived(&scope, true, true, &checked).is_err());
+        assert!(s
+            .data
+            .archive_warning_codes(&r.id)
+            .contains(&"saved_answer".to_string()));
         s.confirm_delivery(&q.id).unwrap();
         let before = s.data.clone();
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
-        assert!(s.set_scope_archived(&scope, true, true, &checked).is_err());
+        assert!(s.set_scope_archived(&scope, true, &checked, &none).is_err());
         assert_eq!(s.data, before);
         std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
         archive(&mut s, &scope);
@@ -491,7 +473,7 @@ mod tests {
         assert_eq!(s.data.planning, before.planning);
         let archived = s.data.clone();
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
-        assert!(s.set_scope_archived(&scope, false, false, &[]).is_err());
+        assert!(s.set_scope_archived(&scope, false, &[], &none).is_err());
         assert_eq!(
             s.data, archived,
             "failed restore rolls back all descendants"

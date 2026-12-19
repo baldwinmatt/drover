@@ -32,7 +32,6 @@ async fn scope_list(hub: &Hub, scope: &crate::lifecycle::Scope) -> Vec<ArchiveWa
     match hub.set_scope_archived_with(scope, true, &[]).await.unwrap() {
         ScopeOutcome::NeedsAcknowledgement(w) => w,
         ScopeOutcome::Done => Vec::new(),
-        ScopeOutcome::Blocked(b) => panic!("blocked: {b:?}"),
     }
 }
 
@@ -418,7 +417,7 @@ async fn an_unverified_archive_changes_records_only_and_reads_only_the_recorded_
         .store
         .lock()
         .unwrap()
-        .set_run_archived(&run, false, false)
+        .set_run_archived(&run, false, None)
         .unwrap();
     assert!(restored.archived_ms.is_none());
     let view = hub.view(restored, &Ok(Vec::new())).await;
@@ -507,6 +506,69 @@ async fn remote_run_with_a_gone_spoke_is_archived_without_any_call() {
         "no local or remote call: {:?}",
         calls(&log)
     );
+}
+
+#[tokio::test]
+async fn a_warning_that_appears_after_the_preview_is_listed_again_for_a_run_and_a_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+    let (project, run) = stale_run(&hub, "default");
+    hub.store
+        .lock()
+        .unwrap()
+        .ask_question(&run, "first?", &[])
+        .unwrap();
+    let seen = listed(&hub, &run).await;
+    let scope = crate::lifecycle::Scope::Project(project);
+    let scope_seen = scope_list(&hub, &scope).await;
+    assert!(
+        seen.iter().any(|w| w.key.ends_with("open_question:1")),
+        "{seen:?}"
+    );
+    // The agent asks again after the owner saw "1 open question".
+    hub.store
+        .lock()
+        .unwrap()
+        .ask_question(&run, "second?", &[])
+        .unwrap();
+    let ArchiveOutcome::NeedsAcknowledgement(now) =
+        hub.archive_run(&run, &keys(&seen)).await.unwrap()
+    else {
+        panic!("a changed count must not be covered by the old confirmation")
+    };
+    assert!(
+        now.iter().any(|w| w.key.ends_with("open_question:2")),
+        "{now:?}"
+    );
+    assert!(matches!(
+        hub.set_scope_archived_with(&scope, true, &keys(&scope_seen))
+            .await
+            .unwrap(),
+        ScopeOutcome::NeedsAcknowledgement(_)
+    ));
+    assert!(hub.recorded_run(&run).unwrap().archived_ms.is_none());
+    // Confirming what is listed now archives.
+    assert!(archive_confirmed(&hub, &run).await.archived_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_changed_recorded_host_is_a_warning_never_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = stale_hub(dir.path(), "default", "down", "empty");
+    let (project, run) = stale_run(&hub, "default");
+    hub.store
+        .lock()
+        .unwrap()
+        .update_run(&run, |r| {
+            r.herdr_target = None;
+            r.completed_ms = Some(1);
+        })
+        .unwrap();
+    let warnings = listed(&hub, &run).await;
+    assert_eq!(codes(&warnings), ["host_unreachable"], "{warnings:?}");
+    let scope = crate::lifecycle::Scope::Project(project);
+    assert_eq!(codes(&scope_list(&hub, &scope).await), ["host_unreachable"]);
+    assert!(archive_confirmed(&hub, &run).await.archived_ms.is_some());
 }
 
 #[tokio::test]
@@ -691,7 +753,7 @@ async fn open_questions_and_approvals_stay_recorded_on_the_archived_run_and_retu
         .store
         .lock()
         .unwrap()
-        .set_run_archived(&run, false, false)
+        .set_run_archived(&run, false, None)
         .unwrap();
     assert!(restored.archived_ms.is_none());
     let store = hub.store.lock().unwrap();
@@ -949,7 +1011,7 @@ async fn an_archived_unverified_run_stays_archived_and_loses_its_unverified_mark
         .store
         .lock()
         .unwrap()
-        .set_run_archived_overrides(
+        .set_run_archived(
             &rig.run,
             true,
             Some(crate::state::ArchiveOverrides {

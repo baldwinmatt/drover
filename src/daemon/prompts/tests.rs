@@ -1010,13 +1010,17 @@ async fn an_uncertain_send_is_never_retried_and_holds_later_prompts_until_dismis
     );
     let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
     assert!(!controls.exit.enabled && !controls.interrupt.enabled);
-    let archive = rig
+    let codes = rig
         .hub
         .store
         .lock()
         .unwrap()
-        .set_run_archived(&rig.run, true, false);
-    assert!(archive.is_err(), "unknown input blocks archiving");
+        .data
+        .archive_warning_codes(&rig.run);
+    assert!(
+        codes.contains(&"uncertain_input".to_string()),
+        "unknown input is an archive warning: {codes:?}"
+    );
     // Dismissing keeps the evidence and lets the next prompt go.
     std::fs::remove_file(rig.dir.path().join("fail")).unwrap();
     rig.hub

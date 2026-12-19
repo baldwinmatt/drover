@@ -19,7 +19,7 @@ The warnings, each with a fixed code:
 | `open_question`, `saved_answer` | Open questions, or saved answers the agent has not retrieved. |
 | `pending_approval` | A native approval or an unsettled control request is open. |
 | `uncertain_input` | Input whose delivery is unknown. |
-| `map_claim` | The run holds a ticket claim. The claim stays held and the map file is not edited; free the ticket in the map yourself. |
+| `map_claim` | The run holds a ticket claim. The claim stays held and the map file is not edited, and the background release sweep skips the archived run until Restore; free the ticket in the map yourself. |
 
 Open questions, approvals and uncertain input stay recorded on the archived run and leave the attention queue. **Restore** returns the run with all of them as they were. A saved answer is not delivered while the run is archived.
 

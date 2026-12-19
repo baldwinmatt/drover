@@ -1195,18 +1195,7 @@ impl Hub {
                 .set_scope_archived_with(&scope, archived, &acknowledged)
                 .await
             {
-                Ok(archive::ScopeOutcome::Done) => Response::ScopeLifecycle {
-                    ok: true,
-                    error: None,
-                    blockers: Vec::new(),
-                },
-                Ok(archive::ScopeOutcome::Blocked(blockers)) => Response::ScopeLifecycle {
-                    ok: false,
-                    error: Some(
-                        "Archive blocked; open the listed runs to resolve these items".into(),
-                    ),
-                    blockers,
-                },
+                Ok(archive::ScopeOutcome::Done) => Response::Done { ok: true },
                 Ok(archive::ScopeOutcome::NeedsAcknowledgement(warnings)) => {
                     Response::ArchiveWarnings {
                         ok: false,
@@ -1296,7 +1285,7 @@ impl Hub {
                 .store
                 .lock()
                 .unwrap()
-                .set_run_archived(&run_id, false, false)
+                .set_run_archived(&run_id, false, None)
             {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),

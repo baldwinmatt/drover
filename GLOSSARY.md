@@ -96,7 +96,7 @@ One explicit owner action for a run, workstream or project that hides it from th
 A fixed-code item Archive lists before it changes anything, with what is left behind. The owner confirms the whole list at once. Every confirmed warning is recorded on the run and in the ledger.
 
 **Archived unverified**  
-An **Archive** of a run whose terminal could not be verified, such as when its recorded Herdr session is gone, or whose live pane was seen. It is the same Archive action with a warning for the unverified process: the owner confirms that a process may still be running, and **Restore** brings the warning back.
+The state of a run archived with an unverified-process **Archive warning** (`target_changed`, `session_unreachable`, `spoke_unreachable`, `host_unreachable`, `live_pane` or `pane_identity_unclear`). It is not a separate action: the owner confirmed in the one Archive action that a process may still be running, a banner stays on the run, and **Restore** brings the warning back.
 
 **Detach**  
 An explicit owner action that permanently stops tracking a map and keeps its source file. Runs and history that referred to the map are kept, and re-registering the same source starts clean. Unlike **Archive**, it cannot be restored.

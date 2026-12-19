@@ -2055,7 +2055,10 @@ mod tests {
             hub.question(&view.questions[1].id).unwrap().status,
             QuestionStatus::Waiting
         );
-        assert!(hub.set_run_archived(&run.id, true, false).is_err());
+        assert!(hub
+            .data
+            .archive_warning_codes(&run.id)
+            .contains(&"open_question".to_string()));
         assert_eq!(
             hub.answer_question_batch(&view.batch.id, input)
                 .unwrap()

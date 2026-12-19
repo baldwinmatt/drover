@@ -889,7 +889,7 @@ mod tests {
             !store.data.runs[0].controls_unsettled(),
             "Reconciliation survives another restart"
         );
-        store.set_run_archived(&run.id, true, true).unwrap();
+        store.set_run_archived(&run.id, true, None).unwrap();
         let target = crate::deletion::Target::Run(run.id.clone());
         let preview = store.data.deletion_preview(&target).unwrap();
         let checked = store.data.deletion_runs(&target).unwrap();

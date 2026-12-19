@@ -62,7 +62,7 @@ try {
  await page.waitForSelector('[data-restore-run="stale"]');
  for(const call of calls())assert(/^--session (drover-demo|default) api snapshot$/.test(call),`only read-only snapshots: ${call}`);
  // Archive the project so the containing scope shows the persistent banner too.
- await navigate('proj:p');await page.waitForSelector('[data-scope-stale] [data-stale-run="stale2"]');await activate(page,'[data-scope-lifecycle="p"]');await page.waitForFunction(()=>!!D.projects.find(p=>p.id==='p').archive);assert.equal(dialogs.length,3);assert(dialogs[2].includes('may still be running'),dialogs[2]);
+ await navigate('proj:p');await page.waitForSelector('[data-scope-stale] [data-stale-run="stale2"]');await activate(page,'[data-scope-lifecycle="p"]');await page.waitForFunction(()=>!!D.projects.find(p=>p.id==='p').archive);assert.equal(dialogs.length,4);assert(dialogs[2].includes('and its descendants'),dialogs[2]);assert(dialogs[3].includes('may still be running'),dialogs[3]);
  for(const id of ['proj:p','ws:w']){await navigate(id);await page.waitForSelector('[data-scope-unverified-banner]');assert((await page.$eval('[data-scope-unverified-banner]',e=>e.textContent)).includes('may still be running'));}
  // Deletion stays archive-then-delete and lists what needs separate handling.
  await navigate('proj:p');await activate(page,'[data-delete-preview="p"]');await page.waitForSelector('[data-unverified-run="stale"]');

@@ -26,10 +26,7 @@ impl Blocker {
         Self {
             target: Target::Run(run.id.clone()),
             name: run.display_name(),
-            reason: error
-                .to_string()
-                .replace("archive host", "execution host")
-                .replace("; archive never exits panes", ""),
+            reason: error.to_string().replace("archive host", "execution host"),
         }
     }
 }
@@ -268,7 +265,7 @@ impl StateData {
                 "Archive this run before deleting it",
             ));
         }
-        for b in self.archive_pending_blockers(&runs, true) {
+        for b in self.archive_pending_blockers(&runs) {
             blockers.push(self.deletion_blocker(&Target::Run(b.run_id), b.reason));
         }
         blockers
@@ -711,7 +708,7 @@ mod tests {
     fn archive(s: &mut Store, target: &Target) {
         match target {
             Target::Run(id) => {
-                s.set_run_archived(id, true, true).unwrap();
+                s.set_run_archived(id, true, None).unwrap();
             }
             Target::Project(id) | Target::Workstream(id) => {
                 let scope = if matches!(target, Target::Project(_)) {
@@ -720,7 +717,8 @@ mod tests {
                     crate::lifecycle::Scope::Workstream(id.clone())
                 };
                 let runs = s.data.scope_runs(&scope).unwrap();
-                s.set_scope_archived(&scope, true, true, &runs).unwrap();
+                s.set_scope_archived(&scope, true, &runs, &Default::default())
+                    .unwrap();
             }
         }
     }

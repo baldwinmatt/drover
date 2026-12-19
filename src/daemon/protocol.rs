@@ -688,11 +688,6 @@ pub enum Response {
         error: String,
         warnings: Vec<crate::lifecycle::ArchiveWarning>,
     },
-    ScopeLifecycle {
-        ok: bool,
-        blockers: Vec<crate::lifecycle::ArchiveBlocker>,
-        error: Option<String>,
-    },
     Done {
         ok: bool,
     },
