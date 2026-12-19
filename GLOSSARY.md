@@ -90,10 +90,13 @@ A decision or work item listed on a map. **Dispatch** starts a run for a frontie
 An agent run seeded from an attached document, which reads it and asks the owner for direction.
 
 **Archive**  
-An explicit owner action that hides a finished or failed run from the default lists. It never exits a pane or resolves a ticket, and **Restore** reverses it.
+One explicit owner action for a run, workstream or project that hides it from the default lists. It changes Drover's records only: it never sends input, exits or closes a pane, or releases or edits a map ticket. Anything it leaves behind (a live pane, an unverifiable process, an unfinished run, open questions, approvals, uncertain input, a held ticket claim) is an **Archive warning**, listed and confirmed in the same action; none is a refusal. **Restore** reverses it and brings the warnings back.
+
+**Archive warning**  
+A fixed-code item Archive lists before it changes anything, with what is left behind. The owner confirms the whole list at once. Every confirmed warning is recorded on the run and in the ledger.
 
 **Archived unverified**  
-An **Archive** of a run whose terminal could not be verified, such as when its recorded Herdr session is gone. It changes Drover's records only, the owner acknowledges that a process may still be running, and **Restore** brings the warning back.
+An **Archive** of a run whose terminal could not be verified, such as when its recorded Herdr session is gone, or whose live pane was seen. It is the same Archive action with a warning for the unverified process: the owner confirms that a process may still be running, and **Restore** brings the warning back.
 
 **Detach**  
 An explicit owner action that permanently stops tracking a map and keeps its source file. Runs and history that referred to the map are kept, and re-registering the same source starts clean. Unlike **Archive**, it cannot be restored.

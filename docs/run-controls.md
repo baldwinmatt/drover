@@ -27,13 +27,13 @@ The local checks used isolated named Herdr sessions and separately installed ups
 
 ## Exit closes the pane
 
-Exit is offered on every agent, including archived runs (an archived-unverified run's process may still be live), with the same process, version and idle proofs; interrupt stays refused for archived runs. Remote, unmeasured-OS and unverified cases keep their disabled reason and the pane link ([ADR 0005](adr/0005-exit-may-close-the-pane-after-a-verified-exit.md)).
+Exit is offered on every agent, including archived runs (a run archived with a live-pane or unverified-process warning may still have a live process), with the same process, version and idle proofs; interrupt stays refused for archived runs. Remote, unmeasured-OS and unverified cases keep their disabled reason and the pane link ([ADR 0005](adr/0005-exit-may-close-the-pane-after-a-verified-exit.md)).
 
 1. A confirm dialog names the steps.
 2. Drover sends the CLI's own exit and waits up to 30 seconds for a verified exit (a fresh observation of the agent's absence). Without one, the run view says "Exit not confirmed"; the pane stays open and nothing is resent.
 3. After a verified exit the run counts as closed: it is in the Finished group and never a Finished queue item. A pending [auto-close](auto-close.md) grace is cancelled.
 4. Drover then closes the pane. The attempt is saved before the call and journaled (`pane_close_attempted`, `pane_closed` or `pane_close_failed`) and never retried. A failed or unknown close shows "Pane still open: close it in Herdr". A pane that now holds a different terminal is not closed.
-5. Drover then archives the run, subject to the usual blockers (open questions, pending approvals, uncertain input, unsettled controls). A blocked run stays exited and un-archived with the reason on its run view. An already archived run stays archived and loses its unverified mark.
+5. Drover then archives the run, except that Exit does not confirm open questions, pending approvals, uncertain input or unsettled controls for you: those are [Archive warnings](archive-and-delete.md#archive-a-run) the owner confirms. A run with one stays exited and un-archived with the reason on its run view. An already archived run stays archived and loses its unverified mark.
 
 ## Owner prompts
 
@@ -59,7 +59,7 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing ru
 
 **Remote runs.** A remote run uses the same queue, order, states and limits. The hub keeps the queue and sends one prompt at a time over the existing spoke `PromptRun` request, with the request ID as the spoke's idempotency key; the request is not new (it predates protocol 6) and protocol 6 does not change it. A new prompt for an offline remote run is refused with the reason "Host offline". Prompts queued before the disconnect stay held, waiting for the host indefinitely, and after the host reconnects the head reverifies the host, target, terminal and conversation before it is sent. A pane replaced under the same ID, or a new pane, never receives the text. A `submitted` prompt whose host stays unreachable becomes `unknown` after the 10 minute cap. A lost acknowledgment is settled from the spoke's journal if it can be read, otherwise it is `unknown`, and is never sent again. The spoke side is described in [spoke](spoke.md).
 
-**Attention.** An `unknown` prompt counts as the existing uncertain-input condition: it appears in the attention filter, disables conversation controls and blocks archive until the owner dismisses it. `queued`, `submitted` and `delivered` create no attention; `failed` and `dropped` show only on run detail.
+**Attention.** An `unknown` prompt counts as the existing uncertain-input condition: it appears in the attention filter, disables conversation controls and is an Archive warning (`uncertain_input`) until the owner dismisses it. `queued`, `submitted` and `delivered` create no attention; `failed` and `dropped` show only on run detail.
 
 **Privacy.** Bodies appear only in single-run detail and `owner-prompts` responses. Summaries, logs and the ledger never carry them. The ledger event `owner_prompt` records the request ID (as the reference), the actor (the origin, `owner`, for queueing, dropping and dismissing; `hub` for every other transition), each state transition with its time, and the SHA-256 of the content. Each record's hash is SHA-256 over a per-record random salt (kept in state, not in the ledger) and the content, so a short prompt such as "yes" cannot be confirmed by hashing guesses against the ledger. Records follow run deletion. At most 20 terminal records (delivered, failed, dropped, dismissed) are kept per run, the newest by arrival; `queued`, `submitting`, `submitted` and undismissed `unknown` records are never pruned.
 

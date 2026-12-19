@@ -1,16 +1,33 @@
 # Archive, restore and delete
 
-Archive and Archive unverified change Drover's records only: they never exit an agent, close a pane or resolve a ticket, and they preserve artifacts and history. To stop a run's process, use [Exit](run-controls.md#exit-closes-the-pane).
+**Archive** is one action for a run, a workstream or a project. It changes Drover's records only: it never sends input to an agent, closes a pane, or releases or edits a map ticket, and it preserves artifacts and history. To stop a run's process, use [Exit](run-controls.md#exit-closes-the-pane).
 
 ## Archive a run
 
-Archive is an explicit owner action. Finished runs can be cleared with **Archive** once their pane is gone and all questions and approvals are settled.
+Archive is an explicit owner action available on any run that is not archived. There is no refusal and no second path (no "Archive anyway" or "Archive unverified"): Drover lists what archiving leaves behind as **warnings**, and you confirm the whole list in the same action. Nothing changes until you do. A run with nothing to warn about archives immediately.
 
-- A live pane or unknown host/run state blocks archive, even after completion.
-- A gone run that has not reported completion offers **Archive anyway**, with an explanation.
-- A failed launch can be archived directly when Drover recorded that it stopped before requesting a Herdr launch. Other archive actions require verified terminal absence.
-- **Exit** archives the run itself after a verified exit, unless a blocker applies (see [Exit closes the pane](run-controls.md#exit-closes-the-pane)). Such a run sits in Finished with the reason shown.
-- A never-started map run whose dispatch claim is not yet released retries the release first. A transient error blocks archive until the release is confirmed. A permanent one needs **Archive anyway**, which abandons the claim and leaves the ticket claimed in its map until you free it there (see [maps and documents](maps-and-documents.md#dispatch)).
+The warnings, each with a fixed code:
+
+| Code | Left behind |
+|---|---|
+| `live_pane` | The run's pane is still open. Archive does not close it. |
+| `pane_identity_unclear` | The recorded pane now holds something Drover cannot match to this run. |
+| `host_unreachable` | Drover could not read the host's state, so cannot prove the process is gone. |
+| `target_changed`, `session_unreachable`, `spoke_unreachable` | The recorded Herdr session or spoke cannot be verified (see [Runs whose process cannot be verified](#runs-whose-process-cannot-be-verified)). |
+| `launch_unproven` | The launch failed or its outcome is unknown, and Drover cannot prove no agent started. A failed launch with recorded proof that nothing started has no warning. |
+| `unfinished` | The run has not reported completion (a finished run that has not reported is "gone, not finished"). |
+| `open_question`, `saved_answer` | Open questions, or saved answers the agent has not retrieved. |
+| `pending_approval` | A native approval or an unsettled control request is open. |
+| `uncertain_input` | Input whose delivery is unknown. |
+| `map_claim` | The run holds a ticket claim. The claim stays held and the map file is not edited; free the ticket in the map yourself. |
+
+Open questions, approvals and uncertain input stay recorded on the archived run and leave the attention queue. **Restore** returns the run with all of them as they were. A saved answer is not delivered while the run is archived.
+
+Archive reads host state only: for a local run, one read-only snapshot, and for a run on an unreachable host or spoke, no call at all. It always sends nothing to a pane.
+
+The ledger event `run_archived_unverified` records every override: the fixed codes you confirmed, plus the recorded session, the current target and the probe result when the process could not be verified. It never stores pane contents, prompts or question text. A run archived with no warning records `run_archived`.
+
+**Exit** archives the run itself after a verified exit. The exit shows the process is gone, so an unreported completion and a held ticket claim are confirmed for you; open questions, approvals and uncertain input are not, and the run stays exited and un-archived with the reason shown (see [Exit closes the pane](run-controls.md#exit-closes-the-pane)). Exit stays a separate action.
 
 Finished runs appear in a collapsed counted group. Archived runs are hidden behind **Archived (n)** with **Restore**. Group preferences persist in this browser. Enable **Include archived** to find archived run names in the rail.
 
@@ -20,31 +37,28 @@ Report completion with `drover_report_status({"message":"Finished the task","com
 
 ## Archive a workstream or project
 
-Archive and restore are available on workstreams and projects. Archive checks every descendant against fresh host state and refuses live or unknown panes, pending questions, saved undelivered answers and unresolved input. The confirmation explicitly covers absent runs that have not reported completion.
+Archive and restore are available on workstreams and projects. Archive lists the warnings of every run in the scope that is not already archived, grouped by run, and you confirm the whole list in the same action. If any warning is left unconfirmed, nothing is archived.
 
 - A project archive cascades atomically. Restore restores only children archived by that action, preserving earlier individual archives. Restore a parent before its children.
+- Every run archived with warnings keeps its own record of what was confirmed, so each one shows its own banner and ledger event.
 - Archived work stays out of the default rail, filter and attention queue, and cannot launch, adopt or dispatch new runs.
 - Enable **Include archived** to find it. History, claims and source files stay intact.
 
-## Archive unverified
+## Runs whose process cannot be verified
 
-Archive normally needs proof that the run's recorded terminal is gone. When Drover cannot get that proof, the owner can still clean up with **Archive unverified**. It applies to a run (or the stale runs in a workstream or project) whose process cannot be verified because:
+When Drover cannot prove that a run's process is gone, Archive lists the reason and the evidence as a warning. This happens when:
 
-- the recorded Herdr session is not the host's current target (for example a run recorded on `drover-demo` after the hub moved to `default`),
-- the recorded session is the current target but Herdr reports `server_not_running`, or
-- the remote host's spoke is gone, rebound or disconnected.
-
-It never applies when a live matching pane is seen, and it never covers open questions, pending approvals or uncertain input.
+- the recorded Herdr session is not the host's current target (for example a run recorded on `drover-demo` after the hub moved to `default`): `target_changed`,
+- the recorded session is the current target but Herdr reports `server_not_running`: `session_unreachable`,
+- the remote host's spoke is gone, rebound or disconnected: `spoke_unreachable`, or
+- Herdr cannot be read: `host_unreachable`.
 
 What it does:
 
-- Changes Drover's records only. It sends no input to and closes no pane, in the recorded or the current session.
-- Evidence is read-only: one `herdr --session <recorded> api snapshot`. A remote run with a gone spoke is shown as "not checked: spoke unreachable" and makes no remote call.
-- The run page and the project and workstream pages list the blocking run, the reason, the evidence and the available actions before any click. The acknowledgement modal warns that a process may still be running; a persistent "Archived unverified" banner stays on the archived run and on any archived containing workstream or project.
-- Ticket claims are kept and listed; map Markdown is not edited.
-- Restore returns the run to its unverified state: the blocker and the banner come back, and the run is archived unverified again rather than normally.
-- The ledger event `run_archived_unverified` stores the recorded session, the current target and the probe result, never pane contents or prompts.
-- Permanent deletion still requires archive first. The deletion preview lists runs archived unverified (their processes are not stopped by deleting records) and held ticket claims.
+- Evidence is read-only: one `herdr --session <recorded> api snapshot`. A remote run with a gone spoke is shown as "not checked: spoke unreachable" and makes no remote call. If the recorded session still shows the run's pane, that is the `live_pane` warning.
+- The run page and the project and workstream pages list the run, the reason, the evidence and the warnings before any click. The confirmation says a process may still be running; a persistent "Archived unverified" banner stays on the archived run and on any archived containing workstream or project.
+- Restore returns the run to its unverified state: the stale notice and the banner come back, and archiving it again lists the warning again.
+- Permanent deletion still requires archive first. The deletion preview lists runs archived with an unverified process (their processes are not stopped by deleting records) and held ticket claims.
 
 To stop the process, use [**Exit**](run-controls.md#exit-closes-the-pane), or close the pane in Herdr.
 
