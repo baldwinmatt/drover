@@ -288,9 +288,17 @@ impl Hub {
                 eprintln!("could not rename the Herdr tab of run {run_id}: {why}");
             }
         }
-        // Idle: nobody else holds or waits on this run's lock (map + ours).
+        self.release_tab_rename_lock(run_id, lock);
+    }
+
+    /// Drop this caller's clone of the run's lock and, if only the map holds it
+    /// now, remove the entry. The clone is dropped while the map mutex is held,
+    /// and waiters clone under that same mutex, so overlapping callers cannot each
+    /// leave the other's clone behind and no waiter is orphaned by the removal.
+    fn release_tab_rename_lock(&self, run_id: &str, lock: Arc<tokio::sync::Mutex<()>>) {
         let mut locks = self.tab_renames.lock().unwrap_or_else(|e| e.into_inner());
-        if Arc::strong_count(&lock) == 2 {
+        drop(lock);
+        if locks.get(run_id).is_some_and(|l| Arc::strong_count(l) == 1) {
             locks.remove(run_id);
         }
     }
@@ -344,11 +352,12 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .update_run(run_id, |r| {
-                if resumed {
-                    r.resume_tab_label = Some(label.clone());
+                let slot = if resumed {
+                    &mut r.resume_tab_label
                 } else {
-                    r.tab_label = Some(label.clone());
-                }
+                    &mut r.tab_label
+                };
+                *slot = Some(label);
             })
             .map(|_| ())
             .map_err(|e| format!("renamed, but the new label was not saved: {e:#}"))

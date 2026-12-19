@@ -111,3 +111,88 @@ async fn a_transient_missing_snapshot_never_marks_a_live_run_exited() {
     h.record_attention_observation(LOCAL_HOST, &gone);
     assert!(exited(&h));
 }
+
+fn a_run_without_a_pane(h: &Hub) -> String {
+    let mut store = h.store.lock().unwrap();
+    let project = store.create_project("P").unwrap();
+    let workstream = store.create_workstream(&project.id, "W").unwrap();
+    store
+        .create_run(&workstream.id, "claude", "/tmp", "none")
+        .unwrap()
+        .id
+}
+
+fn lock_for(h: &Hub, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    h.tab_renames
+        .lock()
+        .unwrap()
+        .entry(id.into())
+        .or_default()
+        .clone()
+}
+
+#[test]
+fn two_overlapping_callers_leave_no_lock_entry_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path());
+    let id = a_run_without_a_pane(&h);
+    // Both callers hold a clone when the first finishes, as overlapping renames do.
+    let (first, second) = (lock_for(&h, &id), lock_for(&h, &id));
+    h.release_tab_rename_lock(&id, first);
+    assert_eq!(
+        h.tab_renames.lock().unwrap().len(),
+        1,
+        "a waiter still holds it"
+    );
+    h.release_tab_rename_lock(&id, second);
+    assert!(h.tab_renames.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_tab_renames_leave_no_lock_entry_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path());
+    let id = a_run_without_a_pane(&h);
+    for _ in 0..200 {
+        let lock = lock_for(&h, &id);
+        let in_flight = lock.lock().await;
+        let renames: Vec<_> = (0..4)
+            .map(|_| {
+                let (h, id) = (h.clone(), id.clone());
+                tokio::spawn(async move { h.rename_live_tab(&id).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        drop(in_flight);
+        drop(lock);
+        for rename in renames {
+            rename.await.unwrap();
+        }
+        assert!(h.tab_renames.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_rename_arriving_while_another_is_in_flight_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path());
+    let id = a_run_without_a_pane(&h);
+    let lock = lock_for(&h, &id);
+    let in_flight = lock.lock().await;
+    let waiting = {
+        let (h, id) = (h.clone(), id.clone());
+        tokio::spawn(async move { h.rename_live_tab(&id).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !waiting.is_finished(),
+        "it must wait for the rename in flight"
+    );
+    drop(in_flight);
+    drop(lock);
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(h.tab_renames.lock().unwrap().is_empty());
+}
