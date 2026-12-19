@@ -262,7 +262,8 @@ impl ClientInfo {
     /// recorded and again before it is worded into a reason.
     pub fn sanitized(&self) -> Self {
         let clean = |text: &str| {
-            if text.chars().count() <= MAX_CLIENT_TEXT
+            if !text.trim().is_empty()
+                && text.chars().count() <= MAX_CLIENT_TEXT
                 && text
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || ".-+_ ".contains(c))
@@ -436,12 +437,28 @@ impl VersionRegistry {
         );
     }
     /// What an unverified client reported, only while the run is still in the
-    /// pane and terminal it reported from.
-    pub fn unverified(&self, run: &Run) -> Option<ClientInfo> {
-        self.unverified
-            .get(&run.id)
-            .filter(|seen| seen.pane_id == run.pane_id && seen.terminal_id == run.terminal_id)
-            .map(|seen| seen.client.clone())
+    /// pane and terminal it reported from. A hello can arrive before the run's
+    /// pane or terminal is recorded: an unset one is "not yet bound" and binds
+    /// to the run's value when it appears. Once both sides are set and differ,
+    /// the entry is dropped.
+    pub fn unverified(&mut self, run: &Run) -> Option<ClientInfo> {
+        let seen = self.unverified.get_mut(&run.id)?;
+        let fits = |kept: &mut Option<String>, now: &Option<String>| match (kept.as_ref(), now) {
+            (Some(kept), Some(now)) => kept == now,
+            (None, Some(now)) => {
+                *kept = Some(now.clone());
+                true
+            }
+            (_, None) => true,
+        };
+        let pane = fits(&mut seen.pane_id, &run.pane_id);
+        let terminal = fits(&mut seen.terminal_id, &run.terminal_id);
+        if pane && terminal {
+            Some(seen.client.clone())
+        } else {
+            self.unverified.remove(&run.id);
+            None
+        }
     }
     pub fn observe(&mut self, proof: VersionProof) {
         self.unverified.remove(&proof.run_id);
@@ -1147,6 +1164,9 @@ mod tests {
             "<script>alert(1)</script>".to_string(),
             "9".repeat(10 * 1024),
             "é2.0".to_string(),
+            String::new(),
+            "   ".to_string(),
+            "\t".to_string(),
         ];
         for text in hostile {
             let client = ClientInfo {

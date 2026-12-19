@@ -629,7 +629,7 @@ async fn an_unverified_entry_is_pruned_with_its_run_and_does_not_outlive_its_pan
     let mut replaced = run.clone();
     replaced.terminal_id = Some("another-terminal".into());
     {
-        let versions = rig.hub.client_versions.lock().unwrap();
+        let mut versions = rig.hub.client_versions.lock().unwrap();
         assert!(versions.unverified(&run).is_some());
         assert!(
             versions.unverified(&replaced).is_none(),
@@ -649,5 +649,36 @@ async fn an_unverified_entry_is_pruned_with_its_run_and_does_not_outlive_its_pan
             .unverified(&run)
             .is_none(),
         "a deleted run's entry is dropped"
+    );
+}
+
+/// A hello can arrive before the run's pane and terminal are recorded: the
+/// entry then binds to them when they appear, and a later replacement drops it.
+#[tokio::test]
+async fn a_hello_before_the_pane_is_recorded_still_words_the_reason_later() {
+    let rig = PromptRig::new("idle");
+    let mut early = rig.hub.recorded_run(&rig.run).unwrap();
+    let recorded = early.clone();
+    early.pane_id = None;
+    early.terminal_id = None;
+    rig.hub.note_unverified_client(&early, &unverified_claude());
+    let mut versions = rig.hub.client_versions.lock().unwrap();
+    assert!(
+        versions.unverified(&early).is_some(),
+        "still unbound while the run has no pane"
+    );
+    assert!(
+        versions.unverified(&recorded).is_some(),
+        "the reason appears once the pane is recorded"
+    );
+    let mut replaced = recorded.clone();
+    replaced.pane_id = Some("w9:p9".into());
+    assert!(
+        versions.unverified(&replaced).is_none(),
+        "it bound to the recorded pane, so a different one drops it"
+    );
+    assert!(
+        versions.unverified(&recorded).is_none(),
+        "and it stays dropped"
     );
 }
