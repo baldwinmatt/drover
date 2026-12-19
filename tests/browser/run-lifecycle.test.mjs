@@ -114,6 +114,7 @@ try {
   assert.equal(next.replaces,'cleared');assert.equal(next.workstream_id,'w2');assert.equal(next.agent_kind,'review');assert(next.adopted);assert.equal(next.agent_session,'sess-c2');assert.equal(next.source_request_id??null,null);
   assert.equal((await api('/questions')).questions.find(q=>q.run_id==='cleared').status,'waiting','the open question stays on the archived run');
   assert.equal(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='cleared').source_request_id,'preserved-claim-cleared','the claim stays on the archived run');
+  {const listed=(await api('/run-summaries/v1')).runs;assert.equal(listed.find(r=>r.id==='cleared').replaced_by,next.id,'the run list carries the link');assert.equal(listed.find(r=>r.id===next.id).replaces,'cleared');}
   await navigate('run:'+next.id);await page.waitForSelector('[data-focus="'+next.id+'"]');await page.waitForSelector('[data-replaces-run="cleared"]');
   assert.equal(await inQueue('cleared'),false,'the replaced run left the queue');assert.equal(await inQueue(next.id),false,'the new run starts with nothing to acknowledge');
   await navigate('run:cleared');await page.waitForSelector('[data-conversation-replaced="'+next.id+'"]');assert.match(await page.$eval('#detail',e=>e.innerText),/Conversation replaced by/);

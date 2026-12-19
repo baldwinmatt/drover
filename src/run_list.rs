@@ -33,6 +33,12 @@ pub struct RunSummary {
     pub source_stage: Option<crate::planning::SourceStage>,
     pub workflow_request_id: Option<String>,
     pub predecessor_run_id: Option<String>,
+    /// The run that adopted this run's pane after its conversation was cleared.
+    #[serde(default)]
+    pub replaced_by: Option<String>,
+    /// The run this one replaced in the same pane.
+    #[serde(default)]
+    pub replaces: Option<String>,
     pub launch_prompt_outcome: Option<InputOutcome>,
     pub delivery_acknowledgements: std::collections::BTreeSet<String>,
     /// Request IDs of owner prompts whose delivery is unknown and not dismissed. No bodies.
@@ -118,6 +124,8 @@ impl From<crate::daemon::RunView> for RunSummary {
             source_stage: r.source_stage,
             workflow_request_id: r.workflow_request_id,
             predecessor_run_id: r.predecessor_run_id,
+            replaced_by: r.replaced_by,
+            replaces: r.replaces,
             launch_prompt_outcome: r.launch_prompt_outcome,
             delivery_acknowledgements: r.delivery_acknowledgements,
             owner_prompt_unknown: view.owner_prompt_unknown,
