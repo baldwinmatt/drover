@@ -203,7 +203,10 @@
   .graph-node[data-tone="warn"] { border-left-color: var(--warn); } .graph-node[data-tone="bad"] { border-left-color: var(--bad); border-style: dashed; border-left-style: solid; }
   .graph-node[data-tone="muted"] { border-left-color: var(--muted); }
   .graph-head { display: flex; gap: 6px; align-items: baseline; } .graph-label { flex: 1; font-size: 11px; } .graph-num { color: var(--muted); font-variant-numeric: tabular-nums; }
-  .graph-title, .graph-foot { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .graph-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .graph-foot { display: flex; flex-wrap: wrap; column-gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+  .graph-foot [data-graph-after] { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .graph-foot a { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
   .map-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 18px; }
   .map-toolbar .crumb { margin: 0 auto 0 0; }
   [data-map-ticket] { border-radius: 0; border-width: 0 0 1px; margin: 0; padding: 12px 0; }

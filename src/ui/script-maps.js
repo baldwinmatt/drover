@@ -20,65 +20,76 @@ function rememberMapGroup(element) {
  try {localStorage.setItem(key,String(element.open));}catch{}
 }
 document.addEventListener('toggle',event=>rememberMapGroup(event.target),true);
-// Dependency graph: columns are layers of the map's own blocking edges (`blockers`). Positions are computed, not measured, so a refresh redraws the same picture.
-const GRAPH={W:216,H:78,COL:64,ROW:14,PAD:8};
-function mapGraphModel(tickets) {
- const byNum=new Map(tickets.map(t=>[t.number,t]));
- const missing=[...new Set(tickets.flatMap(t=>t.blockers).filter(n=>!byNum.has(n)))].sort((a,b)=>a-b);
+// Dependency graph: columns are layers of the map's own blocking edges (`blockers`). Positions are computed, not measured, so a refresh redraws the same picture. Layering and cycle detection are Kahn's algorithm, linear in tickets plus edges.
+const GRAPH={W:216,H:100,COL:64,ROW:14,PAD:8};
+function mapGraphModel(allTickets) {
+ const seen=new Set(),duplicates=[],tickets=[];
+ for(const t of allTickets){if(seen.has(t.number)){if(!duplicates.includes(t.number))duplicates.push(t.number);}else{seen.add(t.number);tickets.push(t);}}
+ const missing=[...new Set(tickets.flatMap(t=>t.blockers).filter(n=>!seen.has(n)))].sort((a,b)=>a-b);
  const nodes=[...missing.map(n=>({number:n,missing:true,blockers:[]})),...tickets];
- const deps=new Map(nodes.map(t=>[t.number,[...new Set(t.blockers)]]));
- const layer=new Map(),left=new Set(nodes.map(t=>t.number));
- for(let progressed=true;progressed&&left.size;) {
-  progressed=false;
-  for(const n of [...left]) {
-   const d=deps.get(n);
-   if(d.every(b=>layer.has(b))){layer.set(n,d.length?1+Math.max(...d.map(b=>layer.get(b))):0);left.delete(n);progressed=true;}
-  }
+ const deps=new Map(nodes.map(t=>[t.number,[...new Set(t.blockers)]])),dependents=new Map(nodes.map(t=>[t.number,[]]));
+ for(const [n,d] of deps)for(const b of d)dependents.get(b).push(n);
+ const layer=new Map(),indeg=new Map([...deps].map(([n,d])=>[n,d.length])),queue=nodes.filter(t=>!deps.get(t.number).length).map(t=>t.number);
+ for(const n of queue)layer.set(n,0);
+ for(let i=0;i<queue.length;i++){const n=queue[i];for(const m of dependents.get(n)){layer.set(m,Math.max(layer.get(m)??0,layer.get(n)+1));if(indeg.set(m,indeg.get(m)-1).get(m)===0)queue.push(m);}}
+ // Left over: a cycle, or tickets below one. Peel the tickets with no dependents left to name the cycle itself.
+ const done=new Set(queue),left=new Set(nodes.map(t=>t.number).filter(n=>!done.has(n))),cyclic=new Set(left),out=new Map();
+ for(const n of left)layer.delete(n);
+ for(const n of left)out.set(n,dependents.get(n).filter(m=>left.has(m)).length);
+ const peel=[...left].filter(n=>out.get(n)===0);
+ for(let i=0;i<peel.length;i++){const n=peel[i];cyclic.delete(n);for(const b of deps.get(n)){if(left.has(b)&&out.set(b,out.get(b)-1).get(b)===0)peel.push(b);}}
+ if(cyclic.size){
+  // All cycle members share a column after their already-placed blockers; what hangs below keeps its own depth.
+  let column=0;for(const n of cyclic)for(const b of deps.get(n))if(done.has(b))column=Math.max(column,layer.get(b)+1);
+  for(const n of cyclic)layer.set(n,column);
+  const wait=new Map();for(const n of left)if(!cyclic.has(n))wait.set(n,deps.get(n).filter(b=>!(done.has(b)||cyclic.has(b))).length);
+  const below=[...left].filter(n=>!cyclic.has(n)&&wait.get(n)===0);
+  for(const n of below)layer.set(n,Math.max(...deps.get(n).map(b=>layer.get(b)))+1);
+  for(let i=0;i<below.length;i++){const n=below[i];for(const m of dependents.get(n)){if(cyclic.has(m)||!wait.has(m))continue;if(wait.set(m,wait.get(m)-1).get(m)===0){layer.set(m,Math.max(...deps.get(m).map(b=>layer.get(b)))+1);below.push(m);}}}
  }
- // What is left is a cycle or sits downstream of one. Peel away the downstream part to name the cycle itself.
- const cyclic=new Set(left);
- for(let peeled=true;peeled;) {
-  peeled=false;
-  for(const n of [...cyclic]) {
-   if(![...cyclic].some(m=>deps.get(m).includes(n))){cyclic.delete(n);peeled=true;}
-  }
- }
- const top=Math.max(-1,...layer.values());
- for(const n of left)layer.set(n,top+1);
- const rows=new Map(),placed=nodes.map(t=>{
+ const rows=new Map(),placed=nodes.sort((a,b)=>layer.get(a.number)-layer.get(b.number)||a.number-b.number).map(t=>{
   const l=layer.get(t.number),row=rows.get(l)??0;rows.set(l,row+1);
   return {t,layer:l,x:GRAPH.PAD+l*(GRAPH.W+GRAPH.COL),y:GRAPH.PAD+row*(GRAPH.H+GRAPH.ROW)};
  });
- const at=new Map(placed.map(p=>[p.t.number,p]));
- const edges=placed.flatMap(p=>deps.get(p.t.number).map(b=>({from:at.get(b),to:p,cycle:cyclic.has(b)&&cyclic.has(p.t.number)})));
- return {nodes:placed,edges,missing,cycle:[...cyclic].sort((a,b)=>a-b),
-  width:GRAPH.PAD*2+(Math.max(0,...layer.values())+1)*GRAPH.W+Math.max(0,...layer.values())*GRAPH.COL,
-  height:GRAPH.PAD*2+Math.max(1,...rows.values())*GRAPH.H+Math.max(0,Math.max(1,...rows.values())-1)*GRAPH.ROW};
+ const at=new Map(placed.map(p=>[p.t.number,p])),columns=Math.max(0,...layer.values())+1,tallest=Math.max(1,...rows.values());
+ const edges=placed.flatMap(p=>deps.get(p.t.number).filter(b=>b!==p.t.number).map(b=>({from:at.get(b),to:p,cycle:cyclic.has(b)&&cyclic.has(p.t.number)})));
+ return {nodes:placed,edges,missing,duplicates:duplicates.sort((a,b)=>a-b),cycle:[...cyclic].sort((a,b)=>a-b),belowCycle:new Set([...left].filter(n=>!cyclic.has(n))),
+  width:GRAPH.PAD*2+columns*GRAPH.W+(columns-1)*GRAPH.COL,height:GRAPH.PAD*2+tallest*GRAPH.H+(tallest-1)*GRAPH.ROW};
 }
-// Every state has an icon and a text label as well as a tone; the tone is never the only signal.
-function mapGraphState(t,resolvedNumbers,run) {
+// Every state has an icon and a text label as well as a tone; the tone is never the only signal. In progress needs a linked run that is live by the record the page already has: running or launching, not exited or archived, and verified against Herdr (`verification.state`). A claim without that reads as its own warning state.
+function mapGraphRunLive(run) {return (run.status==='running'||run.status==='launching')&&!run.exited_ms&&!run.archived_ms&&run.verification?.state==='verified';}
+function mapGraphState(t,run,belowCycle) {
  if(t.missing)return {key:'missing',icon:'?',label:'Missing ticket',tone:'bad'};
  if(t.status==='resolved')return {key:'done',icon:'✓',label:'Done',tone:'ok'};
- if(t.status==='claimed'||t.claim!=null)return {key:'in-progress',icon:'▶',label:run?'In progress · '+STATUS(run):'In progress',tone:'info'};
+ if(t.status==='claimed'||t.claim!=null) {
+  if(run&&mapGraphRunLive(run))return {key:'in-progress',icon:'▶',label:'In progress · '+STATUS(run),tone:'info'};
+  if(run) {
+   const ended=run.status==='failed'||run.exited_ms||run.archived_ms||['gone','reused'].includes(run.verification?.state);
+   return ended?{key:'run-ended',icon:'■',label:'Claimed, run ended',tone:'warn'}:{key:'run-unverified',icon:'◌',label:'Claimed, run not verified',tone:'warn'};
+  }
+  return t.drover_claim?{key:'run-missing',icon:'⚠',label:'Claimed, run not found',tone:'warn'}:{key:'external',icon:'⚑',label:'Claimed outside Drover',tone:'muted'};
+ }
  if(mapTicketFrontier(t))return t.owner_decision?{key:'decision',icon:'◆',label:'Needs your decision',tone:'warn'}:{key:'ready',icon:'●',label:'Ready',tone:'ok'};
- if(t.blockers.some(n=>n!==t.number))return {key:'waiting',icon:'⏸',label:'Waiting',tone:'muted'};
+ if(t.blockers.some(n=>n!==t.number))return {key:'waiting',icon:'⏸',label:belowCycle?.has(t.number)?'Waiting · behind a cycle':'Waiting',tone:'muted'};
  return {key:'problem',icon:'⚠',label:t.reason??'Problem',tone:'bad'};
 }
 function mapGraph(map,tickets) {
  if(!tickets.length)return '';
  const model=mapGraphModel(tickets),nn=n=>String(n).padStart(2,'0'),resolved=new Set(tickets.filter(t=>t.status==='resolved').map(t=>t.number));
- const linked=t=>D.runs.filter(r=>{const s=r.source??r.source_preview?.source;return s?.kind==='map'&&s.map_id===map.id&&s.ticket===t.number;});
- const holder=t=>{const runs=linked(t);return runs.find(r=>t.claim!=null&&r.source_request_id===t.claim)??(t.status==='claimed'?null:runs[runs.length-1])??null;};
+ const byTicket=new Map();
+ for(const r of D.runs){const s=r.source??r.source_preview?.source;if(s?.kind==='map'&&s.map_id===map.id){const l=byTicket.get(s.ticket);if(l)l.push(r);else byTicket.set(s.ticket,[r]);}}
+ const holder=t=>{const runs=byTicket.get(t.number)??[];return (t.claim!=null?runs.find(r=>r.source_request_id===t.claim):null)??(t.status==='claimed'||t.claim!=null?null:runs[runs.length-1])??null;};
  let h=`<section data-map-graph="${esc(map.id)}"><h3>Dependency graph</h3>`;
+ if(model.duplicates.length)h+=`<p class="perr" data-graph-problem="duplicate">Duplicate ticket number${model.duplicates.length===1?'':'s'}: ${model.duplicates.map(nn).join(', ')}. Each is shown once.</p>`;
  if(model.missing.length)h+=`<p class="perr" data-graph-problem="missing">Missing blocker${model.missing.length===1?'':'s'}: ${model.missing.map(nn).join(', ')} ${model.missing.length===1?'is':'are'} named as a blocker but not in this map.</p>`;
  if(model.cycle.length)h+=`<p class="perr" data-graph-problem="cycle">Dependency cycle: ticket${model.cycle.length===1?'':'s'} ${model.cycle.map(nn).join(', ')} ${model.cycle.length===1?'blocks itself':'block each other'}, so ${model.cycle.length===1?'it':'none of them'} can start until the map is fixed.</p>`;
- h+=`<div class="map-graph-scroll" role="region" tabindex="0" aria-label="Ticket dependency graph, ${tickets.length} tickets"><div class="map-graph" style="width:${model.width}px;height:${model.height}px"><svg class="map-graph-edges" width="${model.width}" height="${model.height}" aria-hidden="true" focusable="false">`;
+ h+=`<div class="map-graph-scroll" data-reading-key="map-graph-scroll:${esc(map.id)}" role="region" tabindex="0" aria-label="Ticket dependency graph, ${model.nodes.length} tickets"><div class="map-graph" role="group" aria-label="Tickets and their blockers" style="width:${model.width}px;height:${model.height}px"><svg class="map-graph-edges" width="${model.width}" height="${model.height}" aria-hidden="true" focusable="false">`;
  for(const e of model.edges){const x1=e.from.x+GRAPH.W,y1=e.from.y+GRAPH.H/2,x2=e.to.x,y2=e.to.y+GRAPH.H/2,dx=Math.max(24,Math.abs(x2-x1)/2);h+=`<path data-graph-edge="${e.from.t.number}-${e.to.t.number}" class="${e.cycle?'cycle':resolved.has(e.from.t.number)?'met':'open'}" d="M${x1} ${y1} C${x1+dx} ${y1} ${x2-dx} ${y2} ${x2} ${y2}"/>`;}
  h+='</svg>';
  for(const p of model.nodes){
-  const t=p.t,run=t.missing?null:holder(t),st=mapGraphState(t,resolved,run),after=t.blockers.length?'after '+[...new Set(t.blockers)].map(nn).join(', '):'no blockers';
-  const runPart=t.missing?'':run?`<a class="lnk" href="#run:${esc(run.id)}" data-sel="run:${esc(run.id)}" data-graph-run="${esc(run.id)}">${esc(runName(run))}</a>`:t.claim!=null?'<span class="muted">claimed outside Drover</span>':'<span class="muted">no run yet</span>';
-  h+=`<div class="graph-node" tabindex="0" data-graph-node="${t.number}" data-graph-state="${st.key}" data-tone="${st.tone}" data-reading-key="map-graph:${esc(map.id)}:${t.number}" style="left:${p.x}px;top:${p.y}px;width:${GRAPH.W}px;height:${GRAPH.H}px"><div class="graph-head"><span class="graph-icon" aria-hidden="true">${st.icon}</span><strong class="graph-label">${esc(st.label)}</strong><span class="graph-num">${nn(t.number)}</span></div><div class="graph-title" title="${esc(t.missing?'Not in this map':t.title)}">${esc(t.missing?'Not in this map':t.title)}</div><div class="graph-foot"><span class="muted">${esc(after)}${t.missing?'':' ·'}</span> ${runPart}</div></div>`;
+  const t=p.t,run=t.missing?null:holder(t),st=mapGraphState(t,run,model.belowCycle),blockers=[...new Set(t.blockers)].map(nn),after=blockers.length?'after '+blockers.join(', '):'no blockers',title=t.missing?'Not in this map':t.title;
+  const runPart=t.missing?'':run?`<a class="lnk" href="#run:${esc(run.id)}" data-sel="run:${esc(run.id)}" data-graph-run="${esc(run.id)}" title="${esc(runName(run))}">${esc(runName(run))}</a>`:t.claim!=null?'<span class="muted">no run linked</span>':'<span class="muted">no run yet</span>';
+  h+=`<div class="graph-node" role="group" aria-label="${esc(`${nn(t.number)}, ${st.label}, ${title}, ${after}`)}" tabindex="0" data-graph-node="${t.number}" data-graph-state="${st.key}" data-tone="${st.tone}" data-reading-key="map-graph:${esc(map.id)}:${t.number}" style="left:${p.x}px;top:${p.y}px;width:${GRAPH.W}px;height:${GRAPH.H}px"><div class="graph-head"><span class="graph-icon" aria-hidden="true">${st.icon}</span><strong class="graph-label">${esc(st.label)}</strong><span class="graph-num">${nn(t.number)}</span></div><div class="graph-title" title="${esc(title)}">${esc(title)}</div><div class="graph-foot"><span class="muted" data-graph-after title="${esc(after)}">${esc(after)}</span>${t.missing?'':' <span class="muted" aria-hidden="true">·</span> '}${runPart}</div></div>`;
  }
  return h+'</div></div></section>';
 }

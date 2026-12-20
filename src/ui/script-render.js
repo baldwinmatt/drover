@@ -117,6 +117,8 @@ function render() {
   const disclosures=[...document.querySelectorAll('details[data-disclosure][open]')].map(e=>e.dataset.disclosure);
   const samePane=renderedSelection===sel && renderedMode===m;
   const allRunsScroll=samePane&&document.querySelector('.all-runs-scroll'),allRunsReading=allRunsScroll?{left:allRunsScroll.scrollLeft,top:allRunsScroll.scrollTop}:null;
+  // The map graph scrolls on its own and holds focus on a node: keep both across a redraw.
+  const graphScroll=samePane&&document.querySelector('.map-graph-scroll'),graphReading=graphScroll?{left:graphScroll.scrollLeft,top:graphScroll.scrollTop,node:document.activeElement?.closest?.('[data-graph-node]')?.dataset.graphNode??null,region:document.activeElement===graphScroll}:null;
   const attentionReading=captureReadingPosition($('workspace-attention'));
   const railReading=captureReadingPosition($('rail')), detailReading=samePane ? captureReadingPosition($('detail')) : null;
   $('shell').dataset.m = m;
@@ -128,6 +130,7 @@ function render() {
   if(samePane) restoreReadingPosition(detailReading);
   else readingScroller($(m==='list' ? 'rail' : 'detail')).scrollTop=0;
   if(allRunsReading){const table=document.querySelector('.all-runs-scroll');if(table){table.scrollLeft=allRunsReading.left;table.scrollTop=allRunsReading.top;}}
+  if(graphReading){const region=document.querySelector('.map-graph-scroll');if(region){region.scrollLeft=graphReading.left;region.scrollTop=graphReading.top;if(graphReading.node)document.querySelector(`[data-graph-node="${CSS.escape(graphReading.node)}"]`)?.focus({preventScroll:true});else if(graphReading.region)region.focus({preventScroll:true});}}
   renderedSelection=sel;renderedMode=m;
   if(launchFocus){const buttons=launchButtons(launchFocus.id);(buttons?.[launchFocus.index]??buttons?.[0])?.focus({preventScroll:true});}
   else if(historyFocus) { const section = document.querySelector(`[data-workstream-history="${CSS.escape(historyScope)}"]`);(section?.querySelector(historyFocus) || section?.querySelector('[data-history-title]'))?.focus({preventScroll:true}); }
