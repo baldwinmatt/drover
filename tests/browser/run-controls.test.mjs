@@ -80,20 +80,20 @@ try {
   let view=(await controls('normal')).controls;assert(!view.exit.enabled,'tested executable on hub PATH cannot authorize an unverified running process');assert.match(view.exit.reason,/version.*verif/i);
  await mcp('normal',{message:'Version codex-cli 0.173.0'});snapshot();assert(!(await controls('normal')).controls.exit.enabled,'arbitrary tool text is not version proof');
  await startNative(['normal','adopted']);const nativePid=await startNative(['lost','delayed'],'w1:p2');await startNative(['approval'],'w1:p3');await startNative(['lost_interrupt'],'w1:p6');
- // A CLI version not in the verified table (Codex 0.177.4 is the owner's, still awaiting their acceptance run).
- await startNative(['unverified'],'w1:p7',{D19_CLIENT_VERSION:'0.177.4'});
- {let reason='';for(let i=0;i<100&&!/0\.177\.4/.test(reason);i++){await pause(100);reason=(await controls('unverified')).controls.exit.reason;}
+ // A CLI whose major version is not trusted (Codex 1.x; the table trusts 0.x, any minor or patch).
+ await startNative(['unverified'],'w1:p7',{D19_CLIENT_VERSION:'1.2.3'});
+ {let reason='';for(let i=0;i<100&&!/1\.2\.3/.test(reason);i++){await pause(100);reason=(await controls('unverified')).controls.exit.reason;}
   const u=(await controls('unverified')).controls;
-  assert(!u.exit.enabled&&!u.interrupt.enabled,'an unverified version enables nothing');
-  assert.match(u.exit.reason,/reported version 0\.177\.4/,'names the reported version');assert.match(u.exit.reason,/verified only Codex 0\.173\.0/,'names the verified versions');
-  assert.match(u.exit.reason,/Open the pane/,'remedy: open the pane');assert.match(u.exit.reason,/Archive the run/,'remedy: archive');assert.match(u.exit.reason,/owner's acceptance run/,'extending the table is the owner\'s');
+  assert(!u.exit.enabled&&!u.interrupt.enabled,'an untrusted major version enables nothing');
+  assert.match(u.exit.reason,/reported version 1\.2\.3/,'names the reported version');assert.match(u.exit.reason,/trusts Codex 0\.x/,'names the trusted major version');
+  assert.match(u.exit.reason,/Open the pane/,'remedy: open the pane');assert.match(u.exit.reason,/Archive the run/,'remedy: archive');assert.doesNotMatch(u.exit.reason,/acceptance run/,'no acceptance run is asked of the owner');
   assert(!u.identity.process,'no process proof is bound for an unverified version');
   assert(!(await send('unverified','unverified-exit','exit',u.identity)).ok,'Exit is refused');
   await navigate('run:unverified');
   await page.waitForSelector('[data-exit-reason]');
   const header=await page.$eval('[data-exit-reason]',e=>({text:e.innerText,insideControls:!!e.closest('[data-native-controls]'),beforeControls:!!(document.querySelector('[data-native-controls]')?e.compareDocumentPosition(document.querySelector('[data-native-controls]'))&Node.DOCUMENT_POSITION_FOLLOWING:true)}));
   assert(!header.insideControls,'the reason is on the run header, not only inside Conversation controls');assert(header.beforeControls,'the header reason comes before the controls panel');
-  assert.match(header.text,/Exit is off: Codex reported version 0\.177\.4/);
+  assert.match(header.text,/Exit is off: Codex reported version 1\.2\.3/);
   assert(!existsSync(log)||!readFileSync(log,'utf8').includes('term_unverified'),'nothing was sent to the unverified run');
   await navigate('run:normal');}
  const attested=async id=>{for(let i=0;i<100;i++){const v=(await controls(id)).controls;if(v.identity.process)return v;await pause(100);}assert.fail('no process-bound proof for '+id);};

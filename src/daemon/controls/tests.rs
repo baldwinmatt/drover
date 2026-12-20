@@ -563,7 +563,7 @@ async fn auto_close_execute_refuses_while_input_is_in_flight() {
 fn unverified_claude() -> crate::run_controls::ClientInfo {
     crate::run_controls::ClientInfo {
         name: "claude-code".into(),
-        version: "2.1.351".into(),
+        version: "3.0.1".into(),
     }
 }
 
@@ -583,8 +583,8 @@ async fn an_unverified_hello_rewrites_the_reason_and_enables_nothing() {
     let view = rig.hub.run_controls(&rig.run).await.unwrap();
     assert!(!view.exit.enabled && !view.interrupt.enabled);
     assert!(
-        view.exit.reason.contains("reported version 2.1.351")
-            && view.exit.reason.contains("2.1.336")
+        view.exit.reason.contains("reported version 3.0.1")
+            && view.exit.reason.contains("2.x")
             && view.exit.reason.contains("Archive"),
         "{}",
         view.exit.reason

@@ -177,8 +177,8 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
             run.host == crate::state::LOCAL_HOST
                 && std::env::consts::OS == "macos"
                 && run.cli == "claude"
-                && id.cli_version == "2.1.336 (Claude Code)",
-            "Native resume is unverified for this CLI/version/host"
+                && crate::run_controls::trusted_proof_version("claude", &id.cli_version),
+            "Native resume is unverified for this CLI/major version/host"
         );
         // Set only after the owned upstream resume demo has measured this cell.
         ensure!(
@@ -749,6 +749,39 @@ mod tests {
             assert!(!valid_session(session));
         }
         assert!(valid_session("01234567-89ab-cdef-0123-456789abcdef"));
+    }
+    /// Native resume trusts the CLI's major version: a newer minor passes the
+    /// version cell (it may still stop at a later check), another major stops there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_resume_trusts_the_major_version_and_refuses_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, run) = fixture(&dir.path().join("state.json"));
+        let session = "01234567-89ab-cdef-0123-456789abcdef";
+        let refusal = "Native resume is unverified for this CLI/major version/host";
+        for (version, refused) in [
+            ("2.1.336 (Claude Code)", false),
+            ("2.1.351 (Claude Code)", false),
+            ("2.9.0 (Claude Code)", false),
+            ("3.0.0 (Claude Code)", true),
+            ("2.1.351", true),
+        ] {
+            let run = s
+                .update_run(&run.id, |r| {
+                    r.status = RunStatus::Running;
+                    r.agent_session = Some(session.into());
+                    let identity = crate::run_controls::Identity::of(r, version.into())
+                        .with_process(Some(
+                            crate::process_identity::ProcessIdentity::current().unwrap(),
+                        ));
+                    r.native_session = Some(NativeSession { identity });
+                })
+                .unwrap();
+            let error = preview(&s.data, &run, Action::Resume)
+                .map(|_| String::new())
+                .unwrap_or_else(|e| e.to_string());
+            assert_eq!(error == refusal, refused, "{version}: {error}");
+        }
     }
     #[test]
     fn auto_close_resume_clears_attestation_preserves_rollback_and_rejects_old_phase_reports() {

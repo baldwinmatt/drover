@@ -205,55 +205,128 @@ pub struct ClientInfo {
 const MAX_CLIENT_TEXT: usize = 32;
 const UNRECOGNISED: &str = "an unrecognised version";
 
-/// One exact CLI version whose native Exit was verified live.
+/// One CLI whose native Exit was verified live, trusted by major version.
 pub struct VerifiedClient {
     pub cli: &'static str,
     /// The CLI's name as shown to people.
     pub label: &'static str,
     /// What its MCP `initialize` reports as `clientInfo.name`.
     pub client_name: &'static str,
-    /// What its MCP `initialize` reports as `clientInfo.version`.
-    pub client_version: &'static str,
-    /// How the process proof records it (see [`Identity::cli_version`]).
-    pub cli_version: &'static str,
+    /// The major version trusted: any `<major>.y.z` from this CLI is admitted
+    /// (owner decision, ADR 0011).
+    pub major: u64,
+    /// The exact `clientInfo.version` the live check measured. A note for the
+    /// docs and the tests, never a gate.
+    pub measured_client_version: &'static str,
+    /// How the measured version appears in the process proof
+    /// ([`Identity::cli_version`]). A note, never a gate.
+    pub measured_cli_version: &'static str,
+    /// Around a version number, how the process proof records it.
+    proof_prefix: &'static str,
+    proof_suffix: &'static str,
 }
 
-/// The one table of verified native CLI versions. The MCP bridge, the version
-/// proof and the Exit capability with its disabled reason all read it. Add a
-/// version only after the owner's acceptance run passes on it
-/// (`tests/acceptance/local.mjs`; see `docs/cli-compatibility.md`).
+/// The one table of trusted native CLIs. The MCP bridge, the version proof and
+/// the Exit capability with its disabled reason all read it. A CLI is trusted by
+/// its major version: a newer minor, patch or build of the same major passes
+/// without a new acceptance run. A different major needs a new row.
 pub const VERIFIED_CLIENTS: &[VerifiedClient] = &[
     VerifiedClient {
         cli: "claude",
         label: "Claude Code",
         client_name: "claude-code",
-        client_version: "2.1.336",
-        cli_version: "2.1.336 (Claude Code)",
+        major: 2,
+        measured_client_version: "2.1.336",
+        measured_cli_version: "2.1.336 (Claude Code)",
+        proof_prefix: "",
+        proof_suffix: " (Claude Code)",
     },
     VerifiedClient {
         cli: "codex",
         label: "Codex",
         client_name: "codex-mcp-client",
-        client_version: "0.173.0",
-        cli_version: "codex-cli 0.173.0",
+        major: 0,
+        measured_client_version: "0.173.0",
+        measured_cli_version: "codex-cli 0.173.0",
+        proof_prefix: "codex-cli ",
+        proof_suffix: "",
     },
     VerifiedClient {
         cli: "opencode",
         label: "OpenCode",
         client_name: "opencode",
-        client_version: "2.4.2",
-        cli_version: "opencode v2.4.2",
+        major: 2,
+        measured_client_version: "2.4.2",
+        measured_cli_version: "opencode v2.4.2",
+        proof_prefix: "opencode v",
+        proof_suffix: "",
     },
 ];
 
+/// The leading numeric version of `text` (`2.1.351` of `2.1.351-beta.1+x`):
+/// at least `major.minor`, digits and dots only. `None` when there is none.
+fn numeric_version(text: &str) -> Option<&str> {
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let core = text[..end].trim_end_matches('.');
+    let mut parts = core.split('.');
+    let (major, minor) = (parts.next()?, parts.next()?);
+    let numbers = core.split('.').all(|p| !p.is_empty() && p.len() <= 9);
+    (!major.is_empty() && !minor.is_empty() && numbers).then_some(core)
+}
+
+/// The major version of a reported version string, or `None` when it is not one.
+pub fn version_major(text: &str) -> Option<u64> {
+    numeric_version(text)?.split('.').next()?.parse().ok()
+}
+
+impl VerifiedClient {
+    /// The process-proof text for a reported version of this CLI.
+    fn proof_text(&self, version: &str) -> String {
+        format!("{}{}{}", self.proof_prefix, version, self.proof_suffix)
+    }
+}
+
+/// Whether a process proof's `cli_version` text names a version of `cli` whose
+/// major version is trusted. Only the "is this version allowed at all" decision:
+/// the exact text is still what the identity checks compare.
+pub fn trusted_proof_version(cli: &str, proof: &str) -> bool {
+    VERIFIED_CLIENTS.iter().any(|v| {
+        v.cli == cli
+            && proof
+                .strip_prefix(v.proof_prefix)
+                .and_then(|rest| rest.strip_suffix(v.proof_suffix))
+                .is_some_and(|version| {
+                    numeric_version(version) == Some(version)
+                        && version_major(version) == Some(v.major)
+                })
+    })
+}
+
+/// Whether an executable named `name` under `claude/versions/` is a trusted
+/// Claude Code build: a bare version number of the trusted major.
+pub fn trusted_claude_build(name: &str) -> bool {
+    VERIFIED_CLIENTS.iter().any(|v| {
+        v.cli == "claude"
+            && numeric_version(name) == Some(name)
+            && version_major(name) == Some(v.major)
+    })
+}
+
 impl ClientInfo {
-    pub fn verified_version(&self, cli: &str) -> Option<&'static str> {
+    /// The process-proof text for this client when it is a trusted version of
+    /// `cli` (same client name, trusted major), recording the version it reported.
+    pub fn verified_version(&self, cli: &str) -> Option<String> {
+        let version = numeric_version(&self.version)?;
         VERIFIED_CLIENTS
             .iter()
             .find(|v| {
-                v.cli == cli && v.client_name == self.name && v.client_version == self.version
+                v.cli == cli
+                    && v.client_name == self.name
+                    && version_major(version) == Some(v.major)
             })
-            .map(|v| v.cli_version)
+            .map(|v| v.proof_text(version))
     }
 
     /// The client's own text is never shown as reported: a name or version
@@ -279,20 +352,14 @@ impl ClientInfo {
         }
     }
 
-    /// Why a control is off for a CLI whose reported version is not in
-    /// [`VERIFIED_CLIENTS`]: the version it reported, the verified ones and
-    /// what the owner can do now.
+    /// Why a control is off for a CLI whose reported version is not a trusted
+    /// major: the version it reported, the major Drover trusts and what the owner
+    /// can do now.
     pub fn unverified_reason(&self, cli: &str, action: Action) -> String {
         let seen = self.sanitized().version;
-        let label = VERIFIED_CLIENTS
-            .iter()
-            .find(|v| v.cli == cli)
-            .map_or(cli, |v| v.label);
-        let verified: Vec<&str> = VERIFIED_CLIENTS
-            .iter()
-            .filter(|v| v.cli == cli)
-            .map(|v| v.client_version)
-            .collect();
+        let entry = VERIFIED_CLIENTS.iter().find(|v| v.cli == cli);
+        let label = entry.map_or(cli, |v| v.label);
+        let trusted = entry.map_or_else(|| "no version".to_string(), |v| format!("{}.x", v.major));
         let (off, verb) = match action {
             Action::Exit => ("Exit", "exit it"),
             Action::Interrupt => ("Interrupt", "interrupt it"),
@@ -303,8 +370,7 @@ impl ClientInfo {
             format!("{label} reported version {seen}")
         };
         format!(
-            "{off} is off: {reported}, but Drover has verified only {label} {} (exact versions). Open the pane to {verb} there, or Archive the run to clear it (Archive closes nothing). Adding a version needs the owner's acceptance run.",
-            verified.join(", ")
+            "{off} is off: {reported}, but Drover trusts {label} {trusted} (any minor or patch of that major version). Open the pane to {verb} there, or Archive the run to clear it (Archive closes nothing)."
         )
     }
 }
@@ -379,7 +445,7 @@ impl VersionProof {
             .context("Native MCP client name/version has not been live-verified")?;
         Ok(Self {
             run_id: run.id.clone(),
-            identity: Identity::of(run, version.into()).with_process(Some(hello.native)),
+            identity: Identity::of(run, version).with_process(Some(hello.native)),
             client: hello.client,
             bridge_executable: bridge_executable.into(),
         })
@@ -624,7 +690,8 @@ pub(crate) fn capability_seen(
     };
     let version = proof.identity.cli_version.as_str();
     if action == Action::Interrupt {
-        if matches!((run.cli.as_str(), version), ("codex", "codex-cli 0.173.0")) {
+        // Interrupt was measured for Codex only; its version is trusted by major.
+        if run.cli == "codex" && trusted_proof_version("codex", version) {
             if pane.agent_status.as_deref() == Some("working") {
                 return Capability {
                     enabled: true,
@@ -636,7 +703,7 @@ pub(crate) fn capability_seen(
             return Capability::disabled("Interrupt requires the pinned conversation to be working; native approvals must be handled in the pane");
         }
         return Capability::disabled(
-            "Interrupt has not been live-verified for this CLI/version; open the pane",
+            "Interrupt has been live-verified for Codex only; open the pane",
         );
     }
     if !matches!(pane.agent_status.as_deref(), Some("idle" | "done"))
@@ -644,12 +711,9 @@ pub(crate) fn capability_seen(
     {
         return Capability::disabled("Exit requires a verified idle agent with no native approval; interrupt first in the pane");
     }
-    let verified = VERIFIED_CLIENTS
-        .iter()
-        .any(|v| v.cli == run.cli && v.cli_version == version);
-    if !verified {
+    if !trusted_proof_version(&run.cli, version) {
         return Capability::disabled(format!(
-            "Exit has not been live-verified for {} {}; open the pane",
+            "Exit is not trusted for {} {}: only the verified major version is; open the pane",
             run.cli, version
         ));
     }
@@ -1101,9 +1165,12 @@ mod tests {
         for v in VERIFIED_CLIENTS {
             let client = ClientInfo {
                 name: v.client_name.into(),
-                version: v.client_version.into(),
+                version: v.measured_client_version.into(),
             };
-            assert_eq!(client.verified_version(v.cli), Some(v.cli_version));
+            assert_eq!(
+                client.verified_version(v.cli).as_deref(),
+                Some(v.measured_cli_version)
+            );
             let mut run = store.create_run(&w.id, v.cli, "/tmp", "demo").unwrap();
             run.status = RunStatus::Running;
             run.agent_session = Some("native".into());
@@ -1118,12 +1185,12 @@ mod tests {
                 agent_session: Some("native".into()),
                 cwd: None,
             };
-            let proof = policy_proof(&run, v.cli_version);
+            let proof = policy_proof(&run, v.measured_cli_version);
             assert!(
                 capability_on_platform(&run, Some(&pane), Some(&proof), Action::Exit, "macos")
                     .enabled,
                 "{} is in the table, so Exit is on",
-                v.cli_version
+                v.measured_cli_version
             );
             let reason = ClientInfo {
                 name: v.client_name.into(),
@@ -1144,8 +1211,8 @@ mod tests {
                 "names the installed version: {reason}"
             );
             assert!(
-                reason.contains(v.client_version),
-                "names the verified one: {reason}"
+                reason.contains(&format!("{}.x", v.major)),
+                "names the trusted major: {reason}"
             );
             assert!(
                 reason.contains("Open the pane") && reason.contains("Archive"),
@@ -1232,31 +1299,147 @@ mod tests {
         };
         let seen = ClientInfo {
             name: "claude-code".into(),
-            version: "2.1.351".into(),
+            version: "3.0.1".into(),
         };
         for action in [Action::Exit, Action::Interrupt] {
             let cap = capability_seen(&run, Some(&pane), None, action, "macos", Some(&seen));
             assert!(!cap.enabled && cap.method.is_none());
-            assert!(cap.reason.contains("2.1.351") && cap.reason.contains("2.1.336"));
+            assert!(cap.reason.contains("3.0.1") && cap.reason.contains("2.x"));
             assert_eq!(cap.reason.contains("Exit is off"), action == Action::Exit);
         }
         let no_seen = capability_seen(&run, Some(&pane), None, Action::Exit, "macos", None);
         assert!(no_seen.reason.contains("could not be verified"));
     }
 
-    /// Versions the owner has seen but not yet proved stay out of the table
-    /// until the owner's acceptance run (`tests/acceptance/local.mjs`) passes.
+    fn client(cli_name: &str, version: &str) -> ClientInfo {
+        ClientInfo {
+            name: cli_name.into(),
+            version: version.into(),
+        }
+    }
+
+    /// The owner trusts the major version (ADR 0011): the measured versions, a
+    /// newer minor, a newer patch with a build suffix pass; another major, a
+    /// malformed version and a different client name do not.
+    /// Lifting the version allow-list leaves the consistency check alone: a
+    /// process proof taken at one version never matches another version's.
     #[test]
-    fn versions_awaiting_the_owners_acceptance_run_are_not_verified() {
-        for (cli, name, version) in [
-            ("claude", "claude-code", "2.1.351"),
-            ("codex", "codex-mcp-client", "0.177.4"),
+    fn the_identity_still_changes_with_the_exact_version_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let before = Identity::of(&run, "2.1.351 (Claude Code)".into());
+        assert_eq!(before, Identity::of(&run, "2.1.351 (Claude Code)".into()));
+        assert_ne!(before, Identity::of(&run, "2.1.352 (Claude Code)".into()));
+        assert_ne!(before, Identity::of(&run, "2.9.0 (Claude Code)".into()));
+    }
+
+    #[test]
+    fn a_client_is_trusted_by_its_major_version_alone() {
+        for (cli, name, ok, proof) in [
+            ("claude", "claude-code", "2.1.336", "2.1.336 (Claude Code)"),
+            ("claude", "claude-code", "2.1.351", "2.1.351 (Claude Code)"),
+            ("claude", "claude-code", "2.9.0", "2.9.0 (Claude Code)"),
+            (
+                "claude",
+                "claude-code",
+                "2.1.352-beta.1+build_7",
+                "2.1.352 (Claude Code)",
+            ),
+            ("codex", "codex-mcp-client", "0.173.0", "codex-cli 0.173.0"),
+            ("codex", "codex-mcp-client", "0.177.4", "codex-cli 0.177.4"),
+            ("codex", "codex-mcp-client", "0.200.0", "codex-cli 0.200.0"),
+            ("opencode", "opencode", "2.4.2", "opencode v2.4.2"),
+            ("opencode", "opencode", "2.5.0", "opencode v2.5.0"),
         ] {
-            let client = ClientInfo {
-                name: name.into(),
-                version: version.into(),
+            assert_eq!(
+                client(name, ok).verified_version(cli).as_deref(),
+                Some(proof),
+                "{cli} {ok}"
+            );
+            assert!(trusted_proof_version(cli, proof), "{proof}");
+        }
+        for (cli, name, bad) in [
+            ("claude", "claude-code", "3.0.0"),
+            ("claude", "claude-code", "1.9.9"),
+            ("codex", "codex-mcp-client", "1.0.0"),
+            ("opencode", "opencode", "3.1.0"),
+            ("claude", "claude-code", ""),
+            ("claude", "claude-code", "two.one"),
+            ("claude", "claude-code", "2"),
+            ("claude", "claude-code", "v2.1.0"),
+            ("claude", "claude-code", ".2.1"),
+            ("claude", "claude-code", "2..1"),
+            ("claude", "claude-code", "99999999999999999999.1"),
+            ("claude", "other-client", "2.1.351"),
+        ] {
+            assert_eq!(client(name, bad).verified_version(cli), None, "{cli} {bad}");
+        }
+        assert!(!trusted_proof_version("claude", "3.0.0 (Claude Code)"));
+        assert!(!trusted_proof_version("claude", "2.1.351"));
+        assert!(!trusted_proof_version(
+            "claude",
+            "2.1.351 (Claude Code) extra"
+        ));
+        assert!(!trusted_proof_version("claude", "codex-cli 0.173.0"));
+        assert!(!trusted_proof_version("claude", "garbage (Claude Code)"));
+        assert!(trusted_claude_build("2.1.351"));
+        assert!(!trusted_claude_build("3.0.0") && !trusted_claude_build("claude"));
+    }
+
+    /// A newer minor of the trusted major turns Exit on and Codex Interrupt on;
+    /// the proof records the version actually reported.
+    #[test]
+    fn a_newer_minor_of_the_trusted_major_enables_exit_and_codex_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("state.json")).unwrap();
+        let p = store.create_project("P").unwrap();
+        let w = store.create_workstream(&p.id, "W").unwrap();
+        for (cli, proof) in [
+            ("claude", "2.1.351 (Claude Code)"),
+            ("codex", "codex-cli 0.177.4"),
+            ("opencode", "opencode v2.9.1"),
+        ] {
+            let mut run = store.create_run(&w.id, cli, "/tmp", "demo").unwrap();
+            run.status = RunStatus::Running;
+            run.agent_session = Some("native".into());
+            let mut pane = Pane {
+                pane_id: "p".into(),
+                workspace_id: None,
+                tab_id: None,
+                terminal_id: Some("t".into()),
+                focused: false,
+                agent_status: Some("idle".into()),
+                agent: Some(cli.into()),
+                agent_session: Some("native".into()),
+                cwd: None,
             };
-            assert_eq!(client.verified_version(cli), None);
+            let witness = policy_proof(&run, proof);
+            let exit =
+                capability_on_platform(&run, Some(&pane), Some(&witness), Action::Exit, "macos");
+            assert!(exit.enabled, "{proof}: {}", exit.reason);
+            pane.agent_status = Some("working".into());
+            let interrupt = capability_on_platform(
+                &run,
+                Some(&pane),
+                Some(&witness),
+                Action::Interrupt,
+                "macos",
+            );
+            assert_eq!(
+                interrupt.enabled,
+                cli == "codex",
+                "{proof}: {}",
+                interrupt.reason
+            );
+            // A different major is still off.
+            pane.agent_status = Some("idle".into());
+            let other = policy_proof(&run, &proof.replacen(['0', '2'], "7", 1));
+            let refused =
+                capability_on_platform(&run, Some(&pane), Some(&other), Action::Exit, "macos");
+            assert!(!refused.enabled, "{}", other.identity.cli_version);
         }
     }
 

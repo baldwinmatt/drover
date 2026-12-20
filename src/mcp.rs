@@ -1506,7 +1506,7 @@ mod tests {
         let v = &VERIFIED_CLIENTS[0];
         let verified = ClientInfo {
             name: v.client_name.into(),
-            version: v.client_version.into(),
+            version: v.measured_client_version.into(),
         };
         let late = Duration::from_secs(600);
         assert_eq!(

@@ -54,9 +54,10 @@ impl ProcessIdentity {
     }
     pub fn native_kind(&self) -> Option<&'static str> {
         let path = Path::new(&self.executable);
-        // Claude's observed native installer executes versions/2.1.336 directly,
-        // even though its process name and clientInfo identify Claude Code.
-        if path.file_name()?.to_str()? == "2.1.336"
+        // Claude's native installer executes versions/<version> directly, even
+        // though its process name and clientInfo identify Claude Code. Any build
+        // of the trusted major version is that CLI.
+        if crate::run_controls::trusted_claude_build(path.file_name()?.to_str()?)
             && path.parent()?.file_name()?.to_str()? == "versions"
             && path.parent()?.parent()?.file_name()?.to_str()? == "claude"
         {
