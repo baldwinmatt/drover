@@ -782,6 +782,22 @@ impl Hub {
                 }
                 Err(e) => err(e),
             },
+            Request::Outcomes { since_ms } => {
+                let store = self.store.lock().unwrap();
+                match store.ledger_read() {
+                    Ok(ledger) => Response::Outcomes {
+                        ok: true,
+                        outcomes: crate::outcomes::summarize(
+                            &ledger.events,
+                            ledger.skipped_records,
+                            store.ledger_path().exists(),
+                            since_ms,
+                            crate::state::now_ms(),
+                        ),
+                    },
+                    Err(e) => err(e),
+                }
+            }
             Request::DeleteLedgerEvent { event_id } => {
                 match self.store.lock().unwrap().delete_ledger_event(&event_id) {
                     Ok(()) => Response::LedgerDeleted { ok: true },

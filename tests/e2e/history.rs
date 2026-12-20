@@ -1022,3 +1022,111 @@ fn the_ui_post_archives_a_stale_run_unverified_without_touching_markdown() {
     );
     assert_eq!(std::fs::read(&markdown).unwrap(), before);
 }
+
+/// A real run through the harness: the outcomes endpoint reads the ledger the hub
+/// wrote, needs the owner login, rejects a bad `since`, and never carries the
+/// question or answer text.
+#[test]
+fn outcomes_summarise_a_real_runs_ledger_behind_the_owner_login() {
+    const QUESTION: &str = "PRIVATE-QUESTION-outcome-3321";
+    const ANSWER: &str = "PRIVATE-ANSWER-outcome-8842";
+    let dir = tempfile::tempdir().unwrap();
+    let h = start_with(dir.path(), "demo", &[]);
+    let cookie = login(&h);
+    let host = format!("127.0.0.1:{}", h.port);
+    // Read-only and behind the same login as the other read routes.
+    let (status, _, _) = req(h.port, "GET", "/api/outcomes", &host, None, None);
+    assert_eq!(status, 401, "an unauthenticated request is refused");
+    let ws = workstream(&h, &cookie);
+    let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run_id = v["run"]["id"].as_str().unwrap().to_string();
+    let cfg = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state/mcp")
+        .join(format!("{run_id}.json"));
+    let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
+    mcp.send(
+        "initialize",
+        serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+    );
+    mcp.recv();
+    writeln!(
+        mcp.child.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    let id = mcp.tool_send(
+        "drover_ask_question",
+        serde_json::json!({"question":QUESTION}),
+    );
+    let q = wait_for_question(&h, &cookie);
+    let qid = q["id"].as_str().unwrap().to_string();
+    let (status, _) = post(
+        &h,
+        &cookie,
+        &format!("/api/questions/{qid}/answer"),
+        &serde_json::json!({"answer":ANSWER}).to_string(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(mcp.recv()["id"], id);
+    let (error, _) = mcp.tool(
+        "drover_report_artifact",
+        serde_json::json!({"report_id":"out-1","reference":{"kind":"url","url":"https://example.com/doc"},"title":"Doc"}),
+    );
+    assert!(!error);
+    // Ledger flushes are asynchronous with the call: wait for the events.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let body = loop {
+        let body = get(&h, &cookie, "/api/outcomes?since=0");
+        let run = &body["outcomes"]["workstreams"][0]["runs"][0];
+        if run["owner_needed"] == 1 && run["artifacts"].as_array().is_some_and(|a| !a.is_empty()) {
+            break body;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "events never reached outcomes: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("OUTCOMES {body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["outcomes"]["status"], "ready");
+    let run = &body["outcomes"]["workstreams"][0]["runs"][0];
+    assert_eq!(run["run_id"], run_id.as_str());
+    assert_eq!(run["link"], format!("#run:{run_id}"));
+    assert_eq!(run["artifacts"][0]["reference"], "https://example.com/doc");
+    assert_eq!(run["finished"], "unknown", "no exit is recorded yet");
+    assert_eq!(run["duration_ms"], "unknown");
+    assert!(run["launched_ms"].is_u64());
+    let text = body.to_string();
+    for private in [QUESTION, ANSWER, "outcome-3321", "outcome-8842"] {
+        assert!(
+            !text.contains(private),
+            "{private} reached outcomes: {text}"
+        );
+    }
+    // A window after everything that happened lists nothing.
+    let later = get(&h, &cookie, "/api/outcomes?since=99999999999999");
+    assert_eq!(
+        later["outcomes"]["workstreams"].as_array().unwrap().len(),
+        0
+    );
+    // A bad `since` is a 400 with a fixed message.
+    for bad in ["abc", "-5", "1.5", "7d", ""] {
+        let (status, _, b) = req(
+            h.port,
+            "GET",
+            &format!("/api/outcomes?since={bad}"),
+            &host,
+            Some(&cookie),
+            None,
+        );
+        assert_eq!(status, 400, "since={bad:?}");
+        assert_eq!(
+            json(&b)["error"],
+            "since must be a Unix timestamp in milliseconds"
+        );
+    }
+}

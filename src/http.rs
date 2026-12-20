@@ -153,6 +153,7 @@ fn build_router(
         .route("/projects/:id/github/watches", post(watch_repository))
         .route("/github/refresh", post(refresh_github))
         .route("/ledger", get(ledger))
+        .route("/outcomes", get(outcomes))
         .route("/ledger/:id/delete", post(delete_ledger_event))
         .route("/projects", post(create_project))
         .route("/projects/:id/edit", post(edit_project))
@@ -1498,6 +1499,22 @@ async fn ledger(State(app): State<Shared>) -> Response {
         },
     )
     .await
+}
+#[derive(Deserialize)]
+struct OutcomesQuery {
+    since: Option<String>,
+}
+/// What agents did across runs, from the ledger alone. `since` is Unix milliseconds.
+async fn outcomes(Query(q): Query<OutcomesQuery>, State(app): State<Shared>) -> Response {
+    let now = crate::state::now_ms();
+    match crate::outcomes::parse_since(q.since.as_deref(), now) {
+        Ok(since_ms) => forward(&app, Request::Outcomes { since_ms }).await,
+        Err(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": message})),
+        )
+            .into_response(),
+    }
 }
 #[derive(Deserialize)]
 struct HistoryQuery {

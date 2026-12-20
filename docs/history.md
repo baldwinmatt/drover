@@ -9,3 +9,7 @@ The history reader builds a disposable, private temporary read index with bundle
 ## GitHub watch health
 
 Transient GitHub watch health (rate limited, no credential, transport, timeout and the recovery to `ok`) is not written to the ledger, so a flapping watch adds no history entries. It goes to the [hub log](diagnostics.md#hub-log). Ledger entries of kind `github_watch_health` written by earlier versions are still read and listed by `/api/ledger`. They belong to the project, not a workstream, so no workstream history showed them before and none does now.
+
+## Outcomes across runs
+
+`GET /api/outcomes` summarises the same ledger across projects and workstreams for a time window (finished, duration, questions asked, artifacts and pushes), with the same `ready`, `missing` and `incomplete` markers as history and the same tombstone rule: an entry you deleted is not counted. See the [Outcomes API](api.md#outcomes-api). It is data only; there is no page or command for it yet.

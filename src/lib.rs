@@ -18,6 +18,7 @@ pub mod lifecycle;
 pub mod log;
 pub mod mcp;
 pub mod migrate;
+pub mod outcomes;
 pub mod paths;
 pub mod provenance;
 pub mod registry;

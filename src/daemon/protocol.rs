@@ -197,6 +197,9 @@ pub enum Request {
     DeleteLedgerEvent {
         event_id: String,
     },
+    Outcomes {
+        since_ms: u64,
+    },
     Overview,
     CreateProject {
         name: String,
@@ -699,6 +702,10 @@ pub enum Response {
         events: Vec<crate::ledger::LedgerEvent>,
         #[serde(default)]
         skipped_records: usize,
+    },
+    Outcomes {
+        ok: bool,
+        outcomes: crate::outcomes::Outcomes,
     },
     WorkstreamHistory {
         ok: bool,
