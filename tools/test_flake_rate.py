@@ -191,6 +191,18 @@ flake.measure([sys.executable, "-c", "import time; time.sleep(60)"], "fake", run
             self.assertEqual(left, [], f'workers left after SIGTERM at delay {delay}')
             self.assertNotEqual(code, 0, f'exit code after SIGTERM at delay {delay}')
 
+    def test_children_do_not_inherit_blocked_signals(self):
+        with flake.signals_blocked():
+            workers = flake.start_load(1)
+            ok, _, checks = flake.run_once(self.command('import json, signal; print(json.dumps({"checks": [str(sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, [])))]}))'), self.dir.name, 20)
+        try:
+            self.assertTrue(ok)
+            self.assertEqual(checks, ['[]'], 'the suite inherited a blocked signal mask')
+            workers[0].terminate()
+            workers[0].wait(timeout=5)  # raises if SIGTERM stayed blocked in the worker
+        finally:
+            flake.stop_load(workers)
+
     @staticmethod
     def is_running(pid):
         try:

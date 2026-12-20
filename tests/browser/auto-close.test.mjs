@@ -58,6 +58,8 @@ const alive=child=>child.exitCode===null&&child.signalCode===null;
 const kill=(pid,signal='SIGKILL')=>{try{process.kill(pid,signal);}catch{}};
 const track=(child,list)=>{list.push(child);child.once('exit',()=>kill(-child.pid));return child;};
 const fixtures=new Map();
+// The fixture is the manager's own child, in a session of its own. If the manager dies first (SIGKILL, a crash) nothing reaps or signals it, so its `exit` listener kills the recorded pid, in the same tick the exit is reported. Bounds on pid reuse: pids are allocated sequentially, so reuse within milliseconds of the manager's death would need a full wrap, and the pid is killed only if `ps` still shows the fixture binary under it. Measured on macOS: a manager SIGKILLed with a SIGHUP-ignoring fixture still loses the fixture (the kernel hangs up the session), so this is belt and braces there; on Linux a fixture that ignores SIGHUP would otherwise survive.
+const killFixture=pid=>{try{if(execFileSync('ps',['-o','command=','-p',String(pid)]).toString().includes(nativeBin))kill(pid);}catch{}};
 let killedAll=false;
 const killAll=()=>{if(killedAll)return;killedAll=true;for(const child of [...hubs,...nativeClients])if(alive(child))kill(-child.pid);for(const [manager,pid] of fixtures)if(alive(manager))kill(pid);};
 // A detached group no longer receives the terminal's Ctrl-C, so a killed or interrupted runner must reap them itself, and report the signal as a shell does (128 + number).
@@ -69,7 +71,7 @@ const nativeBin=join(dir,'native');mkdirSync(nativeBin);
 execFileSync('cc',['-Wall','-Wextra','-Werror',join(root,'tests/fixtures/native-mcp-client.c'),'-o',join(nativeBin,'codex')]);
 const startNative=async(ids,pane='w1:p1')=>{
  const manager=spawn('python3',[join(root,'tests/fixtures/native-mcp-client.py'),join(nativeBin,'codex'),join(root,'target/debug/drover'),hubSocket(state),...ids],{detached:true,stdio:['ignore','pipe','inherit'],env:{...process.env,HERDR_PANE_ID:pane,D19_CONTROL_DIR:dir}});track(manager,nativeClients);
- return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n')){const pid=JSON.parse(line.split('\n')[0]).pid;fixtures.set(manager,pid);manager.once('exit',()=>fixtures.delete(manager));resolve(pid);}});});
+ return await new Promise((resolve,reject)=>{let line='';manager.on('error',reject);manager.stdout.on('data',chunk=>{line+=chunk;if(line.includes('\n')){const pid=JSON.parse(line.split('\n')[0]).pid;fixtures.set(manager,pid);manager.once('exit',()=>{fixtures.delete(manager);killFixture(pid);});resolve(pid);}});});
 };
 const stop=async()=>{if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}};
 const start=async()=>{hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',wrapper,'--listen',`127.0.0.1:${port}`],{detached:true,stdio:'ignore',env:{...process.env,PATH:bin+':'+process.env.PATH,CONTROL_LOST:lost,CONTROL_HOLD:hold,AUTO_RACE_ENABLE:raceEnable,AUTO_RACE_ENTERED:raceEntered,AUTO_RACE_RELEASE:raceRelease,AUTO_RACE_STATE:stateFile(state),FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage,FAKE_HERDR_LOG:log}});track(hub,hubs);for(let i=0;;i++){try{if(existsSync(authTokenPath(state))&&(await fetch(`http://127.0.0.1:${port}/api/session`)).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}};

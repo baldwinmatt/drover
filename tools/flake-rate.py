@@ -45,9 +45,14 @@ def suite_command(suite, root=ROOT):
     return ['node', f'{suite}.test.mjs'], cwd
 
 
+def unblock_signals():
+    """Run in a child before exec: it must not inherit the parent's blocked SIGTERM and SIGINT."""
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
 def start_load(count):
     tag = f'flake-rate-load-{os.getpid()}'  # lets a process listing tell this run's workers apart
-    return [subprocess.Popen([sys.executable, '-c', BUSY, tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(count)]
+    return [subprocess.Popen([sys.executable, '-c', BUSY, tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=unblock_signals) for _ in range(count)]
 
 
 def stop_load(workers):
@@ -114,7 +119,7 @@ def cleanup_and_exit(number, frame):
 def run_once(command, cwd, timeout):
     """Return (ok, reason, checks). The suite runs in its own process group so a timeout cannot leak Chrome or the hub."""
     with signals_blocked():
-        child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        child = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, preexec_fn=unblock_signals)
         CURRENT['child'] = child
     try:
         out, err = child.communicate(timeout=timeout)
