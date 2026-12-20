@@ -6,6 +6,7 @@ function detail() {
   const [t, ...rest] = sel.split(':'), id = rest.join(':'); let h = '';
   if(t==='runs') h=allRunsPanel();
   else if(t==='attention') h=attentionPanel();
+  else if(t==='outcomes') h=outcomesPanel();
   else if (t === 'q') { const q = D.questions.find(x => x.id === id); h = q ? needPanel({ kind: 'question', q, run: runOf(q.run_id), ms: q.asked_ms }) : ''; }
   else if(t==='control'&&runOf(id)) h=runPanel(runOf(id));
   else if(t==='fin'&&runOf(id)) h=runPanel(runOf(id));
@@ -144,5 +145,5 @@ function expandFor(s) {
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
   if(['map','map-decision'].includes(t) && mapOf(r[0])) open.add(mapOf(r[0]).project_id);
 }
-const go = (s) => { const priorScope=runListScope();clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;invalidateSourcePreview();historyGeneration++;} sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s);if(priorScope!==runListScope()){runPageCount=1;void refresh(true);} render(); void refreshHistory(); };
+const go = (s) => { const priorScope=runListScope();clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;invalidateSourcePreview();historyGeneration++;} if(s==='outcomes:'&&sel!==s)outcomesView.fresh=false;sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s);if(priorScope!==runListScope()){runPageCount=1;void refresh(true);} render(); void refreshHistory(); };
 

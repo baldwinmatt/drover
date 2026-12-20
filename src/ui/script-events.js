@@ -33,6 +33,8 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-delete-preview]'))) {const target={kind:t.dataset.kind,id:t.dataset.deletePreview};return act(async()=>{deletionPreview=(await deletionAction(target,()=>post('/deletions/preview',{target}))).deletion_preview;},'Deletion preview refused','delete-preview:'+target.kind+':'+target.id);}
   if((t=c('[data-scope-lifecycle]'))) {const archived=t.dataset.archived==='true',scope={kind:t.dataset.kind,id:t.dataset.scopeLifecycle},key=scope.kind+':'+scope.id;if(archived&&!confirm('Archive this '+scope.kind+' and its descendants? Drover changes its records only; anything it leaves behind is listed next for you to confirm.'))return;return act(async()=>{await archiveConfirmed('/scopes/lifecycle',{scope,archived});},'Lifecycle refused','scope:'+key);}
   if((t=c('[data-archive-run]'))) {return act(()=>archiveConfirmed('/runs/'+encodeURIComponent(t.dataset.archiveRun)+'/archive',{}),'Archive refused','lifecycle:'+t.dataset.archiveRun);}
+  if((t=c('[data-outcomes-window]'))) {outcomesView.days=Number(t.dataset.outcomesWindow);return render();}
+  if(c('[data-outcomes-refresh]')) return refreshOutcomes(true);
   if((t=c('[data-load-more-runs]'))) {if((drafts.filter||'').trim())searchPageCount++;else runPageCount++;return refresh(true);}
   if((t=c('[data-refresh-run-observation]')))return requestRunDetail(t.dataset.refreshRunObservation,true);
   if((t=c('[data-retry-run-detail]'))) {runDetailErrors.delete(t.dataset.retryRunDetail);return render();}
