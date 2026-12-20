@@ -110,6 +110,12 @@ print(json.dumps({{"checks": ["a"]}}))
                 flake.parse_args(argv)
             self.assertEqual(caught.exception.code, 1)
 
+    def test_blank_cmd_exits_1_before_any_load_starts(self):
+        for blank in (' ', '\t'):
+            with self.assertRaises(SystemExit) as caught:
+                flake.parse_args(['--cmd', blank])
+            self.assertEqual(caught.exception.code, 1)
+
     def test_cmd_mode_runs_the_command_in_the_repo_root_and_counts_passes(self):
         command, cwd, name = flake.target_of(flake.parse_args(['--cmd', 'true']))
         self.assertEqual(command, ['true'])

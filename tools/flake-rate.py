@@ -200,6 +200,8 @@ def parse_args(argv=None):
     parser.add_argument('--load', type=int, default=0, help='busy-loop processes to run alongside')
     parser.add_argument('--timeout', type=int, default=300, help='seconds per run')
     args = parser.parse_args(argv)
+    if args.cmd is not None and not args.cmd.strip():
+        fail('--cmd must not be blank')
     if bool(args.suite) == bool(args.cmd):
         fail('give exactly one of --suite and --cmd')
     if args.runs < 1:
