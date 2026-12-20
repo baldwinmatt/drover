@@ -3,6 +3,7 @@
 
 Usage:
     python3 tools/flake-rate.py --suite desktop-layout --runs 20 --load 48
+    python3 tools/flake-rate.py --cmd 'target/debug/deps/e2e-<hash> agents::' --runs 10 --load 16
 
 Runs `node <suite>.test.mjs` in tests/browser the given number of times while
 `--load` busy-loop processes compete for the CPU, then prints JSON on stdout:
@@ -22,6 +23,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -192,11 +194,14 @@ def measure(command, name, runs, load, cwd, timeout=300):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('--suite', required=True, help='name of tests/browser/<suite>.test.mjs')
+    parser.add_argument('--suite', help='name of tests/browser/<suite>.test.mjs')
+    parser.add_argument('--cmd', help='instead of a browser suite, any command line, run from the repository root (for example a built cargo test binary); a zero exit status is a pass')
     parser.add_argument('--runs', type=int, default=20)
     parser.add_argument('--load', type=int, default=0, help='busy-loop processes to run alongside')
     parser.add_argument('--timeout', type=int, default=300, help='seconds per run')
     args = parser.parse_args(argv)
+    if bool(args.suite) == bool(args.cmd):
+        fail('give exactly one of --suite and --cmd')
     if args.runs < 1:
         fail('--runs must be at least 1')
     if args.load < 0:
@@ -206,11 +211,20 @@ def parse_args(argv=None):
     return args
 
 
+def target_of(args):
+    """The command, its working directory and the name to report under."""
+    if args.cmd:
+        return shlex.split(args.cmd), ROOT, args.cmd
+    command, cwd = suite_command(args.suite)
+    return command, cwd, args.suite
+
+
 def main():
     args = parse_args()
-    command, cwd = suite_command(args.suite)
-    preflight()
-    report = measure(command, args.suite, args.runs, args.load, cwd, args.timeout)
+    command, cwd, name = target_of(args)
+    if args.suite:
+        preflight()
+    report = measure(command, name, args.runs, args.load, cwd, args.timeout)
     print(json.dumps(report, indent=2))
 
 

@@ -446,14 +446,13 @@ pub(crate) fn wait_until(what: &str, f: impl FnMut() -> bool) {
 }
 
 pub(crate) fn wait_for_state(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
+    poll_until_every(what, limit, Duration::from_millis(100), || {
         if done() {
-            return;
+            Ok(())
+        } else {
+            Err("condition not yet true")
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("timed out waiting for {what}");
+    });
 }
 
 /// Poll `probe` until it returns `Ok`, then return that value. While it returns
@@ -483,6 +482,23 @@ pub(crate) fn poll_until_every<T, O: std::fmt::Debug>(
         );
         std::thread::sleep(poll);
     }
+}
+
+/// Wait until `observe` returns the string `expected`; a timeout names `label`
+/// and the last value seen. For the common "this field becomes that value" wait.
+pub(crate) fn poll_until_eq(
+    label: &str,
+    mut observe: impl FnMut() -> serde_json::Value,
+    expected: &str,
+) {
+    poll_until(label, || {
+        let seen = observe();
+        if seen == expected {
+            Ok(())
+        } else {
+            Err(seen)
+        }
+    });
 }
 
 /// `poll_until_every` with the usual 10 s budget and 50 ms poll.
@@ -935,29 +951,33 @@ mod poll_until_tests {
 
     #[test]
     fn a_timeout_names_the_label_and_the_last_observed_value() {
-        let caught = std::panic::catch_unwind(|| {
-            let mut calls = 0;
+        // The probe counts its own calls, so the check does not depend on how
+        // many fit in the budget: the message must carry the call count of the
+        // last probe, whatever the machine load.
+        let calls = std::cell::Cell::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             poll_until_every::<(), _>(
                 "the widget to settle",
-                Duration::from_millis(60),
-                Duration::from_millis(5),
+                Duration::from_millis(30),
+                Duration::from_millis(1),
                 || {
-                    calls += 1;
-                    Err(format!("state-{calls}"))
+                    calls.set(calls.get() + 1);
+                    Err(format!("state-{}", calls.get()))
                 },
             )
-        })
+        }))
         .unwrap_err();
         let message = caught
             .downcast_ref::<String>()
             .cloned()
             .expect("panic carries a formatted message");
-        assert!(message.contains("the widget to settle"), "{message}");
-        let last = message.rsplit("last observed: ").next().unwrap();
-        assert!(last.starts_with("\"state-"), "{message}");
-        assert_ne!(
-            last, "\"state-1\"",
-            "reports the last value, not the first: {message}"
+        assert!(
+            message.contains("waiting for the widget to settle"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!("last observed: \"state-{}\"", calls.get())),
+            "{message}"
         );
     }
 }

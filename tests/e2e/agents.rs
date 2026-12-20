@@ -260,16 +260,10 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("postgres") && text.contains(&qid), "{text}");
     // Delivery is confirmed once the result went out.
-    poll_until(
-        "questions(&h, &cookie)[0][\"status\"] to equal \"delivered\"",
-        || {
-            let seen = questions(&h, &cookie)[0]["status"].clone();
-            if seen == "delivered" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the first question to be delivered",
+        || questions(&h, &cookie)[0]["status"].clone(),
+        "delivered",
     );
     // A repeated submission returns the existing status and keeps the first answer.
     let (st, _, b) = req(
@@ -337,16 +331,10 @@ fn an_answer_saved_after_the_live_wait_ends_is_retrieved_by_question_id() {
     let mut mcp = McpClient::from_config(cfg.to_str().unwrap());
     let (err, text) = mcp.tool("drover_get_answer", serde_json::json!({"question_id": qid}));
     assert!(!err && text.contains("yes, ship"), "{text}");
-    poll_until(
-        "questions(&h2, &cookie2)[0][\"status\"] to equal \"delivered\"",
-        || {
-            let seen = questions(&h2, &cookie2)[0]["status"].clone();
-            if seen == "delivered" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the second hub's question to be delivered",
+        || questions(&h2, &cookie2)[0]["status"].clone(),
+        "delivered",
     );
 
     // Another run cannot read this run's question.
@@ -749,16 +737,10 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
         &serde_json::json!({"cwd":dir.path(),"cli":"codex"}).to_string(),
     );
     let id = v["run"]["id"].as_str().unwrap();
-    poll_until(
-        "run_view(&h, &cookie, id)[\"status\"] to equal \"running\"",
-        || {
-            let seen = run_view(&h, &cookie, id)["status"].clone();
-            if seen == "running" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the run to be running",
+        || run_view(&h, &cookie, id)["status"].clone(),
+        "running",
     );
     let cfgdir = dir.path().join("test-mcp");
     drover::mcp::launch_args(
@@ -809,16 +791,10 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
         .contains("agent prompt"));
     reused["panes"][0]["agent_session"] = serde_json::json!("session-21");
     write_pane_snapshot(&panes, reused.to_string()).unwrap();
-    poll_until(
-        "questions(&h, &cookie)[0][\"wake_outcome\"] to equal \"delivery_unknown\"",
-        || {
-            let seen = questions(&h, &cookie)[0]["wake_outcome"].clone();
-            if seen == "delivery_unknown" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the question's wake outcome to be delivery_unknown",
+        || questions(&h, &cookie)[0]["wake_outcome"].clone(),
+        "delivery_unknown",
     );
     assert_eq!(questions(&h, &cookie)[0]["status"], "answer_saved");
     h.child.kill().unwrap();
@@ -964,16 +940,10 @@ fn startup_mcp_pins_session_before_readiness_and_missing_observation_does_not_cl
     snapshot["panes"][0]["agent_session"] = serde_json::json!("first-session");
     snapshot["panes"][0]["agent_status"] = serde_json::json!("idle");
     write_pane_snapshot(&panes, snapshot.to_string()).unwrap();
-    poll_until(
-        "questions(&h, &cookie)[0][\"wake_outcome\"] to equal \"submitted\"",
-        || {
-            let seen = questions(&h, &cookie)[0]["wake_outcome"].clone();
-            if seen == "submitted" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the question's wake outcome to be submitted",
+        || questions(&h, &cookie)[0]["wake_outcome"].clone(),
+        "submitted",
     );
     assert_eq!(
         std::fs::read_to_string(log)
@@ -1007,16 +977,10 @@ fn restarting_on_another_named_herdr_server_refuses_wake_and_controls_for_old_ru
         &serde_json::json!({"cwd":dir.path(),"cli":"codex"}).to_string(),
     );
     let id = v["run"]["id"].as_str().unwrap();
-    poll_until(
-        "run_view(&h, &cookie, id)[\"status\"] to equal \"running\"",
-        || {
-            let seen = run_view(&h, &cookie, id)["status"].clone();
-            if seen == "running" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the run to be running",
+        || run_view(&h, &cookie, id)["status"].clone(),
+        "running",
     );
     let cfgdir = dir.path().join("bridge");
     drover::mcp::launch_args(
@@ -1207,16 +1171,10 @@ fn uncertain_initial_workflow_prompt_is_not_repeated_after_restart() {
     );
     assert_eq!(st, 200, "{r}");
     let id = r["run"]["id"].as_str().unwrap();
-    poll_until(
-        "run_view(&h, &cookie, id)[\"launch_prompt_outcome\"] to equal \"delivery_unknown\"",
-        || {
-            let seen = run_view(&h, &cookie, id)["launch_prompt_outcome"].clone();
-            if seen == "delivery_unknown" {
-                Ok(())
-            } else {
-                Err(seen)
-            }
-        },
+    poll_until_eq(
+        "the launch prompt outcome to be delivery_unknown",
+        || run_view(&h, &cookie, id)["launch_prompt_outcome"].clone(),
+        "delivery_unknown",
     );
     let count = || {
         std::fs::read_to_string(&log)
@@ -1421,18 +1379,24 @@ fn mcp_batch_answers_notes_subset_and_idempotent_http_save() {
     assert_eq!(received["questions"][0]["note"], "individual note");
     assert_eq!(received["questions"][0]["shared_note"], "shared note");
     assert_eq!(received["questions"][1]["status"], "waiting");
-    for _ in 0..50 {
-        if questions(&h, &cookie)
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|q| q["id"] == qid && q["status"] == "delivered")
-        {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("batch delivery was not acknowledged");
+    poll_until_every(
+        "the batch question to be delivered",
+        Duration::from_secs(1),
+        Duration::from_millis(20),
+        || {
+            let all = questions(&h, &cookie);
+            if all
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|q| q["id"] == qid && q["status"] == "delivered")
+            {
+                Ok(())
+            } else {
+                Err(all)
+            }
+        },
+    );
 }
 
 /// Synthetic proof: a real hub process and the synthetic Herdr fixture, driven

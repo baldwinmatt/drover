@@ -101,6 +101,23 @@ print(json.dumps({{"checks": ["a"]}}))
                 flake.parse_args(argv)
             self.assertEqual(caught.exception.code, 1)
 
+    def test_cmd_mode_parses_and_excludes_suite(self):
+        args = flake.parse_args(['--cmd', 'cargo test --locked --test e2e agents::', '--runs', '3'])
+        self.assertEqual(args.cmd, 'cargo test --locked --test e2e agents::')
+        self.assertIsNone(args.suite)
+        for argv in (['--suite', 'x', '--cmd', 'true'], []):
+            with self.assertRaises(SystemExit) as caught:
+                flake.parse_args(argv)
+            self.assertEqual(caught.exception.code, 1)
+
+    def test_cmd_mode_runs_the_command_in_the_repo_root_and_counts_passes(self):
+        command, cwd, name = flake.target_of(flake.parse_args(['--cmd', 'true']))
+        self.assertEqual(command, ['true'])
+        self.assertEqual(cwd, flake.ROOT)
+        self.assertEqual(name, 'true')
+        report = flake.measure(self.command('import sys; sys.exit(0)'), 'any command', runs=2, load=0, cwd=self.dir.name)
+        self.assertEqual(report['tests']['any command'], {'passes': 2, 'failures': 0})
+
     def test_preflight_names_missing_binary_and_modules(self):
         root = pathlib.Path(self.dir.name)
         with self.assertRaises(SystemExit) as caught:

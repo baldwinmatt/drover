@@ -1656,6 +1656,43 @@ mod tests {
             .all(|lock| lock.try_lock().is_ok())
     }
 
+    /// Tasks queued behind the holder of a flight: the cache's map and the
+    /// holder's guard each keep one reference to the flight's lock, and every
+    /// task waiting in `lock_owned` keeps one more.
+    fn queued_on_flights(cache: &Cache) -> usize {
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .flights
+            .values()
+            .map(|lock| Arc::strong_count(lock).saturating_sub(2))
+            .sum()
+    }
+
+    /// Real time: wait until `count` tasks are queued behind a flight holder.
+    async fn until_queued(cache: &Cache, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while queued_on_flights(cache) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{count} task(s) never queued behind the flight"));
+    }
+
+    /// Call once everything that needs real time has happened (the probe is
+    /// running and blocked, the marker files exist, any waiter is queued, any
+    /// re-check has finished). The clock stops, so the runtime jumps to the
+    /// leader's 3 s deadline as soon as it is idle instead of the test waiting
+    /// it out. This does not remove the real-time window before this call: a
+    /// leader can still time out before it under a very heavy load, exactly as
+    /// before; it only stops the test spending the remaining seconds.
+    /// A test that then runs a real probe must `resume()` first.
+    fn freeze_clock_until_leader_deadline() {
+        tokio::time::pause();
+    }
+
     #[tokio::test]
     async fn a_timed_out_leader_leaves_no_stuck_flight_and_waiters_and_later_calls_return() {
         let dir = tempfile::tempdir().unwrap();
@@ -1683,12 +1720,8 @@ mod tests {
         until_exists(&root.join("started-work")).await;
         // A waiter queues on the leader's flight with a generous budget.
         let waiter = observe(cache.clone(), Duration::from_secs(20), false);
-        // Everything real (the probe subprocess, the marker files, the re-check) has
-        // happened. Freeze the clock now: the runtime then jumps straight to the
-        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
-        // it out. The leader cannot time out earlier, because the clock was
-        // running in real time, with 3 s to spare, until this point.
-        tokio::time::pause();
+        until_queued(&cache, 1).await;
+        freeze_clock_until_leader_deadline();
         let leader = leader.await.unwrap();
         assert_eq!(leader.status, Status::UnableToDetermine);
         assert!(leader.reason.contains("overall refresh bound"));
@@ -1881,13 +1914,9 @@ mod tests {
             .await;
         assert_eq!(checked.status, Status::SignedIn);
         // The leader's budget now runs out with its probe still blocked.
-        // Everything real (the probe subprocess, the marker files, the re-check) has
-        // happened. Freeze the clock now: the runtime then jumps straight to the
-        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
-        // it out. The leader cannot time out earlier, because the clock was
-        // running in real time, with 3 s to spare, until this point.
-        tokio::time::pause();
+        freeze_clock_until_leader_deadline();
         let leader = leader.await.unwrap();
+        tokio::time::resume();
         assert_eq!(
             leader.context_id, checked.context_id,
             "the timed-out, superseded leader returns the cached newer entry"
@@ -2084,13 +2113,9 @@ mod tests {
         // The leader's budget runs out with probe 1 still blocked; nothing is
         // cached for its key, so the timed-out result is cached and returned.
         t.release(3);
-        // Everything real (the probe subprocess, the marker files, the re-check) has
-        // happened. Freeze the clock now: the runtime then jumps straight to the
-        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
-        // it out. The leader cannot time out earlier, because the clock was
-        // running in real time, with 3 s to spare, until this point.
-        tokio::time::pause();
+        freeze_clock_until_leader_deadline();
         let leader = leader.await.unwrap();
+        tokio::time::resume();
         assert_eq!(leader.status, Status::UnableToDetermine);
         assert!(leader.reason.contains("overall refresh bound"));
         let later = t.cached_for_work().await;
@@ -2226,13 +2251,9 @@ mod tests {
         std::fs::write(root.join("release-first"), "x").unwrap();
         let checked = recheck.await.unwrap();
         assert_eq!(checked.status, Status::SignedIn);
-        // Everything real (the probe subprocess, the marker files, the re-check) has
-        // happened. Freeze the clock now: the runtime then jumps straight to the
-        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
-        // it out. The leader cannot time out earlier, because the clock was
-        // running in real time, with 3 s to spare, until this point.
-        tokio::time::pause();
+        freeze_clock_until_leader_deadline();
         let leader = leader.await.unwrap();
+        tokio::time::resume();
         assert_eq!(leader.status, Status::SignedIn, "{}", leader.reason);
         assert_eq!(leader.context_id, checked.context_id);
         let later = cache

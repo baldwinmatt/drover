@@ -1011,16 +1011,21 @@ fn a_cleared_conversation_is_adopted_in_place_and_survives_a_restart() {
     let id = v["run"]["id"].as_str().unwrap().to_string();
 
     write_pane_snapshot(&panes, snapshot("term_a", "sess-2", "claude")).unwrap();
-    let mut next = serde_json::Value::Null;
-    for _ in 0..150 {
-        let old = run_view(&h, &cookie, &id);
-        if let Some(n) = old["replaced_by"].as_str() {
-            assert!(old["archived_ms"].is_number(), "{old}");
-            next = run_view(&h, &cookie, n);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    let next = poll_until_every(
+        "the old run to be replaced by a new run",
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || {
+            let old = run_view(&h, &cookie, &id);
+            match old["replaced_by"].as_str() {
+                Some(n) => {
+                    assert!(old["archived_ms"].is_number(), "{old}");
+                    Ok(run_view(&h, &cookie, n))
+                }
+                None => Err(old),
+            }
+        },
+    );
     assert_eq!(next["replaces"], id.as_str(), "the old run was replaced");
     assert_eq!(next["workstream_id"], ws.as_str());
     assert_eq!(next["adopted"], true);
