@@ -1122,20 +1122,12 @@ fn fallback_tab_directory_is_rejected_before_agent_start() {
     let ws = workstream(&h, &cookie);
     let (_, response) = launch(&h, &cookie, &ws, intended.to_str().unwrap());
     let id = response["run"]["id"].as_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let run = run_view(&h, &cookie, id);
-        if run["status"] != "launching" {
-            assert_eq!(run["status"], "failed", "{run}");
-            assert!(
-                run["detail"].as_str().unwrap().contains("fallback"),
-                "{run}"
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "{run}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let run = settled_run(&h, &cookie, id);
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(
+        run["detail"].as_str().unwrap().contains("fallback"),
+        "{run}"
+    );
     assert_eq!(count(&log, "agent start"), 0);
     assert_eq!(count(&log, "tab close w1:t9"), 1);
 }
@@ -1149,32 +1141,33 @@ fn busy_shell_refusal_marks_the_run_failed() {
     let (status, response) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
     assert_eq!(status, 200, "{response}");
     let id = response["run"]["id"].as_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let run = run_view(&h, &cookie, id);
-        if run["status"] != "launching" {
-            assert_eq!(run["status"], "failed", "{run}");
-            assert!(run["detail"]
-                .as_str()
-                .unwrap()
-                .contains("not an available shell"));
-            break;
-        }
-        assert!(Instant::now() < deadline, "{run}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let run = settled_run(&h, &cookie, id);
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(run["detail"]
+        .as_str()
+        .unwrap()
+        .contains("not an available shell"));
+}
+
+/// Wait until a launching run leaves `launching`, and return that view.
+fn settled_run(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
+    poll_until_every(
+        "the run to leave launching",
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        || {
+            let run = run_view(h, cookie, id);
+            if run["status"] != "launching" {
+                Ok(run)
+            } else {
+                Err(run)
+            }
+        },
+    )
 }
 
 fn line_limit_refusal_settles(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let run = run_view(h, cookie, id);
-        if run["status"] != "launching" {
-            return run;
-        }
-        assert!(Instant::now() < deadline, "{run}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    settled_run(h, cookie, id)
 }
 
 #[test]
@@ -1447,15 +1440,14 @@ fn trust_dialog_holds_the_launch_for_the_owner_instead_of_failing_it() {
     let id = v["run"]["id"].as_str().unwrap().to_string();
 
     // The run is waiting for the owner, not failed, and its pane can be opened.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let run = loop {
+    let run = poll_until("the run to wait for the owner", || {
         let r = run_view(&h, &cookie, &id);
-        if !r["awaiting_owner"].is_null() {
-            break r;
+        if r["awaiting_owner"].is_null() {
+            Err(r)
+        } else {
+            Ok(r)
         }
-        assert!(Instant::now() < deadline, "never waited: {r}");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    });
     assert_eq!(run["status"], "launching");
     assert_eq!(run["awaiting_owner"], "trust_folder");
     assert!(
@@ -1472,15 +1464,19 @@ fn trust_dialog_holds_the_launch_for_the_owner_instead_of_failing_it() {
 
     // The owner answers in the pane; Drover notices and finishes the launch.
     std::fs::remove_file(&trust).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let run = loop {
-        let r = run_view(&h, &cookie, &id);
-        if r["status"] != "launching" {
-            break r;
-        }
-        assert!(Instant::now() < deadline, "never finished: {r}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let run = poll_until_every(
+        "the launch to finish",
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || {
+            let r = run_view(&h, &cookie, &id);
+            if r["status"] != "launching" {
+                Ok(r)
+            } else {
+                Err(r)
+            }
+        },
+    );
     assert_eq!(run["status"], "running", "{run}");
     assert!(run["awaiting_owner"].is_null());
     assert_eq!(run["detail"], "Claude Code is ready");
@@ -1512,11 +1508,14 @@ fn a_launch_waits_for_claude_to_start_after_the_trust_dialog_closes() {
         &serde_json::json!({ "cwd": dir.path().to_str().unwrap() }).to_string(),
     );
     let id = v["run"]["id"].as_str().unwrap().to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while run_view(&h, &cookie, &id)["awaiting_owner"].is_null() {
-        assert!(Instant::now() < deadline, "never waited");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until("the run to wait for the owner", || {
+        let r = run_view(&h, &cookie, &id);
+        if r["awaiting_owner"].is_null() {
+            Err(r)
+        } else {
+            Ok(())
+        }
+    });
 
     // The dialog closes but Herdr does not report Claude Code yet: keep waiting.
     write_pane_snapshot(&panes, without_agent).unwrap();
@@ -1527,15 +1526,19 @@ fn a_launch_waits_for_claude_to_start_after_the_trust_dialog_closes() {
 
     // Once Herdr reports Claude Code, the run is running.
     write_pane_snapshot(&panes, with_agent).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let run = loop {
-        let r = run_view(&h, &cookie, &id);
-        if r["status"] != "launching" {
-            break r;
-        }
-        assert!(Instant::now() < deadline, "never finished: {r}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let run = poll_until_every(
+        "the launch to finish",
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || {
+            let r = run_view(&h, &cookie, &id);
+            if r["status"] != "launching" {
+                Ok(r)
+            } else {
+                Err(r)
+            }
+        },
+    );
     assert_eq!(run["status"], "running", "{run}");
 }
 

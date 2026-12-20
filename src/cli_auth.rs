@@ -1683,6 +1683,12 @@ mod tests {
         until_exists(&root.join("started-work")).await;
         // A waiter queues on the leader's flight with a generous budget.
         let waiter = observe(cache.clone(), Duration::from_secs(20), false);
+        // Everything real (the probe subprocess, the marker files, the re-check) has
+        // happened. Freeze the clock now: the runtime then jumps straight to the
+        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
+        // it out. The leader cannot time out earlier, because the clock was
+        // running in real time, with 3 s to spare, until this point.
+        tokio::time::pause();
         let leader = leader.await.unwrap();
         assert_eq!(leader.status, Status::UnableToDetermine);
         assert!(leader.reason.contains("overall refresh bound"));
@@ -1710,6 +1716,8 @@ mod tests {
         .await
         .expect("a later call hung");
         assert_eq!(later.context_id, leader.context_id);
+        // The re-check below runs a real probe, so time runs in real time again.
+        tokio::time::resume();
         // And once the CLI answers, a re-check returns the real status.
         std::fs::write(root.join("mode"), "answer").unwrap();
         let checked = tokio::time::timeout(
@@ -1873,6 +1881,12 @@ mod tests {
             .await;
         assert_eq!(checked.status, Status::SignedIn);
         // The leader's budget now runs out with its probe still blocked.
+        // Everything real (the probe subprocess, the marker files, the re-check) has
+        // happened. Freeze the clock now: the runtime then jumps straight to the
+        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
+        // it out. The leader cannot time out earlier, because the clock was
+        // running in real time, with 3 s to spare, until this point.
+        tokio::time::pause();
         let leader = leader.await.unwrap();
         assert_eq!(
             leader.context_id, checked.context_id,
@@ -2070,6 +2084,12 @@ mod tests {
         // The leader's budget runs out with probe 1 still blocked; nothing is
         // cached for its key, so the timed-out result is cached and returned.
         t.release(3);
+        // Everything real (the probe subprocess, the marker files, the re-check) has
+        // happened. Freeze the clock now: the runtime then jumps straight to the
+        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
+        // it out. The leader cannot time out earlier, because the clock was
+        // running in real time, with 3 s to spare, until this point.
+        tokio::time::pause();
         let leader = leader.await.unwrap();
         assert_eq!(leader.status, Status::UnableToDetermine);
         assert!(leader.reason.contains("overall refresh bound"));
@@ -2206,6 +2226,12 @@ mod tests {
         std::fs::write(root.join("release-first"), "x").unwrap();
         let checked = recheck.await.unwrap();
         assert_eq!(checked.status, Status::SignedIn);
+        // Everything real (the probe subprocess, the marker files, the re-check) has
+        // happened. Freeze the clock now: the runtime then jumps straight to the
+        // leader's 3 s deadline as soon as it is idle, instead of the test waiting
+        // it out. The leader cannot time out earlier, because the clock was
+        // running in real time, with 3 s to spare, until this point.
+        tokio::time::pause();
         let leader = leader.await.unwrap();
         assert_eq!(leader.status, Status::SignedIn, "{}", leader.reason);
         assert_eq!(leader.context_id, checked.context_id);

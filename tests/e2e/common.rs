@@ -456,6 +456,100 @@ pub(crate) fn wait_for_state(what: &str, limit: Duration, mut done: impl FnMut()
     panic!("timed out waiting for {what}");
 }
 
+/// Poll `probe` until it returns `Ok`, then return that value. While it returns
+/// `Err(observed)` the loop sleeps `poll` and tries again; after `budget` it
+/// panics with `label` and the last observed value, so a timeout says what the
+/// test was waiting for and what it saw last.
+///
+/// Replaces the hand-written `deadline` + `sleep(50 ms)` loops. Waits that prove
+/// something does NOT happen (`assert_call_counts_stay`, the fixed observation
+/// windows in `launch.rs` and `maps.rs`) are deliberately left as they are: a
+/// wait for absence has no state to poll for, only a window to watch.
+pub(crate) fn poll_until_every<T, O: std::fmt::Debug>(
+    label: &str,
+    budget: Duration,
+    poll: Duration,
+    mut probe: impl FnMut() -> Result<T, O>,
+) -> T {
+    let deadline = Instant::now() + budget;
+    loop {
+        let observed = match probe() {
+            Ok(done) => return done,
+            Err(observed) => observed,
+        };
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {budget:?} waiting for {label}; last observed: {observed:?}"
+        );
+        std::thread::sleep(poll);
+    }
+}
+
+/// `poll_until_every` with the usual 10 s budget and 50 ms poll.
+pub(crate) fn poll_until<T, O: std::fmt::Debug>(
+    label: &str,
+    probe: impl FnMut() -> Result<T, O>,
+) -> T {
+    poll_until_every(
+        label,
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        probe,
+    )
+}
+
+#[cfg(test)]
+mod poll_until_tests {
+    use super::*;
+
+    #[test]
+    fn returns_the_value_once_the_probe_succeeds() {
+        let mut calls = 0;
+        let got = poll_until_every(
+            "third call",
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || {
+                calls += 1;
+                if calls == 3 {
+                    Ok(calls)
+                } else {
+                    Err(calls)
+                }
+            },
+        );
+        assert_eq!(got, 3);
+    }
+
+    #[test]
+    fn a_timeout_names_the_label_and_the_last_observed_value() {
+        let caught = std::panic::catch_unwind(|| {
+            let mut calls = 0;
+            poll_until_every::<(), _>(
+                "the widget to settle",
+                Duration::from_millis(60),
+                Duration::from_millis(5),
+                || {
+                    calls += 1;
+                    Err(format!("state-{calls}"))
+                },
+            )
+        })
+        .unwrap_err();
+        let message = caught
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("panic carries a formatted message");
+        assert!(message.contains("the widget to settle"), "{message}");
+        let last = message.rsplit("last observed: ").next().unwrap();
+        assert!(last.starts_with("\"state-"), "{message}");
+        assert_ne!(
+            last, "\"state-1\"",
+            "reports the last value, not the first: {message}"
+        );
+    }
+}
+
 pub(crate) fn failed_start_stderr(command: &mut Command, description: &str) -> String {
     let path = tempfile::NamedTempFile::new().unwrap();
     let mut child = ChildGuard(
@@ -682,8 +776,7 @@ pub(crate) fn launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_
     }
     let id = v["run"]["id"].as_str().unwrap().to_string();
     assert_eq!(v["run"]["status"], "launching");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    v["run"] = poll_until("the launch to finish", || {
         let (_, _, b) = req(
             h.port,
             "GET",
@@ -701,12 +794,12 @@ pub(crate) fn launch(h: &Hub, cookie: &str, ws: &str, cwd: &str) -> (u16, serde_
             .unwrap()
             .clone();
         if run["status"] != "launching" {
-            v["run"] = run;
-            return (st, v);
+            Ok(run)
+        } else {
+            Err(run)
         }
-        assert!(Instant::now() < deadline, "launch never finished");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    });
+    (st, v)
 }
 
 pub(crate) fn run_view(h: &Hub, cookie: &str, id: &str) -> serde_json::Value {
@@ -831,14 +924,13 @@ pub(crate) fn questions(h: &Hub, cookie: &str) -> serde_json::Value {
 }
 
 pub(crate) fn wait_for_question(h: &Hub, cookie: &str) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(q) = questions(h, cookie).as_array().unwrap().first() {
-            return q.clone();
+    poll_until("a question to arrive", || {
+        let all = questions(h, cookie);
+        match all.as_array().unwrap().first() {
+            Some(q) => Ok(q.clone()),
+            None => Err(all),
         }
-        assert!(Instant::now() < deadline, "question never arrived");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    })
 }
 
 /// Observe for more than two 2-second monitor/wake cycles. A one-shot read
