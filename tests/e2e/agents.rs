@@ -1855,12 +1855,21 @@ fn the_hub_log_never_holds_question_answer_prompt_or_token_text() {
         .0,
         200
     );
-    let until = Instant::now() + Duration::from_secs(15);
-    while get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"][0]["health_code"].is_null()
-    {
-        assert!(Instant::now() < until, "the watch never reported health");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    poll_until_every(
+        "the watch to report health",
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || {
+            let health = get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"][0]
+                ["health_code"]
+                .clone();
+            if health.is_null() {
+                Err(health)
+            } else {
+                Ok(())
+            }
+        },
+    );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let ws = workstream(&h, &cookie);
     let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
