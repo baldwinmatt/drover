@@ -498,58 +498,6 @@ pub(crate) fn poll_until<T, O: std::fmt::Debug>(
     )
 }
 
-#[cfg(test)]
-mod poll_until_tests {
-    use super::*;
-
-    #[test]
-    fn returns_the_value_once_the_probe_succeeds() {
-        let mut calls = 0;
-        let got = poll_until_every(
-            "third call",
-            Duration::from_secs(5),
-            Duration::from_millis(1),
-            || {
-                calls += 1;
-                if calls == 3 {
-                    Ok(calls)
-                } else {
-                    Err(calls)
-                }
-            },
-        );
-        assert_eq!(got, 3);
-    }
-
-    #[test]
-    fn a_timeout_names_the_label_and_the_last_observed_value() {
-        let caught = std::panic::catch_unwind(|| {
-            let mut calls = 0;
-            poll_until_every::<(), _>(
-                "the widget to settle",
-                Duration::from_millis(60),
-                Duration::from_millis(5),
-                || {
-                    calls += 1;
-                    Err(format!("state-{calls}"))
-                },
-            )
-        })
-        .unwrap_err();
-        let message = caught
-            .downcast_ref::<String>()
-            .cloned()
-            .expect("panic carries a formatted message");
-        assert!(message.contains("the widget to settle"), "{message}");
-        let last = message.rsplit("last observed: ").next().unwrap();
-        assert!(last.starts_with("\"state-"), "{message}");
-        assert_ne!(
-            last, "\"state-1\"",
-            "reports the last value, not the first: {message}"
-        );
-    }
-}
-
 pub(crate) fn failed_start_stderr(command: &mut Command, description: &str) -> String {
     let path = tempfile::NamedTempFile::new().unwrap();
     let mut child = ChildGuard(
@@ -960,4 +908,56 @@ pub(crate) fn write_pane_snapshot(
     staged.write_all(bytes.as_ref())?;
     staged.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod poll_until_tests {
+    use super::*;
+
+    #[test]
+    fn returns_the_value_once_the_probe_succeeds() {
+        let mut calls = 0;
+        let got = poll_until_every(
+            "third call",
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            || {
+                calls += 1;
+                if calls == 3 {
+                    Ok(calls)
+                } else {
+                    Err(calls)
+                }
+            },
+        );
+        assert_eq!(got, 3);
+    }
+
+    #[test]
+    fn a_timeout_names_the_label_and_the_last_observed_value() {
+        let caught = std::panic::catch_unwind(|| {
+            let mut calls = 0;
+            poll_until_every::<(), _>(
+                "the widget to settle",
+                Duration::from_millis(60),
+                Duration::from_millis(5),
+                || {
+                    calls += 1;
+                    Err(format!("state-{calls}"))
+                },
+            )
+        })
+        .unwrap_err();
+        let message = caught
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("panic carries a formatted message");
+        assert!(message.contains("the widget to settle"), "{message}");
+        let last = message.rsplit("last observed: ").next().unwrap();
+        assert!(last.starts_with("\"state-"), "{message}");
+        assert_ne!(
+            last, "\"state-1\"",
+            "reports the last value, not the first: {message}"
+        );
+    }
 }
