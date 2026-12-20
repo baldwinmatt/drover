@@ -1120,6 +1120,8 @@ pub struct Store {
     /// workflows, and `state.json` stops carrying them.
     registry: Option<crate::registry::RegistryHandle>,
     committed: StateData,
+    /// In memory only: which GitHub watch health log lines were already written.
+    watch_log_gate: crate::ledger::WatchLogGate,
     /// In memory only: set while the last state write landed but its directory
     /// sync failed. Cleared by the next write whose sync succeeds.
     durability_warning: Option<String>,
@@ -1260,6 +1262,7 @@ impl Store {
             durability_warning: None,
             wake_typed_ms: Default::default(),
             committed: data.clone(),
+            watch_log_gate: Default::default(),
             history_deleted: Default::default(),
             data,
         };
@@ -1400,7 +1403,12 @@ impl Store {
         }
         // Log only what was written: a failed save logs nothing and its retry logs
         // the transition once.
-        for event in crate::ledger::watch_health_log_events(&self.committed, &self.data) {
+        for event in crate::ledger::watch_health_log_events(
+            &self.committed,
+            &self.data,
+            &mut self.watch_log_gate,
+            now_ms(),
+        ) {
             event.emit();
         }
         self.committed = self.data.clone();

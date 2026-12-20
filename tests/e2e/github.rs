@@ -292,10 +292,13 @@ fn github_watch_health_reports_fixed_codes_and_logs_transitions_not_the_ledger()
         let card = watch(&h, &cookie);
         assert!(card["health_code"].is_null(), "{name} recovery: {card}");
         assert!(card["error"].is_null(), "{name} recovery: {card}");
-        if current != Some(code) {
+        // A failure code already logged stays out of the log for 15 minutes, with its recovery.
+        if current == Some(code) {
+            expected.push("ok".into());
+        } else if !expected.iter().any(|logged| logged == code) {
             expected.push(code.to_string());
+            expected.push("ok".into());
         }
-        expected.push("ok".into());
         current = None;
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);

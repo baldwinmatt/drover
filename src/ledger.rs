@@ -1391,12 +1391,46 @@ pub(crate) fn tombstones(path: &Path) -> Result<BTreeSet<String>> {
     read_with_count(path).map(|read| read.deleted)
 }
 
+/// A watch's failure code is logged again only after this long, so a watch that
+/// flaps between failing and healthy writes one failure and one recovery line per
+/// window instead of one pair per poll.
+const WATCH_LOG_REPEAT_MS: u64 = 15 * 60 * 1000;
+
+/// In memory only: what the hub log already says about each watch.
+#[derive(Default)]
+pub(crate) struct WatchLogGate {
+    failed_at: std::collections::BTreeMap<(String, &'static str), u64>,
+    unrecovered: BTreeSet<String>,
+}
+
+impl WatchLogGate {
+    /// Whether a transition to `code` (`ok` for a recovery) is written. A
+    /// recovery is written only for a failure that was.
+    fn admit(&mut self, watch_id: &str, code: &'static str, now_ms: u64) -> bool {
+        if code == "ok" {
+            return self.unrecovered.remove(watch_id);
+        }
+        self.failed_at
+            .retain(|_, at| now_ms.saturating_sub(*at) < WATCH_LOG_REPEAT_MS);
+        let key = (watch_id.to_owned(), code);
+        if self.failed_at.contains_key(&key) {
+            return false;
+        }
+        self.failed_at.insert(key, now_ms);
+        self.unrecovered.insert(watch_id.to_owned());
+        true
+    }
+}
+
 /// One log event per watch health transition, with the fixed code (`ok` when the
 /// watch recovered) and the project and watch IDs; never provider text. Transient
-/// health is operational noise, so it goes to the hub log and not the ledger.
+/// health is operational noise, so it goes to the hub log and not the ledger, and
+/// the `gate` keeps a flapping watch from filling it.
 pub(crate) fn watch_health_log_events<'a>(
     old: &StateData,
     new: &'a StateData,
+    gate: &mut WatchLogGate,
+    now_ms: u64,
 ) -> Vec<crate::log::Event<'a>> {
     use crate::log::{Event, Level};
     let mut events = Vec::new();
@@ -1411,6 +1445,9 @@ pub(crate) fn watch_health_log_events<'a>(
             Some(code) => (Level::Warn, code.as_str()),
             None => (Level::Info, "ok"),
         };
+        if !gate.admit(&watch.id, code, now_ms) {
+            continue;
+        }
         events.push(
             Event::new(level, "github_watch_health")
                 .code(code)
@@ -1491,13 +1528,16 @@ mod tests {
     }
 
     #[test]
-    fn a_flapping_watch_logs_one_fixed_code_line_per_failure_and_recovery_with_no_provider_text() {
+    fn a_flapping_watch_logs_one_fixed_code_line_per_failure_and_recovery_per_window_with_no_provider_text(
+    ) {
         let secret = "HOSTILE_PROVIDER_BODY <script> token=abc";
         let (_dir, _s, pairs) = flapping_watch(secret);
         let log_dir = tempfile::tempdir().unwrap();
         let logger = crate::log::Logger::new(log_dir.path(), crate::log::MAX_BYTES);
-        for (old, new) in &pairs {
-            for event in watch_health_log_events(old, new) {
+        let mut gate = WatchLogGate::default();
+        for (step, (old, new)) in pairs.iter().enumerate() {
+            let now_ms = step as u64 * 60_000;
+            for event in watch_health_log_events(old, new, &mut gate, now_ms) {
                 logger.write(&event);
             }
         }
@@ -1507,8 +1547,9 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         let code = |c: &str| lines.iter().filter(|l| l["code"] == c).count();
-        assert_eq!(code("rate_limited"), 10, "{text}");
-        assert_eq!(code("ok"), 10, "{text}");
+        // Twenty minutes of one-minute polls cross one 15 minute window.
+        assert_eq!(code("rate_limited"), 2, "{text}");
+        assert_eq!(code("ok"), 2, "{text}");
         assert!(lines.iter().all(|l| l["event"] == "github_watch_health"));
         assert!(lines
             .iter()
