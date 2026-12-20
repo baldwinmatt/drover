@@ -28,6 +28,15 @@ pub struct RepositoryWatch {
     pub health_code: Option<HealthCode>,
     #[serde(default)]
     pub health_since_ms: Option<u64>,
+    /// Failing checks in a row, counted up to `PERSISTENT_FAILED_CHECKS` so a long
+    /// outage does not rewrite the state on every poll.
+    #[serde(default)]
+    pub failed_checks_in_a_row: u8,
+    /// When the unbroken run of failing checks began. Unlike `health_since_ms` it
+    /// survives a change of failure code, so a watch that alternates between
+    /// self-clearing codes still ages toward the owner's queue.
+    #[serde(default)]
+    pub failing_since_ms: Option<u64>,
     /// Whether a token is configured for the repository owner. Never the token.
     #[serde(default)]
     pub credential_configured: bool,
@@ -138,6 +147,11 @@ pub struct WatchIdentity {
     pub repository: String,
     pub owner_login: String,
 }
+/// A failure that can clear itself (rate limit, network, timeout) reaches the
+/// attention queue only after this many failing checks in a row and 15 minutes;
+/// `watchNeedsOwner` in `src/ui/script-state.js` applies the rule with both.
+pub const PERSISTENT_FAILED_CHECKS: u8 = 3;
+
 impl RepositoryWatch {
     pub fn identity(&self) -> WatchIdentity {
         WatchIdentity {
@@ -153,6 +167,16 @@ impl RepositoryWatch {
             self.health_since_ms = Some(now_ms());
         }
         self.health_code = check.code;
+        self.failed_checks_in_a_row = if check.code.is_some() {
+            (self.failed_checks_in_a_row + 1).min(PERSISTENT_FAILED_CHECKS)
+        } else {
+            0
+        };
+        self.failing_since_ms = match (check.code, self.failing_since_ms) {
+            (Some(_), Some(since)) => Some(since),
+            (Some(_), None) => Some(now_ms()),
+            (None, _) => None,
+        };
         if let Some(credential) = check.credential_configured {
             self.credential_configured = credential;
         }
@@ -1081,6 +1105,8 @@ impl Store {
                     error: None,
                     health_code: None,
                     health_since_ms: None,
+                    failed_checks_in_a_row: 0,
+failing_since_ms: None,
                     credential_configured: false,
                     checks_unavailable: false,
                 });
@@ -2328,6 +2354,54 @@ mod tests {
         assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
     }
 
+    fn blank_watch() -> RepositoryWatch {
+        RepositoryWatch {
+            id: "watch_x".into(),
+            project_id: "prj".into(),
+            repository: "example/repo".into(),
+            owner_login: "owner".into(),
+            last_sync_ms: None,
+            last_success_ms: None,
+            baselined_artifacts: BTreeSet::new(),
+            check_baselines: BTreeMap::new(),
+            error: None,
+            health_code: None,
+            health_since_ms: None,
+            failed_checks_in_a_row: 0,
+            failing_since_ms: None,
+            credential_configured: false,
+            checks_unavailable: false,
+        }
+    }
+
+    #[test]
+    fn failing_checks_in_a_row_stop_counting_at_the_threshold_and_reset_on_recovery() {
+        let mut watch = blank_watch();
+        let counts: Vec<u8> = (0..5)
+            .map(|_| {
+                watch.apply_check(&WatchCheck::failed(HealthCode::RateLimited));
+                watch.failed_checks_in_a_row
+            })
+            .collect();
+        assert_eq!(counts, [1, 2, 3, 3, 3]);
+        watch.apply_check(&WatchCheck::healthy());
+        assert_eq!(watch.failed_checks_in_a_row, 0);
+    }
+
+    #[test]
+    fn a_failing_streak_keeps_its_start_across_codes_and_ends_on_recovery() {
+        let mut watch = blank_watch();
+        watch.apply_check(&WatchCheck::failed(HealthCode::Timeout));
+        let began = watch
+            .failing_since_ms
+            .expect("a failing check starts the streak");
+        watch.failing_since_ms = Some(began - 1_000);
+        watch.apply_check(&WatchCheck::failed(HealthCode::Transport));
+        assert_eq!(watch.failing_since_ms, Some(began - 1_000));
+        watch.apply_check(&WatchCheck::healthy());
+        assert_eq!(watch.failing_since_ms, None);
+    }
+
     /// Synthetic proof: every typed code, with and without a configured
     /// credential, then recovery. Tokens are injected; loopback never gets one.
     #[tokio::test]
@@ -2377,21 +2451,7 @@ mod tests {
                 },
                 session: Default::default(),
             };
-            let watch = RepositoryWatch {
-                id: "watch_x".into(),
-                project_id: "prj".into(),
-                repository: "example/repo".into(),
-                owner_login: "owner".into(),
-                last_sync_ms: None,
-                last_success_ms: None,
-                baselined_artifacts: BTreeSet::new(),
-                check_baselines: BTreeMap::new(),
-                error: None,
-                health_code: None,
-                health_since_ms: None,
-                credential_configured: false,
-                checks_unavailable: false,
-            };
+            let watch = blank_watch();
             (github, watch)
         };
         let reset = (now_ms() / 1000 + 3600).to_string();

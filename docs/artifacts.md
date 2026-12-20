@@ -69,6 +69,8 @@ Public repositories work without a token, subject to GitHub rate limits. For pri
 
 Use a separate token for each GitHub resource owner and select only the needed repositories in GitHub.
 
+A watch that cannot work without your help (no credential, a rejected or underprivileged credential, an inaccessible or moved repository, a configuration error) raises a **GitHub watch** item in **Needs you** at once. A failure that can clear itself (rate limited, transport, timeout) raises it only after 3 failing checks in a row and 15 minutes. The item clears when the watch checks successfully again or you stop watching it, and **Ack** hides it until the watch's condition changes. It is not written to the ledger.
+
 To set up private access (the same steps appear under **? GitHub setup help** beside the watch form):
 
 1. In GitHub, create a fine-grained personal access token. Set the resource owner to the repository's owner (the account or organization in the URL).

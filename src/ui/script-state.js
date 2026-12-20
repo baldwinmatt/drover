@@ -301,6 +301,10 @@ async function changePriority(step) {
 
 // Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
 // is confirmed), and native requests (with Open pane when this mode cannot address them). Oldest first.
+// A failure that clears itself (rate limit, network, timeout) is the owner's only after 3 failing
+// checks in a row and 15 minutes; any other health code is at once. `PERSISTENT_FAILED_CHECKS` in src/github.rs caps the count.
+const SELF_CLEARING_WATCH_FAILURES = ['rate_limited','transport','timeout'];
+const watchNeedsOwner = w => !!w.health_code && (!SELF_CLEARING_WATCH_FAILURES.includes(w.health_code) || (w.failed_checks_in_a_row >= 3 && Date.now() - (w.failing_since_ms ?? w.health_since_ms) >= 15*60*1000));
 const uncertainInputIds = r => [...(r.launch_prompt_outcome==='delivery_unknown'?['initial_task']:[]),...(r.trust_decision?.outcome==='delivery_unknown'?['trust:'+r.trust_decision.request_id]:[])].sort();
 const unacknowledgedInputs = r => uncertainInputIds(r).filter(id=>!(r.delivery_acknowledgements??[]).includes(id));
 function allNeeds() {
@@ -325,6 +329,7 @@ function allNeeds() {
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
   for (const h of D.hosts) if (h.warning) items.push({ id: "h:" + h.id, kind: "host", host: h, ms: h.down_since_ms || 0 });
   for(const a of D.artifact_data?.attention ?? []) if(a.active && !a.acknowledged_ms) items.push({id:'artifact-attention:'+a.id,kind:'artifact',attention:a,artifact:artifactOf(a.artifact_id),run:a.run_id ? runOf(a.run_id) : null,project_id:a.project_id,workstream_id:a.workstream_id,ms:a.created_ms});
+  for(const w of D.artifact_data?.watches ?? []) if(watchNeedsOwner(w)) items.push({id:'ghwatch:'+w.id,kind:'github_watch',watch:w,project_id:w.project_id,ms:w.failing_since_ms ?? w.health_since_ms ?? 0});
   return items.filter(n => n.kind==='host' || (!n.run?.archived_ms && !scopeIsArchived(n.workstream_id ?? n.run?.workstream_id,n.project_id)));
 }
 const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.workstream_id ? wsOf(n.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
@@ -336,15 +341,15 @@ const isAcked = n => D.queueAcks && Object.hasOwn(D.queueAcks,n.id) && D.queueAc
 const queue = (items) => needs(items).filter(n => !isAcked(n));
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run || n.workstream_id) {const id=n.run?.workstream_id ?? n.workstream_id;c[id]=(c[id]||0)+1;} return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
-const KIND = { finished:'Finished', reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map' };
+const KIND = { finished:'Finished', reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map', github_watch:'GitHub watch' };
 // Red = broken, amber = a choice is waiting, blue = FYI.
-const NEED_TONE = { reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', saved:'info', finished:'info' };
+const NEED_TONE = { reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', github_watch:'warn', saved:'info', finished:'info' };
 const needTone = n => n.kind === 'map' ? (n.map.unavailable ? 'bad' : 'info') : n.kind === 'host' ? (!n.host || n.host.state === 'unreachable' || n.host.state === 'identity_mismatch' ? 'bad' : 'warn') : NEED_TONE[n.kind] ?? 'warn';
 const worstTone = items => items.some(n => needTone(n) === 'bad') ? 'bad' : items.some(n => needTone(n) === 'warn') ? 'warn' : items.length ? 'info' : 'muted';
 // `reported` clears when `completion_needs_attention` turns false: a new verified success report,
 // a resume (which resets the outcome) or archiving the run; there is no separate acknowledgement.
 const CLEARS_DEFAULT = 'it is resolved or you act on it';
-const CLEARS = { finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
+const CLEARS = { github_watch:'the watch checks successfully again, or you stop watching it', finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;

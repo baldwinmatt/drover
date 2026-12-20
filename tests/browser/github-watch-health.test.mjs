@@ -45,12 +45,20 @@ try {
  let card=await page.$eval('[data-watch-card]',e=>e.textContent);
  assert(card.includes('No GitHub credential is configured'),card);assert(card.includes('Credential configured for example: no'),card);assert(!card.includes('RAW_BODY_SECRET'));
  assert.equal(await page.$eval('[data-credential-configured]',e=>e.dataset.credentialConfigured),'false');
- // Persistent failure stays card-only.
- assert.equal(await page.evaluate(()=>D.artifact_data.attention.length),0);
- assert(!(await page.$eval('#workspace-attention',e=>e.textContent)).includes('example/private'));
+ // A failure that cannot clear itself is in the queue at once, with its own panel.
+ await page.waitForFunction(()=>allNeeds().some(n=>n.kind==='github_watch'));
+ assert.equal(await page.evaluate(()=>D.artifact_data.attention.length),0,'the watch is not a pull request attention item');
+ assert((await page.$eval('#workspace-attention',e=>e.textContent)).includes('example/private'));
+ await page.evaluate(()=>{sel=allNeeds().find(n=>n.kind==='github_watch').id;render();});
+ await page.waitForSelector('[data-sel="proj:p"].lnk');assert((await page.$eval('#detail',e=>e.textContent)).includes('No GitHub credential is configured'));
+ // A failure that clears itself waits for 3 failing checks in a row and 15 minutes.
+ const waits=await page.evaluate(()=>{const w=D.artifact_data.watches[0],keep={...w},wait=Date.now()-16*60*1000;const asks=fields=>{Object.assign(w,{health_code:'rate_limited',health_since_ms:wait,failing_since_ms:wait,failed_checks_in_a_row:3},fields);return allNeeds().some(n=>n.kind==='github_watch');};
+  const result={full:asks({}),fewChecks:asks({failed_checks_in_a_row:2}),recent:asks({health_since_ms:Date.now()-60*1000,failing_since_ms:Date.now()-60*1000}),flapping:asks({health_code:'timeout',health_since_ms:Date.now()-60*1000}),transport:asks({health_code:'transport'}),timeout:asks({health_code:'timeout'})};Object.assign(w,keep);return result;});
+ assert.deepEqual(waits,{full:true,fewChecks:false,recent:false,flapping:true,transport:true,timeout:true});
  // Recovery on "Refresh GitHub".
- status=200;await activate(page,'[data-refresh-github]');
+ status=200;await activate(page,'#rail [data-sel="proj:p"]');await activate(page,'[data-refresh-github]');
  await page.waitForFunction(()=>!document.querySelector('[data-health-code]'));
+ assert.equal(await page.evaluate(()=>allNeeds().some(n=>n.kind==='github_watch')),false,'recovery clears the queue item');
  card=await page.$eval('[data-watch-card]',e=>e.textContent);assert(!card.includes('No GitHub credential'),card);
  assert.deepEqual(errors,[]);
  console.log('github-watch-health: synthetic OK');

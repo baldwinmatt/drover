@@ -11,7 +11,7 @@ function detail() {
   else if(t==='fin'&&runOf(id)) h=runPanel(runOf(id));
   else if (t === 't') { const n = needs().find(x => x.id === sel); h = n ? needPanel(n) : runOf(id) ? runPanel(runOf(id)) : ''; }
   else if (t === 'h' && hostOf(id)) h = hostPanel(hostOf(id));
-  else if(t==='artifact-attention') {const n=allNeeds().find(n=>n.id===sel);h=n ? needPanel(n) : '<p>This attention item is cleared.</p>';}
+  else if(t==='artifact-attention'||t==='ghwatch') {const n=allNeeds().find(n=>n.id===sel);h=n ? needPanel(n) : '<p>This attention item is cleared.</p>';}
   else if (t === 'artifact' && artifactOf(id)) h = `<h2>Artifact</h2>${artifactCard(artifactOf(id),null)}`;
   else if (t === 'map' && mapOf(id)) h=mapPanel(mapOf(id));
   else if (t === 'map-decision') {const [mid,num]=id.split(':');if(mapOf(mid)) h=mapPanel(mapOf(mid),Number(num));}

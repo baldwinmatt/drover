@@ -141,6 +141,7 @@ function localHostPanel() {
 function needPanel(n) {
   if(n.kind==='map') return mapPanel(n.map);
   if(n.kind==='host') return n.host ? hostPanel(n.host) : localHostPanel();
+  if(n.kind==='github_watch') return `<h2>GitHub watch</h2><div class="crumb">${lnk('proj:'+n.project_id,proj(n.project_id)?.name ?? n.project_id)}</div><div class="card warn"><strong>${esc(n.watch.repository)}</strong><p data-health-code="${esc(n.watch.health_code)}">${esc(n.watch.error ?? n.watch.health_code)}</p><p class="muted">Failing since ${esc(ago(n.watch.failing_since_ms ?? n.watch.health_since_ms))} ago. Open the project's GitHub observation to fix the setup or stop watching.</p></div>`;
   if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null)}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
   const r = n.run;
   if (['finished','reported','control','trust','native','uncertain'].includes(n.kind)) return runPanel(r);
