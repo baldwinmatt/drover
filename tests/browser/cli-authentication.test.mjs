@@ -1,6 +1,6 @@
 // Ticket26: owned synthetic status CLIs + actual hub/Chrome, no upstream CLI/model.
 import puppeteer from 'puppeteer-core';
-import {activate,setValue} from './actions.mjs';
+import {activate,clickStable,setValue} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
 import {guardRequest} from './request-interception.mjs';
 import {startSyntheticHub} from './synthetic-hub.mjs';
@@ -148,12 +148,13 @@ try {
  // 01/02 (launch click and focus). Real clicks; every assertion is on an observable outcome.
  {const runs=()=>writes.filter(w=>w==='/api/workstreams/w/runs').length,settled=()=>page.waitForFunction(()=>actionBusy.size===0,{timeout:15000}),btn='[data-launch="w"] button',gone=()=>page.waitForFunction(()=>!document.querySelector('#authentication-confirmation'));
   await gone();
-  const realClick=async sel=>{const at=await page.$eval(sel,e=>{const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};});await page.mouse.click(at.x,at.y);};
+  // A launch click while a refresh or action is still in flight is refused with a busy notice, so wait for the state the click depends on.
+  const idle=()=>page.waitForFunction(()=>refreshing===0&&actionBusy.size===0,{timeout:15000});
   const until=async(f,what)=>{for(let i=0;!f();i++){assert(i<200,what);await new Promise(r=>setTimeout(r,25));}};
   const onLaunchButton=()=>page.evaluate(()=>document.activeElement?.closest('form[data-launch="w"]')!==null&&document.activeElement.tagName==='BUTTON');
   // The refresh after Cancel is held open (releaseFirst) while Launch is clicked again.
   // 01: that click starts the launch (a POST is sent and the dialog reopens); it is not dropped.
-  let before=runs();await realClick(btn);
+  let before=runs();await clickStable(page,btn);
   await page.waitForFunction(()=>document.querySelector('#authentication-confirmation'),{timeout:8000});
   assert.equal(runs(),before+1,'a Launch click during the post-Cancel refresh sends the launch');
   assert.equal(await page.evaluate(()=>lastLaunchOrigin),'w');
@@ -174,10 +175,10 @@ try {
   await page.evaluate(async()=>{render();await refresh(true);});
   assert(await page.evaluate(()=>!document.activeElement?.closest('form[data-launch]')),'render and refresh do not pull focus back to the launch button after a dead-space click');
   // 01 (unknown outcome): a lost launch reply keeps the key held; a second click sends no second POST and the notice stays until the action ends.
-  abortRuns=true;const releaseUnknown=holdOverview();before=runs();await realClick(btn);
+  abortRuns=true;const releaseUnknown=holdOverview();before=runs();await clickStable(page,btn);
   await until(()=>runs()>before,'the first launch POST was sent');
   await page.waitForFunction(()=>actionBusy.has('launch:w')&&refreshing>0);
-  await realClick(btn);
+  await clickStable(page,btn);
   await page.waitForFunction(()=>/Still finishing the previous request/.test(document.getElementById('banner').textContent),{timeout:3000});
   await page.evaluate(()=>render());
   assert.match(await page.$eval('#banner',e=>e.textContent),/Still finishing the previous request/,'the busy notice persists across render until the action ends');
@@ -190,8 +191,9 @@ try {
   await page.waitForFunction(()=>/Outcome unknown/.test(document.getElementById('banner').textContent),{timeout:8000});
   assert.equal(runs(),before+1,'still exactly one launch POST');
   abortRuns=false;await settled();
+  await idle();
   // 02 (fallback): when the opener and its launch form are gone, focus lands on the detail pane, with tabindex only while it holds focus.
-  await realClick(btn);await page.waitForSelector('#authentication-confirmation');
+  await clickStable(page,btn);await page.waitForSelector('#authentication-confirmation');
   await page.evaluate(()=>document.querySelector('form[data-launch="w"]').remove());
   await activate(page,'[data-authentication-cancel]');await gone();
   assert(await page.evaluate(()=>document.activeElement===document.getElementById('detail')&&document.activeElement.getAttribute('tabindex')==='-1'),'focus falls back to the detail pane');
@@ -199,8 +201,8 @@ try {
   assert.equal(await page.$eval('#detail',e=>e.hasAttribute('tabindex')),false,'the transient tabindex is removed on blur');
   await settled();
   // The fallback leaves no tabindex or blur listener behind when #detail cannot take focus (hidden, as in the phone list layout).
-  await page.evaluate(()=>go('ws:w'));await page.waitForSelector(btn);
-  await realClick(btn);await page.waitForSelector('#authentication-confirmation');
+  await page.evaluate(()=>go('ws:w'));await idle();
+  await clickStable(page,btn);await page.waitForSelector('#authentication-confirmation');
   await page.evaluate(()=>{document.querySelector('form[data-launch="w"]').remove();document.getElementById('detail').style.display='none';});
   await activate(page,'[data-authentication-cancel]');await gone();
   assert.equal(await page.$eval('#detail',e=>e.hasAttribute('tabindex')),false,'a fallback that could not focus leaves no tabindex behind');
