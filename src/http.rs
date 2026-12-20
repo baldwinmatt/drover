@@ -1911,14 +1911,26 @@ mod tests {
         );
     }
 
-    /// The page assembled from `src/ui/` is byte-for-byte the single `ui.html`
-    /// it replaced (length and FNV-1a 64 hash of the unsubstituted page).
+    /// The served page is made of every file under `src/ui/` and nothing else: a
+    /// file left out of `INDEX_PARTS`, or text added to the page, changes the sum.
     #[test]
-    fn assembled_page_is_byte_identical_to_the_single_file_page() {
-        let page = index_template().as_bytes();
-        let hash = crate::lifecycle::fnv1a64(page);
-        assert_eq!(page.len(), 302321);
-        assert_eq!(hash, 0x96961d4d231eedd8);
+    fn assembled_page_holds_every_ui_source_file_and_nothing_else() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let page = index_template();
+        let mut total = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let is_source = path
+                .extension()
+                .is_some_and(|ext| ["js", "css", "html"].iter().any(|e| ext == *e));
+            if !is_source {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert!(page.contains(&source), "{} is not in the page", path.display());
+            total += source.len();
+        }
+        assert_eq!(page.len(), total);
     }
 
     #[tokio::test]

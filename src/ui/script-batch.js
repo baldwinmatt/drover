@@ -12,7 +12,7 @@ function batchTitle(map,n) {return map.snapshot?.tickets.find(t=>t.number===n)?.
 // Every row ends in exactly one of seven states. The stored state keeps its finer internal name; batchEnd names what the owner sees.
 const batchEndStates={'started':'started','already started':'already started','claim refused':'claim refused','changed since preview':'changed since preview','not started':'not started','not eligible':'not started','failed':'failed before launch','launch failed':'started','unknown outcome':'outcome unknown'};
 const batchEnd=r=>batchEndStates[r.state]??r.state;
-// These match the hub's own wording for a failed Source launch (src/daemon.rs: launch_source, fail_before_source_launch, recover_unstarted_sources).
+// These match the hub's own wording for a failed Source launch (src/daemon/sources.rs: launch_source, fail_before_source_launch, recover_unstarted_sources).
 // The suite reads a real refused claim from a running hub and checks claimRefused against it, so a rewording there fails the test here.
 const batchHubWording={claimRefused:/^Ticket claim refused/,claimUnknown:/^Ticket claim outcome unknown/,beforeHerdr:/^(Ticket claimed; no Herdr launch attempted|No Herdr attempt; nothing started|Source launch stopped before the Herdr attempt)/};
 function batchRunState(run) {
