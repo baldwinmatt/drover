@@ -218,6 +218,12 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
         "Reading the repo"
     );
 
+    // The report-status skill's one-line convention is stored and shown whole.
+    let line = "doing: wrote the failing test | next: implement it | blocked: no";
+    let (err, _) = mcp.tool("drover_report_status", serde_json::json!({"message":line}));
+    assert!(!err);
+    assert_eq!(run_view(&h, &cookie, &run_id)["reported_status"], line);
+
     // A live wait: the question appears, the owner answers, the call returns.
     let id = mcp.tool_send(
         "drover_ask_question",
