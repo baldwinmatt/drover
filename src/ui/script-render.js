@@ -100,8 +100,8 @@ function restoreReadingPosition(reading) {
     break;
   }
 }
-// The buttons of one workstream's launch form (render keeps focus on one; the authentication dialog restores it).
-const launchButtons = id => [...document.querySelectorAll('form[data-launch]')].find(f=>f.dataset.launch===id)?.querySelectorAll('button');
+// The one button of a workstream's launch form (render keeps focus on it; the authentication dialog restores it).
+const launchButton = id => [...document.querySelectorAll('form[data-launch]')].find(f=>f.dataset.launch===id)?.querySelector('button');
 let renderedSelection=null, renderedMode=null;
 function render() {
   if(pointerRenderHeld) { deferredRender = true; return; }
@@ -109,7 +109,7 @@ function render() {
   deferredHistorySections.clear();
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
   const fsel = !key && a && a.dataset && ['reading-key', 'scroll-section', 'batch-recommended', 'batch-save', 'check-batch', 'batch-review', 'batch-retry', 'ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'dismiss-question', 'confirm-question-dismissal', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'copy-forward', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer', 'service-refresh', 'service-restart', 'run-group', 'archive-run', 'restore-run', 'include-archived'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
-  const launchForm = a?.tagName==='BUTTON' ? a.closest('form[data-launch]') : null, launchFocus = launchForm ? {id:launchForm.dataset.launch,index:[...launchForm.querySelectorAll('button')].indexOf(a)} : null;
+  const launchForm = a?.tagName==='BUTTON' ? a.closest('form[data-launch]') : null, launchFocus = launchForm ? launchForm.dataset.launch : null;
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : a.closest('#workspace-attention') ? '#workspace-attention ' : '#detail ') : '';
   // A poll may replace a disclosure before its queued toggle event is delivered.
@@ -133,7 +133,7 @@ function render() {
   if(allRunsReading){const table=document.querySelector('.all-runs-scroll');if(table){table.scrollLeft=allRunsReading.left;table.scrollTop=allRunsReading.top;}}
   if(graphReading){const region=document.querySelector('.map-graph-scroll');if(region){region.scrollLeft=graphReading.left;region.scrollTop=graphReading.top;if(graphReading.node)document.querySelector(`[data-graph-node="${CSS.escape(graphReading.node)}"]`)?.focus({preventScroll:true});else if(graphReading.region)region.focus({preventScroll:true});}}
   renderedSelection=sel;renderedMode=m;
-  if(launchFocus){const buttons=launchButtons(launchFocus.id);(buttons?.[launchFocus.index]??buttons?.[0])?.focus({preventScroll:true});}
+  if(launchFocus)launchButton(launchFocus)?.focus({preventScroll:true});
   else if(historyFocus) { const section = document.querySelector(`[data-workstream-history="${CSS.escape(historyScope)}"]`);(section?.querySelector(historyFocus) || section?.querySelector('[data-history-title]'))?.focus({preventScroll:true}); }
   else if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus({preventScroll:true}); }
   if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus({preventScroll:true}); try { i.setSelectionRange(...caret); } catch {} } }

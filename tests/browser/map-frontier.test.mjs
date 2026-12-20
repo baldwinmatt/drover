@@ -113,10 +113,11 @@ try {
   // Text is escaped, not interpreted.
   assert.equal(g[4].title,'Fan <b>out</b> & "four"');assert.equal(await page.$('[data-graph-node="4"] b'),null);
   assert.match(g[5].foot,/after 02, 03, 04/);
-  // Keyboard: the scroll region and every node are tab stops, and Tab walks from node to node.
-  assert.equal(await page.$$eval('[data-graph-node]',es=>es.every(e=>e.tabIndex===0)),true);assert.equal(await page.$eval('.map-graph-scroll',e=>e.tabIndex),0);
-  await page.focus('[data-graph-node="1"]');await page.keyboard.press('Tab');
-  assert.notEqual(await page.evaluate(()=>document.activeElement.closest('[data-graph-node]')?.dataset.graphNode),'1');
+  // Keyboard: the scroll region and one node are tab stops; the arrow keys, Home and End move between nodes.
+  const tabStops=()=>page.$$eval('[data-graph-node]',es=>es.filter(e=>e.tabIndex===0).map(e=>e.dataset.graphNode));assert.deepEqual(await tabStops(),['1']);assert.equal(await page.$eval('.map-graph-scroll',e=>e.tabIndex),0);
+  const focused=()=>page.evaluate(()=>document.activeElement.dataset.graphNode);
+  await page.focus('[data-graph-node="1"]');await page.keyboard.press('ArrowDown');const second=await focused();assert.notEqual(second,'1');assert.deepEqual(await tabStops(),[second]);
+  await page.keyboard.press('ArrowUp');assert.equal(await focused(),'1');await page.keyboard.press('End');const last=await focused();assert.notEqual(last,'1');assert.deepEqual(await tabStops(),[last]);await page.keyboard.press('ArrowDown');assert.equal(await focused(),last,'the last node stays last');await page.keyboard.press('Home');assert.equal(await focused(),'1');
   // Run link: the run holding the claim, in the existing #run:<id> form. Synthetic run record; the real-run case is in planning.test.mjs.
   const link=await page.evaluate(id=>{const saved=D,m=structuredClone(mapOf(id));m.snapshot.tickets.find(t=>t.number===3).drover_claim=true;try{D={...D,planning:{...D.planning,maps:[m,...D.planning.maps.filter(x=>x.id!==id)]},runs:[{id:'run-graph-3',custom_name:'Graph agent',status:'running',agent_kind:'claude',verification:{state:'verified'},source:{kind:'map',map_id:id,ticket:3},source_request_id:'req-3'},{id:'run-graph-other',custom_name:'Other',status:'running',agent_kind:'claude',verification:{state:'verified'},source:{kind:'map',map_id:id,ticket:3},source_request_id:'req-old'}]};render();const a=document.querySelector('[data-graph-node="3"] [data-graph-run]');return {href:a?.getAttribute('href'),text:a?.textContent,label:document.querySelector('[data-graph-node="3"] .graph-label').textContent,none:document.querySelector('[data-graph-node="2"] [data-graph-run]')===null};}finally{D=saved;render();}},gmap);
   assert.deepEqual(link,{href:'#run:run-graph-3',text:'Graph agent',label:'In progress · Running',none:true});

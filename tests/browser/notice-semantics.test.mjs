@@ -103,7 +103,7 @@ try {
  assert.match(clears('reported'),/verified success|archive/i,'reported clears on a verified success report, resume or archive (completion_needs_attention)');
  assert.match(clears('saved'),/delivery/);assert.match(clears('uncertain'),/acknowledge/);assert.match(clears('question'),/answer/);
  const unknownKind=await page.evaluate(()=>attentionRow({id:'x',kind:'brand_new_kind',q:{text:'Something new'}},'attention'));
- const unknownClears=unknownKind.match(/<div class="clears">([^<]*)</)?.[1]??'';assert.match(unknownClears,/^Clears when \S/,'an unknown kind still says when it clears');assert.doesNotMatch(unknownClears,/undefined/);
+ const unknownClears=unknownKind.match(/<div class="clears">([^<]*)</)?.[1]??'';assert.match(unknownClears,/^Clears when \S/,'an unknown kind still says when it clears');assert.doesNotMatch(unknownClears,/undefined/);assert.doesNotMatch(unknownKind,/undefined/,'an unknown kind has a chip label');
  assert.equal(result.heading.startsWith('◉ Needs you · '),true,'heading text unchanged');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed',proof:'real hub and Chrome for banner behaviour; synthetic in-page data for Needs-you tones'}));

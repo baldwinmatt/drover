@@ -138,6 +138,13 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) document.activeElement.blur(); else {previewGeneration++;launchPreview=null;m = 'list'; render(); } return; }
   const row = document.activeElement.closest && document.activeElement.closest('[role=treeitem],[role=button][data-sel]');
   if (row && (e.key === 'Enter' || e.key === ' ') && document.activeElement === row) { e.preventDefault(); return go(row.dataset.sel); }
+  if (document.activeElement.classList?.contains('graph-node') && ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End'].includes(e.key)) {
+    e.preventDefault();
+    const nodes = [...document.activeElement.closest('.map-graph').querySelectorAll('.graph-node')], at = nodes.indexOf(document.activeElement);
+    const to = e.key === 'Home' ? 0 : e.key === 'End' ? nodes.length - 1 : Math.min(nodes.length - 1, Math.max(0, at + (e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1)));
+    nodes[at].tabIndex = -1; nodes[to].tabIndex = 0; graphTabStop = Number(nodes[to].dataset.graphNode); nodes[to].focus();
+    return;
+  }
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) || document.activeElement.isContentEditable || e.metaKey || e.ctrlKey || e.altKey || $('shell').hidden) return;
   if ((e.key === '[' || e.key === ']') && (rankRow = document.activeElement.closest?.('#rail .desktop-tree [data-rank-kind]'))) { e.preventDefault(); if (e.repeat) return; return moveRank(rankRow.dataset.rankKind, rankRow.dataset.sel.slice(rankRow.dataset.rankKind.length + 1), e.key === '[' ? 'up' : 'down', document.activeElement !== rankRow); }
   if ((e.key === '+' || e.key === '-') && /^(proj|ws):/.test(sel)) { e.preventDefault(); if(e.repeat) return; return changePriority(e.key === '+' ? -1 : 1); }

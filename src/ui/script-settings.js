@@ -72,7 +72,7 @@ function reviewAuthentication(value){
   const active=document.activeElement,opener=active&&active!==document.body&&active!==$('detail')?active:null,launchId=opener?opener.closest?.('[data-launch]')?.dataset.launch:lastLaunchOrigin;
   $('shell').append(dialog);dialog.showModal();const copyButton=dialog.querySelector('[data-authentication-copy]');copyButton.focus();
   // The opener may be re-rendered away while the dialog is open: fall back to that workstream's launch button, then the detail pane (tabindex only while it holds focus). Restored once; render() keeps it there.
-  const restoreFocus=()=>{let target=opener?.isConnected?opener:launchButtons(launchId)?.[0];if(launchId&&lastLaunchOrigin===launchId)lastLaunchOrigin=null;if(!target){target=$('detail');if(target){target.setAttribute('tabindex','-1');target.focus();if(document.activeElement===target)target.addEventListener('blur',()=>target.removeAttribute('tabindex'),{once:true});else target.removeAttribute('tabindex');return;}}target?.focus?.();};
+  const restoreFocus=()=>{let target=opener?.isConnected?opener:launchButton(launchId);if(launchId&&lastLaunchOrigin===launchId)lastLaunchOrigin=null;if(!target){target=$('detail');if(target){target.setAttribute('tabindex','-1');target.focus();if(document.activeElement===target)target.addEventListener('blur',()=>target.removeAttribute('tabindex'),{once:true});else target.removeAttribute('tabindex');return;}}target?.focus?.();};
   const close=()=>{invalidated=true;if(cancelAuthenticationPreview===invalidate)cancelAuthenticationPreview=null;dialog.close();dialog.remove();restoreFocus();};
   const copyStatus=dialog.querySelector('[data-authentication-copy-status]');
   copyButton.onclick=async()=>{let ok=false;copyStatus.textContent='';
