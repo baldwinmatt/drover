@@ -3,7 +3,7 @@ name: report-status
 description: Report this run's status to the owner in Drover with the one-line "doing / next / blocked" convention. Use when asked to "report status", and at start, milestones, blocking and completion of a Drover-tracked run.
 ---
 
-Report progress to the owner through the run-scoped MCP tool `drover_report_status`. If the tool is not available this session is not tracked by Drover: say so and stop; do not invent another channel.
+Report progress to the owner through the run-scoped MCP tool `drover_report_status`. If the tool is not available (an adopted pane, or a CLI without the Drover bridge), say so once, skip status reporting and carry on with the task; do not invent another channel.
 
 ## When to report
 
@@ -23,11 +23,13 @@ Report rarely, so the owner's history stays readable (a few reports per run, not
 
 - `doing:` what you are doing now, or what you have just finished.
 - `next:` the next step. Say `none` when finished.
-- `blocked:` the reason, or `no`. Leave the part out only if it adds nothing.
+- `blocked:` the reason, or `no`.
+
+Always write all three parts, using `next: none` and `blocked: no` when they do not apply.
 
 Example: `doing: wrote the failing test for tab rename | next: implement rename_live_tab | blocked: no`
 
-The tool limit is 4000 characters; aim for one or two sentences, well under it.
+The tool limit is 4000 characters; keep the line to one or two sentences, well under it.
 
 ## Done, and `completed`
 
