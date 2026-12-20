@@ -88,3 +88,11 @@ File preflight runs on the selected execution host and surfaces missing, inacces
 The agent reads the prose and accessible open comments, reports `Ready for instructions: <TL;DR>` through `drover_report_status`, and asks for direction through `drover_ask_question`. If reading fails later, it reports `Couldn't read document: <reason>` and asks for help. 
 
 Full document/comment contents stay at the source. The private run keeps its instructions and the agent's short read summary. The ledger records source links, launch outcomes and only the fixed document-read outcome `read` or `unreadable`.
+
+## Dependency graph
+
+A map page shows its tickets as a dependency graph above the frontier, claimed, blocked and resolved lists. It is drawn from the `Blocked by:` edges already in the map snapshot (`blockers` on each ticket); there is no new endpoint and no second state store. Columns are layers: tickets with no blockers come first and each ticket sits one column after its latest blocker, so fan-out, fan-in and parallel tickets line up. Solid edges lead from a resolved blocker, dashed edges from an unresolved one. The graph redraws with the page on every map refresh, without a reload.
+
+Every node carries an icon and a text label as well as its colour: Done (✓), In progress (▶, with the linked run's status), Ready (●), Needs your decision (◆), Waiting (⏸), Problem (⚠) and Missing ticket (?). The status comes from the map and its claims; the run status comes from the linked run, which Herdr verifies. A node links to the run that holds its claim as `#run:<id>` (for a ticket without a claim, its most recent linked run); a claim Drover cannot tie to a run reads "claimed outside Drover". The graph and each node are keyboard tab stops; ticket titles are escaped.
+
+A cycle (tickets that block each other, or one that blocks itself) is drawn with dotted edges and a notice names the tickets, since none of them can start. A blocker that is not in the map makes the source unreadable, so the page keeps the last valid snapshot and shows the source problem as before; if a snapshot ever names one, the graph draws a "Missing ticket" node and says so. Review and merge-gate states (in review, fixing round n, done with minors) are not shown: they are not recorded in the map.

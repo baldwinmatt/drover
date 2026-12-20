@@ -20,12 +20,75 @@ function rememberMapGroup(element) {
  try {localStorage.setItem(key,String(element.open));}catch{}
 }
 document.addEventListener('toggle',event=>rememberMapGroup(event.target),true);
+// Dependency graph: columns are layers of the map's own blocking edges (`blockers`). Positions are computed, not measured, so a refresh redraws the same picture.
+const GRAPH={W:216,H:78,COL:64,ROW:14,PAD:8};
+function mapGraphModel(tickets) {
+ const byNum=new Map(tickets.map(t=>[t.number,t]));
+ const missing=[...new Set(tickets.flatMap(t=>t.blockers).filter(n=>!byNum.has(n)))].sort((a,b)=>a-b);
+ const nodes=[...missing.map(n=>({number:n,missing:true,blockers:[]})),...tickets];
+ const deps=new Map(nodes.map(t=>[t.number,[...new Set(t.blockers)]]));
+ const layer=new Map(),left=new Set(nodes.map(t=>t.number));
+ for(let progressed=true;progressed&&left.size;) {
+  progressed=false;
+  for(const n of [...left]) {
+   const d=deps.get(n);
+   if(d.every(b=>layer.has(b))){layer.set(n,d.length?1+Math.max(...d.map(b=>layer.get(b))):0);left.delete(n);progressed=true;}
+  }
+ }
+ // What is left is a cycle or sits downstream of one. Peel away the downstream part to name the cycle itself.
+ const cyclic=new Set(left);
+ for(let peeled=true;peeled;) {
+  peeled=false;
+  for(const n of [...cyclic]) {
+   if(![...cyclic].some(m=>deps.get(m).includes(n))){cyclic.delete(n);peeled=true;}
+  }
+ }
+ const top=Math.max(-1,...layer.values());
+ for(const n of left)layer.set(n,top+1);
+ const rows=new Map(),placed=nodes.map(t=>{
+  const l=layer.get(t.number),row=rows.get(l)??0;rows.set(l,row+1);
+  return {t,layer:l,x:GRAPH.PAD+l*(GRAPH.W+GRAPH.COL),y:GRAPH.PAD+row*(GRAPH.H+GRAPH.ROW)};
+ });
+ const at=new Map(placed.map(p=>[p.t.number,p]));
+ const edges=placed.flatMap(p=>deps.get(p.t.number).map(b=>({from:at.get(b),to:p,cycle:cyclic.has(b)&&cyclic.has(p.t.number)})));
+ return {nodes:placed,edges,missing,cycle:[...cyclic].sort((a,b)=>a-b),
+  width:GRAPH.PAD*2+(Math.max(0,...layer.values())+1)*GRAPH.W+Math.max(0,...layer.values())*GRAPH.COL,
+  height:GRAPH.PAD*2+Math.max(1,...rows.values())*GRAPH.H+Math.max(0,Math.max(1,...rows.values())-1)*GRAPH.ROW};
+}
+// Every state has an icon and a text label as well as a tone; the tone is never the only signal.
+function mapGraphState(t,resolvedNumbers,run) {
+ if(t.missing)return {key:'missing',icon:'?',label:'Missing ticket',tone:'bad'};
+ if(t.status==='resolved')return {key:'done',icon:'✓',label:'Done',tone:'ok'};
+ if(t.status==='claimed'||t.claim!=null)return {key:'in-progress',icon:'▶',label:run?'In progress · '+STATUS(run):'In progress',tone:'info'};
+ if(mapTicketFrontier(t))return t.owner_decision?{key:'decision',icon:'◆',label:'Needs your decision',tone:'warn'}:{key:'ready',icon:'●',label:'Ready',tone:'ok'};
+ if(t.blockers.some(n=>n!==t.number))return {key:'waiting',icon:'⏸',label:'Waiting',tone:'muted'};
+ return {key:'problem',icon:'⚠',label:t.reason??'Problem',tone:'bad'};
+}
+function mapGraph(map,tickets) {
+ if(!tickets.length)return '';
+ const model=mapGraphModel(tickets),nn=n=>String(n).padStart(2,'0'),resolved=new Set(tickets.filter(t=>t.status==='resolved').map(t=>t.number));
+ const linked=t=>D.runs.filter(r=>{const s=r.source??r.source_preview?.source;return s?.kind==='map'&&s.map_id===map.id&&s.ticket===t.number;});
+ const holder=t=>{const runs=linked(t);return runs.find(r=>t.claim!=null&&r.source_request_id===t.claim)??(t.status==='claimed'?null:runs[runs.length-1])??null;};
+ let h=`<section data-map-graph="${esc(map.id)}"><h3>Dependency graph</h3>`;
+ if(model.missing.length)h+=`<p class="perr" data-graph-problem="missing">Missing blocker${model.missing.length===1?'':'s'}: ${model.missing.map(nn).join(', ')} ${model.missing.length===1?'is':'are'} named as a blocker but not in this map.</p>`;
+ if(model.cycle.length)h+=`<p class="perr" data-graph-problem="cycle">Dependency cycle: ticket${model.cycle.length===1?'':'s'} ${model.cycle.map(nn).join(', ')} ${model.cycle.length===1?'blocks itself':'block each other'}, so ${model.cycle.length===1?'it':'none of them'} can start until the map is fixed.</p>`;
+ h+=`<div class="map-graph-scroll" role="region" tabindex="0" aria-label="Ticket dependency graph, ${tickets.length} tickets"><div class="map-graph" style="width:${model.width}px;height:${model.height}px"><svg class="map-graph-edges" width="${model.width}" height="${model.height}" aria-hidden="true" focusable="false">`;
+ for(const e of model.edges){const x1=e.from.x+GRAPH.W,y1=e.from.y+GRAPH.H/2,x2=e.to.x,y2=e.to.y+GRAPH.H/2,dx=Math.max(24,Math.abs(x2-x1)/2);h+=`<path data-graph-edge="${e.from.t.number}-${e.to.t.number}" class="${e.cycle?'cycle':resolved.has(e.from.t.number)?'met':'open'}" d="M${x1} ${y1} C${x1+dx} ${y1} ${x2-dx} ${y2} ${x2} ${y2}"/>`;}
+ h+='</svg>';
+ for(const p of model.nodes){
+  const t=p.t,run=t.missing?null:holder(t),st=mapGraphState(t,resolved,run),after=t.blockers.length?'after '+[...new Set(t.blockers)].map(nn).join(', '):'no blockers';
+  const runPart=t.missing?'':run?`<a class="lnk" href="#run:${esc(run.id)}" data-sel="run:${esc(run.id)}" data-graph-run="${esc(run.id)}">${esc(runName(run))}</a>`:t.claim!=null?'<span class="muted">claimed outside Drover</span>':'<span class="muted">no run yet</span>';
+  h+=`<div class="graph-node" tabindex="0" data-graph-node="${t.number}" data-graph-state="${st.key}" data-tone="${st.tone}" data-reading-key="map-graph:${esc(map.id)}:${t.number}" style="left:${p.x}px;top:${p.y}px;width:${GRAPH.W}px;height:${GRAPH.H}px"><div class="graph-head"><span class="graph-icon" aria-hidden="true">${st.icon}</span><strong class="graph-label">${esc(st.label)}</strong><span class="graph-num">${nn(t.number)}</span></div><div class="graph-title" title="${esc(t.missing?'Not in this map':t.title)}">${esc(t.missing?'Not in this map':t.title)}</div><div class="graph-foot"><span class="muted">${esc(after)}${t.missing?'':' ·'}</span> ${runPart}</div></div>`;
+ }
+ return h+'</div></div></section>';
+}
 function mapPanel(map,selectedTicket) {
  const snapshot=map.snapshot,progress=mapProgress(map),ws=map.default_workstream_id,tickets=progress?.tickets??[],frontier=progress?.frontier??[];
  const number=n=>String(n).padStart(2,'0');
  let h=`<div class="map-toolbar"><div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div>${map.archive?`<button class="b" data-map-lifecycle="${esc(map.id)}" data-action="restore">Restore map</button>`:`<button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="archive">Archive map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="detach">Detach map</button>`}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><dl class="kv"><dt>Status</dt><dd>${progress?`<span data-map-summary>${progress.resolved}/${progress.total} resolved · Frontier: ${frontier.length?frontier.map(t=>number(t.number)).join(', '):'none'}${map.unavailable?' · stale — last valid snapshot':''}</span><small class="muted" data-map-frontier-count> · ${frontier.length} frontier</small>`:`<span data-map-summary>${esc(mapSummaryText(map))}</span>`}</dd><dt>Workstream</dt><dd>${wsOf(ws)?lnk('ws:'+ws,wsOf(ws).name):'No available default workstream'}</dd><dt>Source map</dt><dd class="mono">${esc(map.source.host)}:${esc(map.source.path)}</dd><dt>Observed</dt><dd>${snapshot?'Last valid '+ago(snapshot.read_ms)+' ago':'Not yet read'}</dd></dl>${map.archive?`<div class="perr" data-map-archived>Archived ${ago(map.archive.at_ms)} ago. Refresh, dispatch and decisions are off, and this map is out of Needs you. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.</div>`:''}${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; ${progress?'last valid state is shown':'no valid snapshot is available'}.</div>`:''}`;
  for(const number of map.retired_numbers??[]){const rc=D.planning.reconciliations?.[map.id]?.[number];if(rc){h+=`<p data-reconcile="${number}">Ticket ${number} now reads <strong>${esc(rc.new_title)}</strong> (${esc(rc.new_path)}) but earlier work was started on <strong>${esc(rc.old_title)}</strong> (${esc(rc.old_path)}): ${plural(rc.run_ids.length,'run')} and ${plural(rc.decision_ids.length,'recorded decision')} keep that history and are not rebound. Dispatch and decisions are off for this ticket only. Review them, then <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Accept new ticket ${number}</button>.</p>`;continue;}h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;}
  if(progress&&!map.unavailable&&!map.archive&&frontier.length)h+=batchPanel(map,frontier,ws);
+ if(progress)h+=mapGraph(map,tickets);
  for(const group of progress?['frontier','claimed','blocked','resolved']:[]) {
  const members=tickets.filter(t=>mapTicketGroup(t)===group);
  if(group==='frontier'&&!members.length)continue;

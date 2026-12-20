@@ -192,6 +192,18 @@
   .all-runs-table .table-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .all-runs-table small { display: block; font-size: 10px; color: var(--muted); margin-top: 3px; }
   .all-runs-table .b { font-size: 10px; padding: 3px 5px; }
+  .map-graph-scroll { overflow: auto; border: 1px solid var(--line); border-radius: 6px; margin: 8px 0 16px; max-height: 70vh; }
+  .map-graph { position: relative; }
+  .map-graph-edges { position: absolute; left: 0; top: 0; pointer-events: none; }
+  .map-graph-edges path { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+  .map-graph-edges path.open { stroke-dasharray: 5 4; }
+  .map-graph-edges path.cycle { stroke: var(--bad); stroke-dasharray: 2 3; }
+  .graph-node { position: absolute; box-sizing: border-box; border: 1px solid var(--line); border-left-width: 4px; border-radius: 6px; padding: 6px 8px; background: var(--panel, var(--bg)); overflow: hidden; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+  .graph-node[data-tone="ok"] { border-left-color: var(--ok); } .graph-node[data-tone="info"] { border-left-color: var(--info); }
+  .graph-node[data-tone="warn"] { border-left-color: var(--warn); } .graph-node[data-tone="bad"] { border-left-color: var(--bad); border-style: dashed; border-left-style: solid; }
+  .graph-node[data-tone="muted"] { border-left-color: var(--muted); }
+  .graph-head { display: flex; gap: 6px; align-items: baseline; } .graph-label { flex: 1; font-size: 11px; } .graph-num { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .graph-title, .graph-foot { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .map-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 18px; }
   .map-toolbar .crumb { margin: 0 auto 0 0; }
   [data-map-ticket] { border-radius: 0; border-width: 0 0 1px; margin: 0; padding: 12px 0; }

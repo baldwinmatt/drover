@@ -92,6 +92,49 @@ try {
  await page.reload();await page.waitForSelector('[data-map-group="claimed"]');assert(await page.$eval('[data-map-group="claimed"]',e=>e.open));assert(!await page.$eval('[data-map-group="blocked"]',e=>e.open));
  mkdirSync(join(checkout,'empty/issues'),{recursive:true});writeFileSync(join(checkout,'empty/map.md'),'# Empty\n');const empty=(await api('/projects/'+project+'/maps',{host:'local',path:'empty/map.md',workstream_id:ws})).map.id;
  await page.evaluate(async id=>{await refresh(true);go('map:'+id);},empty);assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'0/0 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'empty frontier has no disclosure');assert(!await page.$eval('[data-map-group="claimed"]',e=>e.open));await open();
+ // Dependency graph from the blocking edges: fan-out (1 to 2,3,4), fan-in (2,3,4 to 5), parallel (2,3,4), a chain (5 to 6) and a cycle (7,8).
+ {
+  mkdirSync(join(checkout,'graph/issues'),{recursive:true});writeFileSync(join(checkout,'graph/map.md'),'# Graph demo\n');
+  const gt=(n,status,blockers,title,extra='')=>writeFileSync(join(checkout,`graph/issues/${String(n).padStart(2,'0')}-g.md`),`# ${title??'Graph '+n}\nType: task\nStatus: ${status}\n${blockers?'Blocked by: '+blockers+'\n':''}${extra}\n## Demo\nSynthetic.\n`);
+  gt(1,'resolved','');gt(2,'open','1');gt(3,'claimed','1',null,'Drover claim: req-3\n');gt(4,'open','1','Fan <b>out</b> & "four"');gt(5,'open','2, 3, 4');gt(6,'open','5');gt(7,'open','8');gt(8,'open','7');
+  const gmap=(await api('/projects/'+project+'/maps',{host:'local',path:'graph/map.md',workstream_id:ws})).map.id;
+  await page.evaluate(async id=>{await refresh(true);go('map:'+id);},gmap);await page.waitForSelector('[data-map-graph]');
+  const nodes=()=>page.$$eval('[data-graph-node]',es=>Object.fromEntries(es.map(e=>[e.dataset.graphNode,{state:e.dataset.graphState,left:parseInt(e.style.left),top:parseInt(e.style.top),label:e.querySelector('.graph-label').textContent,icon:e.querySelector('.graph-icon').textContent,title:e.querySelector('.graph-title').textContent,foot:e.querySelector('.graph-foot').textContent}])));
+  let g=await nodes();
+  assert.deepEqual(Object.keys(g).sort(),['1','2','3','4','5','6','7','8']);
+  assert.deepEqual(Object.fromEntries(Object.entries(g).map(([n,v])=>[n,v.state])),{1:'done',2:'ready',3:'in-progress',4:'ready',5:'waiting',6:'waiting',7:'waiting',8:'waiting'});
+  for(const v of Object.values(g)){assert(v.icon.trim()&&v.label.trim(),'every status has an icon and a text label');}
+  assert.equal(g[1].label,'Done');assert.equal(g[2].label,'Ready');assert.match(g[3].label,/^In progress/);assert.equal(g[5].label,'Waiting');
+  assert(g[1].left<g[2].left&&g[2].left===g[3].left&&g[3].left===g[4].left&&g[4].left<g[5].left&&g[5].left<g[6].left,'fan-out and fan-in layers; 2,3,4 are parallel');
+  assert.equal(new Set([g[2].top,g[3].top,g[4].top]).size,3,'parallel tickets stack in one column');
+  assert.deepEqual(await page.$$eval('[data-graph-edge]',es=>es.map(e=>e.dataset.graphEdge+(e.classList.contains('cycle')?':cycle':'')).sort()),['1-2','1-3','1-4','2-5','3-5','4-5','5-6','7-8:cycle','8-7:cycle']);
+  assert.match(await page.$eval('[data-graph-problem="cycle"]',e=>e.textContent),/Dependency cycle: tickets 07, 08 block each other/);
+  assert.equal(await page.$('[data-graph-problem="missing"]'),null);
+  // Text is escaped, not interpreted.
+  assert.equal(g[4].title,'Fan <b>out</b> & "four"');assert.equal(await page.$('[data-graph-node="4"] b'),null);
+  assert.match(g[5].foot,/after 02, 03, 04/);
+  // Keyboard: the scroll region and every node are tab stops, and Tab walks from node to node.
+  assert.equal(await page.$$eval('[data-graph-node]',es=>es.every(e=>e.tabIndex===0)),true);assert.equal(await page.$eval('.map-graph-scroll',e=>e.tabIndex),0);
+  await page.focus('[data-graph-node="1"]');await page.keyboard.press('Tab');
+  assert.notEqual(await page.evaluate(()=>document.activeElement.closest('[data-graph-node]')?.dataset.graphNode),'1');
+  // Run link: the run holding the claim, in the existing #run:<id> form. Synthetic run record; the real-run case is in planning.test.mjs.
+  const link=await page.evaluate(id=>{const saved=D;try{D={...D,runs:[{id:'run-graph-3',custom_name:'Graph agent',status:'running',agent_kind:'claude',source:{kind:'map',map_id:id,ticket:3},source_request_id:'req-3'},{id:'run-graph-other',custom_name:'Other',status:'running',agent_kind:'claude',source:{kind:'map',map_id:id,ticket:3},source_request_id:'req-old'}]};render();const a=document.querySelector('[data-graph-node="3"] [data-graph-run]');return {href:a?.getAttribute('href'),text:a?.textContent,label:document.querySelector('[data-graph-node="3"] .graph-label').textContent,none:document.querySelector('[data-graph-node="2"] [data-graph-run]')===null};}finally{D=saved;render();}},gmap);
+  assert.deepEqual(link,{href:'#run:run-graph-3',text:'Graph agent',label:'In progress · Running',none:true});
+  // Refresh without a reload redraws the graph from the new map state.
+  await page.evaluate(()=>{window.__graphNoReload=true;});
+  gt(2,'resolved','1');gt(3,'resolved','1');gt(4,'resolved','1','Fan <b>out</b> & "four"');await api('/maps/'+gmap+'/refresh',{});
+  await page.waitForFunction(()=>document.querySelector('[data-graph-node="5"]')?.dataset.graphState==='ready');
+  assert.equal(await page.evaluate(()=>window.__graphNoReload),true,'no reload');g=await nodes();assert.equal(g[5].label,'Ready');assert.equal(g[2].label,'Done');
+  if(evidence){await page.setViewport({width:1500,height:900});await (await page.$('[data-map-graph]')).screenshot({path:join(evidence,'map-graph.png')});await page.setViewport({width:800,height:600});}
+  // A blocker that is not in the map makes the source unreadable: the last valid graph stays, with the source problem shown.
+  gt(9,'open','42');await api('/maps/'+gmap+'/refresh',{});await page.waitForFunction(()=>/Source unavailable/.test(document.querySelector('#detail')?.textContent??''));
+  assert.match(await page.$eval('#detail',e=>e.textContent),/missing blocker/);assert.equal((await page.$$('[data-graph-node]')).length,8,'last valid graph is kept');
+  rmSync(join(checkout,'graph/issues/09-g.md'));await api('/maps/'+gmap+'/refresh',{});await page.waitForFunction(()=>!/Source unavailable/.test(document.querySelector('#detail')?.textContent??''));
+  // And the page itself survives a snapshot that names a missing blocker.
+  const dangling=await page.evaluate(id=>{const m=structuredClone(mapOf(id)),t=m.snapshot.tickets.map(x=>x.number===6?{...x,blockers:[5,42]}:x),box=document.createElement('div');box.innerHTML=mapGraph(m,t);return {problem:box.querySelector('[data-graph-problem="missing"]')?.textContent,node:box.querySelector('[data-graph-node="42"]')?.dataset.graphState,label:box.querySelector('[data-graph-node="42"] .graph-label')?.textContent,edge:!!box.querySelector('[data-graph-edge="42-6"]')};},gmap);
+  assert.deepEqual(dangling,{problem:'Missing blocker: 42 is named as a blocker but not in this map.',node:'missing',label:'Missing ticket',edge:true});
+  await open();
+ }
  // Failed source refresh retains exactly the valid counts and disables dispatch.
  renameSync(join(checkout,'map.md'),join(checkout,'missing.md'));await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^1\/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11 · stale/);assert.equal(await page.$('[data-source-preview]'),null);assert(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.disabled));assert.deepEqual(await mapNeeds(),{all:[{id:'map:'+map,count:null,ms:originalAge,unavailable:true}],admitted:1});assert.match(await page.$eval('#workspace-attention .qrow[data-sel="map:'+map+'"]',e=>e.textContent),/Map source problem.*frontier unverified/);if(evidence)await page.screenshot({path:join(evidence,'map-attention-source-problem.png'),fullPage:true});renameSync(join(checkout,'missing.md'),join(checkout,'map.md'));
  // New valid snapshots replace the summary, including zero and all resolved.
