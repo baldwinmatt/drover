@@ -25,7 +25,7 @@ The item swaps with its nearest neighbour in the same bucket: for a project, eve
 
 The reply is `{"ok": true, "outcomes": {...}}`. `outcomes` holds:
 
-- `status`: the history reader's marker. `ready`; `missing` when there is no ledger file (nothing is listed); `incomplete` when some ledger records could not be read, or a run event has no project or workstream ID (the readable ones are still summarised, and `message` says so).
+- `status`: the history reader's marker. `ready`; `missing` when there is no ledger file (nothing is listed); `incomplete` when some ledger records could not be read, or a run event the summary needs (launch, adoption, outcome, exit, question, artifact, push or move) inside the window has no project or workstream ID, so that run cannot be placed. The readable ones are still summarised, and `message` says which of the two happened. Other events that carry a run ID but no workstream, such as a deletion record, are not used and do not change the status.
 - `since_ms`, `until_ms`: the window, fixed once per request (`until_ms` is when the request arrived; events after it are ignored). A run is listed when the ledger has at least one event of it in the window. A `since` after `until_ms` is not an error: the list is empty, `status` is `ready`, `since_ms` equals `until_ms` and `message` says `since` is in the future.
 - `truncated`: `true` when anything below was left out to keep the reply bounded.
 - `workstreams`: one entry per workstream with `project_id`, `project_name`, `workstream_id`, `workstream_name`, `link` (`#ws:<id>`), its `runs` and `runs_cut`. At most 200 runs are listed per workstream; the newest are kept and `runs_cut` counts the older ones left out.

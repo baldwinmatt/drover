@@ -20,6 +20,18 @@ pub const BAD_SINCE: &str = "since must be a Unix timestamp in milliseconds";
 pub const MAX_RUNS_PER_WORKSTREAM: usize = 200;
 /// The most artifacts, and the most pushes, listed for one run.
 pub const MAX_ITEMS_PER_RUN: usize = 50;
+/// The event kinds the summary reads. Only these need a project and a workstream
+/// to be placed; any other event that carries a run id is not used.
+const LIFECYCLE_KINDS: [&str; 8] = [
+    "run_launched",
+    "run_adopted",
+    "run_outcome",
+    "agent_exited",
+    "question_asked",
+    "artifact_reported",
+    "push_reported",
+    "run_moved",
+];
 const MAX_REFERENCE: usize = 512;
 const MAX_SHA: usize = 64;
 const MAX_LABEL: usize = 120;
@@ -218,8 +230,8 @@ pub fn summarize(
             until_ms,
         );
     }
-    let (workstreams, truncated, unreadable) = collect(events, since_ms, until_ms);
-    let incomplete = skipped_records > 0 || unreadable;
+    let (workstreams, truncated, unplaced) = collect(events, since_ms, until_ms);
+    let incomplete = skipped_records > 0 || unplaced;
     Outcomes {
         status: if incomplete {
             HistoryStatus::Incomplete
@@ -227,7 +239,16 @@ pub fn summarize(
             HistoryStatus::Ready
         },
         message: incomplete.then(|| {
-            "Some ledger entries could not be read. Showing the readable entries.".to_string()
+            let mut parts = Vec::new();
+            if skipped_records > 0 {
+                parts.push("Some ledger entries could not be read.");
+            }
+            if unplaced {
+                parts.push(
+                    "Some run events carry no project or workstream, so those runs are not listed.",
+                );
+            }
+            format!("{} Showing the readable entries.", parts.join(" "))
         }),
         since_ms,
         until_ms,
@@ -243,7 +264,7 @@ fn collect(
     since_ms: u64,
     until_ms: u64,
 ) -> (Vec<WorkstreamOutcomes>, bool, bool) {
-    let mut unreadable = false;
+    let mut unplaced = false;
     let mut runs: BTreeMap<String, RunFacts> = BTreeMap::new();
     let mut ordered: Vec<&LedgerEvent> = events.iter().filter(|e| e.at_ms <= until_ms).collect();
     ordered.sort_by_key(|e| e.at_ms);
@@ -251,17 +272,20 @@ fn collect(
         let Some(run_id) = event.run_id.as_deref() else {
             continue;
         };
+        // Only an event the summary needs, inside the window, can make the
+        // result incomplete; every other event with a run id is just not used.
+        let needed = event.at_ms >= since_ms && LIFECYCLE_KINDS.contains(&event.kind.as_str());
         let (Some(project_id), Some(workstream_id)) =
             (event.project_id.as_deref(), event.workstream_id.as_deref())
         else {
-            unreadable = true;
+            unplaced |= needed;
             continue;
         };
         if ![run_id, project_id, workstream_id]
             .into_iter()
             .all(id_valid)
         {
-            unreadable = true;
+            unplaced |= needed;
             continue;
         }
         let facts = runs.entry(run_id.to_string()).or_insert_with(|| RunFacts {
@@ -274,8 +298,21 @@ fn collect(
             // The latest placement in the ledger wins.
             facts.project_id = project_id.into();
             facts.workstream_id = workstream_id.into();
-            facts.project_name = event.project_name.clone();
-            facts.workstream_name = event.workstream_name.clone();
+            // Names change only when the move carries a non-empty one.
+            if event
+                .project_name
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
+            {
+                facts.project_name = event.project_name.clone();
+            }
+            if event
+                .workstream_name
+                .as_deref()
+                .is_some_and(|n| !n.trim().is_empty())
+            {
+                facts.workstream_name = event.workstream_name.clone();
+            }
         } else {
             facts.project_name = facts.project_name.take().or(event.project_name.clone());
             facts.workstream_name = facts
@@ -405,7 +442,7 @@ fn collect(
         }
         out.push(workstream);
     }
-    (out, truncated, unreadable)
+    (out, truncated, unplaced)
 }
 
 #[cfg(test)]
@@ -765,5 +802,158 @@ mod tests {
         assert_eq!(busy.pushes_cut, 7, "duplicates are merged before counting");
         let small = summarize(&events[..3], 0, true, 0, 10_000);
         assert!(!small.truncated);
+    }
+
+    /// A ledger written by a real store through the run lifecycle, ending with
+    /// the deletion of the whole workstream and project: events written about a
+    /// record that no longer exists carry a run id and no workstream.
+    #[test]
+    fn a_real_stores_ledger_through_a_full_lifecycle_and_deletion_stays_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let kept = store.create_run(&ws.id, "claude", "/tmp", "none").unwrap();
+        let failed = store.create_run(&ws.id, "claude", "/tmp", "none").unwrap();
+        store
+            .name_run(&kept.id, crate::state::AgentKind::Review, Some("named"))
+            .unwrap();
+        store.report_status(&kept.id, "working").unwrap();
+        let question = store
+            .ask_question(&kept.id, "a private question", &[])
+            .unwrap();
+        store
+            .answer_question(&question.id, "a private answer")
+            .unwrap();
+        store
+            .update_run(&kept.id, |r| r.exited_ms = Some(crate::state::now_ms()))
+            .unwrap();
+        store
+            .update_run(&failed.id, |r| r.status = crate::state::RunStatus::Failed)
+            .unwrap();
+        store
+            .update_run(&kept.id, |r| r.archived_ms = Some(crate::state::now_ms()))
+            .unwrap();
+        store
+            .update_run(&kept.id, |r| r.archived_ms = None)
+            .unwrap();
+        let read = store.ledger_read().unwrap();
+        let before = summarize(&read.events, read.skipped_records, true, 0, u64::MAX);
+        assert_eq!(before.status, HistoryStatus::Ready, "{before:?}");
+        assert_eq!(before.workstreams[0].runs.len(), 2);
+        for id in [&kept.id, &failed.id] {
+            store
+                .update_run(id, |r| {
+                    r.exited_ms.get_or_insert(crate::state::now_ms());
+                    r.archived_ms = Some(crate::state::now_ms());
+                })
+                .unwrap();
+        }
+        store.data.questions[0].status = crate::state::QuestionStatus::Delivered;
+        let archive = Some(crate::lifecycle::Archive {
+            at_ms: 1,
+            action_id: "a".into(),
+            cascade: None,
+        });
+        store.data.projects[0].archive = archive.clone();
+        store.data.workstreams[0].archive = archive;
+        // Delete the project with its workstream and runs.
+        let target = crate::deletion::Target::Project(project.id.clone());
+        let preview = store
+            .data
+            .deletion_preview(&target)
+            .unwrap_or_else(|e| panic!("{e:#} {:?}", store.data.deletion_blockers(&target)));
+        let runs = store.data.deletion_runs(&target).unwrap();
+        store
+            .delete_records(&preview, &preview.confirmation, &runs)
+            .unwrap();
+        let read = store.ledger_read().unwrap();
+        let kinds: std::collections::BTreeSet<&str> =
+            read.events.iter().map(|e| e.kind.as_str()).collect();
+        let headless: Vec<&str> = read
+            .events
+            .iter()
+            .filter(|e| e.run_id.is_some() && (e.workstream_id.is_none() || e.project_id.is_none()))
+            .map(|e| e.kind.as_str())
+            .collect();
+        eprintln!("kinds {kinds:?}\nrun events without a workstream: {headless:?}");
+        let after = summarize(&read.events, read.skipped_records, true, 0, u64::MAX);
+        assert_eq!(after.status, HistoryStatus::Ready, "{headless:?} {after:?}");
+    }
+
+    #[test]
+    fn only_the_events_the_summary_needs_inside_the_window_can_make_it_incomplete() {
+        let headless = |id: &str, at: u64, kind: &str| {
+            let mut e = ev(id, at, kind, "run_x", Some("x"));
+            e.workstream_id = None;
+            e.project_id = None;
+            e
+        };
+        let base = ev("e0", 50, "run_launched", "run_a", Some("running"));
+        // Kinds the summary does not read, and needed kinds before the window.
+        let quiet = [
+            base.clone(),
+            headless("h1", 60, "owner_prompt"),
+            headless("h2", 61, "run_deleted"),
+            headless("h3", 62, "native_decision"),
+            headless("h4", 5, "question_asked"),
+        ];
+        let out = summarize(&quiet, 0, true, 10, 100);
+        assert_eq!(out.status, HistoryStatus::Ready, "{out:?}");
+        assert!(out.message.is_none());
+        // A needed kind inside the window, said truthfully.
+        let loud = [base, headless("h5", 70, "question_asked")];
+        let out = summarize(&loud, 0, true, 10, 100);
+        assert_eq!(out.status, HistoryStatus::Incomplete);
+        let message = out.message.unwrap();
+        assert!(message.contains("no project or workstream"), "{message}");
+        assert!(!message.contains("could not be read"), "{message}");
+    }
+
+    #[test]
+    fn a_move_without_names_keeps_the_names_already_stored() {
+        let mut moved = ev("m1", 50, "run_moved", "run_a", None);
+        moved.workstream_id = Some("ws_2".into());
+        moved.workstream_name = None;
+        moved.project_name = Some("  ".into());
+        let events = [
+            ev("e1", 10, "run_launched", "run_a", Some("running")),
+            moved,
+        ];
+        let out = summarize(&events, 0, true, 0, 100);
+        assert_eq!(out.workstreams[0].workstream_id, "ws_2");
+        assert_eq!(
+            out.workstreams[0].workstream_name,
+            Known(Some("Work".into()))
+        );
+        assert_eq!(out.workstreams[0].project_name, Known(Some("Proj".into())));
+    }
+
+    #[test]
+    fn the_path_and_hidden_set_taken_under_the_lock_hide_what_ledger_read_hides() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::state::Store::open(dir.path().join("state.json")).unwrap();
+        let project = store.create_project("P").unwrap();
+        let ws = store.create_workstream(&project.id, "W").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.ledger_path())
+            .unwrap();
+        for id in ["q1", "q2"] {
+            let mut event = ev(id, 100, "question_asked", "run_a", Some("x"));
+            event.project_id = Some(project.id.clone());
+            event.workstream_id = Some(ws.id.clone());
+            writeln!(file, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        }
+        store.delete_ledger_event("q2").unwrap();
+        // What the handler captures under the lock, then reads outside it.
+        let (path, deleted) = (store.ledger_path(), store.history_deletions());
+        let mut outside = crate::ledger::read_if_present(&path).unwrap().unwrap();
+        outside.events.retain(|e| !deleted.contains(&e.id));
+        let inside = store.ledger_read().unwrap();
+        let ids = |events: &[LedgerEvent]| events.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&outside.events), ids(&inside.events));
+        assert!(!ids(&outside.events).contains(&"q2".to_string()));
     }
 }
