@@ -1796,6 +1796,9 @@ mod owner_prompts {
 }
 
 // ---- Hub log: privacy and failure isolation ----
+//
+// NOTE: only `hub_start` is emitted today, so this cannot fail yet. Observability
+// slices 02 and 03 must re-run it once their events fire during this flow.
 
 /// Every line of `hub.log`, which the hub writes into its state directory.
 fn hub_log(dir: &std::path::Path) -> String {

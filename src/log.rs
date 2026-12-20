@@ -9,7 +9,8 @@
 //! Logging never fails or slows a request. A write error is swallowed and counted
 //! (reported once on stderr); the lock is a plain mutex held only for one short
 //! append and never across an await. The file rotates to `hub.log.1` at 5 MiB, one
-//! generation kept.
+//! generation kept. The logger opens the file without following symlinks, requires
+//! a regular file and sets mode 0600.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -131,8 +132,12 @@ struct Inner {
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
-/// Start the process-wide logger in `dir` (the state tier). A second call, or a
-/// directory that cannot be written, leaves logging as it was; neither is an error.
+/// Start the process-wide logger in `dir` (the state tier). Only the first
+/// directory given in a process is logged to; a later call (a second hub in the
+/// same test process) is ignored. A directory that cannot be written is not an
+/// error: writes are counted and dropped. One hub writes the log per state
+/// directory; two writers can interleave lines, though rotation never replaces
+/// `hub.log.1` with a smaller file.
 pub fn init(dir: &Path) {
     let _ = LOGGER.set(Logger::new(dir, MAX_BYTES));
 }
@@ -164,10 +169,10 @@ impl Logger {
         let line = event.line(crate::state::now_ms());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(error) = self.append(&mut inner, line.as_bytes()) {
-            inner.file = None;
-            // Count every failure, say so once.
+            // Count every failure, say so once. Never panic on a closed stderr.
             if self.errors.fetch_add(1, Ordering::Relaxed) == 0 {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "drover: log write failed ({}); logging continues without it",
                     error.kind()
                 );
@@ -175,51 +180,115 @@ impl Logger {
         }
     }
 
+    fn open(&self, inner: &mut Inner) -> std::io::Result<()> {
+        let file = open_regular(&self.dir.join(FILE), true, true)?;
+        inner.size = file.metadata()?.len();
+        inner.file = Some(file);
+        Ok(())
+    }
+
     fn append(&self, inner: &mut Inner, bytes: &[u8]) -> std::io::Result<()> {
-        if inner.file.is_none() {
-            let path = self.dir.join(FILE);
-            let file = open_private(&path)?;
-            inner.size = file.metadata()?.len();
-            inner.file = Some(file);
-        }
-        if inner.size > 0 && inner.size + bytes.len() as u64 > self.limit {
-            inner.file = None;
-            std::fs::rename(self.dir.join(FILE), self.dir.join(ROTATED))?;
-            let file = open_private(&self.dir.join(FILE))?;
-            inner.size = 0;
-            inner.file = Some(file);
+        use std::os::unix::fs::MetadataExt;
+        let path = self.dir.join(FILE);
+        // Keep writing only to the file the path still names: if another writer
+        // rotated it or it was removed, reopen rather than write through a stale
+        // handle (into `hub.log.1`, or into an unlinked file).
+        let on_disk = std::fs::symlink_metadata(&path).ok();
+        let current = match (&inner.file, &on_disk) {
+            (Some(file), Some(disk)) => {
+                let handle = file.metadata()?;
+                (handle.dev(), handle.ino()) == (disk.dev(), disk.ino())
+            }
+            _ => false,
+        };
+        if !current {
+            self.open(inner)?;
+        } else if inner.size > 0 && inner.size + bytes.len() as u64 > self.limit {
+            // Rotate only a file that is itself full; a failed rename keeps
+            // appending to the unrotated file.
+            let disk_len = on_disk.as_ref().map_or(0, |m| m.len());
+            if disk_len + bytes.len() as u64 > self.limit
+                && std::fs::rename(&path, self.dir.join(ROTATED)).is_ok()
+            {
+                self.open(inner)?;
+            } else {
+                inner.size = disk_len;
+            }
         }
         let file = inner.file.as_mut().expect("opened above");
-        file.write_all(bytes)?;
+        if let Err(error) = file.write_all(bytes) {
+            // No half line stays in the file.
+            if file.set_len(inner.size).is_err() {
+                inner.file = None;
+            }
+            return Err(error);
+        }
         inner.size += bytes.len() as u64;
         Ok(())
     }
 }
 
-fn open_private(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .create(true)
+/// Open `path` for append without following a symlink, never blocking, and only if
+/// it is a regular file. With `fix_mode` an existing file is set to 0600.
+fn open_regular(path: &Path, create: bool, fix_mode: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut options = OpenOptions::new();
+    options
         .append(true)
         .mode(0o600)
-        .open(path)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    if create {
+        options.create(true);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if fix_mode && metadata.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+static PROBES: AtomicU64 = AtomicU64::new(0);
+
+/// Removes the probe file on every path out of [`writable`].
+struct Probe(PathBuf);
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Whether the log directory accepts a create and an append, probed on a scratch
-/// file that is removed again. Log contents are never read. `None` means the
-/// directory does not exist (nothing has run there yet), which is not a fault.
+/// file with a unique name that is removed again, plus an append-mode open (no
+/// write, no create) of an existing `hub.log`. Log contents are never read.
+/// `None` means the directory does not exist (nothing has run there yet), which
+/// is not a fault.
 pub fn writable(dir: &Path) -> Option<Result<(), String>> {
+    use std::os::unix::fs::OpenOptionsExt;
     if !dir.is_dir() {
         return None;
     }
-    let probe = dir.join("hub.log.probe");
     let outcome = (|| -> std::io::Result<()> {
-        let mut file = open_private(&probe)?;
+        let name = format!(
+            "hub.log.probe.{}.{}",
+            std::process::id(),
+            PROBES.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = dir.join(name);
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        let _cleanup = Probe(path);
         file.write_all(b"\n")?;
-        std::fs::remove_file(&probe)?;
-        // An existing log must itself accept appends (opened, never read or written).
-        if dir.join(FILE).exists() {
-            open_private(&dir.join(FILE))?;
+        // An existing log must itself be a regular file that accepts appends.
+        if std::fs::symlink_metadata(dir.join(FILE)).is_ok() {
+            open_regular(&dir.join(FILE), false, false)?;
         }
         Ok(())
     })();
@@ -360,5 +429,132 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             assert!(matches!(denied, Some(Err(_))), "{denied:?}");
         }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_symlink_at_the_log_is_not_followed_and_doctor_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(FILE)).unwrap();
+        let logger = Logger::new(dir.path(), MAX_BYTES);
+        logger.write(&Event::new(Level::Info, "x"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        assert_eq!(logger.dropped(), 1);
+        assert!(matches!(writable(dir.path()), Some(Err(_))));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn an_existing_log_with_a_looser_mode_becomes_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, "{\"old\":1}\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Logger::new(dir.path(), MAX_BYTES).write(&Event::new(Level::Info, "x"));
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(lines(&path).len(), 2, "the old line is kept");
+    }
+
+    #[test]
+    fn the_probe_never_touches_another_file_and_concurrent_checks_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hub.log.probe"), "not ours").unwrap();
+        let path = dir.path().to_path_buf();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || (0..25).all(|_| writable(&path) == Some(Ok(()))))
+            })
+            .collect();
+        for thread in threads {
+            assert!(
+                thread.join().unwrap(),
+                "a concurrent check failed spuriously"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hub.log.probe")).unwrap(),
+            "not ours"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hub.log.probe"], "no probe left behind");
+    }
+
+    #[test]
+    fn a_failed_probe_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = writable(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(matches!(outcome, Some(Err(_))));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_fifo_at_the_log_path_is_reported_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probe_dir = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = sender.send(writable(&probe_dir));
+        });
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the check blocked on a FIFO");
+        assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_second_writer_never_clobbers_the_rotated_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (Logger::new(dir.path(), 300), Logger::new(dir.path(), 300));
+        a.write(&Event::new(Level::Info, "a"));
+        b.write(&Event::new(Level::Info, "b"));
+        // A rotates; B's handle now points at the rotated file.
+        while !dir.path().join(ROTATED).exists() {
+            a.write(&Event::new(Level::Info, "a"));
+        }
+        let rotated = std::fs::read(dir.path().join(ROTATED)).unwrap();
+        // B still counts its own (old) size, so it believes the file is full; the
+        // on-disk hub.log is small, so it must reopen, not rename over hub.log.1.
+        for _ in 0..3 {
+            b.write(&Event::new(Level::Info, "b"));
+        }
+        assert_eq!(std::fs::read(dir.path().join(ROTATED)).unwrap(), rotated);
+        // A's line that triggered the rotation, plus B's three.
+        assert_eq!(lines(&dir.path().join(FILE)).len(), 4);
+        assert_eq!((a.dropped(), b.dropped()), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_appending_to_the_unrotated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A non-empty directory at hub.log.1 makes the rename fail.
+        std::fs::create_dir(dir.path().join(ROTATED)).unwrap();
+        std::fs::write(dir.path().join(ROTATED).join("keep"), "x").unwrap();
+        let logger = Logger::new(dir.path(), 200);
+        for _ in 0..30 {
+            logger.write(&Event::new(Level::Info, "tick"));
+        }
+        assert_eq!(lines(&dir.path().join(FILE)).len(), 30, "no line was lost");
+        assert_eq!(logger.dropped(), 0);
     }
 }
