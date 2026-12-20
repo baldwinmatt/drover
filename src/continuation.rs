@@ -180,11 +180,6 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
                 && crate::run_controls::trusted_proof_version("claude", &id.cli_version),
             "Native resume is unverified for this CLI/major version/host"
         );
-        // Set only after the owned upstream resume demo has measured this cell.
-        ensure!(
-            CLAUDE_RESUME_MEASURED,
-            "Claude native resume has not yet been live-verified in this build"
-        );
         executable(&native)?;
         native_not_running(&native)?;
         Some(native)
@@ -206,7 +201,6 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
         },
     })
 }
-const CLAUDE_RESUME_MEASURED: bool = true;
 fn valid_session(value: &str) -> bool {
     value.len() == 36
         && value.chars().enumerate().all(|(i, c)| {
