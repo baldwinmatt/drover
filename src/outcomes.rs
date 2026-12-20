@@ -295,24 +295,28 @@ fn collect(
             ..RunFacts::default()
         });
         if event.kind == "run_moved" {
-            // The latest placement in the ledger wins.
+            // The latest placement in the ledger wins. A stored name belongs to
+            // its id: it is kept only for a move within the same project or
+            // workstream and only when the move carries no non-empty name of
+            // its own; a different id takes the event's name, `unknown` if none.
+            let usable = |name: &Option<String>| {
+                name.as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+                    .then(|| name.clone())
+                    .flatten()
+            };
+            facts.project_name = usable(&event.project_name).or_else(|| {
+                (facts.project_id == project_id)
+                    .then(|| facts.project_name.take())
+                    .flatten()
+            });
+            facts.workstream_name = usable(&event.workstream_name).or_else(|| {
+                (facts.workstream_id == workstream_id)
+                    .then(|| facts.workstream_name.take())
+                    .flatten()
+            });
             facts.project_id = project_id.into();
             facts.workstream_id = workstream_id.into();
-            // Names change only when the move carries a non-empty one.
-            if event
-                .project_name
-                .as_deref()
-                .is_some_and(|n| !n.trim().is_empty())
-            {
-                facts.project_name = event.project_name.clone();
-            }
-            if event
-                .workstream_name
-                .as_deref()
-                .is_some_and(|n| !n.trim().is_empty())
-            {
-                facts.workstream_name = event.workstream_name.clone();
-            }
         } else {
             facts.project_name = facts.project_name.take().or(event.project_name.clone());
             facts.workstream_name = facts
@@ -911,22 +915,57 @@ mod tests {
     }
 
     #[test]
-    fn a_move_without_names_keeps_the_names_already_stored() {
+    fn a_move_to_another_workstream_without_a_name_says_unknown_never_the_old_name() {
         let mut moved = ev("m1", 50, "run_moved", "run_a", None);
         moved.workstream_id = Some("ws_2".into());
         moved.workstream_name = None;
-        moved.project_name = Some("  ".into());
         let events = [
             ev("e1", 10, "run_launched", "run_a", Some("running")),
             moved,
         ];
         let out = summarize(&events, 0, true, 0, 100);
         assert_eq!(out.workstreams[0].workstream_id, "ws_2");
+        assert_eq!(out.workstreams[0].workstream_name, Known(None));
+        // The project did not change, so its stored name stays.
+        assert_eq!(out.workstreams[0].project_name, Known(Some("Proj".into())));
+        // A different project takes the event's name too.
+        let mut elsewhere = ev("m2", 60, "run_moved", "run_a", None);
+        elsewhere.project_id = Some("proj_2".into());
+        elsewhere.project_name = None;
+        let events = [
+            ev("e1", 10, "run_launched", "run_a", Some("running")),
+            elsewhere,
+        ];
+        let out = summarize(&events, 0, true, 0, 100);
+        assert_eq!(out.workstreams[0].project_id, "proj_2");
+        assert_eq!(out.workstreams[0].project_name, Known(None));
+    }
+
+    #[test]
+    fn a_move_within_the_same_workstream_keeps_its_name_and_a_named_move_renames() {
+        let mut same = ev("m1", 50, "run_moved", "run_a", None);
+        same.workstream_name = None;
+        same.project_name = Some("  ".into());
+        let events = [ev("e1", 10, "run_launched", "run_a", Some("running")), same];
+        let out = summarize(&events, 0, true, 0, 100);
+        assert_eq!(out.workstreams[0].workstream_id, "ws_1");
         assert_eq!(
             out.workstreams[0].workstream_name,
             Known(Some("Work".into()))
         );
         assert_eq!(out.workstreams[0].project_name, Known(Some("Proj".into())));
+        let mut named = ev("m2", 60, "run_moved", "run_a", None);
+        named.workstream_id = Some("ws_3".into());
+        named.workstream_name = Some("Third".into());
+        let events = [
+            ev("e1", 10, "run_launched", "run_a", Some("running")),
+            named,
+        ];
+        let out = summarize(&events, 0, true, 0, 100);
+        assert_eq!(
+            out.workstreams[0].workstream_name,
+            Known(Some("Third".into()))
+        );
     }
 
     #[test]
