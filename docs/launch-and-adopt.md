@@ -6,7 +6,12 @@ Launch: in the UI, enter an absolute working directory on a workstream, select t
 
 ## Adopt
 
-Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane Herdr reports as `claude`. Drover records the pane's terminal and agent session. A run's **Verification** column says whether the live pane still matches; only a verified run offers **Focus pane**, and the hub re-verifies before acting. A reused or vanished pane is refused, and so is a replaced one with one exception: if the owner clears the conversation (`/clear`) in an adopted or launched Claude Code pane that keeps its terminal and CLI, Drover [adopts the new conversation in place](run-controls.md#a-cleared-conversation-is-adopted-in-place). Manually adopting a pane whose recorded terminal matches an older run with a different conversation is not handled by this: the older run is replaced only by the background poll, and a manual adopt in between is refused as tracked or creates a second run (tracked as a follow-up). Otherwise a reused, replaced or vanished pane is refused, and adopting a pane that is already tracked is refused with an error naming its run; it does not open that run.
+Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane Herdr reports as `claude`. Drover records the pane's terminal and agent session.
+
+- A run's **Verification** column says whether the live pane still matches. Only a verified run offers **Focus pane**, and the hub re-verifies before acting.
+- A reused or vanished pane is refused. Adopting a pane that is already tracked is refused with an error naming its run; it does not open that run.
+- One exception to "a different conversation is refused": if the owner clears the conversation (`/clear` or a new conversation) in an adopted or launched Claude Code pane that keeps its terminal and CLI, Drover [adopts the new conversation in place](run-controls.md#a-cleared-conversation-is-adopted-in-place).
+- Not handled yet: adopting by hand a pane whose recorded terminal matches an older run with a different conversation. The background poll replaces the older run; a manual adopt before that is refused as tracked or creates a second run (follow-up: `.scratch/drover-pane-reuse/issues/02-manual-adopt-after-clear.md`).
 
 ## Questions
 

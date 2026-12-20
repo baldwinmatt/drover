@@ -1106,6 +1106,12 @@ fn check_prompt_text(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// The two runs a replaced conversation leaves: the archived one and its successor.
+pub struct Replacement {
+    pub old: Run,
+    pub new: Run,
+}
+
 pub struct Store {
     path: PathBuf,
     /// Where `ledger.jsonl` lives; beside `state.json` unless set.
@@ -2327,7 +2333,7 @@ impl Store {
         &mut self,
         old_id: &str,
         pane: &crate::herdr::Pane,
-    ) -> Result<(Run, Run)> {
+    ) -> Result<Replacement> {
         let old = self
             .data
             .runs
@@ -2370,7 +2376,10 @@ impl Store {
             this.data.unverified_archives.remove(old_id);
             this.data.runs.push(run.clone());
             this.save()?;
-            Ok((this.data.runs[i].clone(), run))
+            Ok(Replacement {
+                old: this.data.runs[i].clone(),
+                new: run,
+            })
         })
     }
 

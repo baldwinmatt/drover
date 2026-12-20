@@ -17,7 +17,7 @@ Drover's record of an agent launched or adopted into a workstream. Its history (
 An agent run created from a pane that was already running, or by replacing a run whose conversation was cleared (see **Replaced run**). It has no Drover MCP bridge reports of its own, and it offers controls only where its own process proof exists.
 
 **Replaced run**  
-A Claude Code run whose pane, terminal and CLI still match but whose pane now reports a new conversation id (the owner ran `/clear`). Drover archives it and adopts the new conversation as a new run in the same workstream and kind, linked both ways (`replaced_by` and `replaces`), in one saved change. Open questions, approvals and ticket claims stay recorded on the archived run; no map is edited. It is not an **Archive warning** flow: no owner confirmation, because that conversation can never resume.
+A Claude Code run whose pane, terminal and CLI still match but whose pane now reports a new conversation id (the owner ran `/clear` or started a new conversation). Drover archives it itself, without the **Archive warning** flow or any owner confirmation, and adopts the new conversation as a new run in the same workstream and kind, linked both ways (`replaced_by` and `replaces`), in one saved change. Open questions, approvals and ticket claims stay recorded on the archived run; no map is edited. That conversation can never resume, so nothing is asked.
 
 **Priority**  
 An owner-set rank (now, next, later, parked) on a workstream or project that orders the attention queue. Items below next stay out of the queue.

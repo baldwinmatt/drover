@@ -1,3 +1,4 @@
+use super::Observation;
 use crate::daemon::test_support::hub;
 
 fn run_with_continuation(action: &str, request: &str) -> Run {
@@ -468,7 +469,7 @@ async fn a_restored_replaced_run_is_never_replaced_twice() {
     }
     let panes = Ok(live_pane("claude", "term_a", "sess-2"));
     let current = h.recorded_run(&old.id).unwrap();
-    h.record_observation(&current, &panes, true, true)
+    h.record_observation(&current, &panes, Observation::Poll)
         .expect("polls keep working after the restore");
     observe(&h, live_pane("claude", "term_a", "sess-2"));
     assert_eq!(runs_of(&h).len(), 2, "nothing is replaced twice");
@@ -499,8 +500,143 @@ async fn a_replacement_that_cannot_happen_falls_through_to_the_ordinary_observat
     }
     let panes = Ok(live_pane("claude", "term_a", "sess-2"));
     let current = h.recorded_run(&old.id).unwrap();
-    let observed = h.record_observation(&current, &panes, true, true);
+    let observed = h.record_observation(&current, &panes, Observation::Poll);
     assert!(observed.is_ok(), "{observed:?}");
     assert_eq!(runs_of(&h).len(), 1, "no run was created");
     assert!(h.recorded_run(&old.id).unwrap().archived_ms.is_none());
+}
+
+#[tokio::test]
+async fn uncertain_input_and_unsettled_controls_do_not_block_and_stay_on_the_old_run() {
+    use crate::run_controls::{Action, Attempt, Identity, Outcome};
+    let (h, _d, old) = cleared_rig("claude");
+    h.store
+        .lock()
+        .unwrap()
+        .update_run(&old.id, |r| {
+            r.launch_prompt_outcome = Some(crate::state::InputOutcome::DeliveryUnknown);
+            r.control_actions.push(Attempt {
+                request_id: "exit-1".into(),
+                action: Action::Exit,
+                identity: Identity::of(r, "v".into()),
+                method: "/exit".into(),
+                outcome: Outcome::Uncertain,
+                at_ms: 1,
+                detail: "Unknown delivery".into(),
+                owner_confirmed_running_ms: None,
+                observed_absent_ms: None,
+            });
+        })
+        .unwrap();
+    assert!(h.recorded_run(&old.id).unwrap().controls_unsettled());
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    let runs = runs_of(&h);
+    assert_eq!(runs.len(), 2, "neither blocks the replacement");
+    let kept = runs.iter().find(|r| r.id == old.id).unwrap();
+    assert!(kept.archived_ms.is_some());
+    assert!(
+        kept.controls_unsettled(),
+        "the unsettled control stays recorded"
+    );
+    assert!(
+        kept.unacknowledged_input_ids().contains("initial_task"),
+        "the uncertain input stays recorded"
+    );
+    let new = runs.iter().find(|r| r.id != old.id).unwrap();
+    assert!(!new.controls_unsettled() && new.unacknowledged_input_ids().is_empty());
+}
+
+#[tokio::test]
+async fn exit_on_the_new_run_is_off_until_its_own_process_proof_exists() {
+    use crate::run_controls::{capability_on_platform, Action};
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    let new_id = h.recorded_run(&old.id).unwrap().replaced_by.unwrap();
+    let new = h.recorded_run(&new_id).unwrap();
+    assert!(h.control_proof(&new).is_none(), "no proof is inherited");
+    let pane = live_pane("claude", "term_a", "sess-2").remove(0);
+    for action in [Action::Exit, Action::Interrupt] {
+        let capability = capability_on_platform(&new, Some(&pane), None, action, "macos");
+        assert!(!capability.enabled, "{action:?}: {}", capability.reason);
+    }
+}
+
+#[tokio::test]
+async fn a_late_artifact_report_to_the_replaced_run_is_accepted_without_restoring_it() {
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    h.store
+        .lock()
+        .unwrap()
+        .report_artifact(
+            &old.id,
+            "late-doc",
+            crate::artifacts::ArtifactReference::Url {
+                url: "https://example.com/late".into(),
+            },
+            None,
+            "Late result",
+            false,
+        )
+        .unwrap();
+    let store = h.store.lock().unwrap();
+    assert!(
+        store
+            .data
+            .artifact_data
+            .artifacts
+            .iter()
+            .any(|a| a.title == "Late result"),
+        "the report was recorded"
+    );
+    assert!(
+        store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == old.id)
+            .unwrap()
+            .archived_ms
+            .is_some(),
+        "the run stays archived"
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_edits_no_map_file_and_leaves_the_claim_on_the_old_run() {
+    let (h, dir, old) = cleared_rig("claude");
+    let map = dir.path().join("map.md");
+    std::fs::write(&map, "# Map\nType: map\nStatus: claimed\n").unwrap();
+    let before = std::fs::read(&map).unwrap();
+    let held = crate::daemon::test_support::failed_map_run(&h, "local");
+    {
+        let mut store = h.store.lock().unwrap();
+        let (token, preview, stage) = {
+            let r = store.data.runs.iter().find(|r| r.id == held).unwrap();
+            (
+                r.source_request_id.clone(),
+                r.source_preview.clone(),
+                r.source_stage,
+            )
+        };
+        store
+            .update_run(&old.id, |r| {
+                r.source_request_id = token;
+                r.source_stage = stage;
+                r.source_preview = preview;
+                if let Some(p) = r.source_preview.as_mut() {
+                    if let crate::planning::RunSource::Map { source, .. } = &mut p.source {
+                        source.checkout = dir.path().to_str().unwrap().into();
+                        source.path = "map.md".into();
+                    }
+                }
+            })
+            .unwrap();
+    }
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    let kept = h.recorded_run(&old.id).unwrap();
+    assert!(kept.archived_ms.is_some() && kept.holds_ticket_claim());
+    assert!(!kept.claim_abandoned);
+    assert_eq!(std::fs::read(&map).unwrap(), before, "map bytes unchanged");
 }

@@ -3,6 +3,26 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+/// What an observation of a run may record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Observation {
+    /// A read-only view: never records an exit or replaces a run.
+    Read,
+    /// A control or continuation read: may record a verified exit, never a replacement.
+    RecordExit,
+    /// The monitor poll and the host attention observation: may also adopt a
+    /// cleared conversation in place.
+    Poll,
+}
+impl Observation {
+    fn may_record_exit(self) -> bool {
+        self != Self::Read
+    }
+    fn may_replace(self) -> bool {
+        self == Self::Poll
+    }
+}
+
 /// The label a live-tab rename gives the run's tab, and whether it belongs in
 /// `resume_tab_label` (the latest continuation is a resume) or `tab_label`.
 /// Decided by the latest continuation alone, so a resume label is never written
@@ -147,7 +167,7 @@ impl Hub {
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
     ) -> Result<Run> {
-        self.record_observation(expected, panes, true, false)
+        self.record_observation(expected, panes, Observation::RecordExit)
     }
     /// Read-only views reconcile approval and attention but never record an
     /// exit: a GET must not persist state that authorizes archive or disables controls.
@@ -156,14 +176,54 @@ impl Hub {
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
     ) -> Result<Run> {
-        self.record_observation(expected, panes, false, false)
+        self.record_observation(expected, panes, Observation::Read)
     }
+    /// The owner cleared the conversation in a pane Drover owns: the same pane,
+    /// terminal and CLI now run a new conversation. Archives `current` and adopts
+    /// the new one in one saved change, returning the archived run. `None` when
+    /// nothing applies, another live run already tracks the pane, or the change
+    /// failed (logged; both runs stay as they were and the ordinary observation
+    /// continues).
+    fn replace_cleared_conversation(
+        &self,
+        store: &mut Store,
+        current: &Run,
+        live: &[Pane],
+        session: &str,
+    ) -> Option<Run> {
+        if self
+            .validate_recorded_endpoint(&store.data, current)
+            .is_err()
+        {
+            return None;
+        }
+        let pane = crate::verify::cleared_conversation(current, live, session)?;
+        let tracked = store.data.runs.iter().any(|r| {
+            r.id != current.id
+                && r.archived_ms.is_none()
+                && r.exited_ms.is_none()
+                && tracks_local_pane(r, pane, &self.herdr.session)
+        });
+        if tracked {
+            return None;
+        }
+        match store.replace_conversation(&current.id, pane) {
+            Ok(replacement) => Some(replacement.old),
+            Err(error) => {
+                eprintln!(
+                    "could not adopt the cleared conversation of {}: {error:#}",
+                    current.id
+                );
+                None
+            }
+        }
+    }
+
     pub(super) fn record_observation(
         &self,
         expected: &Run,
         panes: &Result<Vec<Pane>, HerdrError>,
-        may_record_exit: bool,
-        may_replace: bool,
+        mode: Observation,
     ) -> Result<Run> {
         use crate::run_controls::Identity;
         let endpoint = self.endpoint_for_run(expected).ok();
@@ -179,40 +239,15 @@ impl Hub {
             Identity::of(&current, String::new()) == Identity::of(expected, String::new()),
             "Run identity changed during native observation"
         );
-        // The owner cleared the conversation in a pane Drover owns: the same
-        // pane, terminal and CLI now run a new conversation. Archive this run
-        // and adopt the new one in one saved change. Only an observation that
-        // may record state does this; a GET never does.
-        if may_replace {
+        if mode.may_replace() {
             if let (Some(endpoint), Ok(live)) = (&endpoint, panes) {
-                if self
-                    .validate_recorded_endpoint(&store.data, &current)
-                    .is_ok()
-                {
-                    if let Some(pane) =
-                        crate::verify::cleared_conversation(&current, live, &endpoint.session())
-                    {
-                        let tracked = store.data.runs.iter().any(|r| {
-                            r.id != current.id
-                                && r.archived_ms.is_none()
-                                && r.exited_ms.is_none()
-                                && tracks_local_pane(r, pane, &self.herdr.session)
-                        });
-                        if !tracked {
-                            // Any failure (an archived workstream, a failed save)
-                            // leaves both runs as they were and falls through to
-                            // this run's ordinary observation.
-                            match store.replace_conversation(&current.id, pane) {
-                                Ok((old, _new)) => return Ok(old),
-                                Err(error) => {
-                                    eprintln!(
-                                        "could not adopt the cleared conversation of {}: {error:#}",
-                                        current.id
-                                    );
-                                }
-                            }
-                        }
-                    }
+                if let Some(old) = self.replace_cleared_conversation(
+                    &mut store,
+                    &current,
+                    live,
+                    &endpoint.session(),
+                ) {
+                    return Ok(old);
                 }
             }
         }
@@ -230,14 +265,14 @@ impl Hub {
             .unwrap_or_default();
         let mut observation = observation;
         if observation.absent() && current.exited_ms.is_none() {
-            let confirmed = may_record_exit
+            let confirmed = mode.may_record_exit()
                 && self
                     .absences
                     .observe(&current.id, true, panes.is_ok(), crate::state::now_ms());
             if !confirmed {
                 observation.withhold_absence();
             }
-        } else if may_record_exit {
+        } else if mode.may_record_exit() {
             self.absences
                 .observe(&current.id, false, panes.is_ok(), crate::state::now_ms());
         }
@@ -286,7 +321,7 @@ impl Hub {
             .cloned()
             .collect();
         for run in runs {
-            if let Err(error) = self.record_observation(&run, panes, true, true) {
+            if let Err(error) = self.record_observation(&run, panes, Observation::Poll) {
                 eprintln!("could not save observed native state: {error:#}");
             }
         }

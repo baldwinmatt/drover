@@ -196,9 +196,8 @@ async function loadControls(id) {
 }
 // A cleared conversation: the archived run names its replacement, the new run its predecessor.
 function replacementNote(r) {
- const link=id=>runReferenceLink(id);
- if(r.replaced_by)return `<p data-conversation-replaced="${esc(r.replaced_by)}">Conversation replaced by ${link(r.replaced_by)}. This run is archived; its questions, approvals and ticket claims stay recorded here.</p>`;
- if(r.replaces)return `<p class="muted" data-replaces-run="${esc(r.replaces)}">Continues in this pane after ${link(r.replaces)} was cleared.</p>`;
+ if(r.replaced_by)return `<p data-conversation-replaced="${esc(r.replaced_by)}">Conversation replaced by ${runReferenceLink(r.replaced_by)}. This run is archived; its questions and approvals stay recorded here, and any ticket claim stays with it.</p>`;
+ if(r.replaces)return `<p class="muted" data-replaces-run="${esc(r.replaces)}">Continues in this pane after ${runReferenceLink(r.replaces)} was cleared.</p>`;
  return '';
 }
 function exitClosureNote(r) {
