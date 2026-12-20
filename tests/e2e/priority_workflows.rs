@@ -297,13 +297,14 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
         &serde_json::json!({"request_id":"confirm-first","options":options,"expected":p1["preview"]}).to_string(),
     );
     assert_eq!(first["run"]["launch"]["workflow_revision"], 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while run_view(&h, &cookie, first["run"]["id"].as_str().unwrap())["launch_prompt_outcome"]
-        != "submitted"
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until_eq(
+        "the first workflow prompt is submitted",
+        || {
+            run_view(&h, &cookie, first["run"]["id"].as_str().unwrap())["launch_prompt_outcome"]
+                .clone()
+        },
+        "submitted",
+    );
     let edited = serde_json::json!({"workflow_id":fid,"name":"Review","instructions":"Read the tests","cli":"codex","model":"gpt-5.4"});
     assert_eq!(
         post(
@@ -349,14 +350,11 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
     );
     let other_id = other["workstream"]["id"].as_str().unwrap();
     assert_eq!(post(&h,&cookie,&format!("/api/workstreams/{other_id}/workflow-runs"),&serde_json::json!({"request_id":"tampered-workstream","options":options,"expected":p2["preview"]}).to_string()).0,400);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&log)
-        .unwrap_or_default()
-        .contains("Read the tests")
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_until("the edited workflow prompt reaches Herdr", || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("Read the tests")
+    });
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains("--model sonnet"));
     assert!(calls.contains("--model gpt-5.4"));

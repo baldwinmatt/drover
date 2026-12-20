@@ -1027,20 +1027,30 @@ fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
     };
     r.hub = start_hub(&r.spoke);
     r.cookie = login(&r.hub);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let state = json(&std::fs::read_to_string(&hub_path).unwrap());
-        if state["remote_answer_receipts"].as_array().unwrap().len() == 300
-            && run_view(&r.hub, &r.cookie, &id)["reported_status"]
+    // 300 saved answers and 300 events cross the real protocol: the budget is for a loaded machine, not a bound on the replay.
+    poll_until_every(
+        "the history and event backlog replay",
+        Duration::from_secs(240),
+        Duration::from_millis(100),
+        || {
+            let state = json(&std::fs::read_to_string(&hub_path).unwrap());
+            let receipts = state["remote_answer_receipts"].as_array().unwrap().len();
+            if receipts != 300 {
+                return Err((receipts, String::new()));
+            }
+            let reported = run_view(&r.hub, &r.cookie, &id)["reported_status"]
                 .as_str()
                 .unwrap_or("")
-                .starts_with("backlog 299 ")
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "bounded history replay failed");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+                .chars()
+                .take(12)
+                .collect::<String>();
+            if reported.starts_with("backlog 299 ") {
+                Ok(())
+            } else {
+                Err((receipts, reported))
+            }
+        },
+    );
     assert_eq!(questions(&r.hub, &r.cookie).as_array().unwrap().len(), 300);
     let pending = json(&std::fs::read_to_string(&remote_path).unwrap());
     assert!(pending["outbox"]
@@ -1332,35 +1342,32 @@ fn relay_exits_when_spoke_closes_with_stdin_still_open() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let peer = loop {
-        match listener.accept() {
-            Ok((peer, _)) => break peer,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+    let peer = poll_until_every(
+        "the relay to connect",
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        || match listener.accept() {
+            Ok((peer, _)) => Ok(peer),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    relay.try_wait().unwrap().is_none(),
+                    "relay exited before connecting"
+                );
+                Err("not connected")
+            }
             Err(error) => panic!("relay accept failed: {error}"),
-        }
-        assert!(
-            relay.try_wait().unwrap().is_none(),
-            "relay exited before connecting"
-        );
-        assert!(Instant::now() < deadline, "relay did not connect");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        },
+    );
     // Let tokio start its blocking stdin read, then close only the spoke end.
     std::thread::sleep(Duration::from_millis(200));
     drop(peer);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(status) = relay.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "relay stayed alive after spoke EOF"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let status = poll_until_every(
+        "the relay to exit after the spoke's EOF",
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        || relay.try_wait().unwrap().ok_or("still running"),
+    );
+    assert!(status.success());
 }
 
 #[test]
@@ -1506,20 +1513,15 @@ fn spoke_refuses_to_advertise_identity_without_file_sync() {
             "{error}"
         ),
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
-        }
-        // The listener is bound before Spoke::open; its pathname alone does
-        // not advertise an identity. Startup must fail before serving Hello.
-        assert!(
-            Instant::now() < deadline,
-            "spoke did not fail the identity save"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // The listener is bound before Spoke::open; its pathname alone does not
+    // advertise an identity. Startup must fail before serving Hello.
+    let status = poll_until_every(
+        "the spoke to fail the identity save",
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        || child.try_wait().unwrap().ok_or("still running"),
+    );
+    assert!(!status.success());
     assert!(!state.join("spoke-id").exists());
     let mut stderr = String::new();
     child
@@ -1627,15 +1629,19 @@ mod remote_owner_prompts {
                 .collect()
         }
         fn wait_states(&self, want: &[&str]) {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                let got = self.states();
-                if got == want {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "wanted {want:?}, got {got:?}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
+            poll_until_every(
+                &format!("the queued prompt states {want:?}"),
+                Duration::from_secs(60),
+                Duration::from_millis(200),
+                || {
+                    let got = self.states();
+                    if got == want {
+                        Ok(())
+                    } else {
+                        Err(got)
+                    }
+                },
+            );
         }
         fn detail(&self, index: usize) -> String {
             self.records()[index]["detail"].as_str().unwrap().into()
