@@ -6,7 +6,7 @@ Drover enabled native Exit (and Codex Interrupt) only for the exact CLI versions
 
 ## Decision
 
-- A client is trusted when its CLI and MCP client name match a table entry **and its major version equals the entry's major**. Minor, patch and build suffixes pass. Codex's `0.x` versions all have major 0, so all of them pass, as the owner asked.
+- A client is trusted when its CLI and MCP client name match a table entry **and its major version equals the entry's major**. Minor, patch and a `-`/`+` build tail pass. A version is a plain number of at least major.minor (no leading zeros, no trailing dot) with at most one such tail and nothing else; trailing text such as `2.1.351abc` or `2.1.351 extra` is not a version. Codex's `0.x` versions all have major 0, so all of them pass, as the owner asked.
 - A different major version, a version that is not a number, or a different client name is still untrusted. The disabled reason names the version the CLI reported and the major Drover trusts.
 - The rule applies to every "is this version allowed at all" decision: the MCP client check, the process proof, Exit, Codex Interrupt, native resume admission and recognising Claude Code's `versions/<version>` executable. Launch configuration, settings and source launches had no version gate.
 - The table keeps the exact measured version as a note for the docs.
@@ -15,7 +15,7 @@ Drover enabled native Exit (and Codex Interrupt) only for the exact CLI versions
 ## What does not change
 
 - The process proof still binds the run's pane, terminal, conversation, PID, executable image and foreground group. An unproven process, a remote host, an unmeasured operating system or an adopted conversation still gets no control.
-- The proof records the version the CLI actually reported, and the checks that compare a run's identity between preview and action compare that exact text. A CLI that changes version in between is refused.
+- The proof records the version the CLI actually reported, tail included, and the checks that compare a run's identity between preview and action compare that exact text. A CLI that changes version in between is refused.
 - Interrupt stays measured for Codex only.
 
 ## Consequences

@@ -263,22 +263,38 @@ pub const VERIFIED_CLIENTS: &[VerifiedClient] = &[
     },
 ];
 
-/// The leading numeric version of `text` (`2.1.351` of `2.1.351-beta.1+x`):
-/// at least `major.minor`, digits and dots only. `None` when there is none.
-fn numeric_version(text: &str) -> Option<&str> {
+/// A reported version string, strictly: a canonical numeric core of at least
+/// `major.minor` (digits and dots, no leading zeros, no trailing dot), then
+/// nothing or a SemVer-style `-` or `+` tail of `[0-9A-Za-z.+_-]`, at most 32
+/// characters in all. Anything else (`2.1.351abc`, `2.1.x`, `2.1.351 extra`, a
+/// control character) is not a version. Returns the whole string and its major.
+fn parse_version(text: &str) -> Option<(&str, u64)> {
+    if text.len() > MAX_CLIENT_TEXT {
+        return None;
+    }
     let end = text
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(text.len());
-    let core = text[..end].trim_end_matches('.');
-    let mut parts = core.split('.');
-    let (major, minor) = (parts.next()?, parts.next()?);
-    let numbers = core.split('.').all(|p| !p.is_empty() && p.len() <= 9);
-    (!major.is_empty() && !minor.is_empty() && numbers).then_some(core)
+    let (core, tail) = text.split_at(end);
+    let parts: Vec<&str> = core.split('.').collect();
+    let canonical = parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 9 && (*p == "0" || !p.starts_with('0')));
+    let tail_ok = tail.is_empty()
+        || (tail.len() >= 2
+            && tail.starts_with(['-', '+'])
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".+_-".contains(c)));
+    (canonical && tail_ok)
+        .then(|| parts[0].parse().ok().map(|major| (text, major)))
+        .flatten()
 }
 
 /// The major version of a reported version string, or `None` when it is not one.
 pub fn version_major(text: &str) -> Option<u64> {
-    numeric_version(text)?.split('.').next()?.parse().ok()
+    parse_version(text).map(|(_, major)| major)
 }
 
 impl VerifiedClient {
@@ -297,35 +313,25 @@ pub fn trusted_proof_version(cli: &str, proof: &str) -> bool {
             && proof
                 .strip_prefix(v.proof_prefix)
                 .and_then(|rest| rest.strip_suffix(v.proof_suffix))
-                .is_some_and(|version| {
-                    numeric_version(version) == Some(version)
-                        && version_major(version) == Some(v.major)
-                })
+                .is_some_and(|version| version_major(version) == Some(v.major))
     })
 }
 
-/// Whether an executable named `name` under `claude/versions/` is a trusted
-/// Claude Code build: a bare version number of the trusted major.
-pub fn trusted_claude_build(name: &str) -> bool {
-    VERIFIED_CLIENTS.iter().any(|v| {
-        v.cli == "claude"
-            && numeric_version(name) == Some(name)
-            && version_major(name) == Some(v.major)
-    })
+/// Whether an executable named `name` under `claude/versions/` is a Claude Code
+/// build: a bare version number of any major. Identification only: whether that
+/// version is trusted is decided by [`ClientInfo::verified_version`].
+pub fn is_claude_build_name(name: &str) -> bool {
+    version_major(name).is_some()
 }
 
 impl ClientInfo {
     /// The process-proof text for this client when it is a trusted version of
     /// `cli` (same client name, trusted major), recording the version it reported.
     pub fn verified_version(&self, cli: &str) -> Option<String> {
-        let version = numeric_version(&self.version)?;
+        let (version, major) = parse_version(&self.version)?;
         VERIFIED_CLIENTS
             .iter()
-            .find(|v| {
-                v.cli == cli
-                    && v.client_name == self.name
-                    && version_major(version) == Some(v.major)
-            })
+            .find(|v| v.cli == cli && v.client_name == self.name && major == v.major)
             .map(|v| v.proof_text(version))
     }
 
@@ -356,21 +362,36 @@ impl ClientInfo {
     /// major: the version it reported, the major Drover trusts and what the owner
     /// can do now.
     pub fn unverified_reason(&self, cli: &str, action: Action) -> String {
-        let seen = self.sanitized().version;
+        let seen = self.sanitized();
         let entry = VERIFIED_CLIENTS.iter().find(|v| v.cli == cli);
         let label = entry.map_or(cli, |v| v.label);
-        let trusted = entry.map_or_else(|| "no version".to_string(), |v| format!("{}.x", v.major));
         let (off, verb) = match action {
             Action::Exit => ("Exit", "exit it"),
             Action::Interrupt => ("Interrupt", "interrupt it"),
         };
-        let reported = if seen == UNRECOGNISED {
+        let remedy = format!(
+            "Open the pane to {verb} there, or Archive the run to clear it (Archive closes nothing)."
+        );
+        // A client of another name is a name problem, whatever version it reports.
+        if let Some(v) = entry.filter(|v| v.client_name != self.name) {
+            let reported = if seen.name == UNRECOGNISED {
+                format!("{label} reported {UNRECOGNISED} as its client name")
+            } else {
+                format!("{label} reported the client name {}", seen.name)
+            };
+            return format!(
+                "{off} is off: {reported}, but Drover verified only the client name {}. {remedy}",
+                v.client_name
+            );
+        }
+        let trusted = entry.map_or_else(|| "no version".to_string(), |v| format!("{}.x", v.major));
+        let reported = if seen.version == UNRECOGNISED {
             format!("{label} reported {UNRECOGNISED}")
         } else {
-            format!("{label} reported version {seen}")
+            format!("{label} reported version {}", seen.version)
         };
         format!(
-            "{off} is off: {reported}, but Drover trusts {label} {trusted} (any minor or patch of that major version). Open the pane to {verb} there, or Archive the run to clear it (Archive closes nothing)."
+            "{off} is off: {reported}, but Drover trusts {label} {trusted} (any minor or patch of that major version). {remedy}"
         )
     }
 }
@@ -1318,9 +1339,6 @@ mod tests {
         }
     }
 
-    /// The owner trusts the major version (ADR 0011): the measured versions, a
-    /// newer minor, a newer patch with a build suffix pass; another major, a
-    /// malformed version and a different client name do not.
     /// Lifting the version allow-list leaves the consistency check alone: a
     /// process proof taken at one version never matches another version's.
     #[test]
@@ -1336,17 +1354,22 @@ mod tests {
         assert_ne!(before, Identity::of(&run, "2.9.0 (Claude Code)".into()));
     }
 
+    /// The owner trusts the major version (ADR 0011): the measured versions, a
+    /// newer minor, a newer patch with a build suffix pass; another major, a
+    /// malformed or junk-suffixed version and a different client name do not.
+    /// The proof records the version as reported, tail included.
     #[test]
     fn a_client_is_trusted_by_its_major_version_alone() {
         for (cli, name, ok, proof) in [
             ("claude", "claude-code", "2.1.336", "2.1.336 (Claude Code)"),
             ("claude", "claude-code", "2.1.351", "2.1.351 (Claude Code)"),
             ("claude", "claude-code", "2.9.0", "2.9.0 (Claude Code)"),
+            ("claude", "claude-code", "2.1", "2.1 (Claude Code)"),
             (
                 "claude",
                 "claude-code",
                 "2.1.352-beta.1+build_7",
-                "2.1.352 (Claude Code)",
+                "2.1.352-beta.1+build_7 (Claude Code)",
             ),
             ("codex", "codex-mcp-client", "0.173.0", "codex-cli 0.173.0"),
             ("codex", "codex-mcp-client", "0.177.4", "codex-cli 0.177.4"),
@@ -1361,6 +1384,11 @@ mod tests {
             );
             assert!(trusted_proof_version(cli, proof), "{proof}");
         }
+        // The reported tail is part of the identity.
+        assert_ne!(
+            client("claude-code", "2.1.352-beta.1").verified_version("claude"),
+            client("claude-code", "2.1.352").verified_version("claude")
+        );
         for (cli, name, bad) in [
             ("claude", "claude-code", "3.0.0"),
             ("claude", "claude-code", "1.9.9"),
@@ -1372,10 +1400,32 @@ mod tests {
             ("claude", "claude-code", "v2.1.0"),
             ("claude", "claude-code", ".2.1"),
             ("claude", "claude-code", "2..1"),
+            ("claude", "claude-code", "2.1."),
+            ("claude", "claude-code", "02.1"),
+            ("claude", "claude-code", "2.01"),
             ("claude", "claude-code", "99999999999999999999.1"),
+            ("claude", "claude-code", "2.1.351 (Claude Code) injected"),
+            ("claude", "claude-code", "2.1.351abc"),
+            ("claude", "claude-code", "2.1.x"),
+            ("claude", "claude-code", "2.1.351 x"),
+            ("claude", "claude-code", "2.1.351 "),
+            ("claude", "claude-code", "2.1.351\n"),
+            ("claude", "claude-code", "2.1.351\0"),
+            ("claude", "claude-code", "2.1.351-"),
+            ("claude", "claude-code", "2.1.351-beta 1"),
+            ("claude", "claude-code", "2.1.351-beta/../x"),
+            (
+                "claude",
+                "claude-code",
+                "2.1.351-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
             ("claude", "other-client", "2.1.351"),
         ] {
-            assert_eq!(client(name, bad).verified_version(cli), None, "{cli} {bad}");
+            assert_eq!(
+                client(name, bad).verified_version(cli),
+                None,
+                "{cli} {bad:?}"
+            );
         }
         assert!(!trusted_proof_version("claude", "3.0.0 (Claude Code)"));
         assert!(!trusted_proof_version("claude", "2.1.351"));
@@ -1383,10 +1433,34 @@ mod tests {
             "claude",
             "2.1.351 (Claude Code) extra"
         ));
+        assert!(!trusted_proof_version("claude", "2.1.351abc (Claude Code)"));
+        assert!(!trusted_proof_version("claude", "02.1 (Claude Code)"));
         assert!(!trusted_proof_version("claude", "codex-cli 0.173.0"));
         assert!(!trusted_proof_version("claude", "garbage (Claude Code)"));
-        assert!(trusted_claude_build("2.1.351"));
-        assert!(!trusted_claude_build("3.0.0") && !trusted_claude_build("claude"));
+        // The Claude build directory: any strict version of any major names the
+        // CLI (identification only); trust is decided from the reported version.
+        assert!(is_claude_build_name("2.1.351") && is_claude_build_name("3.0.0"));
+        assert!(!is_claude_build_name("claude") && !is_claude_build_name("2.1.351abc"));
+        assert!(!is_claude_build_name("02.1") && !is_claude_build_name("2.1."));
+    }
+
+    /// A trusted version under another client name is a name problem and says so;
+    /// an untrusted version says which major is trusted.
+    #[test]
+    fn a_wrong_client_name_is_not_explained_as_a_version_problem() {
+        let renamed = client("other-client", "2.1.351").unverified_reason("claude", Action::Exit);
+        assert!(renamed.contains("client name other-client"), "{renamed}");
+        assert!(renamed.contains("claude-code"), "{renamed}");
+        assert!(!renamed.contains("trusts"), "{renamed}");
+        let unknown =
+            client("x".repeat(40).as_str(), "2.1.351").unverified_reason("claude", Action::Exit);
+        assert!(unknown.contains("unrecognised"), "{unknown}");
+        let version = client("claude-code", "3.0.1").unverified_reason("claude", Action::Exit);
+        assert!(
+            version.contains("version 3.0.1") && version.contains("trusts Claude Code 2.x"),
+            "{version}"
+        );
+        assert!(!version.contains("client name"), "{version}");
     }
 
     /// A newer minor of the trusted major turns Exit on and Codex Interrupt on;

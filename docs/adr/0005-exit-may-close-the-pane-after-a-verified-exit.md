@@ -1,5 +1,7 @@
 # Exit may close the pane after a verified Exit
 
+Partly superseded by [ADR 0011](0011-trust-the-cli-major-version.md): the version part of the proof is now the CLI's trusted major version, not an exact version. Everything else here stands.
+
 Drover has never closed a pane. [Run controls](../run-controls.md) told the owner to close the pane in Herdr to remove the process, and the UI said "Archive never exits panes". That stays true of Archive; [ADR 0010](0010-archive-is-one-action-with-warnings.md) later made Archive one action with warnings. This ADR reverses that for one case: the native **Exit** action may close the run's Herdr pane, only after the exit is verified, and then archive the run.
 
 Decided with the owner on 2026-12-09. The sequence follows the owner's work Drover: confirm, send the CLI's own exit, wait up to 30 seconds, close the pane, archive.
