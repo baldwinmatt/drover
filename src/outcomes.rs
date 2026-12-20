@@ -16,6 +16,12 @@ pub const DAY_MS: u64 = 86_400_000;
 /// The window when `since` is not given.
 pub const DEFAULT_WINDOW_MS: u64 = 7 * DAY_MS;
 pub const BAD_SINCE: &str = "since must be a Unix timestamp in milliseconds";
+/// The most runs listed for one workstream (the newest are kept).
+pub const MAX_RUNS_PER_WORKSTREAM: usize = 200;
+/// The most artifacts, and the most pushes, listed for one run.
+pub const MAX_ITEMS_PER_RUN: usize = 50;
+const MAX_REFERENCE: usize = 512;
+const MAX_SHA: usize = 64;
 const MAX_LABEL: usize = 120;
 const MAX_ID: usize = 64;
 
@@ -88,7 +94,10 @@ pub struct RunOutcome {
     /// Questions the agent asked inside the window.
     pub owner_needed: usize,
     pub artifacts: Vec<ArtifactRef>,
+    /// Artifacts and pushes beyond [`MAX_ITEMS_PER_RUN`] that are not listed.
+    pub artifacts_cut: usize,
     pub pushes: Vec<PushRef>,
+    pub pushes_cut: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +108,8 @@ pub struct WorkstreamOutcomes {
     pub workstream_name: Known<String>,
     pub link: String,
     pub runs: Vec<RunOutcome>,
+    /// Older runs beyond [`MAX_RUNS_PER_WORKSTREAM`] that are not listed.
+    pub runs_cut: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +120,8 @@ pub struct Outcomes {
     pub message: Option<String>,
     pub since_ms: u64,
     pub until_ms: u64,
+    /// True when any run, artifact or push was left out to bound the response.
+    pub truncated: bool,
     pub workstreams: Vec<WorkstreamOutcomes>,
 }
 
@@ -118,6 +131,32 @@ fn id_valid(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
+/// A reference the response may carry: an `http(s)` URL of at most 512 bytes with
+/// no whitespace or control character. Anything else (a `javascript:` URL, a
+/// newline, 10 KB of text) is `unknown`, never truncated or cleaned into a
+/// different value.
+fn safe_reference(raw: Option<&str>) -> Known<String> {
+    Known(
+        raw.filter(|r| {
+            r.len() <= MAX_REFERENCE
+                && (r.starts_with("https://") || r.starts_with("http://"))
+                && r.len() > "https://".len()
+                && !r.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+        .map(str::to_string),
+    )
+}
+
+/// A commit id: 7 to 64 hexadecimal characters, else `unknown`.
+fn safe_sha(raw: Option<&str>) -> Known<String> {
+    Known(
+        raw.filter(|s| {
+            (7..=MAX_SHA).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(str::to_string),
+    )
 }
 
 fn label(text: &Option<String>) -> Known<String> {
@@ -157,23 +196,72 @@ pub fn summarize(
     since_ms: u64,
     until_ms: u64,
 ) -> Outcomes {
-    let mut incomplete = skipped_records > 0;
+    let empty = |status, message: &str, shown_since| Outcomes {
+        status,
+        message: Some(message.to_string()),
+        since_ms: shown_since,
+        until_ms,
+        truncated: false,
+        workstreams: Vec::new(),
+    };
+    if !ledger_exists {
+        return empty(
+            HistoryStatus::Missing,
+            "Outcomes are unavailable because the ledger is missing.",
+            since_ms.min(until_ms),
+        );
+    }
+    if since_ms > until_ms {
+        return empty(
+            HistoryStatus::Ready,
+            "since is in the future, so no run is listed.",
+            until_ms,
+        );
+    }
+    let (workstreams, truncated, unreadable) = collect(events, since_ms, until_ms);
+    let incomplete = skipped_records > 0 || unreadable;
+    Outcomes {
+        status: if incomplete {
+            HistoryStatus::Incomplete
+        } else {
+            HistoryStatus::Ready
+        },
+        message: incomplete.then(|| {
+            "Some ledger entries could not be read. Showing the readable entries.".to_string()
+        }),
+        since_ms,
+        until_ms,
+        truncated,
+        workstreams,
+    }
+}
+
+/// The runs with an event in `[since_ms, until_ms]`, grouped by workstream and
+/// bounded; whether anything was cut; whether an event was unusable.
+fn collect(
+    events: &[LedgerEvent],
+    since_ms: u64,
+    until_ms: u64,
+) -> (Vec<WorkstreamOutcomes>, bool, bool) {
+    let mut unreadable = false;
     let mut runs: BTreeMap<String, RunFacts> = BTreeMap::new();
-    let mut ordered: Vec<&LedgerEvent> = events.iter().collect();
+    let mut ordered: Vec<&LedgerEvent> = events.iter().filter(|e| e.at_ms <= until_ms).collect();
     ordered.sort_by_key(|e| e.at_ms);
     for event in ordered {
-        let (Some(run_id), Some(project_id), Some(workstream_id)) = (
-            event.run_id.as_deref(),
-            event.project_id.as_deref(),
-            event.workstream_id.as_deref(),
-        ) else {
+        let Some(run_id) = event.run_id.as_deref() else {
+            continue;
+        };
+        let (Some(project_id), Some(workstream_id)) =
+            (event.project_id.as_deref(), event.workstream_id.as_deref())
+        else {
+            unreadable = true;
             continue;
         };
         if ![run_id, project_id, workstream_id]
             .into_iter()
             .all(id_valid)
         {
-            incomplete = true;
+            unreadable = true;
             continue;
         }
         let facts = runs.entry(run_id.to_string()).or_insert_with(|| RunFacts {
@@ -182,11 +270,19 @@ pub fn summarize(
             first_ms: event.at_ms,
             ..RunFacts::default()
         });
-        facts.project_name = event.project_name.clone().or(facts.project_name.take());
-        facts.workstream_name = event
-            .workstream_name
-            .clone()
-            .or(facts.workstream_name.take());
+        if event.kind == "run_moved" {
+            // The latest placement in the ledger wins.
+            facts.project_id = project_id.into();
+            facts.workstream_id = workstream_id.into();
+            facts.project_name = event.project_name.clone();
+            facts.workstream_name = event.workstream_name.clone();
+        } else {
+            facts.project_name = facts.project_name.take().or(event.project_name.clone());
+            facts.workstream_name = facts
+                .workstream_name
+                .take()
+                .or(event.workstream_name.clone());
+        }
         if event
             .run_name
             .as_deref()
@@ -194,12 +290,14 @@ pub fn summarize(
         {
             facts.name = event.run_name.clone();
         }
-        let in_window = event.at_ms >= since_ms && event.at_ms <= until_ms;
         match event.kind.as_str() {
             "run_launched" | "run_adopted" if facts.launched_ms.is_none() => {
                 facts.launched_ms = Some(event.at_ms);
             }
-            "agent_exited" => facts.finish = Some((Finished::Exited, event.at_ms)),
+            // A failure is not undone by a later exit.
+            "agent_exited" if !matches!(facts.finish, Some((Finished::Failed, _))) => {
+                facts.finish = Some((Finished::Exited, event.at_ms));
+            }
             "run_outcome" => match event.outcome.as_deref() {
                 Some("failed") => facts.finish = Some((Finished::Failed, event.at_ms)),
                 Some("running") | Some("launching") => facts.finish = None,
@@ -207,7 +305,7 @@ pub fn summarize(
             },
             _ => {}
         }
-        if !in_window {
+        if event.at_ms < since_ms {
             continue;
         }
         facts.in_window = true;
@@ -221,78 +319,93 @@ pub fn summarize(
                         .or_insert_with(|| event.reference.clone());
                 }
             }
-            "push_reported" => facts.pushes.push(PushRef {
-                reference: Known(event.reference.clone()),
-                sha: Known(event.push.as_ref().and_then(|p| p.sha.clone())),
-            }),
+            "push_reported" => {
+                let push = PushRef {
+                    reference: safe_reference(event.reference.as_deref()),
+                    sha: safe_sha(event.push.as_ref().and_then(|p| p.sha.as_deref())),
+                };
+                // The same push reported twice counts once.
+                let same = |other: &PushRef| match (&push.reference.0, &push.sha.0) {
+                    (Some(reference), _) => other.reference.0.as_ref() == Some(reference),
+                    (None, Some(sha)) => {
+                        other.reference.0.is_none() && other.sha.0.as_ref() == Some(sha)
+                    }
+                    (None, None) => false,
+                };
+                if !facts.pushes.iter().any(same) {
+                    facts.pushes.push(push);
+                }
+            }
             _ => {}
         }
     }
-    let mut by_workstream: BTreeMap<(String, String), WorkstreamOutcomes> = BTreeMap::new();
-    let mut included: Vec<(&String, &RunFacts)> =
-        runs.iter().filter(|(_, f)| f.in_window).collect();
-    included.sort_by_key(|(id, f)| (f.launched_ms.unwrap_or(f.first_ms), (*id).clone()));
-    for (run_id, facts) in included {
-        let workstream = by_workstream
+    let mut by_workstream: BTreeMap<(String, String), Vec<(&String, &RunFacts)>> = BTreeMap::new();
+    for (run_id, facts) in runs.iter().filter(|(_, f)| f.in_window) {
+        by_workstream
             .entry((facts.project_id.clone(), facts.workstream_id.clone()))
-            .or_insert_with(|| WorkstreamOutcomes {
-                project_id: facts.project_id.clone(),
-                project_name: label(&facts.project_name),
-                workstream_id: facts.workstream_id.clone(),
-                workstream_name: label(&facts.workstream_name),
-                link: format!("#ws:{}", facts.workstream_id),
-                runs: Vec::new(),
+            .or_default()
+            .push((run_id, facts));
+    }
+    let mut truncated = false;
+    let mut out = Vec::new();
+    for ((project_id, workstream_id), mut members) in by_workstream {
+        members.sort_by_key(|(id, f)| (f.launched_ms.unwrap_or(f.first_ms), (*id).clone()));
+        let runs_cut = members.len().saturating_sub(MAX_RUNS_PER_WORKSTREAM);
+        truncated |= runs_cut > 0;
+        let members = members.split_off(runs_cut);
+        let newest = members.last().map(|(_, f)| *f);
+        let mut workstream = WorkstreamOutcomes {
+            project_id,
+            project_name: label(&newest.and_then(|f| f.project_name.clone())),
+            workstream_id: workstream_id.clone(),
+            workstream_name: label(&newest.and_then(|f| f.workstream_name.clone())),
+            link: format!("#ws:{workstream_id}"),
+            runs: Vec::new(),
+            runs_cut,
+        };
+        for (run_id, facts) in members {
+            let (finished, finished_ms) = match facts.finish {
+                Some((finished, at)) => (finished, Some(at)),
+                None => (Finished::Unknown, None),
+            };
+            let duration = match (finished, facts.launched_ms, finished_ms) {
+                (Finished::Exited, Some(start), Some(end)) if end >= start => Some(end - start),
+                _ => None,
+            };
+            let artifacts_cut = facts.artifacts.len().saturating_sub(MAX_ITEMS_PER_RUN);
+            let pushes_cut = facts.pushes.len().saturating_sub(MAX_ITEMS_PER_RUN);
+            truncated |= artifacts_cut > 0 || pushes_cut > 0;
+            workstream.runs.push(RunOutcome {
+                run_id: run_id.clone(),
+                link: format!("#run:{run_id}"),
+                run_name: label(&facts.name),
+                launched_ms: Known(facts.launched_ms),
+                finished,
+                finished_ms: Known(finished_ms),
+                duration_ms: Known(duration),
+                owner_needed: facts.questions,
+                artifacts: facts
+                    .artifacts
+                    .iter()
+                    .take(MAX_ITEMS_PER_RUN)
+                    .map(|(id, reference)| ArtifactRef {
+                        artifact_id: id.clone(),
+                        reference: safe_reference(reference.as_deref()),
+                    })
+                    .collect(),
+                artifacts_cut,
+                pushes: facts
+                    .pushes
+                    .iter()
+                    .take(MAX_ITEMS_PER_RUN)
+                    .cloned()
+                    .collect(),
+                pushes_cut,
             });
-        let (finished, finished_ms) = match facts.finish {
-            Some((finished, at)) => (finished, Some(at)),
-            None => (Finished::Unknown, None),
-        };
-        let duration = match (finished, facts.launched_ms, finished_ms) {
-            (Finished::Exited, Some(start), Some(end)) if end >= start => Some(end - start),
-            _ => None,
-        };
-        workstream.runs.push(RunOutcome {
-            run_id: run_id.clone(),
-            link: format!("#run:{run_id}"),
-            run_name: label(&facts.name),
-            launched_ms: Known(facts.launched_ms),
-            finished,
-            finished_ms: Known(finished_ms),
-            duration_ms: Known(duration),
-            owner_needed: facts.questions,
-            artifacts: facts
-                .artifacts
-                .iter()
-                .map(|(id, reference)| ArtifactRef {
-                    artifact_id: id.clone(),
-                    reference: Known(reference.clone()),
-                })
-                .collect(),
-            pushes: facts.pushes.clone(),
-        });
+        }
+        out.push(workstream);
     }
-    let (status, message) = if !ledger_exists {
-        (
-            HistoryStatus::Missing,
-            Some("Outcomes are unavailable because the ledger is missing.".to_string()),
-        )
-    } else if incomplete {
-        (
-            HistoryStatus::Incomplete,
-            Some(
-                "Some ledger entries could not be read. Showing the readable entries.".to_string(),
-            ),
-        )
-    } else {
-        (HistoryStatus::Ready, None)
-    };
-    Outcomes {
-        status,
-        message,
-        since_ms,
-        until_ms,
-        workstreams: by_workstream.into_values().collect(),
-    }
+    (out, truncated, unreadable)
 }
 
 #[cfg(test)]
@@ -462,5 +575,195 @@ mod tests {
             run.owner_needed, 1,
             "the tombstoned question is not counted"
         );
+    }
+
+    #[test]
+    fn hostile_references_and_shas_never_reach_the_response() {
+        let huge = format!("https://example.com/{}", "a".repeat(10_000));
+        let hostile = [
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "https://example.com/a\nInjected: header",
+            "https://example.com/\u{1b}[31mred",
+            "https://exa mple.com/",
+            "ftp://example.com/x",
+            huge.as_str(),
+        ];
+        let mut events = Vec::new();
+        for (n, reference) in hostile.iter().enumerate() {
+            let mut artifact = ev(&format!("a{n}"), 10, "artifact_reported", "run_a", None);
+            artifact.artifact_id = Some(format!("artifact_{n}"));
+            artifact.reference = Some((*reference).into());
+            events.push(artifact);
+            let mut push = ev(&format!("p{n}"), 11, "push_reported", "run_a", None);
+            push.reference = Some((*reference).into());
+            push.push = Some(crate::ledger::PushProvenance {
+                report_id: "r".into(),
+                repository: "o/r".into(),
+                reference: "x".into(),
+                sha: Some(format!("zz{n}\n; rm -rf /")),
+            });
+            events.push(push);
+        }
+        let mut good = ev("pg", 12, "push_reported", "run_a", None);
+        good.reference = Some("https://github.com/o/r/commit/abc123".into());
+        good.push = Some(crate::ledger::PushProvenance {
+            report_id: "r".into(),
+            repository: "o/r".into(),
+            reference: "x".into(),
+            sha: Some("abc123def".into()),
+        });
+        events.push(good);
+        let text = serde_json::to_string(&summarize(&events, 0, true, 0, 100)).unwrap();
+        for bad in [
+            "javascript",
+            "data:text",
+            "Injected",
+            "\\u001b",
+            "exa mple",
+            "ftp:",
+            "rm -rf",
+            "zz",
+        ] {
+            assert!(!text.contains(bad), "{bad} reached the response: {text}");
+        }
+        assert!(
+            text.len() < 8_000,
+            "a 10 KB value was passed through: {}",
+            text.len()
+        );
+        assert!(text.contains("https://github.com/o/r/commit/abc123"));
+        assert!(text.contains("abc123def"));
+    }
+
+    fn only_run(out: &Outcomes) -> &RunOutcome {
+        &out.workstreams[0].runs[0]
+    }
+
+    #[test]
+    fn the_latest_run_moved_wins_and_the_run_is_listed_under_its_new_workstream() {
+        let mut moved = ev("m1", 50, "run_moved", "run_a", None);
+        moved.workstream_id = Some("ws_2".into());
+        moved.workstream_name = Some("Elsewhere".into());
+        let events = [
+            ev("e1", 10, "run_launched", "run_a", Some("running")),
+            moved,
+        ];
+        let out = summarize(&events, 0, true, 0, 100);
+        assert_eq!(out.workstreams.len(), 1, "{out:?}");
+        assert_eq!(out.workstreams[0].workstream_id, "ws_2");
+        assert_eq!(
+            out.workstreams[0].workstream_name,
+            Known(Some("Elsewhere".into()))
+        );
+        assert_eq!(only_run(&out).launched_ms, Known(Some(10)));
+    }
+
+    #[test]
+    fn a_later_exit_never_overwrites_a_failure_and_events_after_until_set_nothing() {
+        let events = [
+            ev("e1", 10, "run_launched", "run_a", Some("launching")),
+            ev("e2", 20, "run_outcome", "run_a", Some("failed")),
+            ev("e3", 30, "agent_exited", "run_a", None),
+            ev("e4", 10, "run_launched", "run_b", Some("running")),
+            ev("e5", 500, "agent_exited", "run_b", None),
+        ];
+        let out = summarize(&events, 0, true, 0, 100);
+        let runs = &out.workstreams[0].runs;
+        assert_eq!(
+            runs[0].finished,
+            Finished::Failed,
+            "failed wins over a later exit"
+        );
+        assert_eq!(runs[0].finished_ms, Known(Some(20)));
+        assert_eq!(
+            runs[1].finished,
+            Finished::Unknown,
+            "an event after until sets nothing"
+        );
+        assert_eq!(runs[1].duration_ms, Known(None));
+    }
+
+    #[test]
+    fn a_future_since_is_an_empty_ready_window_clamped_to_until() {
+        let events = [ev("e1", 10, "run_launched", "run_a", Some("running"))];
+        let out = summarize(&events, 0, true, 5_000, 100);
+        assert_eq!(out.status, HistoryStatus::Ready);
+        assert!(out.workstreams.is_empty());
+        assert_eq!((out.since_ms, out.until_ms), (100, 100));
+        assert!(out.message.as_deref().unwrap().contains("future"));
+    }
+
+    #[test]
+    fn a_run_event_without_a_project_or_workstream_marks_the_result_incomplete() {
+        let mut headless = ev("e1", 10, "question_asked", "run_x", Some("q"));
+        headless.workstream_id = None;
+        let events = [
+            ev("e0", 5, "run_launched", "run_a", Some("running")),
+            headless,
+        ];
+        let out = summarize(&events, 0, true, 0, 100);
+        assert_eq!(out.status, HistoryStatus::Incomplete);
+        assert!(out.message.is_some());
+        assert_eq!(
+            out.workstreams[0].runs.len(),
+            1,
+            "the readable run is still shown"
+        );
+    }
+
+    #[test]
+    fn the_response_is_bounded_with_a_marker_and_counts_of_what_was_cut() {
+        let mut events = Vec::new();
+        for n in 0..(MAX_RUNS_PER_WORKSTREAM + 5) {
+            events.push(ev(
+                &format!("l{n}"),
+                10 + n as u64,
+                "run_launched",
+                &format!("run_{n:04}"),
+                Some("running"),
+            ));
+        }
+        for n in 0..(MAX_ITEMS_PER_RUN + 7) {
+            let mut artifact = ev(
+                &format!("a{n}"),
+                1000 + n as u64,
+                "artifact_reported",
+                "run_0204",
+                None,
+            );
+            artifact.artifact_id = Some(format!("artifact_{n}"));
+            events.push(artifact);
+            let mut push = ev(
+                &format!("p{n}"),
+                1000 + n as u64,
+                "push_reported",
+                "run_0204",
+                None,
+            );
+            push.reference = Some(format!("https://github.com/o/r/commit/{n:07x}"));
+            events.push(push);
+        }
+        // The same push reported twice counts once.
+        let mut again = ev("pdup", 2000, "push_reported", "run_0204", None);
+        again.reference = Some("https://github.com/o/r/commit/0000000".into());
+        events.push(again);
+        let out = summarize(&events, 0, true, 0, 10_000);
+        assert!(out.truncated);
+        let workstream = &out.workstreams[0];
+        assert_eq!(workstream.runs.len(), MAX_RUNS_PER_WORKSTREAM);
+        assert_eq!(workstream.runs_cut, 5);
+        // The newest runs are kept: the busiest run is the last one launched.
+        let busy = workstream
+            .runs
+            .iter()
+            .find(|r| r.run_id == "run_0204")
+            .unwrap();
+        assert_eq!(busy.artifacts.len(), MAX_ITEMS_PER_RUN);
+        assert_eq!(busy.artifacts_cut, 7);
+        assert_eq!(busy.pushes.len(), MAX_ITEMS_PER_RUN);
+        assert_eq!(busy.pushes_cut, 7, "duplicates are merged before counting");
+        let small = summarize(&events[..3], 0, true, 0, 10_000);
+        assert!(!small.truncated);
     }
 }

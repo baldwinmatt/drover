@@ -782,20 +782,34 @@ impl Hub {
                 }
                 Err(e) => err(e),
             },
-            Request::Outcomes { since_ms } => {
-                let store = self.store.lock().unwrap();
-                match store.ledger_read() {
-                    Ok(ledger) => Response::Outcomes {
-                        ok: true,
-                        outcomes: crate::outcomes::summarize(
-                            &ledger.events,
-                            ledger.skipped_records,
-                            store.ledger_path().exists(),
-                            since_ms,
-                            crate::state::now_ms(),
-                        ),
-                    },
-                    Err(e) => err(e),
+            Request::Outcomes { since_ms, until_ms } => {
+                // Only the path and the hidden-entry set are taken under the
+                // store lock; the ledger is read and summarised outside it.
+                let (path, deleted) = {
+                    let store = self.store.lock().unwrap();
+                    (store.ledger_path(), store.history_deletions())
+                };
+                match tokio::task::spawn_blocking(move || {
+                    let read = crate::ledger::read_if_present(&path)?;
+                    Ok::<_, anyhow::Error>(match read {
+                        Some(mut ledger) => {
+                            ledger.events.retain(|e| !deleted.contains(&e.id));
+                            crate::outcomes::summarize(
+                                &ledger.events,
+                                ledger.skipped_records,
+                                true,
+                                since_ms,
+                                until_ms,
+                            )
+                        }
+                        None => crate::outcomes::summarize(&[], 0, false, since_ms, until_ms),
+                    })
+                })
+                .await
+                {
+                    Ok(Ok(outcomes)) => Response::Outcomes { ok: true, outcomes },
+                    Ok(Err(e)) => err(e),
+                    Err(_) => err(anyhow::anyhow!("outcomes worker unavailable")),
                 }
             }
             Request::DeleteLedgerEvent { event_id } => {

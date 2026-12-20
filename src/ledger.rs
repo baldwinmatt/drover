@@ -1216,11 +1216,17 @@ pub fn read(path: &Path) -> Result<Vec<LedgerEvent>> {
 }
 
 pub(crate) fn read_with_count(path: &Path) -> Result<LedgerRead> {
+    Ok(read_if_present(path)?.unwrap_or_default())
+}
+
+/// The ledger as `read_with_count` reads it, or `None` when there is no ledger
+/// file, decided by the same open as the read.
+pub(crate) fn read_if_present(path: &Path) -> Result<Option<LedgerRead>> {
     #[cfg(test)]
     SCANS.with(|n| n.set(n.get() + 1));
     match open_existing(path)? {
-        Some(mut file) => read_visible(&mut file),
-        None => Ok(LedgerRead::default()),
+        Some(mut file) => read_visible(&mut file).map(Some),
+        None => Ok(None),
     }
 }
 

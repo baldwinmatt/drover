@@ -1113,6 +1113,23 @@ fn outcomes_summarise_a_real_runs_ledger_behind_the_owner_login() {
         later["outcomes"]["workstreams"].as_array().unwrap().len(),
         0
     );
+    assert_eq!(later["outcomes"]["status"], "ready");
+    assert_eq!(later["outcomes"]["since_ms"], later["outcomes"]["until_ms"]);
+    assert_eq!(body["outcomes"]["truncated"], false);
+    // A repeated `since` is the same JSON 400, not a framework rejection.
+    let (status, _, b) = req(
+        h.port,
+        "GET",
+        "/api/outcomes?since=1&since=2",
+        &host,
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 400);
+    assert_eq!(
+        json(&b)["error"],
+        "since must be a Unix timestamp in milliseconds"
+    );
     // A bad `since` is a 400 with a fixed message.
     for bad in ["abc", "-5", "1.5", "7d", ""] {
         let (status, _, b) = req(

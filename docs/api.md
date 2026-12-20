@@ -21,20 +21,22 @@ The item swaps with its nearest neighbour in the same bucket: for a project, eve
 
 `GET /api/outcomes?since=<ms>` answers "what did my agents do" from the ledger alone. It is read-only and needs the owner login, like the other read routes (an unauthenticated request is refused). It reads the ledger through the same reader as `/api/ledger`, so entries the owner hid with a tombstone are not counted. It never reads state, and the ledger holds no question or answer text, so none can appear.
 
-`since` is a Unix timestamp in milliseconds. Left out, it is the past seven days. Anything else (empty, negative, decimal, `7d`, more than 16 digits) is a 400 with `{"ok": false, "error": "since must be a Unix timestamp in milliseconds"}`.
+`since` is a Unix timestamp in milliseconds. Left out, it is the past seven days. Anything else (empty, negative, decimal, `7d`, more than 16 digits) and a `since` given more than once is a 400 with `{"ok": false, "error": "since must be a Unix timestamp in milliseconds"}`.
 
 The reply is `{"ok": true, "outcomes": {...}}`. `outcomes` holds:
 
-- `status`: the history reader's marker. `ready`; `missing` when there is no ledger file (nothing is listed); `incomplete` when some ledger records could not be read (the readable ones are still summarised, and `message` says so).
-- `since_ms`, `until_ms`: the window. A run is listed when the ledger has at least one event of it in the window.
-- `workstreams`: one entry per workstream with `project_id`, `project_name`, `workstream_id`, `workstream_name`, `link` (`#ws:<id>`) and its `runs`.
-- Each run has `run_id`, `link` (`#run:<id>`), `run_name`, `launched_ms`, `finished`, `finished_ms`, `duration_ms`, `owner_needed`, `artifacts` and `pushes`.
+- `status`: the history reader's marker. `ready`; `missing` when there is no ledger file (nothing is listed); `incomplete` when some ledger records could not be read, or a run event has no project or workstream ID (the readable ones are still summarised, and `message` says so).
+- `since_ms`, `until_ms`: the window, fixed once per request (`until_ms` is when the request arrived; events after it are ignored). A run is listed when the ledger has at least one event of it in the window. A `since` after `until_ms` is not an error: the list is empty, `status` is `ready`, `since_ms` equals `until_ms` and `message` says `since` is in the future.
+- `truncated`: `true` when anything below was left out to keep the reply bounded.
+- `workstreams`: one entry per workstream with `project_id`, `project_name`, `workstream_id`, `workstream_name`, `link` (`#ws:<id>`), its `runs` and `runs_cut`. At most 200 runs are listed per workstream; the newest are kept and `runs_cut` counts the older ones left out.
+- Each run has `run_id`, `link` (`#run:<id>`), `run_name`, `launched_ms`, `finished`, `finished_ms`, `duration_ms`, `owner_needed`, `artifacts`, `artifacts_cut`, `pushes` and `pushes_cut`. At most 50 artifacts and 50 pushes are listed per run; the `_cut` fields count the rest.
 
 What each measure means, and when it is `"unknown"` (never a guess):
 
-- `finished` is `exited` when the ledger recorded the agent exiting, `failed` when it recorded the run failing, otherwise `unknown`. A run with no such record may still be running, so it is not reported as unfinished. `finished_ms` is that event's time or `"unknown"`.
+- `finished` is `exited` when the ledger recorded the agent exiting, `failed` when it recorded the run failing, otherwise `unknown`. A failure is not undone by a later exit; a later `running` outcome clears both. A run with no such record may still be running, so it is not reported as unfinished. `finished_ms` is that event's time or `"unknown"`.
 - `launched_ms` is the launch or adoption event, or `"unknown"` when the ledger has none (for example the run came from before the ledger).
 - `duration_ms` is exit time minus launch time, only for an `exited` run with both known; otherwise `"unknown"`.
 - `owner_needed` counts the questions the agent asked in the window. Approvals and other owner prompts are not counted.
-- `artifacts` lists each artifact the run reported in the window (`artifact_id`, and `reference`, the ledger's safe reference with query and fragment removed, or `"unknown"`). `pushes` lists each push the run reported (`reference`, `sha`, each or `"unknown"`).
+- A run is listed under the workstream of its latest placement in the ledger: a `run_moved` event moves it.
+- `artifacts` lists each artifact the run reported in the window (`artifact_id` and `reference`). `pushes` lists each push the run reported (`reference` and `sha`), each push once. The ledger text is agent-supplied, so a `reference` is passed through only as an `http` or `https` URL of at most 512 bytes with no whitespace or control character, and a `sha` only as 7 to 64 hexadecimal characters. Anything else is `"unknown"`, not cleaned up or cut.
 - Names are the labels the ledger recorded, capped at 120 characters with control characters removed, or `"unknown"`.

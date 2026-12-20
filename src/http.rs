@@ -2,7 +2,7 @@
 //! hub daemon over its Unix socket. It holds no durable state of its own.
 
 use crate::daemon::{call, Request};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -1500,15 +1500,35 @@ async fn ledger(State(app): State<Shared>) -> Response {
     )
     .await
 }
-#[derive(Deserialize)]
-struct OutcomesQuery {
-    since: Option<String>,
-}
-/// What agents did across runs, from the ledger alone. `since` is Unix milliseconds.
-async fn outcomes(Query(q): Query<OutcomesQuery>, State(app): State<Shared>) -> Response {
+/// What agents did across runs, from the ledger alone. `since` is Unix
+/// milliseconds; it is read from the raw query so a repeated or malformed one is
+/// the same JSON 400 as any other bad value.
+async fn outcomes(RawQuery(query): RawQuery, State(app): State<Shared>) -> Response {
     let now = crate::state::now_ms();
-    match crate::outcomes::parse_since(q.since.as_deref(), now) {
-        Ok(since_ms) => forward(&app, Request::Outcomes { since_ms }).await,
+    let mut since = query
+        .as_deref()
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (key == "since").then_some(value)
+        });
+    let (first, second) = (since.next(), since.next());
+    let parsed = match second {
+        Some(_) => Err(crate::outcomes::BAD_SINCE),
+        None => crate::outcomes::parse_since(first, now),
+    };
+    match parsed {
+        Ok(since_ms) => {
+            forward(
+                &app,
+                Request::Outcomes {
+                    since_ms,
+                    until_ms: now,
+                },
+            )
+            .await
+        }
         Err(message) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": message})),

@@ -199,6 +199,7 @@ pub enum Request {
     },
     Outcomes {
         since_ms: u64,
+        until_ms: u64,
     },
     Overview,
     CreateProject {
