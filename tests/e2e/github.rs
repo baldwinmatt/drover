@@ -133,7 +133,7 @@ fn loopback_github_fixtures_bypass_ambient_proxies() {
 
 /// Synthetic loopback GitHub: serves the raw response currently selected, or
 /// drops the connection when it is empty. `{RESET}` becomes a reset at the next second.
-fn github_health_fixture() -> (
+pub(crate) fn github_health_fixture() -> (
     String,
     std::sync::Arc<std::sync::Mutex<String>>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -174,7 +174,7 @@ fn github_health_fixture() -> (
     (base, mode, stop)
 }
 
-fn github_response(status: &str, headers: &str, body: &str) -> String {
+pub(crate) fn github_response(status: &str, headers: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

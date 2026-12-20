@@ -1809,12 +1809,45 @@ fn hub_log(dir: &std::path::Path) -> String {
 fn the_hub_log_never_holds_question_answer_prompt_or_token_text() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("herdr.log");
+    // A GitHub watch whose provider answers with a hostile body: its health
+    // transition is logged and the body must not be.
+    const PROVIDER: &str = "PRIVATE-PROVIDER-osprey-6613";
+    let (github, mode, stop) = crate::github::github_health_fixture();
+    *mode.lock().unwrap() = crate::github::github_response(
+        "429 Too Many Requests",
+        "X-RateLimit-Reset: {RESET}\r\n",
+        &format!(r#"{{"message":"{PROVIDER}"}}"#),
+    );
+    let mut store = open_store(dir.path());
+    let project = store.create_project("GH").unwrap();
+    drop(store);
     let h = start_with(
         dir.path(),
         "demo",
-        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("DROVER_GITHUB_API_BASE", &github),
+            ("DROVER_GITHUB_MIN_REFRESH_MS", "0"),
+        ],
     );
     let cookie = login(&h);
+    assert_eq!(
+        post(
+            &h,
+            &cookie,
+            &format!("/api/projects/{}/github/watches", project.id),
+            r#"{"repository":"https://github.com/example/repo","owner_login":"owner","enabled":true}"#
+        )
+        .0,
+        200
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    while get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"][0]["health_code"].is_null()
+    {
+        assert!(Instant::now() < until, "the watch never reported health");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let ws = workstream(&h, &cookie);
     let (_, v) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
     let run_id = v["run"]["id"].as_str().unwrap().to_string();
@@ -1869,7 +1902,13 @@ fn the_hub_log_never_holds_question_answer_prompt_or_token_text() {
         text.contains("\"event\":\"hub_start\""),
         "the log must exist for this test to mean anything: {text:?}"
     );
+    assert!(
+        text.contains("\"event\":\"github_watch_health\""),
+        "the watch health transition must be logged for this test to bite: {text:?}"
+    );
     for needle in [
+        PROVIDER,
+        "osprey",
         QUESTION,
         ANSWER,
         PROMPT,

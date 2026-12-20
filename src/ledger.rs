@@ -1041,10 +1041,8 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             out.push(entry);
         }
     }
-    // Watch health is operational noise: it goes to the hub log, not the ledger.
-    for event in watch_health_log_events(old, new) {
-        event.emit();
-    }
+    // Watch health is operational noise: it goes to the hub log, not the ledger
+    // (`Store::save` logs it once the state is written; see `watch_health_log_events`).
     for a in &new.artifact_data.artifacts {
         let identity_changed = old
             .artifact_data
@@ -1513,6 +1511,32 @@ mod tests {
             !text.contains("HOSTILE") && !text.contains("example/repo"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_failed_save_logs_no_watch_health_and_its_retry_logs_it_once() {
+        use crate::github::{HealthCode, WatchCheck};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = Store::open(&path).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "https://github.com/example/repo", "owner", true)
+            .unwrap();
+        let identity = s.data.artifact_data.watches[0].identity();
+        crate::log::capture_start();
+        // A directory in the way of the temporary file makes every save fail.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(s
+            .apply_watch_check(&identity, WatchCheck::failed(HealthCode::RateLimited))
+            .is_err());
+        assert!(crate::log::captured().is_empty(), "a failed save logged");
+        std::fs::remove_dir(tmp).unwrap();
+        s.apply_watch_check(&identity, WatchCheck::failed(HealthCode::RateLimited))
+            .unwrap();
+        let lines = crate::log::captured();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["code"], "rate_limited");
     }
 
     #[test]

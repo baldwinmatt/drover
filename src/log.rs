@@ -92,6 +92,17 @@ impl<'a> Event<'a> {
     }
     /// Send to the process-wide logger. Nothing happens before [`init`].
     pub fn emit(self) {
+        #[cfg(test)]
+        if CAPTURE
+            .with(|c| {
+                c.borrow_mut().as_mut().map(|lines| {
+                    lines.push(serde_json::from_str(&self.line(0)).expect("a log line is JSON"));
+                })
+            })
+            .is_some()
+        {
+            return;
+        }
         if let Some(logger) = LOGGER.get() {
             logger.write(&self);
         }
@@ -145,6 +156,24 @@ struct Inner {
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Vec<serde_json::Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: from now on this thread's emitted events are collected, not written.
+#[cfg(test)]
+pub(crate) fn capture_start() {
+    CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+}
+
+/// Test only: the events this thread emitted since [`capture_start`].
+#[cfg(test)]
+pub(crate) fn captured() -> Vec<serde_json::Value> {
+    CAPTURE.with(|c| c.borrow().clone().unwrap_or_default())
+}
 
 /// Start the process-wide logger in `dir` (the state tier). Only the first
 /// directory given in a process is logged to; a later call (a second hub in the

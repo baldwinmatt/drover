@@ -1398,6 +1398,11 @@ impl Store {
             self.data.ledger_outbox = old_pending;
             return Err(e);
         }
+        // Log only what was written: a failed save logs nothing and its retry logs
+        // the transition once.
+        for event in crate::ledger::watch_health_log_events(&self.committed, &self.data) {
+            event.emit();
+        }
         self.committed = self.data.clone();
         self.flush_ledger();
         Ok(())
