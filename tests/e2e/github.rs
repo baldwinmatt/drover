@@ -183,7 +183,7 @@ fn github_response(status: &str, headers: &str, body: &str) -> String {
 
 /// Synthetic proof: typed failure and recovery per state, no credential configured.
 #[test]
-fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
+fn github_watch_health_reports_fixed_codes_and_logs_transitions_not_the_ledger() {
     let (base, mode, stop) = github_health_fixture();
     let secret = "RAW_BODY_SECRET";
     let body = format!(r#"{{"message":"{secret}"}}"#);
@@ -308,18 +308,29 @@ fn github_watch_health_reports_fixed_codes_and_ledger_transitions_only() {
         "a persistent failure must stay card-only"
     );
     let ledger = get(&h, &cookie, "/api/ledger");
-    let outcomes: Vec<String> = ledger["events"]
+    let in_ledger = ledger["events"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["kind"] == "github_watch_health")
-        .map(|e| e["outcome"].as_str().unwrap().to_string())
-        .collect();
-    assert!(!ledger.to_string().contains(secret));
+        .count();
     assert_eq!(
-        outcomes, expected,
-        "ledger must hold health transitions only: {ledger}"
+        in_ledger, 0,
+        "transient health stays out of the ledger: {ledger}"
     );
+    assert!(!ledger.to_string().contains(secret));
+    let log = std::fs::read_to_string(dir.path().join("state/hub.log")).expect("hub.log");
+    let logged: Vec<String> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|l| l["event"] == "github_watch_health")
+        .map(|l| l["code"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        logged, expected,
+        "the log holds the health transitions: {log}"
+    );
+    assert!(!log.contains(secret), "no provider text in the log: {log}");
 }
 
 fn counting_github(

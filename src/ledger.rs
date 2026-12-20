@@ -1041,30 +1041,9 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             out.push(entry);
         }
     }
-    // Health transitions only, with the fixed code; never provider text.
-    for watch in &new.artifact_data.watches {
-        let Some(previous) = old.artifact_data.watches.iter().find(|w| w.id == watch.id) else {
-            continue;
-        };
-        if previous.health_code != watch.health_code {
-            out.push(event(
-                new,
-                "github_watch_health",
-                "github",
-                EventContext {
-                    ws: None,
-                    project: Some(&watch.project_id),
-                    run: None,
-                    artifact: None,
-                },
-                Some(
-                    watch
-                        .health_code
-                        .map_or("ok", crate::github::HealthCode::as_str)
-                        .into(),
-                ),
-            ));
-        }
+    // Watch health is operational noise: it goes to the hub log, not the ledger.
+    for event in watch_health_log_events(old, new) {
+        event.emit();
     }
     for a in &new.artifact_data.artifacts {
         let identity_changed = old
@@ -1408,6 +1387,36 @@ pub(crate) fn tombstones(path: &Path) -> Result<BTreeSet<String>> {
     read_with_count(path).map(|read| read.deleted)
 }
 
+/// One log event per watch health transition, with the fixed code (`ok` when the
+/// watch recovered) and the project and watch IDs; never provider text. Transient
+/// health is operational noise, so it goes to the hub log and not the ledger.
+pub(crate) fn watch_health_log_events<'a>(
+    old: &StateData,
+    new: &'a StateData,
+) -> Vec<crate::log::Event<'a>> {
+    use crate::log::{Event, Level};
+    let mut events = Vec::new();
+    for watch in &new.artifact_data.watches {
+        let Some(previous) = old.artifact_data.watches.iter().find(|w| w.id == watch.id) else {
+            continue;
+        };
+        if previous.health_code == watch.health_code {
+            continue;
+        }
+        let (level, code) = match watch.health_code {
+            Some(code) => (Level::Warn, code.as_str()),
+            None => (Level::Info, "ok"),
+        };
+        events.push(
+            Event::new(level, "github_watch_health")
+                .code(code)
+                .project(&watch.project_id)
+                .watch(&watch.id),
+        );
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,6 +1450,100 @@ mod tests {
         let history = crate::history::read(&path, &s.history_deletions(), &p.id, &w.id);
         assert_eq!(history.status, crate::history::HistoryStatus::Incomplete);
         assert!(crate::recovery::recover(&path).unwrap().events > 0);
+    }
+
+    fn flapping_watch(secret: &str) -> (tempfile::TempDir, Store, Vec<(StateData, StateData)>) {
+        use crate::github::{HealthCode, WatchCheck};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "https://github.com/example/repo", "owner", true)
+            .unwrap();
+        let identity = s.data.artifact_data.watches[0].identity();
+        let mut pairs = Vec::new();
+        for _ in 0..10 {
+            for check in [
+                WatchCheck::failed(HealthCode::RateLimited),
+                WatchCheck::healthy(),
+            ] {
+                let before = s.data.clone();
+                s.apply_watch_check(&identity, check).unwrap();
+                s.data.artifact_data.watches[0].error = Some(secret.into());
+                pairs.push((before, s.data.clone()));
+            }
+        }
+        (dir, s, pairs)
+    }
+
+    #[test]
+    fn a_flapping_watch_writes_no_health_events_to_the_ledger() {
+        let (_dir, s, _) = flapping_watch("PROVIDER_SECRET");
+        let events = s.ledger_events().unwrap();
+        let health = events
+            .iter()
+            .filter(|e| e.kind == "github_watch_health")
+            .count();
+        assert_eq!(health, 0, "ten rate_limited/ok flaps wrote ledger events");
+    }
+
+    #[test]
+    fn a_flapping_watch_logs_one_fixed_code_line_per_failure_and_recovery_with_no_provider_text() {
+        let secret = "HOSTILE_PROVIDER_BODY <script> token=abc";
+        let (_dir, _s, pairs) = flapping_watch(secret);
+        let log_dir = tempfile::tempdir().unwrap();
+        let logger = crate::log::Logger::new(log_dir.path(), crate::log::MAX_BYTES);
+        for (old, new) in &pairs {
+            for event in watch_health_log_events(old, new) {
+                logger.write(&event);
+            }
+        }
+        let text = std::fs::read_to_string(log_dir.path().join(crate::log::FILE)).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let code = |c: &str| lines.iter().filter(|l| l["code"] == c).count();
+        assert_eq!(code("rate_limited"), 10, "{text}");
+        assert_eq!(code("ok"), 10, "{text}");
+        assert!(lines.iter().all(|l| l["event"] == "github_watch_health"));
+        assert!(lines
+            .iter()
+            .all(|l| l["project_id"].is_string() && l["watch_id"].is_string()));
+        assert!(
+            !text.contains("HOSTILE") && !text.contains("example/repo"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_old_github_watch_health_ledger_line_still_loads_and_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let path = s.ledger_path();
+        let old = format!(
+            "{{\"id\":\"event_old_health\",\"at_ms\":1,\"kind\":\"github_watch_health\",\"actor\":\"github\",\"project_id\":\"{}\",\"project_name\":\"P\",\"workstream_id\":null,\"workstream_name\":null,\"run_id\":null,\"artifact_id\":null,\"reference\":null,\"outcome\":\"rate_limited\"}}\n",
+            p.id
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(old.as_bytes())
+            .unwrap();
+        let read = read_with_count(&path).unwrap();
+        assert_eq!(read.skipped_records, 0);
+        assert!(read.events.iter().any(
+            |e| e.kind == "github_watch_health" && e.outcome.as_deref() == Some("rate_limited")
+        ));
+        assert_eq!(
+            s.ledger_events()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "github_watch_health")
+                .count(),
+            1
+        );
     }
 
     #[test]

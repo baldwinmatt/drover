@@ -2,7 +2,7 @@
 //!
 //! The API is typed so that no free text can reach the file. An event is a level,
 //! a fixed event name (`&'static str`), an optional fixed code (`&'static str`) and
-//! optional run, action and host IDs. IDs are cut to `[A-Za-z0-9_.:-]` and 64
+//! optional run, action, host, project and GitHub watch IDs. IDs are cut to `[A-Za-z0-9_.:-]` and 64
 //! characters; anything else is replaced by `invalid`. Owner text, prompts,
 //! answers, questions, pane contents, paths and tokens have no field to go in.
 //!
@@ -49,6 +49,8 @@ pub struct Event<'a> {
     run_id: Option<&'a str>,
     action_id: Option<&'a str>,
     host: Option<&'a str>,
+    project_id: Option<&'a str>,
+    watch_id: Option<&'a str>,
 }
 
 impl<'a> Event<'a> {
@@ -60,6 +62,8 @@ impl<'a> Event<'a> {
             run_id: None,
             action_id: None,
             host: None,
+            project_id: None,
+            watch_id: None,
         }
     }
     pub fn code(mut self, code: &'static str) -> Self {
@@ -76,6 +80,14 @@ impl<'a> Event<'a> {
     }
     pub fn host(mut self, id: &'a str) -> Self {
         self.host = Some(id);
+        self
+    }
+    pub fn project(mut self, id: &'a str) -> Self {
+        self.project_id = Some(id);
+        self
+    }
+    pub fn watch(mut self, id: &'a str) -> Self {
+        self.watch_id = Some(id);
         self
     }
     /// Send to the process-wide logger. Nothing happens before [`init`].
@@ -97,6 +109,8 @@ impl<'a> Event<'a> {
             ("run_id", self.run_id),
             ("action_id", self.action_id),
             ("host", self.host),
+            ("project_id", self.project_id),
+            ("watch_id", self.watch_id),
         ] {
             if let Some(value) = value {
                 object.insert(key.into(), id_text(value).into());

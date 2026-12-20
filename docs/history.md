@@ -5,3 +5,7 @@ Each workstream shows its recorded history, newest first, with links to runs and
 ## Read index
 
 The history reader builds a disposable, private temporary read index with bundled SQLite through `rusqlite` (default features disabled). The ledger and state file remain authoritative. At most four snapshots are retained, each with a 2 MiB pager cache; unchanged files reuse their index after two bounded content-verification reads of the captured prefix; metadata alone never proves unchanged bytes. Scanning and paging run outside the async runtime, and each response is bounded to 100 entries and 256 KiB. The temporary index retains only validated IDs, timestamps and bounded display labels and is deleted when closed.
+
+## GitHub watch health
+
+Transient GitHub watch health (rate limited, no credential, transport, timeout and the recovery to `ok`) is not written to the ledger, so a flapping watch adds no history entries. It goes to the [hub log](diagnostics.md#hub-log). Ledger entries of kind `github_watch_health` written by earlier versions are still read and listed by `/api/ledger`. They belong to the project, not a workstream, so no workstream history showed them before and none does now.
