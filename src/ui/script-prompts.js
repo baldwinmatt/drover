@@ -106,6 +106,15 @@ async function loadContinuations(id) {
  catch(error){continuationViews.set(id,{error:error.message,read_ms:Date.now()});}
  finally{continuationReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
 }
+function continuationButton(id,view,action,pending) {
+ return `<button class="b" data-preview-continuation="${esc(id)}" data-action="${action}" ${!view[action].enabled||pending?'disabled':''}>${action==='resume'?'Resume…':'Launch again…'}</button>`;
+}
+// Resume sits in the Controls row; its reason shows under the row only when it is off.
+function resumeControl(r) {
+ const view=continuationViews.get(r.id);
+ if(!view||view.error)return {buttons:'',note:''};
+ return {buttons:continuationButton(r.id,view,'resume',pendingContinuation(r.id)),note:view.resume.enabled?'':`<p class="muted" data-resume-reason>${esc(view.resume.reason)}</p>`};
+}
 function continuationPanel(r) {
  const v=continuationViews.get(r.id),pending=pendingContinuation(r.id);
  if(!v||Date.now()-v.read_ms>5000)void loadContinuations(r.id);
@@ -113,7 +122,7 @@ function continuationPanel(r) {
  if(v.error)return `<p class="muted">Continuation unavailable: ${esc(v.error)}</p>`;
  let h=`<section data-continuations><h3>Continue work</h3>${r.status==='unknown'&&v.attempts.some(a=>a.preview.action==='resume')?'<p class="warn">Resume identity is unconfirmed. Inspect the provisional pane. If you abandon it, close that pane in Herdr, then Check outcome. Nothing will be resent.</p>':''}${r.predecessor_run_id?`<p>New conversation linked to ${lnk('run:'+r.predecessor_run_id,'previous run')}</p>`:''}`;
  if(pending)h+=`<div class="card warn"><p>Continuation outcome needs checking. No launch will be repeated.</p><button class="b" data-check-continuation="${esc(r.id)}">Check accepted continuation</button>${pending.checked_missing?`<button class="b" data-retry-continuation="${esc(r.id)}">Retry this same confirmation</button>`:''}</div>`;
- h+=['resume','launch_again'].map(action=>`<button class="b" data-preview-continuation="${esc(r.id)}" data-action="${action}" ${!v[action].enabled||pending?'disabled':''}>${action==='resume'?'Resume…':'Launch again…'}</button><p class="muted">${esc(v[action].reason)}</p>`).join('');
+ h+=`${continuationButton(r.id,v,'launch_again',pending)}<p class="muted">${esc(v.launch_again.reason)}</p>`;
  if(!pending && continuationPreview?.expected.run_id===r.id) {const p=continuationPreview.expected,l=p.settings;h+=`<div class="card" data-continuation-preview><h3>${p.action==='resume'?'Continues this conversation':'New conversation, linked to previous run'}</h3><p>${esc(p.method)}</p><dl class="kv"><dt>CLI / model</dt><dd>${esc(l.cli)} / ${esc(l.model??'CLI default')}</dd><dt>Host / target</dt><dd>${esc(l.host)} · ${esc(targetLabel(p.target))}</dd><dt>Checkout</dt><dd>${esc(l.cwd)}</dd><dt>Workflow</dt><dd>${esc(l.workflow_name)} · revision ${l.workflow_revision}</dd></dl>${p.action==='launch_again'?`<pre data-continuation-prompt style="white-space:pre-wrap">${esc(l.final_prompt||'Idle native conversation; no initial task')}</pre>`:''}<button class="b primary" data-confirm-continuation="${esc(r.id)}">Confirm ${p.action==='resume'?'resume':'new conversation'}</button><button class="b" data-cancel-continuation>Cancel</button></div>`;}
  h+=v.attempts.map(a=>`<p>Confirmed ${esc(a.preview.action)} · ${lnk('run:'+a.result_run_id,'accepted run')} <button class="b" data-read-continuation="${esc(a.request_id)}">Check outcome</button></p>`).join('');return h+'</section>';
 }
@@ -158,27 +167,38 @@ function exitReasonNote(r) {
  if(!view?.exit||view.exit.enabled||view.exited_ms||r.exited_ms||r.status!=='running')return '';
  return `<p class="muted" data-exit-reason>${esc(view.exit.reason)}</p>`;
 }
+function openArtifactsSection(r) {
+ const ids=[...new Set((D.artifact_data?.reports ?? []).filter(a=>a.run_id===r.id).map(a=>a.artifact_id))];
+ return ids.length ? `<h3>Reported artifacts</h3>${ids.map(id=>'<p class="muted">Reported</p>'+artifactCard(artifactOf(id),null)).join('')}` : '';
+}
+function runFacts(r) {
+ const vf=r.verification;
+ return `<h3>Details</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Pane status</dt><dd><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}<br>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</dd><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd><dt>Target</dt><dd class="mono" data-herdr-target>${esc(targetLabel(r.herdr_target))}</dd><dt>Run id</dt><dd class="mono" data-run-id>${esc(r.id)}</dd></dl>
+  ${r.completion_outcome||r.completed_ms?`<p data-completion-outcome="${esc(r.completion_outcome??'unverified')}" class="${r.completion_problem?'warn':'muted'}">Completion outcome: ${r.completion_verified?'Succeeded (current conversation attested)':r.completion_outcome==='failed'?'Failed':r.completion_outcome==='blocked'?'Blocked':'Unverified; auto-close remains disabled'}</p>`:''}${runObservationBlock(r)}`;
+}
 function runPanel(r) {
-  const vf = r.verification, qs = D.questions.filter(q => q.run_id === r.id);
+  const qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
-  const focus = vf.focusable;
-  return `${runCrumb(r)}${sourceCrumb(r)}<h2>${esc(runName(r))} ${kindTag(r)}</h2>
-   ${runMenu(r)}
-   <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
+  // The lead strip already carries Focus pane or Open pane when it has no decision to offer.
+  const primaryKind = runLead(r).primary?.kind;
+  const paneInStrip = ['focus','trust'].includes(primaryKind);
+  const ackButton = primaryKind === 'ack' ? '' : `<button class="b" data-ack-uncertain="${esc(r.id)}" data-inputs="${esc(JSON.stringify(uncertainInputIds(r)))}">Acknowledge after inspecting</button>`;
+  const autoCloseOpen = ['grace','closing','uncertain'].includes(r.auto_close?.phase);
+  const focusButton = r.verification.focusable && !paneInStrip ? `<button class="b" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button>` : '';
+  const resume = resumeControl(r);
+  return `${runCrumb(r)}${sourceCrumb(r)}<div class="run-head"><h2>${esc(runName(r))} ${kindTag(r)}</h2>${runMenu(r)}</div>${archiveWarnings(r)}
+   ${leadStrip(r)}
    ${replacementNote(r)}${exitReasonNote(r)}
-   <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>
-   ${r.completion_outcome||r.completed_ms?`<p data-completion-outcome="${esc(r.completion_outcome??'unverified')}" class="${r.completion_problem?'warn':'muted'}">Completion outcome: ${r.completion_verified?'Succeeded (current conversation attested)':r.completion_outcome==='failed'?'Failed':r.completion_outcome==='blocked'?'Blocked':'Unverified; auto-close remains disabled'}</p>`:''}
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}
-   ${r.trust_request_id ? `<div class="actions"><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="true">Trust folder</button><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="false">Exit</button></div>` : ''}
-   ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p><button class="b" data-ack-uncertain="${esc(r.id)}" data-inputs="${esc(JSON.stringify(uncertainInputIds(r)))}">Acknowledge after inspecting</button></div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}
+   ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p>${ackButton}</div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
-   ${focus ? `<div class="actions"><button class="b primary" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button></div>` : ''}
-   ${autoClosePanel(r)}${controlPanel(r)}${ownerPromptPanel(r)}${continuationPanel(r)}<p class="mono" data-herdr-target>${esc(targetLabel(r.herdr_target))}</p>
-   <section data-run-details="${esc(r.id)}">${savedRunDetails(r)}</section>
-   <h3>Verification</h3><dl class="kv" data-verification="${esc(vf.state)}"><dt>Live pane</dt><dd class="${vf.state === 'verified' ? 'ok' : 'muted'}">${vf.state === 'verified' ? 'Verified' : vf.state === 'unchecked' ? 'Not checked' : esc(vf.state[0].toUpperCase() + vf.state.slice(1))}</dd><dt>Reason</dt><dd>${esc(vf.reason)}</dd><dt>Directory</dt><dd class="mono">${esc(r.cwd)}</dd><dt>Started</dt><dd>${ago(r.created_ms)} ago</dd></dl>
-   <h3>Reported artifacts</h3>${[...new Set((D.artifact_data?.reports ?? []).filter(a=>a.run_id===r.id).map(a=>a.artifact_id))].map(id=>'<p class="muted">Reported</p>'+artifactCard(artifactOf(id),null)).join('') || '<p class="muted">None reported.</p>'}
-   <h3>Questions ${qs.length}</h3><div id="questions">${qs.length ? questionCards(qs) : '<div class="muted">No questions from this agent.</div>'}</div>`;
+   ${qs.length ? `<h3>Questions ${qs.length}</h3><div id="questions">${questionCards(qs)}</div>` : ''}${openArtifactsSection(r)}
+   ${controlPanel(r, {buttons: resume.buttons + focusButton, note: resume.note})}${continuationPanel(r)}${ownerPromptPanel(r)}
+   ${runFacts(r)}
+   <details data-disclosure="run-launch:${esc(r.id)}"><summary>Launch settings and initial prompt</summary><section data-run-details="${esc(r.id)}">${savedRunDetails(r)}</section></details>
+   <details data-disclosure="run-auto-close:${esc(r.id)}"${autoCloseOpen ? ' open' : ''}><summary>Auto-close</summary>${autoClosePanel(r)}</details>
+   ${qs.length ? '' : '<details data-disclosure="run-questions:'+esc(r.id)+'"><summary>Questions (0)</summary><div id="questions" class="muted">No questions from this agent.</div></details>'}`;
 }
 function field(key, label, fallback = '', type = 'input') {
   const attrs = `data-key="${esc(key)}" data-default="${esc(fallback)}" aria-label="${esc(label)}" placeholder="${esc(label)}"`;

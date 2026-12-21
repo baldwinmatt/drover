@@ -88,6 +88,23 @@ try {
   assert.equal(await page.evaluate(run=>runLead(run,{openQuestions:0,hostDown:false,hubStale:true,artifactAwaitingReview:false}).primary?.kind??null,trusting),'focus','no trust decision against a last-known view');}
  assert.equal(await page.evaluate(run=>runLead(run,{openQuestions:0,hostDown:false,hubStale:true,artifactAwaitingReview:false}).state,base),'blocked','a stale hub view is never Doing');
 
+ {const order=await page.evaluate(run=>{
+   const saved=D.questions;D.questions=[];controlViews.set(run.id,{error:'probe',read_ms:Date.now()});
+   try{
+    document.body.insertAdjacentHTML('beforeend',`<div id="panel" style="width:100%">${runPanel(run)}</div>`);
+    const panel=document.getElementById('panel'),at=selector=>{const e=panel.querySelector(selector);return e?[...panel.querySelectorAll('*')].indexOf(e):-1;};
+    const headings=[...panel.querySelectorAll('h3')].map(h=>h.textContent);
+    return {head:at('.run-head'),strip:at('[data-run-lead]'),controls:at('[data-native-controls],[data-check-control]'),details:at('[data-verification]'),observation:at('[data-run-observation]'),runId:at('[data-run-id]'),
+     observationVisible:panel.querySelector('[data-run-observation]')?.checkVisibility(),recheckInMenu:!!panel.querySelector('.run-menu [data-refresh-run-observation]'),
+     launchFold:panel.querySelector('details[data-disclosure^="run-launch:"]')?.open,questionsFold:panel.querySelector('details[data-disclosure^="run-questions:"] summary')?.textContent,headings};
+   } finally {document.getElementById('panel')?.remove();D.questions=saved;controlViews.delete(run.id);}
+  },{...base,reported_status:'doing: x | next: y | blocked: no',custom_name:'A very long run name '.repeat(8)});
+  assert(order.head>=0&&order.head<order.strip,'the header comes before the strip');
+  assert(order.strip<order.controls&&order.controls<order.details&&order.details<order.observation,'strip, controls, details, observation in that order: '+JSON.stringify(order));
+  assert(order.observationVisible&&!order.recheckInMenu,'the observation line is visible in Details, not only in the menu');
+  assert(order.runId>order.details,'run id is in Details');
+  assert.equal(order.launchFold,false,'launch settings are folded by default');
+  assert.equal(order.questionsFold,'Questions (0)','empty questions fold away');}
  await page.setViewport({width:700,height:900});
  const narrow=await page.evaluate(run=>{
   document.body.insertAdjacentHTML('beforeend',`<div id="probe" style="width:100%">${leadStrip(run)}</div>`);
@@ -97,6 +114,12 @@ try {
  assert(narrow.stacked,'cells stack vertically at 760px and below');
  assert(!narrow.overflow,'the strip does not overflow at 700px');
  assert(narrow.width>=300,'each stacked cell has room to read: '+narrow.width);
+ {const wide=await page.evaluate(run=>{
+   document.body.insertAdjacentHTML('beforeend',`<div id="panel" style="width:100%">${runPanel(run)}</div>`);
+   const panel=document.getElementById('panel'),head=panel.querySelector('.run-head').getBoundingClientRect(),menu=panel.querySelector('.run-menu').getBoundingClientRect(),result={overflow:panel.scrollWidth>panel.clientWidth,menuInside:menu.right<=innerWidth&&menu.left>=0,headBottom:head.bottom,menuBottom:menu.bottom};
+   panel.remove();return result;
+  },{...base,custom_name:'A very long run name '.repeat(8)});
+  assert(!wide.overflow&&wide.menuInside,'a long run name wraps without pushing the menu out at 700px: '+JSON.stringify(wide));}
  assert.deepEqual(errors,[]);
  console.log('run lead browser passed: nine run shapes, dimmed inapplicable cells, unverified and last-known honesty, stacked at 760px');
 } finally {if(browser)await browser.close();if(hub.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}rmSync(dir,{recursive:true,force:true});}
