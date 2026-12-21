@@ -51,7 +51,8 @@ try {
  await page.evaluate(async run=>{await refresh(true);go('run:'+run);},run);await page.waitForSelector(batch);
  assert.equal(await page.$eval(field(c),e=>e.value),'');await activate(page,'[data-batch-recommended]');assert.equal(await page.$eval(field(a),e=>e.value),'blue');assert.equal(await page.$eval(field(b),e=>e.value),'Review tomorrow');assert.equal(await page.$eval(field(c),e=>e.value),'');
  await setValue(page,field(a),'green');await setValue(page,field(a,'note'),'PRIVATE_INDIVIDUAL');await setValue(page,field(c,'note'),'draft for later');await setValue(page,`[data-key="batch-shared:${id}"]`,'PRIVATE_SHARED');
- await page.focus(field(a,'note'));await page.evaluate(()=>refresh(true));assert.equal(await page.$eval(field(a,'note'),e=>document.activeElement===e),true);assert.equal(await page.$eval(field(a,'note'),e=>e.value),'PRIVATE_INDIVIDUAL');
+ // Query and focus in one evaluation: page.focus resolves a handle first, and a render between the two focuses a detached node.
+ assert.equal(await page.evaluate(selector=>{const element=document.querySelector(selector);element.focus();return document.activeElement===element;},field(a,'note')),true);await page.evaluate(()=>refresh(true));assert.equal(await page.$eval(field(a,'note'),e=>document.activeElement===e),true);assert.equal(await page.$eval(field(a,'note'),e=>e.value),'PRIVATE_INDIVIDUAL');
  await page.reload();await page.waitForSelector(batch);assert.equal(await page.$eval(field(a),e=>e.value),'green');assert.equal(await page.$eval(field(c,'note'),e=>e.value),'draft for later');
  const saveControl=`[data-batch-form="${id}"] .primary`;
  await expectControlFocus(saveControl,()=>page.evaluate(()=>refresh(true)),'Save after unchanged forced refresh');
