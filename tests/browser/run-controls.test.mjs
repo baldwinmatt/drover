@@ -92,6 +92,11 @@ try {
   await navigate('run:unverified');
   await page.waitForSelector('[data-exit-reason]');
   const header=await page.$eval('[data-exit-reason]',e=>({text:e.innerText,insideControls:!!e.closest('[data-native-controls]'),beforeControls:!!(document.querySelector('[data-native-controls]')?e.compareDocumentPosition(document.querySelector('[data-native-controls]'))&Node.DOCUMENT_POSITION_FOLLOWING:true)}));
+  const off=await page.$$eval('[data-controls-off]',els=>els.map(e=>e.innerText));assert.equal(off.length,1,'one line says controls are off');assert.match(off[0],/^Some controls are off: /);
+  assert.equal(off[0].split('Exit is off:').length-1,1,'the Exit reason appears once');assert.equal(off[0].split('Interrupt is off:').length-1,1,'a distinct Interrupt reason is kept');
+  const note=await page.evaluate(()=>({same:disabledControlsNote({interrupt:{enabled:false,reason:'Open the pane.'},exit:{enabled:false,reason:'Open the pane.'}}),mixed:disabledControlsNote({interrupt:{enabled:true},exit:{enabled:false,reason:'Busy.'}}),none:disabledControlsNote({interrupt:{enabled:true},exit:{enabled:true}})}));
+  assert.equal(note.same.split('Open the pane.').length-1,1,'identical reasons are said once');assert.match(note.mixed,/Some controls are off: Busy\./);assert.equal(note.none,'');
+  assert.equal(await page.$eval('[data-native-controls]',e=>e.querySelectorAll('button[data-control-run]:disabled').length),2,'both buttons disabled without per-button paragraphs');
   assert(!header.insideControls,'the reason is on the run header, not only inside Conversation controls');assert(header.beforeControls,'the header reason comes before the controls panel');
   assert.match(header.text,/Exit is off: Codex reported version 1\.2\.3/);
   assert(!existsSync(log)||!readFileSync(log,'utf8').includes('term_unverified'),'nothing was sent to the unverified run');
