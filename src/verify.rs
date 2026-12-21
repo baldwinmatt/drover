@@ -248,6 +248,10 @@ pub fn restored_terminal<'a>(
     panes: &'a [Pane],
     server_session: &str,
 ) -> Option<&'a Pane> {
+    // A lost control or input was sent to the old terminal; a new one cannot settle it.
+    if run.controls_unsettled() || !run.unacknowledged_input_ids().is_empty() {
+        return None;
+    }
     if run.host != crate::state::LOCAL_HOST
         || run.status != RunStatus::Running
         || run.exited_ms.is_some()
