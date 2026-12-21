@@ -156,6 +156,34 @@ fn synthetic_status_tools_refuse_login_model_and_unknown_arguments() {
 }
 
 #[test]
+fn a_signed_in_cli_launches_at_once_without_a_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let h = start_with(
+        dir.path(),
+        "demo",
+        &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
+    );
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let host = format!("127.0.0.1:{}", h.port);
+    let body = serde_json::json!({ "cwd": dir.path().to_str().unwrap() }).to_string();
+    let (status, _, launched) = req_raw(
+        h.port,
+        "POST",
+        &format!("/api/workstreams/{ws}/runs"),
+        &host,
+        Some(&cookie),
+        Some(&body),
+    );
+    assert_eq!(status, 200, "{launched}");
+    assert!(json(&launched)["confirmation_id"].is_null(), "{launched}");
+    wait_until("the launch creates its tab", || {
+        count(&log, "tab create") == 1
+    });
+}
+
+#[test]
 fn a_changed_authentication_context_still_refuses_the_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
@@ -164,6 +192,7 @@ fn a_changed_authentication_context_still_refuses_the_confirmation() {
         "demo",
         &[("FAKE_HERDR_LOG", log.to_str().unwrap())],
     );
+    make_claude_status_inconclusive(&h);
     let cookie = login(&h);
     let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
     let cwd = dir.path().to_str().unwrap();

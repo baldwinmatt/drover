@@ -21,7 +21,7 @@ const tools=join(dir,'tools');mkdirSync(tools);writeFileSync(join(tools,'claude'
 if [ "$#" = 1 ] && [ "$1" = --version ]; then printf '2.1.336\\n'; exit 0; fi
 if [ "$#" = 1 ] && [ "$1" = --help ]; then printf 'Commands:\\n  auth  Owned interface\\n'; exit 0; fi
 if [ "$#" = 2 ] && [ "$1 $2" = 'auth --help' ]; then printf 'Commands:\\n  status  Owned status\\n'; exit 0; fi
-if [ "$#" = 2 ] && [ "$1 $2" = 'auth status' ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+if [ "$#" = 2 ] && [ "$1 $2" = 'auth status' ]; then printf '%s\\n' 'status unavailable'; exit 0; fi
 exit 93
 `,{mode:0o700});
 writeFileSync(join(checkout,'map.md'),'# Synthetic owner task\n\n## Decisions so far\n');

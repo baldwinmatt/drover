@@ -63,20 +63,14 @@ impl Observation {
     pub fn fresh(&self, now: u64) -> bool {
         now >= self.observed_ms && now - self.observed_ms < FRESH_MS
     }
-    /// The selected CLI-owned preflight is an admission constraint, not an
-    /// attestation of a future native pane's environment or successful access.
-    /// Genuine scope mismatches are already Unable in Cache; a definitive
-    /// negative from this selected probe must never become a bypass warning.
+    /// The selected CLI-owned preflight is an admission constraint. Genuine
+    /// scope mismatches are already Unable in Cache; a definitive negative from
+    /// this selected probe must never become a bypass warning. A positive result
+    /// stays positive: the owner trusts a signed-in CLI to be signed in in its
+    /// pane, so it is not turned into a warning.
     pub fn for_native_launch(mut self) -> Self {
-        match self.status {
-            Status::SignedOut => {
-                self.reason.push_str(". This definitive result in the selected probe context blocks launch; the native pane environment/profile is not established.");
-            }
-            Status::SignedIn => {
-                self.status = Status::UnableToDetermine;
-                self.reason="The CLI reported signed in for its named probe context. The selected native pane environment/profile is unverified, so authentication for this launch is unable to determine".into();
-            }
-            _ => {}
+        if self.status == Status::SignedOut {
+            self.reason.push_str(". This definitive result in the selected probe context blocks launch; the native pane environment/profile is not established.");
         }
         self
     }

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import {startSyntheticHub} from './synthetic-hub.mjs';
-import {freePort,tempDir,writeExecutable,FAKE_CLAUDE} from './fixture.mjs';
+import {freePort,tempDir,writeExecutable,FAKE_CLAUDE_INCONCLUSIVE} from './fixture.mjs';
 import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -15,7 +15,7 @@ const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=tempDir('dbd-'),state=join(dir,'state'),checkout=join(dir,'checkout');
 mkdirSync(state);mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
-const tools=join(dir,'tools');mkdirSync(tools);writeExecutable(join(tools,'claude'),FAKE_CLAUDE,0o700);
+const tools=join(dir,'tools');mkdirSync(tools);writeExecutable(join(tools,'claude'),FAKE_CLAUDE_INCONCLUSIVE,0o700);
 writeFileSync(join(checkout,'map.md'),'# Synthetic bulk map\n\n## Decisions so far\n');
 const file=n=>join(checkout,`issues/${String(n).padStart(2,'0')}-work.md`);
 const ticket=(n,status='open',extra='',title=`Work ${n}`,type='build')=>writeFileSync(file(n),`# ${title}\nType: ${type}\nStatus: ${status}\n${extra}\n## Demo\nSynthetic work only.\n`);

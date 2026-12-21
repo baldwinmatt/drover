@@ -14,3 +14,5 @@ if [ "$#" = 2 ] && [ "$1 $2" = 'auth --help' ]; then printf 'Commands:\\n  statu
 if [ "$#" = 2 ] && [ "$1 $2" = 'auth status' ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
 exit 93
 `;
+// The same stub with an unreadable auth status: launches wait for the owner's Launch anyway.
+export const FAKE_CLAUDE_INCONCLUSIVE=FAKE_CLAUDE.replace(`'{"loggedIn":true,"authMethod":"claude.ai"}'`,`'status unavailable'`);

@@ -105,26 +105,7 @@ impl Hub {
             {
                 return self.finish_authentication(&confirmation_id,error(anyhow::anyhow!("Authentication or execution context changed; preview and check again. Nothing launched")));
             }
-            let Some(scope) = Self::authentication_scope(&original) else {
-                return self.finish_authentication(
-                    &confirmation_id,
-                    error(anyhow::anyhow!("Invalid launch admission scope")),
-                );
-            };
-            let key = Self::authentication_key(&scope, &settings);
-            let token = self
-                .authentication_admissions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .grant(&key, observed);
-            let _admission = AuthenticationAdmissionGuard {
-                admissions: &self.authentication_admissions,
-                key,
-                token,
-            };
-            let result = ADMISSION_TOKEN
-                .scope(token, Box::pin(self.dispatch(original, Some(pending.2))))
-                .await;
+            let result = self.dispatch_admitted(original, settings, observed).await;
             return self.finish_authentication(&confirmation_id, result);
         }
         if let Request::AuthenticationConfirmationStatus { confirmation_id } = req {
@@ -157,8 +138,15 @@ impl Hub {
                     confirmation_id: None,
                 };
             }
-            // A CLI-owned observation cannot establish the environment of an
-            // independently running Herdr pane. Do not silently claim parity.
+            // A signed-in CLI with a usable executable on the captured PATH launches
+            // at once. Anything inconclusive, or an executable found outside that
+            // PATH, still waits for an explicit Launch anyway.
+            if observation.status == crate::cli_auth::Status::SignedIn
+                && !observation.alternative
+                && observation.fresh(crate::state::now_ms())
+            {
+                return self.dispatch_admitted(req, settings, observation).await;
+            }
             let id = crate::random_hex(16);
             let mut confirmations = self.authentication_confirmations.lock().unwrap();
             confirmations.retain(|_, v| v.created.elapsed() < Duration::from_secs(240));
@@ -184,6 +172,36 @@ impl Hub {
         // The composed dispatch state machine is large in debug builds.
         // Keep it out of the enclosing request future's inline storage.
         Box::pin(self.dispatch(req, None)).await
+    }
+
+    /// Grants this launch's one-use admission and dispatches it, for a launch the
+    /// owner confirmed or one whose CLI is signed in.
+    async fn dispatch_admitted(
+        self: &Arc<Self>,
+        req: Request,
+        settings: crate::workflow::EffectiveLaunch,
+        observed: crate::cli_auth::Observation,
+    ) -> Response {
+        let Some(scope) = Self::authentication_scope(&req) else {
+            return Response::Err {
+                ok: false,
+                error: "Invalid launch admission scope".into(),
+            };
+        };
+        let key = Self::authentication_key(&scope, &settings);
+        let token = self
+            .authentication_admissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .grant(&key, observed);
+        let _admission = AuthenticationAdmissionGuard {
+            admissions: &self.authentication_admissions,
+            key,
+            token,
+        };
+        ADMISSION_TOKEN
+            .scope(token, Box::pin(self.dispatch(req, Some(settings))))
+            .await
     }
 
     pub(super) async fn dispatch(

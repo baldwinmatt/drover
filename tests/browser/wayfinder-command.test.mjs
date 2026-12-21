@@ -1,7 +1,7 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 import {tierPath,authTokenPath} from './tiers.mjs';
 assert(process.env.DROVER_REAL_HERDR!=='1'&&!process.env.HERDR_BIN&&process.env.DROVER_NATIVE_SERVICE_TEST!=='1'&&!process.argv.some(value=>/^--(?:live|native)(?:-|$)/.test(value)),'Wayfinder command fixture requires its owned synthetic authentication tools');
-installSyntheticAuthentication();
+installSyntheticAuthentication({inconclusiveClaude:true});
 // Real CLI + hub + Chrome; synthetic Markdown, Herdr and MCP worker only.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';

@@ -6,7 +6,8 @@ import {mkdtempSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 let installed=false;
-export function installSyntheticAuthentication(){
+// `inconclusiveClaude` makes claude's status unreadable, so its launches wait for the owner's Launch anyway.
+export function installSyntheticAuthentication({inconclusiveClaude=false}={}){
  if(installed)return;
  if(process.argv.some(v=>/^--(?:live|native)(?:-|$)/.test(v))||process.env.DROVER_NATIVE_SERVICE_TEST==='1'||process.env.HERDR_BIN)return;
  installed=true;
@@ -15,7 +16,7 @@ export function installSyntheticAuthentication(){
 if [ "$#" = 1 ] && [ "$1" = --version ]; then printf '%s\\n' '${version}'; exit 0; fi
 if [ "$#" = 1 ] && [ "$1" = --help ]; then printf 'Commands:\\n  ${name==='opencode'?'opencode auth':name==='codex'?'login':'auth'}  Owned interface\\n'; exit 0; fi
 if [ "$#" = 2 ] && [ "$1 $2" = '${name==='codex'?'login':'auth'} --help' ]; then printf 'Commands:\\n  ${name==='opencode'?'opencode auth list':'status'}  Owned read-only status\\n'; exit 0; fi
-if [ '${name}' = claude ] && [ "$#" = 2 ] && [ "$1 $2" = 'auth status' ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; fi
+if [ '${name}' = claude ] && [ "$#" = 2 ] && [ "$1 $2" = 'auth status' ]; then printf '%s\\n' '${inconclusiveClaude?'status unavailable':'{"loggedIn":true,"authMethod":"claude.ai"}'}'; exit 0; fi
 if [ '${name}' = codex ] && [ "$#" = 2 ] && [ "$1 $2" = 'login status' ]; then printf 'Logged in using ChatGPT\\n' >&2; exit 0; fi
 if [ '${name}' = opencode ] && [ "$#" = 2 ] && [ "$1 $2" = 'auth list' ]; then printf '%s\\n' '{"providers":["owned-synthetic-provider"]}'; exit 0; fi
 exit 93

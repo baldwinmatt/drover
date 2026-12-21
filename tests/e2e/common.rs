@@ -703,6 +703,24 @@ pub(crate) fn filesystem_fault_shim(dir: &std::path::Path) -> std::path::PathBuf
     shim
 }
 
+/// The synthetic `claude` script with an unreadable auth status: its
+/// authentication is Unable to determine, so a launch waits for Launch anyway.
+pub(crate) fn inconclusive_claude_status(script: &str) -> String {
+    let inconclusive = script.replace(
+        r#"claude:auth:status:2) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;;"#,
+        r#"claude:auth:status:2) printf '%s\n' 'status unavailable'; exit 0;;"#,
+    );
+    assert_ne!(inconclusive, script);
+    inconclusive
+}
+
+/// Make the hub's synthetic `claude` report an unreadable auth status.
+pub(crate) fn make_claude_status_inconclusive(h: &Hub) {
+    let executable = h._authentication.path().join("claude");
+    let script = std::fs::read_to_string(&executable).unwrap();
+    std::fs::write(&executable, inconclusive_claude_status(&script)).unwrap();
+}
+
 pub(crate) fn named_workstream(h: &Hub, cookie: &str, project: &str, workstream: &str) -> String {
     let (status, created) = post(
         h,
