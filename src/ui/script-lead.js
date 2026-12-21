@@ -1,14 +1,15 @@
 // ---- run lead: where a run is, as one of done / doing / blocked plus the next step -----
-// "doing: ... | next: ... | blocked: ..." is the agent's own report convention.
+// "doing: ... | next: ... | blocked: ..." is the agent's own report convention; only a "|" before
+// one of those keys separates parts, so a "|" inside the text stays in it.
 function agentReportParts(line) {
  const parts = {};
- for (const piece of String(line ?? '').split('|')) {
+ for (const piece of String(line ?? '').split(/\|(?=\s*(?:doing|next|blocked)\s*:)/i)) {
   const match = /^\s*(doing|next|blocked)\s*:\s*(.*?)\s*$/i.exec(piece);
   if (match) parts[match[1].toLowerCase()] = match[2];
  }
  const said = id => parts[id] && !/^(none|no)\.?$/i.test(parts[id]) ? parts[id] : null;
  const structured = Object.keys(parts).length > 0;
- return { doing: parts.doing ?? (structured ? null : String(line ?? '').trim() || null), next: said('next') };
+ return { doing: parts.doing ?? (structured ? null : String(line ?? '').trim() || null), next: said('next'), blocked: said('blocked') };
 }
 function leadWorld(r) {
  const host = hostOf(r.host || 'local');
@@ -36,21 +37,24 @@ function leadBlock(r, world) {
 }
 // Decisions are offered only against a view that is current; showing a pane sends no input.
 function leadPrimary(r, lastKnown) {
+ if (r.archived_ms) return null;
  if (r.trust_request_id && liveTrustRequest(r) && !lastKnown) return { kind: 'trust', label: 'Trust folder' };
  if (unacknowledgedInputs(r).length && !lastKnown) return { kind: 'ack', label: 'Acknowledge after inspecting' };
- if (!r.verification.focusable || r.archived_ms) return null;
+ if (!r.verification.focusable) return null;
  return { kind: 'focus', label: liveTrustRequest(r) || liveNativeRequest(r) ? 'Open pane' : 'Focus pane' };
 }
 function runLead(r, world = leadWorld(r)) {
  const said = agentReportParts(r.reported_status);
- const lead = { state: 'doing', unverified: false, lastKnown: world.hostDown || world.hubStale, report: said.doing, reportAge: r.reported_ms ? ago(r.reported_ms) + ' ago' : null, blocked: null, mismatch: null };
+ const lead = { state: 'doing', unverified: false, lastKnown: world.hostDown || world.hubStale, report: said.doing, reportAge: r.reported_ms ? ago(r.reported_ms) + ' ago' : null, blocked: null, agentSaid: null, mismatch: null };
  const outcome = r.completion_outcome;
  const closedByOutcome = outcome === 'failed' || outcome === 'blocked';
  const reportedDone = !closedByOutcome && (outcome === 'succeeded' || !!r.completed_ms);
- const blocked = r.archived_ms || reportedDone ? null : closedByOutcome ? { text: `The agent finished ${outcome}.`, next: { who: 'you', text: 'Read the report, then decide whether to relaunch.' } } : leadBlock(r, world);
+ lead.agentSaid = closedByOutcome && said.blocked ? null : said.blocked ?? said.doing;
+ const finishedOrArchived = reportedDone || r.archived_ms && !closedByOutcome;
+ const blocked = finishedOrArchived ? null : closedByOutcome ? { text: said.blocked ? `The agent finished ${outcome}: ${said.blocked}` : `The agent finished ${outcome}.`, next: { who: 'you', text: 'Read the report, then decide whether to relaunch.' } } : leadBlock(r, world);
  lead.lastKnown ||= !!blocked?.lastKnown;
  lead.primary = leadPrimary(r, lead.lastKnown);
- if (r.archived_ms || reportedDone) {
+ if (finishedOrArchived) {
   const word = r.completion_verified ? 'Succeeded' : 'Unverified';
   lead.state = 'done';
   lead.unverified = !r.archived_ms && !r.completion_verified;
@@ -63,7 +67,7 @@ function runLead(r, world = leadWorld(r)) {
   lead.state = 'blocked';
   lead.blocked = blocked.text;
   lead.next = blocked.next;
-  if (closedByOutcome && r.status === 'running' && !r.exited_ms) lead.mismatch = `Pane status reads "${STATUS(r)}" but the completion outcome is ${outcome}; the strip follows the completion outcome.`;
+  if (closedByOutcome && !r.archived_ms && r.status === 'running' && !r.exited_ms) lead.mismatch = `Pane status reads "${STATUS(r)}" but the completion outcome is ${outcome}; the strip follows the completion outcome.`;
  } else {
   lead.next = said.next ? { who: 'agent', text: said.next } : { who: 'none', text: 'The agent has not said what is next.' };
  }
@@ -80,7 +84,7 @@ function leadStrip(r) {
  };
  const cells = LEAD_CELLS.map(([id, label, empty]) => {
   const lit = id === 'next' || lead.state === id;
-  const agentSaid = lit && id === 'blocked' && lead.report ? `<span class="muted"> Agent said ${esc(lead.reportAge ?? 'earlier')}: ${esc(lead.report)}</span>` : '';
+  const agentSaid = lit && id === 'blocked' && lead.agentSaid ? `<span class="muted"> Agent said ${esc(lead.reportAge ?? 'earlier')}: ${esc(lead.agentSaid)}</span>` : '';
   const stale = lit && id !== 'next' && lead.lastKnown ? ' <span class="chip">last known</span>' : '';
   return `<div class="lead-cell" data-lead-cell="${id}" data-lit="${lit}"><div class="lead-label">${label}</div><div class="lead-text">${esc(lit ? cellText[id] : empty)}${stale}${agentSaid}</div></div>`;
  }).join('');
