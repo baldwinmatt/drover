@@ -180,21 +180,21 @@ function runPanel(r) {
   const qs = D.questions.filter(q => q.run_id === r.id);
   const trust = r.awaiting_owner && r.status === 'launching';
   // The lead strip already carries Focus pane or Open pane when it has no decision to offer.
-  const primaryKind = runLead(r).primary?.kind;
+  const lead = runLead(r), primaryKind = lead.primary?.kind;
   const paneInStrip = ['focus','trust'].includes(primaryKind);
-  const ackButton = primaryKind === 'ack' ? '' : `<button class="b" data-ack-uncertain="${esc(r.id)}" data-inputs="${esc(JSON.stringify(uncertainInputIds(r)))}">Acknowledge after inspecting</button>`;
+  const ackCardButton = primaryKind === 'ack' ? '' : ackButton(r);
   const autoCloseOpen = ['grace','closing','uncertain'].includes(r.auto_close?.phase);
-  const focusButton = r.verification.focusable && !paneInStrip ? `<button class="b" data-focus="${esc(r.id)}">${trust || r.native_blocked ? 'Open pane' : 'Focus pane'}</button>` : '';
+  const paneControl = r.verification.focusable && !paneInStrip ? focusButton(r, trust || r.native_blocked ? 'Open pane' : 'Focus pane') : '';
   const resume = resumeControl(r);
   return `${runCrumb(r)}${sourceCrumb(r)}<div class="run-head"><h2>${esc(runName(r))} ${kindTag(r)}</h2>${runMenu(r)}</div>${archiveWarnings(r)}
-   ${leadStrip(r)}
+   ${leadStrip(r, lead)}
    ${replacementNote(r)}${exitReasonNote(r)}
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}
-   ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p>${ackButton}</div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}
+   ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p>${ackCardButton}</div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
    ${qs.length ? `<h3>Questions ${qs.length}</h3><div id="questions">${questionCards(qs)}</div>` : ''}${openArtifactsSection(r)}
-   ${controlPanel(r, {buttons: resume.buttons + focusButton, note: resume.note})}${continuationPanel(r)}${ownerPromptPanel(r)}
+   ${controlPanel(r, {buttons: resume.buttons + paneControl, note: resume.note})}${continuationPanel(r)}${ownerPromptPanel(r)}
    ${runFacts(r)}
    <details data-disclosure="run-launch:${esc(r.id)}"><summary>Launch settings and initial prompt</summary><section data-run-details="${esc(r.id)}">${savedRunDetails(r)}</section></details>
    <details data-disclosure="run-auto-close:${esc(r.id)}"${autoCloseOpen ? ' open' : ''}><summary>Auto-close</summary>${autoClosePanel(r)}</details>

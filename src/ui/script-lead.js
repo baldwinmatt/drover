@@ -47,6 +47,7 @@ function runLead(r, world = leadWorld(r)) {
  const said = agentReportParts(r.reported_status);
  const lead = { state: 'doing', unverified: false, lastKnown: world.hostDown || world.hubStale, report: said.doing, reportAge: r.reported_ms ? ago(r.reported_ms) + ' ago' : null, blocked: null, agentSaid: null, mismatch: null };
  const outcome = r.completion_outcome;
+ const paneStillRunning = !r.archived_ms && r.status === 'running' && !r.exited_ms;
  const closedByOutcome = outcome === 'failed' || outcome === 'blocked';
  const reportedDone = !closedByOutcome && (outcome === 'succeeded' || !!r.completed_ms);
  lead.agentSaid = closedByOutcome && said.blocked ? null : said.blocked ?? said.doing;
@@ -62,20 +63,21 @@ function runLead(r, world = leadWorld(r)) {
   lead.next = r.archived_ms ? { who: 'none', text: 'Nothing. Restore the run to bring it back to the rail.' }
    : lead.unverified ? { who: 'you', text: 'Open the pane and check the work before trusting "done".' }
    : { who: 'you', text: world.artifactAwaitingReview ? 'Review the reported artifact, then archive this run.' : 'Check the result, then archive this run.' };
-  if (!r.archived_ms && r.status === 'running' && !r.exited_ms) lead.mismatch = `Pane status reads "${STATUS(r)}" but the agent reported done (${word.toLowerCase()}); the strip follows the completion outcome.`;
+  if (paneStillRunning) lead.mismatch = `Pane status reads "${STATUS(r)}" but the agent reported done (${word.toLowerCase()}); the strip follows the completion outcome.`;
  } else if (blocked) {
   lead.state = 'blocked';
   lead.blocked = blocked.text;
   lead.next = blocked.next;
-  if (closedByOutcome && !r.archived_ms && r.status === 'running' && !r.exited_ms) lead.mismatch = `Pane status reads "${STATUS(r)}" but the completion outcome is ${outcome}; the strip follows the completion outcome.`;
+  if (closedByOutcome && paneStillRunning) lead.mismatch = `Pane status reads "${STATUS(r)}" but the completion outcome is ${outcome}; the strip follows the completion outcome.`;
  } else {
   lead.next = said.next ? { who: 'agent', text: said.next } : { who: 'none', text: 'The agent has not said what is next.' };
  }
  return lead;
 }
+const ackButton = (r, primary = false) => `<button class="b${primary ? ' primary' : ''}" data-ack-uncertain="${esc(r.id)}" data-inputs="${esc(JSON.stringify(uncertainInputIds(r)))}">Acknowledge after inspecting</button>`;
+const focusButton = (r, label, primary = false) => `<button class="b${primary ? ' primary' : ''}" data-focus="${esc(r.id)}">${label}</button>`;
 const LEAD_CELLS = [['done', 'Done', 'Nothing finished yet'], ['doing', 'Doing', 'Nothing running'], ['next', 'Next'], ['blocked', 'Blocked', 'Nothing blocked']];
-function leadStrip(r) {
- const lead = runLead(r);
+function leadStrip(r, lead = runLead(r)) {
  const cellText = {
   done: lead.report + (lead.unverified ? ' (unverified)' : ''),
   doing: lead.report ?? 'Running',
@@ -90,8 +92,8 @@ function leadStrip(r) {
  }).join('');
  const p = lead.primary;
  const buttons = !p ? '' : p.kind === 'trust'
-  ? `<button class="b primary" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="true">Trust folder</button><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="false">Exit</button>${r.verification.focusable ? `<button class="b" data-focus="${esc(r.id)}">Open pane</button>` : ''}`
-  : p.kind === 'ack' ? `<button class="b primary" data-ack-uncertain="${esc(r.id)}" data-inputs="${esc(JSON.stringify(uncertainInputIds(r)))}">${p.label}</button>`
-  : `<button class="b primary" data-focus="${esc(r.id)}">${p.label}</button>`;
+  ? `<button class="b primary" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="true">Trust folder</button><button class="b" data-trust="${esc(r.id)}" data-request="${esc(r.trust_request_id)}" data-allow="false">Exit</button>${r.verification.focusable ? focusButton(r, 'Open pane') : ''}`
+  : p.kind === 'ack' ? ackButton(r, true)
+  : focusButton(r, p.label, true);
  return `<section class="run-lead" data-run-lead="${lead.state}"${lead.unverified ? ' data-lead-unverified' : ''}><div class="lead-strip">${cells}</div>${lead.mismatch ? `<p class="muted" data-lead-mismatch>${esc(lead.mismatch)}</p>` : ''}${buttons ? `<div class="actions">${buttons}</div>` : ''}</section>`;
 }
