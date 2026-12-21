@@ -200,6 +200,16 @@ function replacementNote(r) {
  if(r.replaces)return `<p class="muted" data-replaces-run="${esc(r.replaces)}">Continues in this pane after ${runReferenceLink(r.replaces)} was cleared.</p>`;
  return '';
 }
+function runRenameForm(r) {
+ return `<form class="card" data-run-name="${esc(r.id)}">${kindSelect('run-kind:'+r.id,r.agent_kind)}${field('run-name:'+r.id,'Custom run name (empty restores derived name)',r.custom_name ?? '')}<button class="b">Save run name</button></form>`;
+}
+function runObservationBlock(r) {
+ return `<p data-run-observation="${esc(r.id)}">${runObservationContent(r)}</p><button class="b" data-refresh-run-observation="${esc(r.id)}">Re-check run observation</button>`;
+}
+function runMenu(r) {
+ const id=esc(r.id);
+ return `<details class="run-menu" data-disclosure="run-menu:${id}"><summary aria-label="Run actions">⋯</summary><div class="run-menu-panel">${archiveControls(r)}${runRenameForm(r)}<details data-disclosure="run-diagnostics:${id}"><summary>Run diagnostics</summary>${runObservationBlock(r)}<p class="mono" data-run-id>${id}</p></details></div></details>${archiveWarnings(r)}`;
+}
 function exitClosureNote(r) {
  const c=r.exit_closure;if(!c)return '';
  const pane=c.pane==='closed'?'Pane closed after a verified Exit.':c.pane==='failed'?'Pane still open: close it in Herdr. Drover does not retry.':'Pane close was attempted and its result is unknown: check Herdr. Drover does not retry.';

@@ -34,3 +34,9 @@ export const setValue = (page, selector, value) => page.evaluate((s, v) => {
   element.value = v;
   element.dispatchEvent(new Event('input', {bubbles: true}));
 }, selector, value);
+
+export const openRunMenu = page => page.evaluate(() => {
+  const menu = document.querySelector('#detail details.run-menu');
+  if (!menu) throw Error('missing run menu');
+  menu.open = true;
+});

@@ -163,8 +163,7 @@ function runPanel(r) {
   const trust = r.awaiting_owner && r.status === 'launching';
   const focus = vf.focusable;
   return `${runCrumb(r)}${sourceCrumb(r)}<h2>${esc(runName(r))} ${kindTag(r)}</h2>
-   ${archiveControls(r)}<p data-run-observation="${esc(r.id)}">${runObservationContent(r)}</p><button class="b" data-refresh-run-observation="${esc(r.id)}">Re-check run observation</button><details><summary>Run diagnostics</summary><p class="mono" data-run-id>${esc(r.id)}</p></details>
-   <form class="card" data-run-name="${esc(r.id)}">${kindSelect('run-kind:'+r.id,r.agent_kind)}${field('run-name:'+r.id,'Custom run name (empty restores derived name)',r.custom_name ?? '')}<button class="b">Save run name</button></form>
+   ${runMenu(r)}
    <p><span class="dot ${dotOf(r)}"></span> <strong data-status="${r.status}">${esc(STATUS(r))}</strong> · ${esc(r.cli)}${r.adopted ? ' · adopted' : ''}${r.host && r.host !== 'local' ? ` · host ${lnk('host:' + r.host, r.host)}` : ''}${r.pane_id ? ` · pane <span class="mono">${esc(r.pane_id)}</span>` : ''}</p>
    ${replacementNote(r)}${exitReasonNote(r)}
    <p>${esc(r.detail)}${r.reported_status ? ` <span class="muted">· Agent says: ${esc(r.reported_status)}</span>` : ''}</p>

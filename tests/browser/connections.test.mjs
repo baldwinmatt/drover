@@ -35,7 +35,7 @@ try {
  assert(await page.$eval('#connection time',e=>e.title.endsWith('Z')),'exact hub observation timestamp');
  assert(await page.$$eval('#shell button',buttons=>buttons.filter(b=>!b.matches(readOnlyButton)).every(b=>b.disabled)),'every mutation button is disabled');
  await page.evaluate(async()=>{document.querySelector('#project-form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await changePriority(-1);await api('/projects',{method:'POST',body:JSON.stringify({name:'Should never send'})}).catch(error=>{window.preventedMutationOutcome=error.mutationOutcome;});go('run:r');});
- await page.waitForSelector('[data-run-observation]');assert.match(await page.$eval('[data-run-observation]',e=>e.innerText),/last-known observations/);
+ await page.waitForSelector('[data-run-observation]');assert.match(await page.$eval('[data-run-observation]',e=>e.textContent),/last-known observations/);
  // Render a synthetic grace snapshot while offline: neither auto-close action,
  // nor a future control unknown to today's UI, may bypass the shared barrier.
  await page.evaluate(()=>{const fixture=document.createElement('section');fixture.id='offline-auto-close-fixture';fixture.innerHTML=autoClosePanel({...runOf('r'),auto_close:{phase:'grace',started_ms:100,deadline_ms:Date.now()+60000,decision_count:0,exit_method:'Synthetic Exit'}})+'<button class="b" data-future-mutation>Future mutation</button>';$('detail').append(fixture);});

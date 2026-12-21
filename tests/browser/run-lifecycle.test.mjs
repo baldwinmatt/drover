@@ -2,7 +2,7 @@ import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 installSyntheticAuthentication();
 // Real hub, MCP and Chrome; controlled Herdr snapshots exercise lifecycle safety.
 import puppeteer from 'puppeteer-core';
-import {activate} from './actions.mjs';
+import {activate,openRunMenu} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
@@ -46,6 +46,11 @@ try {
  // Ticket 19 retains unresolved native requests after disappearance.
  snapshot(true,'idle');await api('/run-summaries/v1');assert.equal(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.some(r=>r.native_approval_pending),false,'same-conversation idle durably resolves native requests before disappearance');
  snapshot(false);await navigate('run:finished');await page.waitForSelector('[data-archive-run="finished"]');
+ assert.equal(await page.$eval('#detail details.run-menu',e=>e.open),false,'run menu starts closed');
+ assert.equal(await page.$eval('#detail details.run-menu',e=>e.querySelector('[data-archive-run]').checkVisibility()),false,'archive is inside the closed menu');
+ await openRunMenu(page);await page.evaluate(()=>render());assert.equal(await page.$eval('#detail details.run-menu',e=>e.open),true,'run menu stays open across a re-render');
+ for(const width of [760,390]){await page.setViewport({width,height:844});const box=await page.$eval('#detail .run-menu-panel',e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right};});assert(box.left>=0&&box.right<=width,`run menu fits at ${width}px`);}
+ await page.setViewport({width:1200,height:850});
  // The authoritative server refuses even if a client retained an enabled control.
  // A host outage is a warning, not a refusal: the host's state cannot be read.
  writeFileSync(outage,'down');await warned('finished','host_unreachable');rmSync(outage);
@@ -53,7 +58,7 @@ try {
  await warned('pending','open_question');
  const q=(await api('/questions')).questions[0];await api('/questions/'+q.id+'/answer',{answer:'Yes'});await warned('pending','saved_answer');
  await warned('failed','launch_unproven');
- await navigate('run:unfinished');assert.match(await page.$eval('#detail',e=>e.innerText),/Archive changes Drover.s records only/);await warned('unfinished','unfinished');
+ await navigate('run:unfinished');assert.match(await page.$eval('#detail',e=>e.textContent),/Archive changes Drover.s records only/);await warned('unfinished','unfinished');
  let dialogs=0;page.on('dialog',async dialog=>{dialogs++;assert.match(dialog.message(),/not reported completion/);await dialog.accept();});await click('[data-archive-run="unfinished"]');await page.waitForSelector('[data-restore-run="unfinished"]');assert.equal(dialogs,1);
  await rpc({op:'report_artifact',run_id:'finished',report_id:'preserved-doc',reference:{kind:'url',url:'https://example.com/result'},group:'doc',title:'Preserved result',handoff:false});
  const before=(await api('/run-summaries/v1')).runs.find(r=>r.id==='finished');const artifacts=JSON.stringify((await api('/artifacts')).artifact_data);
@@ -139,5 +144,5 @@ try {
  assert.deepEqual((await api('/runs/'+dispatched+'/detail/v1')).run.source_preview,source);
  if(evidence)await page.screenshot({path:join(evidence,'restored-ticket.png'),fullPage:true});
  assert.equal(readFileSync(ticketPath,'utf8'),claim);assert.equal(readFileSync(mapPath,'utf8'),mapText);assert.deepEqual(errors,[]);
- console.log(JSON.stringify({result:'passed',browser:await browser.version(),checks:['explicit MCP completion','completion with live pane/native approval','gone unfinished confirmation','outage','unknown launch','pending/saved questions','one-click archive','counted groups','desktop and phone','durable browser preferences','hub restart','artifact and ticket identity preservation','actual isolated map dispatch claim/link preservation','restore history','no native execution']}));
+ console.log(JSON.stringify({result:'passed',browser:await browser.version(),checks:['run overflow menu','explicit MCP completion','completion with live pane/native approval','gone unfinished confirmation','outage','unknown launch','pending/saved questions','one-click archive','counted groups','desktop and phone','durable browser preferences','hub restart','artifact and ticket identity preservation','actual isolated map dispatch claim/link preservation','restore history','no native execution']}));
 } finally {for(const b of bridges)b.kill();await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}
