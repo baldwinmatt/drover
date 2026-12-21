@@ -27,6 +27,7 @@ const INDEX_PARTS: &[&str] = &[
     include_str!("ui/script-state.js"),
     include_str!("ui/script-rail.js"),
     include_str!("ui/script-detail.js"),
+    include_str!("ui/script-lead.js"),
     include_str!("ui/script-prompts.js"),
     include_str!("ui/script-batch.js"),
     include_str!("ui/script-maps.js"),
