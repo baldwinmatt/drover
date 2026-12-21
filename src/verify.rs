@@ -248,7 +248,8 @@ pub fn restored_terminal<'a>(
     panes: &'a [Pane],
     server_session: &str,
 ) -> Option<&'a Pane> {
-    if run.status != RunStatus::Running
+    if run.host != crate::state::LOCAL_HOST
+        || run.status != RunStatus::Running
         || run.exited_ms.is_some()
         || run.archived_ms.is_some()
         || run.herdr_session != server_session
@@ -359,6 +360,23 @@ mod tests {
         starting.awaiting_owner = None;
         assert!(matching_instance(&starting, &[pane()], "s").is_ok());
         assert!(verify(&starting, &[pane()], "s").controls.is_empty());
+    }
+
+    #[test]
+    fn only_a_local_runs_terminal_is_followed_after_a_restart() {
+        let mut restored = pane();
+        restored.terminal_id = Some("term_restored".into());
+        let mut local = run();
+        local.host = crate::state::LOCAL_HOST.into();
+        local.agent_session = Some("sess".into());
+        let panes = [restored];
+        assert!(restored_terminal(&local, &panes, "s").is_some());
+        let mut remote = local.clone();
+        remote.host = "linux".into();
+        assert!(
+            restored_terminal(&remote, &panes, "s").is_none(),
+            "a remote cell's replaced target never receives a prompt"
+        );
     }
 
     #[test]

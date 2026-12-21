@@ -186,9 +186,8 @@ fn wayfinder_authentication_preview_and_read_only_confirmation_never_claim_or_la
         .is_empty());
     assert_eq!(count(&log, "tab create"), 0);
     assert_eq!(count(&log, "agent start"), 0);
-    // An unreadable status keeps the explicit-consent demo; a signed-in CLI
-    // launches without it.
-    // This image edit is not the post-login Re-check scenario.
+    // An unreadable status keeps the explicit-consent demo (a signed-in CLI
+    // launches without it); this image edit is not the post-login Re-check scenario.
     std::fs::write(&executable, inconclusive_claude_status(&normal)).unwrap();
     let raw = wayfinder_command_raw(state.path(), &map, 1, "command-review-only");
     let challenge = owner_command_json(&raw);
