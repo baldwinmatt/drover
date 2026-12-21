@@ -37,6 +37,8 @@ pub enum RemotePayload {
         #[serde(default)]
         completed: bool,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_gate: Option<crate::state::TicketGate>,
     },
     Tool {
         request: Value,
@@ -810,10 +812,14 @@ impl RemoteMcp {
                 message,
                 completed,
                 completion_outcome,
+                ticket_gate,
                 ..
             } => {
                 self.capture(&run_id).await;
                 let message = text(&message, MAX_TEXT)?;
+                if let Some(gate) = &ticket_gate {
+                    gate.validate()?;
+                }
                 self.store.lock().unwrap().edit(|d| {
                     event(
                         d,
@@ -822,6 +828,7 @@ impl RemoteMcp {
                             message,
                             completed,
                             completion_outcome,
+                            ticket_gate,
                         },
                     );
                     Ok(())
@@ -1759,6 +1766,7 @@ mod tests {
             .clone();
         let status = |id: &str| Request::ReportStatus {
             completion_outcome: None,
+            ticket_gate: None,
             run_id: id.into(),
             message: "private payload".into(),
             completed: false,
@@ -1833,6 +1841,7 @@ mod tests {
                         &run.id,
                         RemotePayload::Status {
                             completion_outcome: None,
+                            ticket_gate: None,
                             message: "raced report".into(),
                             completed: false,
                         },
@@ -2101,6 +2110,7 @@ mod tests {
             &token,
             Request::ReportStatus {
                 completion_outcome: Some(crate::state::CompletionOutcome::Succeeded),
+                ticket_gate: None,
                 run_id: run.id.clone(),
                 message: "Finished".into(),
                 completed: true,
@@ -2124,6 +2134,7 @@ mod tests {
             &token,
             Request::ReportStatus {
                 completion_outcome: None,
+                ticket_gate: None,
                 run_id: run.id.clone(),
                 message: "Follow-up".into(),
                 completed: false,
@@ -2736,6 +2747,7 @@ mod tests {
                         &run.id,
                         RemotePayload::Status {
                             completion_outcome: None,
+                            ticket_gate: None,
                             completed: false,
                             message: "x".repeat(4000),
                         },
@@ -2865,6 +2877,7 @@ mod tests {
             .clone();
         let status = |message: &str| Request::ReportStatus {
             completion_outcome: None,
+            ticket_gate: None,
             completed: false,
             run_id: run.id.clone(),
             message: message.into(),
@@ -2994,12 +3007,14 @@ mod tests {
                     message: a(status),
                     completed: false,
                     completion_outcome: None,
+                    ticket_gate: None,
                 },
                 Request::ReportStatus {
                     run_id: run.id.clone(),
                     message: a(status + 1),
                     completed: false,
                     completion_outcome: None,
+                    ticket_gate: None,
                 },
                 "status",
             ),
@@ -3047,6 +3062,7 @@ mod tests {
                 &ta,
                 Request::ReportStatus {
                     completion_outcome: None,
+                    ticket_gate: None,
                     completed: false,
                     run_id: b.id.clone(),
                     message: "wrong run".into()
@@ -3189,6 +3205,7 @@ mod tests {
                 &token,
                 Request::ReportStatus {
                     completion_outcome: None,
+                    ticket_gate: None,
                     completed: false,
                     run_id: run.id.clone(),
                     message: "not saved".into()
@@ -3202,6 +3219,7 @@ mod tests {
             &token,
             Request::ReportStatus {
                 completion_outcome: None,
+                ticket_gate: None,
                 completed: false,
                 run_id: run.id,
                 message: "saved".into(),

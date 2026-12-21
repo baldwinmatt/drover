@@ -66,6 +66,7 @@ pub(crate) fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "message": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT, "description": "One or two sentences on what you are doing or have finished."},
                 "completed": {"type":"boolean","description":"Set true only when this run has finished its task. Further progress reports clear completion and its outcome attestation."},
+                "ticket_gate": {"type":"object","additionalProperties":false,"required":["gate","round","issues_found"],"properties":{"gate":{"enum":["review","fix","pass","pass_with_minors","blocked"]},"round":{"type":"integer","minimum":1,"maximum":99},"issues_found":{"type":"integer","minimum":0,"maximum":9999}},"description":"Only for a run launched from a map ticket: where the ticket stands in its review loop. Counts only, no text."},
                 "completion_outcome": {"enum":["succeeded","blocked","failed","unknown"],"description":"Explicit current-phase outcome. Attest succeeded only when all required work/checks succeeded with no failure or blocker. Omitted/unknown evidence never enables auto-close; completed:true alone remains a legacy finished marker."},
                 "artifacts": {"type":"array","items":{"type":"object","properties":{"report_id":{"type":"string"},"reference":{"type":"object"},"type":{"enum":["doc","map"]},"group":{"enum":["doc","link"]},"title":{"type":"string"},"handoff":{"type":"boolean"}},"required":["report_id","reference"]}}
             }, "required": ["message"]}
@@ -287,6 +288,14 @@ impl Bridge {
                             .map(|value| {
                                 serde_json::from_value(value.clone())
                                     .context("invalid completion_outcome")
+                            })
+                            .transpose()?,
+                        ticket_gate: args
+                            .get("ticket_gate")
+                            .filter(|value| !value.is_null())
+                            .map(|value| {
+                                serde_json::from_value(value.clone())
+                                    .map_err(|_| anyhow::anyhow!(crate::state::TICKET_GATE_REFUSAL))
                             })
                             .transpose()?,
                         run_id: self.run.clone(),
@@ -1361,6 +1370,56 @@ mod tests {
             };
             assert_eq!(command, json!(exe), "{cli}");
             assert_eq!(actual, expected, "{cli}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ticket_gate_is_optional_typed_forwarded_and_refused_with_one_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("bridge.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                request["ticket_gate"],
+                json!({"gate":"pass_with_minors","round":2,"issues_found":3})
+            );
+            write.write_all(b"{\"ok\":true}\n").await.unwrap();
+        });
+        let bridge = Bridge {
+            token: None,
+            socket,
+            run: "fixture".into(),
+            worker_context: None,
+        };
+        let gate = |value: Value| json!({"message":"Reviewed", "ticket_gate": value});
+        bridge
+            .tool(
+                "drover_report_status",
+                &gate(json!({"gate":"pass_with_minors","round":2,"issues_found":3})),
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        for bad in [
+            json!({"gate":"great","round":1,"issues_found":0}),
+            json!({"gate":"pass","round":1,"issues_found":-1}),
+            json!({"gate":"pass","round":1}),
+            json!({"gate":"pass","round":1,"issues_found":0,"note":"free text"}),
+        ] {
+            let error = bridge
+                .tool("drover_report_status", &gate(bad.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                crate::state::TICKET_GATE_REFUSAL,
+                "{bad}"
+            );
         }
     }
 

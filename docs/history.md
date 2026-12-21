@@ -13,3 +13,7 @@ Transient GitHub watch health (rate limited, no credential, transport, timeout a
 ## Outcomes across runs
 
 `GET /api/outcomes` summarises the same ledger across projects and workstreams for a time window (finished, duration, questions asked, artifacts and pushes), with the same `ready`, `missing` and `incomplete` markers as history and the same tombstone rule: an entry you deleted is not counted. See the [Outcomes API](api.md#outcomes-api). The **Outcomes** row in the rail (under **All agent runs**) shows it as a page: runs grouped by workstream with their finish, duration, questions asked, artifacts and pushes, for the past 24 hours, 7 days (the default) or 30 days. The page reads the ledger when opened or on **Refresh**, not on every poll. There is no command for it yet.
+
+## Ticket gates
+
+A map-ticket run can report where its ticket stands in the review loop (review, fix, pass, pass with minors, blocked, with the round and the issues found). Each change writes one `ticket_gate` ledger event with those counts and no text; see [run API](run-api.md).

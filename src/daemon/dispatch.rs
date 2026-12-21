@@ -1559,13 +1559,15 @@ impl Hub {
                 message,
                 completed,
                 completion_outcome,
+                ticket_gate,
             } => {
                 self.capture_reporting_session(&run_id).await;
-                match self.store.lock().unwrap().report_completion_outcome(
+                match self.store.lock().unwrap().report_status_with_gate(
                     &run_id,
                     &message,
                     completed,
                     completion_outcome,
+                    ticket_gate,
                 ) {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),

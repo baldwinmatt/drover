@@ -526,6 +526,34 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 None,
             ));
         }
+        // One event per change of the reported gate, so a repeated identical report
+        // writes nothing. Counts and a fixed gate name only.
+        if let (Some(gate), Some(crate::planning::RunSource::Map { map_id, ticket, .. })) =
+            (r.ticket_gate, r.source_preview.as_ref().map(|p| &p.source))
+        {
+            if old.is_none_or(|before| before.ticket_gate != r.ticket_gate) {
+                out.push(event(
+                    new,
+                    "ticket_gate",
+                    "agent",
+                    EventContext {
+                        ws: Some(&r.workstream_id),
+                        project: None,
+                        run: Some(&r.id),
+                        artifact: None,
+                    },
+                    Some(format!(
+                        "{map_id}:{ticket}:{}:round {}:issues {}",
+                        serde_json::to_value(gate.gate)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                        gate.round,
+                        gate.issues_found,
+                    )),
+                ));
+            }
+        }
         // A cleared conversation: one event covers the old run's archive and the
         // new run. Ids and conversation ids only, never pane contents.
         let replaced_now = old.is_some_and(|o| o.replaced_by != r.replaced_by);

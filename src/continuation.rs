@@ -836,6 +836,7 @@ mod tests {
                 message: "Old completed phase".into(),
                 completed: true,
                 completion_outcome: Some(CompletionOutcome::Succeeded),
+                ticket_gate: None,
             },
         };
         store

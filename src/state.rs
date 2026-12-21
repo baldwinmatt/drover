@@ -164,6 +164,41 @@ pub enum CompletionOutcome {
     Unknown,
 }
 
+/// Where a map ticket stands in its review loop, as its run reported it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketGateKind {
+    Review,
+    Fix,
+    Pass,
+    PassWithMinors,
+    Blocked,
+}
+
+/// A run's report of its ticket's gate: counts only, never free text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TicketGate {
+    pub gate: TicketGateKind,
+    pub round: u32,
+    pub issues_found: u32,
+}
+
+pub const TICKET_GATE_REFUSAL: &str =
+    "ticket_gate needs a gate (review, fix, pass, pass_with_minors or blocked), a round of 1 to 99 and issues_found of 0 to 9999";
+pub const TICKET_GATE_NOT_A_TICKET_RUN: &str =
+    "ticket_gate is only for a run launched from a map ticket";
+
+impl TicketGate {
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            (1..=99).contains(&self.round) && self.issues_found <= 9999,
+            TICKET_GATE_REFUSAL
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletionIdentity {
     pub host: String,
@@ -259,6 +294,9 @@ pub struct Run {
     pub completion_outcome: Option<CompletionOutcome>,
     #[serde(default)]
     pub completion_identity: Option<CompletionIdentity>,
+    /// The last gate this map-ticket run reported for its ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_gate: Option<TicketGate>,
     #[serde(default)]
     pub auto_close: crate::auto_close::State,
     #[serde(default)]
@@ -404,6 +442,14 @@ impl Run {
     /// (Archive never leads to a map edit; Restore lets the sweep act again).
     pub fn releasable_claim(&self) -> bool {
         self.archived_ms.is_none() && self.source_release_pending()
+    }
+
+    /// Whether the run was launched from a map ticket.
+    pub fn is_map_ticket_run(&self) -> bool {
+        matches!(
+            self.source_preview.as_ref().map(|p| &p.source),
+            Some(crate::planning::RunSource::Map { .. })
+        )
     }
 
     pub fn completion_phase_started_ms(&self) -> u64 {
@@ -1789,6 +1835,7 @@ impl Store {
             continuations: Vec::new(),
             completion_outcome: None,
             completion_identity: None,
+            ticket_gate: None,
             auto_close: Default::default(),
             native_approval_pending: false,
             exited_approval_dismissed_ms: None,
@@ -2406,10 +2453,35 @@ impl Store {
         completed: bool,
         outcome: Option<CompletionOutcome>,
     ) -> Result<Run> {
+        self.report_status_with_gate(id, message, completed, outcome, None)
+    }
+    /// A status report that may also carry the ticket gate. A refused gate refuses
+    /// the whole report and writes nothing.
+    pub fn report_status_with_gate(
+        &mut self,
+        id: &str,
+        message: &str,
+        completed: bool,
+        outcome: Option<CompletionOutcome>,
+        gate: Option<TicketGate>,
+    ) -> Result<Run> {
         let message = clean_text(message, "status", MAX_TEXT)?;
+        if let Some(gate) = &gate {
+            gate.validate()?;
+            let run = self
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .with_context(|| format!("unknown run {id}"))?;
+            anyhow::ensure!(run.is_map_ticket_run(), TICKET_GATE_NOT_A_TICKET_RUN);
+        }
         self.transaction(|this| {
             this.update_run(id, |r| {
-                r.record_completion(message, completed, outcome, now_ms(), true)
+                r.record_completion(message, completed, outcome, now_ms(), true);
+                if gate.is_some() {
+                    r.ticket_gate = gate;
+                }
             })
         })
     }
@@ -3436,6 +3508,7 @@ impl Store {
                 message,
                 completed,
                 completion_outcome,
+                ticket_gate,
             } => {
                 let text = clean_text(message, "status", MAX_TEXT)?;
                 let run = &mut self.data.runs[index];
@@ -3454,6 +3527,13 @@ impl Store {
                         event.emitted_ms,
                         verified,
                     );
+                    // A spoke cannot tell a ticket run from another, so the hub keeps
+                    // the status and drops a gate that does not apply.
+                    if let Some(gate) = ticket_gate.filter(|g| g.validate().is_ok()) {
+                        if run.is_map_ticket_run() {
+                            run.ticket_gate = Some(gate);
+                        }
+                    }
                 }
             }
             RemotePayload::Question { question: q } => {
@@ -4250,6 +4330,49 @@ impl Store {
             record.updated_ms = now_ms();
             Ok(record.clone())
         })
+    }
+}
+
+/// A map-ticket source for tests that need a run launched from a ticket.
+#[cfg(test)]
+pub(crate) fn map_ticket_preview(workstream_id: &str) -> crate::planning::SourcePreview {
+    use crate::planning::{MapSource, RunSource};
+    let source = MapSource {
+        host: "local".into(),
+        checkout: "/c".into(),
+        path: ".scratch/m".into(),
+        spoke_id: None,
+        herdr_session: "none".into(),
+    };
+    crate::planning::SourcePreview {
+        request: crate::planning::SourceRequest::Document {
+            attachment_id: "a".into(),
+        },
+        options: Default::default(),
+        source: RunSource::Map {
+            map_id: "m".into(),
+            ticket: 7,
+            ticket_path: "7.md".into(),
+            revision: "r".into(),
+            source: source.clone(),
+            registration: Box::new(source),
+        },
+        settings: crate::workflow::EffectiveLaunch {
+            agent_kind: AgentKind::None,
+            workstream_id: workstream_id.into(),
+            workflow_id: "wf".into(),
+            workflow_revision: 1,
+            workflow_name: "Frozen".into(),
+            host: "local".into(),
+            cwd: "/tmp".into(),
+            cli: "claude".into(),
+            model: None,
+            instructions: String::new(),
+            prompt: String::new(),
+            final_prompt: String::new(),
+        },
+        execution_spoke_id: None,
+        execution_session: None,
     }
 }
 
@@ -6174,6 +6297,7 @@ mod durability_tests {
                 message: message.into(),
                 completed: false,
                 completion_outcome: None,
+                ticket_gate: None,
             },
         }
     }
@@ -6199,6 +6323,139 @@ mod durability_tests {
             reopened.data.runs[0].agent_session.as_deref(),
             Some("pinned conversation")
         );
+    }
+
+    #[test]
+    fn a_ticket_gate_is_recorded_on_a_map_ticket_run_and_refused_elsewhere() {
+        let (_dir, _path, mut store, run) = remote_fixture();
+        let gate = TicketGate {
+            gate: TicketGateKind::Fix,
+            round: 2,
+            issues_found: 3,
+        };
+        let before = store.data.clone();
+        let error = store
+            .report_status_with_gate(&run, "Fixing", false, None, Some(gate))
+            .unwrap_err();
+        assert_eq!(error.to_string(), TICKET_GATE_NOT_A_TICKET_RUN);
+        assert_eq!(store.data, before, "a refused gate writes nothing");
+
+        let workstream = store.data.runs[0].workstream_id.clone();
+        store
+            .update_run(&run, |r| {
+                r.source_preview = Some(map_ticket_preview(&workstream))
+            })
+            .unwrap();
+        for bad in [(0, 1), (100, 1), (1, 10_000)] {
+            let before = store.data.clone();
+            let error = store
+                .report_status_with_gate(
+                    &run,
+                    "Fixing",
+                    false,
+                    None,
+                    Some(TicketGate {
+                        round: bad.0,
+                        issues_found: bad.1,
+                        ..gate
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), TICKET_GATE_REFUSAL);
+            assert_eq!(store.data, before);
+        }
+        let recorded = store
+            .report_status_with_gate(&run, "Fixing", false, None, Some(gate))
+            .unwrap();
+        assert_eq!(recorded.ticket_gate, Some(gate));
+        let later = store.report_status(&run, "Still going").unwrap();
+        assert_eq!(
+            later.ticket_gate,
+            Some(gate),
+            "progress keeps the last gate"
+        );
+    }
+
+    #[test]
+    fn a_ticket_gate_writes_one_ledger_event_per_change_with_counts_only() {
+        let (_dir, _path, mut store, run) = remote_fixture();
+        let workstream = store.data.runs[0].workstream_id.clone();
+        store
+            .update_run(&run, |r| {
+                r.source_preview = Some(map_ticket_preview(&workstream))
+            })
+            .unwrap();
+        let report = |store: &mut Store, gate: TicketGateKind, issues: u32| {
+            let before = store.data.clone();
+            store
+                .report_status_with_gate(
+                    &run,
+                    "Secret progress text",
+                    false,
+                    None,
+                    Some(TicketGate {
+                        gate,
+                        round: 1,
+                        issues_found: issues,
+                    }),
+                )
+                .unwrap();
+            crate::ledger::changes(&before, &store.data)
+                .into_iter()
+                .filter(|e| e.kind == "ticket_gate")
+                .collect::<Vec<_>>()
+        };
+        let first = report(&mut store, TicketGateKind::Review, 5);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].outcome.as_deref(),
+            Some("m:7:review:round 1:issues 5")
+        );
+        assert!(
+            report(&mut store, TicketGateKind::Review, 5).is_empty(),
+            "an identical report is not repeated"
+        );
+        assert_eq!(report(&mut store, TicketGateKind::Pass, 0).len(), 1);
+    }
+
+    #[test]
+    fn a_remote_ticket_gate_applies_to_a_ticket_run_and_is_dropped_for_another() {
+        let gate = TicketGate {
+            gate: TicketGateKind::PassWithMinors,
+            round: 1,
+            issues_found: 4,
+        };
+        let with_gate = |run: &str, id: &str| {
+            let mut event = remote_status(run, id, "Reviewed", true);
+            if let crate::remote_mcp::RemotePayload::Status { ticket_gate, .. } = &mut event.payload
+            {
+                *ticket_gate = Some(gate);
+            }
+            event
+        };
+        let (_dir, _path, mut store, run) = remote_fixture();
+        store
+            .apply_remote_event("linux", "spoke", "demo", &with_gate(&run, "e1"))
+            .unwrap();
+        assert_eq!(store.data.runs[0].ticket_gate, None, "not a ticket run");
+        assert_eq!(
+            store.data.runs[0].reported_status.as_deref(),
+            Some("Reviewed"),
+            "the status itself is kept"
+        );
+        let workstream = store.data.runs[0].workstream_id.clone();
+        store
+            .update_run(&run, |r| {
+                r.source_preview = Some(map_ticket_preview(&workstream))
+            })
+            .unwrap();
+        let mut later = with_gate(&run, "e2");
+        later.emitted_ms = 5;
+        later.sequence = 2;
+        store
+            .apply_remote_event("linux", "spoke", "demo", &later)
+            .unwrap();
+        assert_eq!(store.data.runs[0].ticket_gate, Some(gate));
     }
 
     #[test]

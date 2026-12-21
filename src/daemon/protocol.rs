@@ -404,6 +404,8 @@ pub enum Request {
         completed: bool,
         run_id: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_gate: Option<crate::state::TicketGate>,
     },
     /// Agent: save a structured question for the owner.
     AskQuestion {

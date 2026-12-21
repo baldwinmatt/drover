@@ -1170,6 +1170,7 @@ mod tests {
             instance: None,
             payload: crate::remote_mcp::RemotePayload::Status {
                 completion_outcome: None,
+                ticket_gate: None,
                 message: "private late report".into(),
                 completed: false,
             },

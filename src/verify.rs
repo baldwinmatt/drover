@@ -232,6 +232,7 @@ mod tests {
             predecessor_run_id: None,
             continuations: Vec::new(),
             completion_outcome: None,
+            ticket_gate: None,
             completion_identity: None,
             auto_close: Default::default(),
             native_approval_pending: false,
