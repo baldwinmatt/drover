@@ -184,6 +184,29 @@ pub fn matching_instance<'a>(
     Ok(live)
 }
 
+/// A Herdr restart renumbers terminals. The recorded terminal is gone from the
+/// snapshot and the same pane now runs the same CLI in the same folder, with a
+/// conversation to adopt: the owner's work carries on there, so it is handled like
+/// a cleared conversation. A terminal that still exists elsewhere is not this case.
+fn continues_after_terminal_loss(run: &Run, panes: &[Pane]) -> bool {
+    let Some(recorded) = run.terminal_id.as_deref() else {
+        return false;
+    };
+    panes
+        .iter()
+        .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
+        .is_some_and(|live| {
+            live.terminal_id.as_deref().is_some_and(|t| t != recorded)
+                && live.agent.as_deref() == Some(run.cli.as_str())
+                && live.agent_session.is_some()
+                && live.agent_session != run.agent_session
+                && live.cwd.as_deref() == Some(run.cwd.as_str())
+        })
+        && !panes
+            .iter()
+            .any(|p| p.terminal_id.as_deref() == Some(recorded))
+}
+
 /// The live pane when a launched or adopted Claude Code run still owns its
 /// recorded pane, terminal and CLI on this host but the pane now reports a new
 /// conversation (the owner ran `/clear`). Any other mismatch, another CLI, a
@@ -205,7 +228,8 @@ pub fn cleared_conversation<'a>(
     }
     let changed = matching_instance(run, panes, server_session)
         .err()
-        .is_some_and(|why| why.conversation_changed);
+        .is_some_and(|why| why.conversation_changed)
+        || continues_after_terminal_loss(run, panes);
     changed
         .then(|| {
             panes
@@ -213,6 +237,34 @@ pub fn cleared_conversation<'a>(
                 .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
         })
         .flatten()
+}
+
+/// The live pane when Herdr restored a running run's pane under a new terminal
+/// ID (a Herdr restart renumbers terminals): the same pane, CLI and conversation,
+/// only the terminal differs. The conversation ID is the identity that survives
+/// the restart, so the run keeps its pane and takes the new terminal.
+pub fn restored_terminal<'a>(
+    run: &Run,
+    panes: &'a [Pane],
+    server_session: &str,
+) -> Option<&'a Pane> {
+    if run.status != RunStatus::Running
+        || run.exited_ms.is_some()
+        || run.archived_ms.is_some()
+        || run.herdr_session != server_session
+        || run.herdr_target.as_ref() != Some(&crate::herdr::HerdrTarget::tui(server_session))
+    {
+        return None;
+    }
+    let expected = run.agent_session.as_ref()?;
+    let live = panes
+        .iter()
+        .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())?;
+    (live.terminal_id.is_some()
+        && live.terminal_id != run.terminal_id
+        && live.agent.as_deref() == Some(run.cli.as_str())
+        && live.agent_session.as_ref() == Some(expected))
+    .then_some(live)
 }
 
 pub fn unchecked(why: &str) -> Verification {

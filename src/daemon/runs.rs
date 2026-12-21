@@ -234,7 +234,7 @@ impl Hub {
             .iter()
             .position(|r| r.id == expected.id)
             .context("unknown run")?;
-        let current = store.data.runs[index].clone();
+        let mut current = store.data.runs[index].clone();
         anyhow::ensure!(
             Identity::of(&current, String::new()) == Identity::of(expected, String::new()),
             "Run identity changed during native observation"
@@ -248,6 +248,18 @@ impl Hub {
                     &endpoint.session(),
                 ) {
                     return Ok(old.old);
+                }
+                if let Some(pane) =
+                    crate::verify::restored_terminal(&current, live, &endpoint.session())
+                {
+                    let terminal = pane.terminal_id.clone();
+                    match store.update_run(&current.id, |r| r.terminal_id = terminal) {
+                        Ok(rebound) => current = rebound,
+                        Err(error) => eprintln!(
+                            "could not follow {} to its restored terminal: {error:#}",
+                            current.id
+                        ),
+                    }
                 }
             }
         }

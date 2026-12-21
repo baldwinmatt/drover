@@ -328,11 +328,6 @@ async fn a_cleared_claude_conversation_is_adopted_in_place_and_the_old_run_archi
 
 #[tokio::test]
 async fn other_mismatches_and_other_runs_are_left_alone_with_their_reasons() {
-    // A changed terminal is a reused pane, never adopted.
-    let (h, _d, _) = cleared_rig("claude");
-    observe(&h, live_pane("claude", "term_other", "sess-2"));
-    assert_eq!(runs_of(&h).len(), 1);
-    assert!(runs_of(&h)[0].archived_ms.is_none());
     // Codex and OpenCode keep today's refusal.
     for cli in ["codex", "opencode"] {
         let (h, _d, _) = cleared_rig(cli);
@@ -358,6 +353,61 @@ async fn other_mismatches_and_other_runs_are_left_alone_with_their_reasons() {
     // The agent left the pane: no replacement either.
     let (h, _d, _) = cleared_rig("claude");
     observe(&h, live_pane("codex", "term_a", "sess-2"));
+    assert_eq!(runs_of(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_run_follows_its_conversation_to_the_terminal_herdr_restored_it_under() {
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_restored", "sess-1"));
+    let runs = runs_of(&h);
+    assert_eq!(runs.len(), 1, "the same run, not a replacement");
+    assert_eq!(runs[0].id, old.id);
+    assert_eq!(runs[0].terminal_id.as_deref(), Some("term_restored"));
+    assert_eq!(runs[0].pane_id.as_deref(), Some("w1:p1"));
+    assert!(runs[0].archived_ms.is_none());
+    let live = live_pane("claude", "term_restored", "sess-1");
+    assert!(crate::verify::matching_instance(&runs[0], &live, "none").is_ok());
+}
+
+#[tokio::test]
+async fn a_restart_that_renumbers_the_terminal_and_changes_the_conversation_replaces_the_run() {
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_restored", "sess-new"));
+    let runs = runs_of(&h);
+    assert_eq!(runs.len(), 2, "the old run and its replacement");
+    let old_now = runs.iter().find(|r| r.id == old.id).unwrap();
+    let new = runs.iter().find(|r| r.id != old.id).unwrap();
+    assert!(old_now.archived_ms.is_some());
+    assert_eq!(new.replaces.as_deref(), Some(old.id.as_str()));
+    assert_eq!(new.terminal_id.as_deref(), Some("term_restored"));
+    assert_eq!(new.agent_session.as_deref(), Some("sess-new"));
+    let live = live_pane("claude", "term_restored", "sess-new");
+    assert!(crate::verify::matching_instance(new, &live, "none").is_ok());
+}
+
+#[tokio::test]
+async fn a_terminal_that_still_exists_elsewhere_is_not_a_restart() {
+    let (h, _d, old) = cleared_rig("claude");
+    let mut panes = live_pane("claude", "term_other", "sess-new");
+    panes.extend(
+        serde_json::from_value::<Vec<Pane>>(serde_json::json!([{
+            "pane_id": "w9:p9", "terminal_id": "term_a", "agent": "claude",
+            "agent_session": "sess-1", "agent_status": "idle", "focused": false, "cwd": "/work"
+        }]))
+        .unwrap(),
+    );
+    observe(&h, panes);
+    assert_eq!(runs_of(&h).len(), 1);
+    assert!(h.recorded_run(&old.id).unwrap().archived_ms.is_none());
+}
+
+#[tokio::test]
+async fn a_new_terminal_running_another_cli_is_not_followed() {
+    let (h, _d, old) = cleared_rig("claude");
+    observe(&h, live_pane("codex", "term_other", "sess-1"));
+    let run = h.recorded_run(&old.id).unwrap();
+    assert_eq!(run.terminal_id.as_deref(), Some("term_a"));
     assert_eq!(runs_of(&h).len(), 1);
 }
 

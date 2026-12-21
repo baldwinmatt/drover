@@ -2419,7 +2419,7 @@ impl Store {
             run.adopted = true;
             run.herdr_target = old.herdr_target.clone();
             run.pane_id = old.pane_id.clone();
-            run.terminal_id = old.terminal_id.clone();
+            run.terminal_id = pane.terminal_id.clone().or_else(|| old.terminal_id.clone());
             run.agent_session = pane.agent_session.clone();
             run.replaces = Some(old.id.clone());
             run.kind_number = this.allocate_kind_number(&run.workstream_id, run.agent_kind)?;
