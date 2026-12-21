@@ -180,17 +180,17 @@ impl Hub {
     }
     /// The owner cleared the conversation in a pane Drover owns: the same pane,
     /// terminal and CLI now run a new conversation. Archives `current` and adopts
-    /// the new one in one saved change, returning the archived run. `None` when
+    /// the new one in one saved change, returning both runs. `None` when
     /// nothing applies, another live run already tracks the pane, or the change
     /// failed (logged; both runs stay as they were and the ordinary observation
     /// continues).
-    fn replace_cleared_conversation(
+    pub(super) fn replace_cleared_conversation(
         &self,
         store: &mut Store,
         current: &Run,
         live: &[Pane],
         session: &str,
-    ) -> Option<Run> {
+    ) -> Option<crate::state::Replacement> {
         if self
             .validate_recorded_endpoint(&store.data, current)
             .is_err()
@@ -208,7 +208,7 @@ impl Hub {
             return None;
         }
         match store.replace_conversation(&current.id, pane) {
-            Ok(replacement) => Some(replacement.old),
+            Ok(replacement) => Some(replacement),
             Err(error) => {
                 eprintln!(
                     "could not adopt the cleared conversation of {}: {error:#}",
@@ -247,7 +247,7 @@ impl Hub {
                     live,
                     &endpoint.session(),
                 ) {
-                    return Ok(old);
+                    return Ok(old.old);
                 }
             }
         }

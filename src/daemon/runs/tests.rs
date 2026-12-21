@@ -362,6 +362,48 @@ async fn other_mismatches_and_other_runs_are_left_alone_with_their_reasons() {
 }
 
 #[tokio::test]
+async fn a_manual_adopt_of_a_cleared_pane_replaces_the_old_run_in_its_workstream() {
+    let (h, _d, old) = cleared_rig("claude");
+    let elsewhere = {
+        let mut store = h.store.lock().unwrap();
+        let project = store.data.projects[0].id.clone();
+        store.create_workstream(&project, "Other").unwrap().id
+    };
+    let live = live_pane("claude", "term_a", "sess-2");
+    let adopted = h
+        .adopt_observed_pane(&elsewhere, &live[0], &live, crate::state::AgentKind::Design)
+        .unwrap();
+    let runs = runs_of(&h);
+    assert_eq!(runs.len(), 2, "one new run, not a second beside the old");
+    let old_now = runs.iter().find(|r| r.id == old.id).unwrap();
+    assert!(old_now.archived_ms.is_some());
+    assert_eq!(old_now.replaced_by.as_deref(), Some(adopted.id.as_str()));
+    assert_eq!(adopted.replaces.as_deref(), Some(old.id.as_str()));
+    assert_eq!(
+        adopted.workstream_id, old.workstream_id,
+        "it stays with the old run, not the picked workstream"
+    );
+    assert_eq!(adopted.agent_kind, old.agent_kind);
+    assert_eq!(adopted.agent_session.as_deref(), Some("sess-2"));
+}
+
+#[tokio::test]
+async fn a_manual_adopt_of_a_pane_whose_conversation_is_unchanged_is_still_refused() {
+    let (h, _d, old) = cleared_rig("claude");
+    let live = live_pane("claude", "term_a", "sess-1");
+    let error = h
+        .adopt_observed_pane(
+            &old.workstream_id,
+            &live[0],
+            &live,
+            crate::state::AgentKind::Design,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("already tracked"), "{error:#}");
+    assert_eq!(runs_of(&h).len(), 1);
+}
+
+#[tokio::test]
 async fn a_pane_another_live_run_already_tracks_is_not_adopted_twice() {
     let (h, _d, old) = cleared_rig("claude");
     {

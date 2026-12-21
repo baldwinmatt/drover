@@ -208,15 +208,55 @@ impl Hub {
                 "Herdr did not report a terminal ID for {pane_id}, so it cannot be verified"
             );
         }
-        // One lock across the duplicate check and the insert.
+        self.adopt_observed_pane(workstream_id, pane, &panes, agent_kind)
+    }
+
+    /// The store half of `adopt`, for a pane Herdr reported as a Claude Code agent
+    /// with a terminal ID. One lock across the duplicate check and the insert.
+    pub(super) fn adopt_observed_pane(
+        &self,
+        workstream_id: &str,
+        pane: &crate::herdr::Pane,
+        panes: &[crate::herdr::Pane],
+        agent_kind: crate::state::AgentKind,
+    ) -> Result<Run> {
+        // The owner cleared the conversation of a run on this pane and the poll has
+        // not noticed yet: replace that run exactly as the poll would, so the new
+        // run stays with the old run's workstream and kind, whatever was picked.
+        // Endpoints are read before the store lock, as the poll does.
+        let on_pane: Vec<(Run, String)> = {
+            let runs: Vec<Run> = self
+                .store
+                .lock()
+                .unwrap()
+                .data
+                .runs
+                .iter()
+                .filter(|r| r.pane_id.as_deref() == Some(pane.pane_id.as_str()))
+                .cloned()
+                .collect();
+            runs.into_iter()
+                .filter_map(|run| {
+                    let session = self.endpoint_for_run(&run).ok()?.session();
+                    Some((run, session))
+                })
+                .collect()
+        };
         let mut store = self.store.lock().unwrap();
+        for (current, session) in &on_pane {
+            if let Some(replacement) =
+                self.replace_cleared_conversation(&mut store, current, panes, session)
+            {
+                return Ok(replacement.new);
+            }
+        }
         if let Some(r) = store
             .data
             .runs
             .iter()
             .find(|r| tracks_local_pane(r, pane, &self.herdr.session))
         {
-            anyhow::bail!("pane {pane_id} is already tracked as {}", r.id);
+            anyhow::bail!("pane {} is already tracked as {}", pane.pane_id, r.id);
         }
         store.adopt_named_run(
             workstream_id,
