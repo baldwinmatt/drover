@@ -12,6 +12,8 @@ herdr                         # open your normal Herdr instance
 ./target/debug/drover open      # starts/reuses this directory's hub and signs in
 ```
 
+`drover queue` and `drover runs` print Needs you and the run list from a running hub, with `--json` for scripts; see [Command line](docs/run-api.md#command-line).
+
 Hub and spoke use the host's normal Herdr instance by default. Browser sign-in, remote hosts, archive and delete, history and settings are covered in the reference docs below.
 
 ## Reference

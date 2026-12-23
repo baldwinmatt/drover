@@ -16,7 +16,7 @@ const TAB_NAME_CHARS: usize = 48;
 /// interlinear annotation marks, the Kaithi and Egyptian hieroglyph format
 /// controls, the shorthand format controls, the musical symbol formatting
 /// characters and the tag characters.
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

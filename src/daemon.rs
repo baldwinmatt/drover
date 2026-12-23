@@ -48,6 +48,7 @@ mod hosts;
 use hosts::{affected_by_outage, tracks_local_pane, HOST_POLL};
 
 mod labels;
+pub(crate) use labels::invisible;
 use labels::{cli_label, launch_tab_label, recorded_launch_tab_label};
 
 mod launch;

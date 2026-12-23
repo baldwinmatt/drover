@@ -149,10 +149,25 @@ pub struct WatchIdentity {
 }
 /// A failure that can clear itself (rate limit, network, timeout) reaches the
 /// attention queue only after this many failing checks in a row and 15 minutes;
-/// `watchNeedsOwner` in `src/ui/script-state.js` applies the rule with both.
+/// [`RepositoryWatch::needs_owner`] and `watchNeedsOwner` in
+/// `src/ui/script-state.js` apply the rule with both.
 pub const PERSISTENT_FAILED_CHECKS: u8 = 3;
 
 impl RepositoryWatch {
+    /// Whether the watch's health is the owner's to act on at `now_ms`.
+    pub fn needs_owner(&self, now_ms: u64) -> bool {
+        match self.health_code {
+            None => false,
+            Some(HealthCode::RateLimited | HealthCode::Transport | HealthCode::Timeout) => {
+                self.failed_checks_in_a_row >= PERSISTENT_FAILED_CHECKS
+                    && self
+                        .failing_since_ms
+                        .or(self.health_since_ms)
+                        .is_some_and(|since| now_ms.saturating_sub(since) >= 15 * 60 * 1000)
+            }
+            Some(_) => true,
+        }
+    }
     pub fn identity(&self) -> WatchIdentity {
         WatchIdentity {
             id: self.id.clone(),

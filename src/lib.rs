@@ -397,6 +397,7 @@ pub mod startup;
 pub mod cli_auth;
 
 pub mod cli_launch;
+pub mod cli_read;
 
 #[cfg(test)]
 mod directory_sync_tests {

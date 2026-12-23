@@ -23,6 +23,19 @@ enum Cmd {
         #[arg(long)]
         launch_anyway: bool,
     },
+    /// Print Needs you in the browser's order, without a browser login.
+    Queue {
+        #[command(flatten)]
+        hub: ReadOptions,
+    },
+    /// Print agent runs with status, host, workstream and age.
+    Runs {
+        #[command(flatten)]
+        hub: ReadOptions,
+        /// Include archived runs.
+        #[arg(long)]
+        all: bool,
+    },
     /// Diagnose dependencies, integrations, checkout and MCP/SSH connections.
     Doctor(drover::doctor::Options),
     /// Dispatch exactly one registered map ticket using effective launch defaults.
@@ -132,6 +145,17 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args)]
+struct ReadOptions {
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Print versioned JSON instead of a table.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum ServiceAction {
     Install {
@@ -200,6 +224,18 @@ async fn main() -> Result<()> {
                 drover::cli_launch::confirmation(&socket, &confirmation_id, launch_anyway).await?;
             drover::cli_launch::present_response(&socket, &result)?;
             Ok(())
+        }
+        Cmd::Queue { hub } => {
+            use drover::cli_read;
+            let socket = drover::cli_launch::socket(hub.state_dir, hub.socket);
+            let queue = cli_read::queue(&socket).await?;
+            cli_read::present(&queue, hub.json, cli_read::queue_table, &queue.warnings)
+        }
+        Cmd::Runs { hub, all } => {
+            use drover::cli_read;
+            let socket = drover::cli_launch::socket(hub.state_dir, hub.socket);
+            let runs = cli_read::runs(&socket, all).await?;
+            cli_read::present(&runs, hub.json, cli_read::runs_table, &runs.warnings)
         }
         Cmd::Service { action } => {
             use drover::service::Action;

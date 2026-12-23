@@ -22,6 +22,19 @@ Pages order by creation time descending, breaking ties by permanent run ID desce
 
 `total` counts the runs in the fixed prefix that match the filters. With `attention=true`, only currently actionable/attention-associated runs match. A run matches when it has any of: an open question (waiting or saved answer); a completion that needs attention (a failed or unverified completion); a stored attention age (`attention_since_ms`); an `awaiting_owner` state; a pending native request, including one recorded before the agent exited and not yet dismissed; an unsettled conversation control; an exited map-dispatched run whose source ticket claim still needs review; an unacknowledged or uncertain agent input; or an affected host outage (the local session's, or a remote host whose link is not connected). `total` then counts those matching runs, and `next_cursor` is null once no further matching run exists, so an empty page followed by a continuation cursor does not occur. Attention conditions remain live and a fresh traversal picks up newly actionable runs. Priority admission and attention age follow the existing queue rules. The attention filter uses the stored observations before verifying the returned runs. Verification can update and persist a run's `attention_since_ms`, as can the host monitor. Acknowledging attention, answering questions, and changing priority use dedicated owner actions.
 
+## Command line
+
+`drover queue` prints Needs you in the browser's order; `drover runs` prints every run with status, verification, host, workstream and age (`--all` adds archived ones). Both talk to a running hub over its socket, so neither needs a browser login or a port; pass `--state-dir` or `--socket` for a hub that is not the default. Run them on the hub machine, for example over SSH. With no hub they fail and say so; `drover recover` reads a ledger without one.
+
+**Trust boundary.** The socket is mode 0600: only the hub's user (and root) can connect. The socket also accepts every owner write, so these commands being read-only limits what they do, not what that user can do. They send the reads the browser polls with, so the hub records the same host observations it would for an open tab.
+
+`--json` prints one document with `version: 1`. Fields may be added within a version; a removed or renamed field, or a changed meaning, raises it. Question and answer text, recommendations, notes, agent report text, provider error text and tokens are never printed. Names, map and artifact titles, repository names and checkout-relative map paths are.
+
+- Queue: `{version, items, warnings}`. Each item has `id`, `kind`, `priority` (null for a host warning), `since_ms`, `project`, `workstream`, `run_id`, `run`, `question_id`, `host`, `subject`, `verification` and `stale`.
+- Runs: `{version, runs, warnings}`. Each run has `id`, `name`, `cli`, `status`, `host`, `project`, `workstream`, `created_ms`, `verification`, `stale`, `archived` (the run or its workstream or project) and `archive_warnings` (the warning codes the owner overrode to archive it; a process may still be running).
+
+The queue rules are a second copy of the browser's (`src/ui/script-state.js` and `src/cli_read.rs`); change both, and extend `tests/fixtures/needs-you.json`.
+
 ## Browser behavior
 
 Polling reads compact pages for the current view plus an independent attention traversal. Workstream/host/map views query their own history, so old work is accessible without paging unrelated runs. The rail shows loaded/total counts and an explicit Load older runs action. The existing filter queries all retained names, independently of the current history page. Older actionable runs remain eligible for Needs you without loading historical pages first.

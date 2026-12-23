@@ -405,6 +405,32 @@ pub struct Run {
     pub spoke_id: Option<String>,
 }
 
+/// The name a run is shown by, from the fields every run record carries.
+pub(crate) fn run_display_name(
+    custom_name: Option<&str>,
+    kind: AgentKind,
+    kind_number: u64,
+) -> String {
+    custom_name.map_or_else(|| format!("{} {kind_number}", kind.label()), str::to_owned)
+}
+
+/// Inputs whose delivery is unknown, by the ID the owner acknowledges them with.
+pub(crate) fn uncertain_input_ids(
+    launch_prompt_outcome: Option<InputOutcome>,
+    trust_decision: Option<&TrustDecision>,
+) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    if launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown) {
+        ids.insert("initial_task".into());
+    }
+    if let Some(decision) = trust_decision {
+        if decision.outcome == InputOutcome::DeliveryUnknown {
+            ids.insert(format!("trust:{}", decision.request_id));
+        }
+    }
+    ids
+}
+
 impl Run {
     pub fn proven_never_started(&self) -> bool {
         use crate::planning::SourceStage::{Claimed, Preparing};
@@ -540,16 +566,7 @@ impl Run {
         self.control_actions.iter().any(|a| a.unsettled())
     }
     pub fn uncertain_input_ids(&self) -> std::collections::BTreeSet<String> {
-        let mut ids = std::collections::BTreeSet::new();
-        if self.launch_prompt_outcome == Some(InputOutcome::DeliveryUnknown) {
-            ids.insert("initial_task".into());
-        }
-        if let Some(decision) = &self.trust_decision {
-            if decision.outcome == InputOutcome::DeliveryUnknown {
-                ids.insert(format!("trust:{}", decision.request_id));
-            }
-        }
-        ids
+        uncertain_input_ids(self.launch_prompt_outcome, self.trust_decision.as_ref())
     }
     pub fn unacknowledged_input_ids(&self) -> std::collections::BTreeSet<String> {
         let mut ids = self.uncertain_input_ids();
@@ -557,9 +574,11 @@ impl Run {
         ids
     }
     pub fn display_name(&self) -> String {
-        self.custom_name
-            .clone()
-            .unwrap_or_else(|| format!("{} {}", self.agent_kind.label(), self.kind_number))
+        run_display_name(
+            self.custom_name.as_deref(),
+            self.agent_kind,
+            self.kind_number,
+        )
     }
 
     /// Missing observations cannot clear a pinned conversation. A different

@@ -1,0 +1,605 @@
+{
+ "run_defaults": {
+  "completion_verified": false,
+  "completion_problem": false,
+  "auto_close": {
+   "phase": "not_closed",
+   "reason": "",
+   "keep_open": false,
+   "started_ms": null,
+   "deadline_ms": null,
+   "exit_method": null,
+   "decision_count": 0
+  },
+  "native_request_pending": false,
+  "exited_approval_pending": false,
+  "exit_claim_attention": false,
+  "control_unsettled": false,
+  "proven_never_started": false,
+  "agent_kind": "none",
+  "kind_number": 1,
+  "delivery_acknowledgements": [],
+  "cli": "claude",
+  "cwd": "/tmp",
+  "status": "running",
+  "detail": "",
+  "herdr_session": "demo",
+  "adopted": false,
+  "host": "local",
+  "native_blocked": false
+ },
+ "sources": {
+  "overview": {
+   "projects": [
+    {
+     "id": "p",
+     "name": "Project",
+     "priority": "next"
+    }
+   ],
+   "workstreams": [
+    {
+     "id": "w-now",
+     "project_id": "p",
+     "name": "w-now",
+     "priority": "now"
+    },
+    {
+     "id": "w-next",
+     "project_id": "p",
+     "name": "w-next",
+     "priority": "next"
+    },
+    {
+     "id": "w-later",
+     "project_id": "p",
+     "name": "w-later",
+     "priority": "later"
+    },
+    {
+     "id": "w-archived",
+     "project_id": "p",
+     "name": "w-archived",
+     "priority": "now",
+     "archive": {
+      "at_ms": 1,
+      "action_id": "x",
+      "cascade": null
+     }
+    }
+   ],
+   "queue_acks": {
+    "fin:acked": 70
+   },
+   "stale_runs": {}
+  },
+  "runs": [
+   {
+    "id": "done",
+    "workstream_id": "w-now",
+    "created_ms": 1,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "completed_ms": 70,
+    "completion_outcome": "succeeded"
+   },
+   {
+    "id": "acked",
+    "workstream_id": "w-now",
+    "created_ms": 2,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "completed_ms": 70,
+    "completion_outcome": "succeeded"
+   },
+   {
+    "id": "closed",
+    "workstream_id": "w-now",
+    "created_ms": 3,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "closed_by_exit": true,
+    "completed_ms": 70,
+    "completion_outcome": "succeeded"
+   },
+   {
+    "id": "archived",
+    "workstream_id": "w-now",
+    "created_ms": 4,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "archived_ms": 9,
+    "completed_ms": 70,
+    "completion_outcome": "succeeded"
+   },
+   {
+    "id": "failed",
+    "workstream_id": "w-now",
+    "created_ms": 5,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "completed_ms": 60,
+    "completion_outcome": "failed",
+    "completion_problem": true,
+    "attention_since_ms": 61
+   },
+   {
+    "id": "parked",
+    "workstream_id": "w-later",
+    "created_ms": 6,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "completed_ms": 70,
+    "completion_outcome": "succeeded"
+   },
+   {
+    "id": "gone-scope",
+    "workstream_id": "w-archived",
+    "created_ms": 7,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "completed_ms": 70,
+    "completion_outcome": "succeeded"
+   },
+   {
+    "id": "asking",
+    "workstream_id": "w-next",
+    "created_ms": 8,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    }
+   },
+   {
+    "id": "unsure",
+    "workstream_id": "w-next",
+    "created_ms": 9,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "launch_prompt_outcome": "delivery_unknown",
+    "attention_since_ms": 20
+   },
+   {
+    "id": "seen",
+    "workstream_id": "w-next",
+    "created_ms": 10,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "launch_prompt_outcome": "delivery_unknown",
+    "delivery_acknowledgements": [
+     "initial_task"
+    ]
+   },
+   {
+    "id": "prompt",
+    "workstream_id": "w-next",
+    "created_ms": 11,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "owner_prompt_unknown": [
+     "req"
+    ],
+    "attention_since_ms": 21
+   },
+   {
+    "id": "trust",
+    "workstream_id": "w-next",
+    "created_ms": 12,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "status": "launching",
+    "awaiting_owner": "trust_folder",
+    "attention_since_ms": 22
+   },
+   {
+    "id": "trust-unverified",
+    "workstream_id": "w-next",
+    "created_ms": 13,
+    "verification": {
+     "state": "unverified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "status": "launching",
+    "awaiting_owner": "trust_folder"
+   },
+   {
+    "id": "native",
+    "workstream_id": "w-next",
+    "created_ms": 14,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "native_blocked": true,
+    "native_request_pending": true,
+    "attention_since_ms": 23
+   },
+   {
+    "id": "control",
+    "workstream_id": "w-next",
+    "created_ms": 15,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "control_unsettled": true
+   }
+  ],
+  "questions": {
+   "questions": [
+    {
+     "id": "q1",
+     "run_id": "asking",
+     "text": "SECRET-QUESTION",
+     "status": "waiting",
+     "asked_ms": 30
+    },
+    {
+     "id": "b1",
+     "run_id": "asking",
+     "text": "SECRET-QUESTION",
+     "status": "answer_saved",
+     "asked_ms": 25,
+     "batch_id": "batch"
+    },
+    {
+     "id": "b2",
+     "run_id": "asking",
+     "text": "SECRET-QUESTION",
+     "status": "waiting",
+     "asked_ms": 26,
+     "batch_id": "batch"
+    },
+    {
+     "id": "answered",
+     "run_id": "asking",
+     "text": "SECRET-QUESTION",
+     "status": "delivered",
+     "asked_ms": 5
+    },
+    {
+     "id": "saved",
+     "run_id": "asking",
+     "text": "SECRET-QUESTION",
+     "status": "answer_saved",
+     "asked_ms": 35
+    }
+   ]
+  },
+  "panes": {
+   "error": {
+    "kind": "unavailable",
+    "message": "down"
+   },
+   "outage": {
+    "id": "o",
+    "started_ms": 2,
+    "dismissed": false
+   },
+   "affected_run_ids": [
+    "done"
+   ]
+  },
+  "hosts": {
+   "hosts": [
+    {
+     "id": "vm",
+     "local": false,
+     "target": "u@vm",
+     "state": "unreachable",
+     "detail": "",
+     "spoke_id": null,
+     "herdr_session": "demo",
+     "herdr_target": null,
+     "last_seen_ms": null,
+     "down_since_ms": 1,
+     "outage": 1,
+     "affected_runs": 1,
+     "warning": true
+    },
+    {
+     "id": "quiet",
+     "local": false,
+     "target": "u@q",
+     "state": "connected",
+     "detail": "",
+     "spoke_id": null,
+     "herdr_session": "demo",
+     "herdr_target": null,
+     "last_seen_ms": null,
+     "down_since_ms": null,
+     "outage": 0,
+     "affected_runs": 0,
+     "warning": false
+    }
+   ]
+  },
+  "artifacts": {
+   "artifact_data": {
+    "artifacts": [],
+    "attachments": [],
+    "reports": [],
+    "attention": [
+     {
+      "id": "pr",
+      "artifact_id": "a",
+      "project_id": "p",
+      "workstream_id": "w-next",
+      "run_id": null,
+      "kind": "changes_requested",
+      "source_key": "pr",
+      "created_ms": 45,
+      "active": true,
+      "acknowledged_ms": null
+     },
+     {
+      "id": "acked",
+      "artifact_id": "a",
+      "project_id": "p",
+      "workstream_id": "w-next",
+      "run_id": null,
+      "kind": "changes_requested",
+      "source_key": "acked",
+      "created_ms": 46,
+      "active": true,
+      "acknowledged_ms": 47
+     },
+     {
+      "id": "inactive",
+      "artifact_id": "a",
+      "project_id": "p",
+      "workstream_id": "w-next",
+      "run_id": null,
+      "kind": "changes_requested",
+      "source_key": "inactive",
+      "created_ms": 48,
+      "active": false,
+      "acknowledged_ms": null
+     }
+    ],
+    "watches": [
+     {
+      "id": "broken",
+      "project_id": "p",
+      "repository": "o/r",
+      "owner_login": "o",
+      "last_sync_ms": null,
+      "error": "SECRET-PROVIDER-ERROR",
+      "health_code": "no_credential",
+      "health_since_ms": 33
+     },
+     {
+      "id": "blip",
+      "project_id": "p",
+      "repository": "o/r",
+      "owner_login": "o",
+      "last_sync_ms": null,
+      "error": "SECRET-PROVIDER-ERROR",
+      "health_code": "timeout",
+      "failed_checks_in_a_row": 1,
+      "failing_since_ms": 1
+     },
+     {
+      "id": "stuck",
+      "project_id": "p",
+      "repository": "o/r",
+      "owner_login": "o",
+      "last_sync_ms": null,
+      "error": "SECRET-PROVIDER-ERROR",
+      "health_code": "timeout",
+      "failed_checks_in_a_row": 3,
+      "failing_since_ms": 34
+     },
+     {
+      "id": "healthy",
+      "project_id": "p",
+      "repository": "o/r",
+      "owner_login": "o",
+      "last_sync_ms": null,
+      "error": "SECRET-PROVIDER-ERROR",
+      "health_code": null
+     }
+    ]
+   }
+  },
+  "planning": {
+   "planning": {
+    "maps": [
+     {
+      "id": "frontier",
+      "project_id": "p",
+      "source": {
+       "host": "local",
+       "checkout": "/tmp",
+       "path": "map.md",
+       "spoke_id": null,
+       "herdr_session": "demo"
+      },
+      "default_workstream_id": null,
+      "snapshot": {
+       "checkout": "/tmp",
+       "location": "map.md",
+       "title": "frontier",
+       "revision": "r",
+       "read_ms": 40,
+       "tickets": [
+        {
+         "number": 1,
+         "title": "t",
+         "path": "t.md",
+         "kind": "task",
+         "status": "open",
+         "blockers": [],
+         "owner_decision": false,
+         "claim": null,
+         "reason": null,
+         "decision_since_ms": null
+        }
+       ]
+      },
+      "unavailable": null,
+      "last_checked_ms": 50,
+      "retired_numbers": [],
+      "attention_since_ms": 10
+     },
+     {
+      "id": "blocked",
+      "project_id": "p",
+      "source": {
+       "host": "local",
+       "checkout": "/tmp",
+       "path": "map.md",
+       "spoke_id": null,
+       "herdr_session": "demo"
+      },
+      "default_workstream_id": null,
+      "snapshot": {
+       "checkout": "/tmp",
+       "location": "map.md",
+       "title": "blocked",
+       "revision": "r",
+       "read_ms": 40,
+       "tickets": [
+        {
+         "number": 1,
+         "title": "t",
+         "path": "t.md",
+         "kind": "task",
+         "status": "open",
+         "blockers": [],
+         "owner_decision": false,
+         "claim": null,
+         "reason": "blocked",
+         "decision_since_ms": null
+        }
+       ]
+      },
+      "unavailable": null,
+      "last_checked_ms": 50,
+      "retired_numbers": []
+     },
+     {
+      "id": "broken",
+      "project_id": "p",
+      "source": {
+       "host": "local",
+       "checkout": "/tmp",
+       "path": "map.md",
+       "spoke_id": null,
+       "herdr_session": "demo"
+      },
+      "default_workstream_id": null,
+      "snapshot": {
+       "checkout": "/tmp",
+       "location": "map.md",
+       "title": "broken",
+       "revision": "r",
+       "read_ms": 40,
+       "tickets": []
+      },
+      "unavailable": "unreadable",
+      "last_checked_ms": 50,
+      "retired_numbers": [],
+      "source_problem_since_ms": 11
+     },
+     {
+      "id": "frozen",
+      "project_id": "p",
+      "source": {
+       "host": "local",
+       "checkout": "/tmp",
+       "path": "map.md",
+       "spoke_id": null,
+       "herdr_session": "demo"
+      },
+      "default_workstream_id": null,
+      "snapshot": {
+       "checkout": "/tmp",
+       "location": "map.md",
+       "title": "frozen",
+       "revision": "r",
+       "read_ms": 40,
+       "tickets": [
+        {
+         "number": 1,
+         "title": "t",
+         "path": "t.md",
+         "kind": "task",
+         "status": "open",
+         "blockers": [],
+         "owner_decision": false,
+         "claim": null,
+         "reason": null,
+         "decision_since_ms": null
+        }
+       ]
+      },
+      "unavailable": null,
+      "last_checked_ms": 50,
+      "retired_numbers": [],
+      "archive": {
+       "at_ms": 1
+      }
+     }
+    ],
+    "project_workstreams": {}
+   }
+  }
+ },
+ "expected": [
+  "t:failed",
+  "fin:done",
+  "map:frontier",
+  "map:broken",
+  "control:control",
+  "t:unsure",
+  "t:prompt",
+  "t:trust",
+  "t:native",
+  "q:b1",
+  "q:q1",
+  "ghwatch:broken",
+  "ghwatch:stuck",
+  "q:saved",
+  "artifact-attention:pr",
+  "h:vm",
+  "host:local"
+ ]
+}
