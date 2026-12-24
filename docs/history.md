@@ -17,3 +17,5 @@ Transient GitHub watch health (rate limited, no credential, transport, timeout a
 ## Ticket gates
 
 A map-ticket run can report where its ticket stands in the review loop (review, fix, pass, pass with minors, blocked, with the round and the issues found). Each change writes one `ticket_gate` ledger event with those counts and no text; see [run API](run-api.md).
+
+The map page totals those events per ticket: reviews, issues found, passes and the latest gate. A review is one round of one run, and a round's issues are the most it reported. A ticket is marked incomplete when a run skipped a round, and every ticket is when the ledger cannot be read in full.

@@ -830,6 +830,33 @@ impl Hub {
                     Err(_) => err(anyhow::anyhow!("outcomes worker unavailable")),
                 }
             }
+            Request::MapGates { map_id } => {
+                let (path, deleted) = {
+                    let store = self.store.lock().unwrap();
+                    (store.ledger_path(), store.history_deletions())
+                };
+                match tokio::task::spawn_blocking(move || {
+                    let read = crate::ledger::read_if_present(&path)?;
+                    Ok::<_, anyhow::Error>(match read {
+                        Some(mut ledger) => {
+                            ledger.events.retain(|e| !deleted.contains(&e.id));
+                            crate::ticket_gates::summarize(
+                                &ledger.events,
+                                ledger.skipped_records,
+                                true,
+                                &map_id,
+                            )
+                        }
+                        None => crate::ticket_gates::summarize(&[], 0, false, &map_id),
+                    })
+                })
+                .await
+                {
+                    Ok(Ok(gates)) => Response::MapGates { ok: true, gates },
+                    Ok(Err(e)) => err(e),
+                    Err(_) => err(anyhow::anyhow!("review count worker unavailable")),
+                }
+            }
             Request::DeleteLedgerEvent { event_id } => {
                 match self.store.lock().unwrap().delete_ledger_event(&event_id) {
                     Ok(()) => Response::LedgerDeleted { ok: true },
