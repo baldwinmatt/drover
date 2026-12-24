@@ -204,6 +204,30 @@ impl Hub {
             .await
     }
 
+    /// Summarise the ledger off the store lock, without the entries the owner
+    /// hid. `summarize` gets the events, the unreadable-line count and whether
+    /// the ledger exists.
+    async fn summarize_ledger<T: Send + 'static>(
+        &self,
+        summarize: impl FnOnce(&[crate::ledger::LedgerEvent], usize, bool) -> T + Send + 'static,
+    ) -> Result<T> {
+        let (path, deleted) = {
+            let store = self.store.lock().unwrap();
+            (store.ledger_path(), store.history_deletions())
+        };
+        tokio::task::spawn_blocking(move || {
+            Ok(match crate::ledger::read_if_present(&path)? {
+                Some(mut ledger) => {
+                    ledger.events.retain(|e| !deleted.contains(&e.id));
+                    summarize(&ledger.events, ledger.skipped_records, true)
+                }
+                None => summarize(&[], 0, false),
+            })
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("ledger summary worker unavailable"))?
+    }
+
     pub(super) async fn dispatch(
         self: &Arc<Self>,
         req: Request,
@@ -801,60 +825,21 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Outcomes { since_ms, until_ms } => {
-                // Only the path and the hidden-entry set are taken under the
-                // store lock; the ledger is read and summarised outside it.
-                let (path, deleted) = {
-                    let store = self.store.lock().unwrap();
-                    (store.ledger_path(), store.history_deletions())
-                };
-                match tokio::task::spawn_blocking(move || {
-                    let read = crate::ledger::read_if_present(&path)?;
-                    Ok::<_, anyhow::Error>(match read {
-                        Some(mut ledger) => {
-                            ledger.events.retain(|e| !deleted.contains(&e.id));
-                            crate::outcomes::summarize(
-                                &ledger.events,
-                                ledger.skipped_records,
-                                true,
-                                since_ms,
-                                until_ms,
-                            )
-                        }
-                        None => crate::outcomes::summarize(&[], 0, false, since_ms, until_ms),
-                    })
-                })
-                .await
-                {
-                    Ok(Ok(outcomes)) => Response::Outcomes { ok: true, outcomes },
-                    Ok(Err(e)) => err(e),
-                    Err(_) => err(anyhow::anyhow!("outcomes worker unavailable")),
+                let summary = self.summarize_ledger(move |events, skipped, exists| {
+                    crate::outcomes::summarize(events, skipped, exists, since_ms, until_ms)
+                });
+                match summary.await {
+                    Ok(outcomes) => Response::Outcomes { ok: true, outcomes },
+                    Err(e) => err(e),
                 }
             }
             Request::MapGates { map_id } => {
-                let (path, deleted) = {
-                    let store = self.store.lock().unwrap();
-                    (store.ledger_path(), store.history_deletions())
-                };
-                match tokio::task::spawn_blocking(move || {
-                    let read = crate::ledger::read_if_present(&path)?;
-                    Ok::<_, anyhow::Error>(match read {
-                        Some(mut ledger) => {
-                            ledger.events.retain(|e| !deleted.contains(&e.id));
-                            crate::ticket_gates::summarize(
-                                &ledger.events,
-                                ledger.skipped_records,
-                                true,
-                                &map_id,
-                            )
-                        }
-                        None => crate::ticket_gates::summarize(&[], 0, false, &map_id),
-                    })
-                })
-                .await
-                {
-                    Ok(Ok(gates)) => Response::MapGates { ok: true, gates },
-                    Ok(Err(e)) => err(e),
-                    Err(_) => err(anyhow::anyhow!("review count worker unavailable")),
+                let summary = self.summarize_ledger(move |events, skipped, exists| {
+                    crate::ticket_gates::summarize(events, skipped, exists, &map_id)
+                });
+                match summary.await {
+                    Ok(gates) => Response::MapGates { ok: true, gates },
+                    Err(e) => err(e),
                 }
             }
             Request::DeleteLedgerEvent { event_id } => {

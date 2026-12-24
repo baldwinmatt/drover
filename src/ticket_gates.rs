@@ -121,25 +121,19 @@ pub fn summarize(
             .then(|| "Some ledger entries could not be read, so review counts may be low.".into()),
         tickets: tickets
             .into_iter()
-            .map(|(number, ticket)| {
-                let mut highest: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
-                for &(run_id, round) in ticket.rounds.keys() {
-                    let (top, seen) = highest.entry(run_id).or_default();
-                    *top = (*top).max(round);
-                    *seen += 1;
-                }
-                TicketCounts {
-                    ticket: number,
-                    reviews: ticket.rounds.len(),
-                    issues_found: ticket
-                        .rounds
-                        .values()
-                        .map(|r| u64::from(r.issues_found))
-                        .sum(),
-                    passes: ticket.rounds.values().filter(|r| r.passed).count(),
-                    latest: ticket.latest,
-                    incomplete: highest.values().any(|(top, seen)| top != seen),
-                }
+            .map(|(number, ticket)| TicketCounts {
+                ticket: number,
+                reviews: ticket.rounds.len(),
+                issues_found: ticket
+                    .rounds
+                    .values()
+                    .map(|r| u64::from(r.issues_found))
+                    .sum(),
+                passes: ticket.rounds.values().filter(|r| r.passed).count(),
+                latest: ticket.latest,
+                incomplete: ticket.rounds.keys().any(|&(run_id, round)| {
+                    round > 1 && !ticket.rounds.contains_key(&(run_id, round - 1))
+                }),
             })
             .collect(),
     }
