@@ -10,6 +10,7 @@ import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {authTokenPath} from './tiers.mjs';
+import {clickStable} from './actions.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover'));
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
@@ -65,7 +66,7 @@ try{
  const map=(await api(`/projects/${project}/maps`,{host:'local',path:'map.md',workstream_id:ws})).map.id;
  await page.evaluate(async id=>{await refresh(true);go('map:'+id);},map);
  const group=`details[data-panel-group="batch-dispatch:${map}"]`,pick=n=>`[data-batch-pick="${map}:${n}"]`;
- const openPanel=async(p,first)=>{await p.waitForSelector(group);if(!await p.$eval(group,e=>e.open))await p.click(group+' > summary');await p.waitForSelector(pick(first),{visible:true});};
+ const openPanel=async(p,first)=>{await p.waitForSelector(group);if(!await p.$eval(group,e=>e.open))await clickStable(p,group+' > summary');await p.waitForSelector(pick(first),{visible:true});};
  const picked=(p,n,on)=>p.evaluate((map,n,on)=>dispatchPicks.get(map)?.has(n)===on&&document.querySelector(`[data-batch-pick="${map}:${n}"]`)?.checked===on,map,n,on);
  const setPick=async(p,n,on)=>{for(let i=0;i<20&&!await picked(p,n,on);i++){await p.evaluate(sel=>document.querySelector(sel)?.click(),pick(n));await new Promise(r=>setTimeout(r,100));}assert(await picked(p,n,on),'pick '+n);};
  const preview=async(p,picks,ready)=>{for(const n of picks)await setPick(p,n,true);await p.$eval(`[data-batch-preview="${map}"]`,e=>e.click());await p.waitForSelector('[data-batch-confirmation]');await p.waitForFunction(n=>document.querySelectorAll('[data-batch-preview-row]').length===n,{},picks.length);return p.evaluate(()=>dispatchPreview.batch_id);};
