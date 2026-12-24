@@ -214,8 +214,8 @@ try {
     const stale = document.createElement('button');
     stale.dataset.pane = 'w1:p1'; stale.textContent = 'Stale adopt action';
     detail.appendChild(stale);
+    stale.click(); // in the same step: the 2s refresh removes the injected button
   });
-  await page.$eval('button[data-pane="w1:p1"]', b => b.click()); // the 2s refresh may replace the node
   await page.waitForFunction(() => /Adopt refused: pane w1:p1 is already tracked/.test(document.getElementById('banner').innerText));
   assert.equal(await runCount(), 2);
 
