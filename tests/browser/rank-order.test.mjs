@@ -42,6 +42,8 @@ try {
  const ctl=(sel,dir)=>`#rail .desktop-tree [data-sel="${sel}"] [data-rank-move="${dir}"]`;
  // "detached" and "not clickable / not an Element" both mean the lookup or the click failed before any input was dispatched (a refresh rebuilt the rail between lookup and click), so retrying cannot double-send; movesAfter asserts exact POST counts. The controls are hover-revealed, so each retry re-hovers the row first.
  const press=async selector=>{const row=selector.split(' [data-rank-move')[0];for(let i=0;;i++){try{return await page.click(selector);}catch(e){if(i>4||!/detached|not clickable|not an Element/.test(String(e)))throw e;await pause(100);await page.hover(row).catch(()=>{});}}};
+ // page.focus looks the row up and focuses it in separate round trips; a rail rebuild between them drops the focus and the next key does nothing.
+ const focusRow=selector=>page.evaluate(s=>document.querySelector(s).focus(),selector);
  const settle=async()=>{await page.waitForFunction(()=>refreshing===0&&!rankBusy);};
  const movesAfter=async(n)=>{for(let i=0;i<100&&moves.length<n;i++)await pause(50);assert.equal(moves.length,n,'move request count: '+JSON.stringify(moves));await settle();};
 
@@ -82,7 +84,7 @@ try {
  assert.equal(await page.evaluate(()=>sel),'proj:pn2','moving does not change the selection');
  assert.equal(await dis('proj:pn2'),'false,true','the moved row now sits at the bottom edge');
  // Project by key: focus Charlie's row, "]" moves it down; "[" moves it back up.
- await page.focus('#rail [data-sel="proj:pn3"]');await page.keyboard.press(']');await movesAfter(2);
+ await focusRow('#rail [data-sel="proj:pn3"]');await page.keyboard.press(']');await movesAfter(2);
  assert.equal(moves[1],'projects/pn3/move {"direction":"down"}');
  await page.waitForFunction(()=>[...document.querySelectorAll('#rail .desktop-tree .row.proj')].map(e=>e.dataset.sel).join()==='proj:pn,proj:pn2,proj:pn3,proj:pl');
  assert.equal(await page.evaluate(()=>document.activeElement?.dataset.sel),'proj:pn3','the row keeps keyboard focus after it moves');
@@ -95,9 +97,9 @@ try {
 
  // Edge: "[" on the first row of a bucket sends nothing.
  await page.evaluate(()=>{open.add('pn');open.add('pn2');render();});
- await page.focus('#rail [data-sel="proj:pn"]');await page.keyboard.press('[');await pause(300);
+ await focusRow('#rail [data-sel="proj:pn"]');await page.keyboard.press('[');await pause(300);
  assert.equal(moves.length,3,'"[" at the top edge sends no request');
- await page.focus('#rail [data-sel="proj:pl"]');await page.keyboard.press(']');await pause(300);
+ await focusRow('#rail [data-sel="proj:pl"]');await page.keyboard.press(']');await pause(300);
  assert.equal(moves.length,3,'"]" on a lone bucket item sends no request');
 
  // Workstream by button and by key (inside project Alpha, bucket now: One, Two, Three).
@@ -105,7 +107,7 @@ try {
  await press(ctl('ws:w1','down'));await movesAfter(4);
  assert.equal(moves[3],'workstreams/w1/move {"direction":"down"}');
  await page.waitForFunction(()=>[...document.querySelectorAll('#rail .desktop-tree .row.ws')].map(e=>e.dataset.sel).join().startsWith('ws:w2,ws:w1,ws:w3'));
- await page.focus('#rail [data-sel="ws:w3"]');await page.keyboard.press('[');await movesAfter(5);
+ await focusRow('#rail [data-sel="ws:w3"]');await page.keyboard.press('[');await movesAfter(5);
  assert.equal(moves[4],'workstreams/w3/move {"direction":"up"}');
  await page.waitForFunction(()=>[...document.querySelectorAll('#rail .desktop-tree .row.ws')].map(e=>e.dataset.sel).join().startsWith('ws:w2,ws:w3,ws:w1'));
  assert.deepEqual([await rankText('ws:w2'),await rankText('ws:w3'),await rankText('ws:w1'),await rankText('ws:w4')],['1','2','3','1']);
@@ -117,10 +119,10 @@ try {
  // Keys are ignored while typing, with a modifier, and on rows that are not ranked.
  await page.focus('#filter');await page.keyboard.press('[');await page.keyboard.press(']');
  assert.equal(await page.$eval('#filter',e=>e.value),'[]');await page.evaluate(()=>{drafts.filter='';document.querySelector('#filter').value='';render();});
- await page.focus('#rail [data-sel="ws:w3"]');
+ await focusRow('#rail [data-sel="ws:w3"]');
  await page.keyboard.down('Control');await page.keyboard.press('[');await page.keyboard.up('Control');
  await page.keyboard.down('Meta');await page.keyboard.press(']');await page.keyboard.up('Meta');
- await page.focus('#rail [data-sel="runs:"]');await page.keyboard.press('[');await page.keyboard.press(']');
+ await focusRow('#rail [data-sel="runs:"]');await page.keyboard.press('[');await page.keyboard.press(']');
  await pause(300);
  assert.equal(moves.length,5,'typing, modifier keys and unranked rows send nothing: '+JSON.stringify(moves));
  // The existing keys still work.
@@ -133,7 +135,7 @@ try {
 
  // Success toast names the move and the new rank (read after the refresh).
  const orderIs=ids=>page.waitForFunction(ids=>[...document.querySelectorAll('#rail .desktop-tree .row.ws')].map(e=>e.dataset.sel.slice(3)).join().startsWith(ids),{},ids);
- await page.focus('#rail [data-sel="ws:w3"]');await page.keyboard.press('[');await movesAfter(6);await orderIs('w3,w2,w1');
+ await focusRow('#rail [data-sel="ws:w3"]');await page.keyboard.press('[');await movesAfter(6);await orderIs('w3,w2,w1');
  await page.waitForFunction(()=>/Three moved up · rank 1 of 3 in now/.test(document.querySelector('#queue-toast').textContent));
  await page.keyboard.press(']');await movesAfter(7);await orderIs('w2,w3,w1');
 
@@ -148,7 +150,7 @@ try {
  let failNext=true,held=null,intercepting=true;
  await page.setRequestInterception(true);
  page.on('request',r=>{if(!intercepting||r.isInterceptResolutionHandled())return;if(r.method()==='POST'&&/\/move$/.test(r.url())){if(failNext){failNext=false;return r.respond({status:422,contentType:'application/json',body:JSON.stringify({error:'disk full'})});}if(held==='hold'){held=r;return;}}r.continue();});
- await page.evaluate(()=>go('ws:w3'));await page.focus('#rail [data-sel="ws:w3"]');
+ await page.evaluate(()=>go('ws:w3'));await focusRow('#rail [data-sel="ws:w3"]');
  const before=await wsOrder();
  await page.keyboard.press(']');await movesAfter(8);
  await page.waitForFunction(()=>/Move refused/.test(document.querySelector('#banner').textContent));
@@ -177,7 +179,7 @@ try {
  assert.deepEqual(phone.ws,['w2','w3','w1','wx','w4'],'phone workstreams: priority, then the server rank');
  assert.deepEqual(phone.proj,['pn','pn3','pn2','pl'],'phone projects keep the same order');
  assert.equal(phone.ctl,0,'no move controls on the phone');assert.equal(phone.rank,0,'no rank numbers on the phone');
- await page.keyboard.press('Escape');await page.focus('#rail .phone-workstreams [data-sel="ws:w3"]');await page.keyboard.press('[');await pause(300);
+ await page.keyboard.press('Escape');await focusRow('#rail .phone-workstreams [data-sel="ws:w3"]');await page.keyboard.press('[');await pause(300);
  assert.equal(moves.length,10,'"[" does nothing on a phone row');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed',proof:'real hub and Chrome: real move POSTs, reload and phone viewport'}));
