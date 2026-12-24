@@ -191,6 +191,11 @@ try {
   assert.equal(await page.$('[data-gate-note]'),null);
   assert(await page.$eval('[data-graph-node="5"]',e=>e.scrollHeight<=e.clientHeight),'the counts fit the node');
   if(evidence){await page.setViewport({width:1500,height:900});await (await page.$('[data-map-graph]')).screenshot({path:join(evidence,'map-gate-counts.png')});await page.setViewport({width:800,height:600});}
+  // A run reporting a new gate refreshes the counts of the open page, without leaving it.
+  appendFileSync(ledgerFile(join(dir,'state')),gateEvent('g5',`${gmap}:6:blocked:round 3:issues 2`));
+  await page.evaluate(id=>{D={...D,runs:[{id:'run_gate',status:'running',agent_kind:'claude',verification:{state:'verified'},source:{kind:'map',map_id:id,ticket:6},ticket_gate:{gate:'blocked',round:3,issues_found:2}}]};render();},gmap);
+  await page.waitForFunction(()=>document.querySelector('[data-graph-node="6"] [data-gate-counts]')?.textContent.startsWith('Blocked'));
+  await page.evaluate(()=>refresh(true));
   appendFileSync(ledgerFile(join(dir,'state')),'not an event\n');await reopen();await page.waitForSelector('[data-gate-note]');
   assert.match(await page.$eval('[data-graph-node="5"] [data-gate-counts]',e=>e.textContent),/incomplete/);
   await open();
