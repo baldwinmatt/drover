@@ -120,7 +120,7 @@ try {
  for(const [id,[pane]] of Object.entries(targets))await startNative([id],pane);
  await complete('off');await complete('disabled_override');for(const id of ['off','disabled_override'])await until(async()=>/off/.test((await detail(id)).auto_close.reason),id+' evaluated as off');assert.equal(exitCalls().length,0);
  if(process.platform!=='darwin'){
-  await complete('close_now');const run=await phase('close_now','not_closed');assert.match(run.auto_close.reason,/operating system|verified/i);assert.equal(exitCalls().length,0);assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',platform:process.platform,checks:['off/default overrides','unmeasured native method stays not closed','no native input'],limitation:'No macOS positive method parity claimed on this OS'}));
+  await complete('close_now');const run=await until(async()=>{const run=await detail('close_now');return run.auto_close.evaluation&&run;},'close_now evaluated');assert.equal(run.auto_close.phase,'not_closed');assert.match(run.auto_close.reason,/operating system|verified/i);assert.equal(exitCalls().length,0);assert.deepEqual(errors,[]);console.log(JSON.stringify({result:'passed',platform:process.platform,checks:['off/default overrides','unmeasured native method stays not closed','no native input'],limitation:'No macOS positive method parity claimed on this OS'}));
  } else {
   const attested=id=>until(async()=>{const view=(await api('/runs/'+id+'/controls')).controls;return view.identity.process&&view.exit.enabled&&view;},id+' attested with Exit enabled');
   await attested('keep');
