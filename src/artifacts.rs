@@ -3821,7 +3821,6 @@ mod tests {
     }
     #[test]
     fn markview_probe_reports_a_missing_or_too_old_binary_without_a_version() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let missing = markview_probe(&dir.path().join("markview"), false)
             .unwrap_err()
@@ -3830,21 +3829,17 @@ mod tests {
             missing.contains(MARKVIEW_MISSING) && missing.contains("not found"),
             "{missing}"
         );
-        let old = dir.path().join("old");
-        std::fs::write(&old, "#!/bin/sh\necho 'Usage: markview --serve --port'\n").unwrap();
-        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = script(dir.path(), "old", "echo 'Usage: markview --serve --port'");
         let message = markview_probe(&old, false).unwrap_err().to_string();
         assert!(
             message.contains(MARKVIEW_MISSING) && message.contains("--daemon"),
             "{message}"
         );
-        let new = dir.path().join("new");
-        std::fs::write(
-            &new,
-            format!("#!/bin/sh\necho '{}'\n", MARKVIEW_FLAGS.join(" ")),
-        )
-        .unwrap();
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let new = script(
+            dir.path(),
+            "new",
+            &format!("echo '{}'", MARKVIEW_FLAGS.join(" ")),
+        );
         markview_probe(&new, false).unwrap();
         let gate = markview_probe(&new, true).unwrap_err().to_string();
         assert!(
@@ -3945,10 +3940,8 @@ mod tests {
         }
     }
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
     #[test]
