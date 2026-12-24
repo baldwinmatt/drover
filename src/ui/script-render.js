@@ -1,12 +1,13 @@
 function home() {
   return D.projects.length ? `<div class="empty">${needs().length ? 'Pick something from Needs you.' : 'Nothing needs you. Pick a workstream to launch an agent.'}</div>`
-    : `<div class="empty"><strong>Welcome to Drover.</strong><br>Create a project in the left rail, then add a workstream and launch an agent.</div>`;
+    : `<div class="empty"><strong>Welcome to Drover.</strong><br>Create a project in the left rail, then add a workstream and launch an agent.<br><button class="b" data-open-wizard>New project wizard</button></div>`;
 }
 function detail() {
   const [t, ...rest] = sel.split(':'), id = rest.join(':'); let h = '';
   if(t==='runs') h=allRunsPanel();
   else if(t==='attention') h=attentionPanel();
   else if(t==='outcomes') h=outcomesPanel();
+  else if(t==='new-project') h=newProjectPanel();
   else if (t === 'q') { const q = D.questions.find(x => x.id === id); h = q ? needPanel({ kind: 'question', q, run: runOf(q.run_id), ms: q.asked_ms }) : ''; }
   else if(t==='control'&&runOf(id)) h=runPanel(runOf(id));
   else if(t==='fin'&&runOf(id)) h=runPanel(runOf(id));

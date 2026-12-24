@@ -85,6 +85,32 @@ pub struct WorkspaceIntent {
     pub outcome_unknown: bool,
 }
 
+/// What a new project can be given besides its name and slug.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectSetup {
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub default_host: Option<String>,
+    /// Checkout path per host ID.
+    #[serde(default)]
+    pub checkouts: std::collections::BTreeMap<String, String>,
+}
+
+fn validate_execution(
+    default_host: Option<&str>,
+    checkouts: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    if default_host.is_some_and(|h| h.trim().is_empty() || h.len() > 200)
+        || checkouts.iter().any(|(host, path)| {
+            host.trim().is_empty() || host.len() > 200 || !Path::new(path).is_absolute()
+        })
+    {
+        bail!("provide a host name and absolute checkout paths");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     #[serde(default)]
@@ -3091,15 +3117,7 @@ impl Store {
         default_host: Option<String>,
         checkouts: std::collections::BTreeMap<String, String>,
     ) -> Result<Project> {
-        if default_host
-            .as_ref()
-            .is_some_and(|h| h.trim().is_empty() || h.len() > 200)
-            || checkouts.iter().any(|(host, path)| {
-                host.trim().is_empty() || host.len() > 200 || !Path::new(path).is_absolute()
-            })
-        {
-            bail!("provide a host name and absolute checkout paths");
-        }
+        validate_execution(default_host.as_deref(), &checkouts)?;
         let i = self
             .data
             .projects
@@ -3341,17 +3359,29 @@ impl Store {
     }
 
     pub fn create_project_with_slug(&mut self, name: &str, slug: Option<&str>) -> Result<Project> {
+        self.create_project_with_setup(name, slug, ProjectSetup::default())
+    }
+
+    /// Create a project with its priority and execution settings in one save,
+    /// so a refused setting leaves no half-configured project behind.
+    pub fn create_project_with_setup(
+        &mut self,
+        name: &str,
+        slug: Option<&str>,
+        setup: ProjectSetup,
+    ) -> Result<Project> {
+        validate_execution(setup.default_host.as_deref(), &setup.checkouts)?;
         let name = clean_name(name, "project")?;
         let slug = allocate_slug(&name, "project", slug, &self.project_slugs(None))?;
         let p = Project {
             archive: None,
-            default_host: None,
-            checkouts: Default::default(),
+            default_host: setup.default_host,
+            checkouts: setup.checkouts,
             id: format!("prj_{}", crate::random_hex(6)),
             name,
             slug,
             created_ms: now_ms(),
-            priority: Priority::default(),
+            priority: setup.priority,
         };
         self.data.projects.push(p.clone());
         if let Err(e) = self.save() {

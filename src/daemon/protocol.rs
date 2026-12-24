@@ -209,6 +209,20 @@ pub enum Request {
         name: String,
         #[serde(default)]
         slug: Option<String>,
+        #[serde(default)]
+        setup: crate::state::ProjectSetup,
+    },
+    /// Whether `path` is a folder on that host.
+    CheckDirectory {
+        host_id: String,
+        path: String,
+    },
+    /// Create a checkout folder on that host.
+    CreateDirectory {
+        host_id: String,
+        path: String,
+        #[serde(default)]
+        git_init: bool,
     },
     CreateWorkstream {
         project_id: String,
@@ -787,6 +801,11 @@ pub enum Response {
     Project {
         ok: bool,
         project: Project,
+    },
+    /// Answer to `CheckDirectory` and `CreateDirectory`.
+    Directory {
+        ok: bool,
+        exists: bool,
     },
     Workstream {
         ok: bool,

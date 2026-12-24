@@ -54,7 +54,7 @@ pub struct HerdrError {
 }
 
 impl HerdrError {
-    fn new(kind: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &str, message: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
             message: message.into(),

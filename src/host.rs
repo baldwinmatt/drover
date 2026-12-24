@@ -32,6 +32,8 @@ const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
+/// Outlasts the spoke's own bounds on mkdir (5 s) and `git init` (10 s).
+const CREATE_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Opening a session waits for Markview to answer on the source host.
 const MARKVIEW_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -1511,6 +1513,25 @@ impl Herdr {
                     .await?;
                 Ok(value.get("exists").and_then(Value::as_bool) == Some(true))
             }
+        }
+    }
+
+    /// Create a checkout directory on this host. A spoke that predates
+    /// `create-directory` answers `spoke_unsupported`.
+    pub async fn create_directory(&self, path: &str, git_init: bool) -> Result<(), HerdrError> {
+        match self {
+            Self::Local(_) => crate::checkout_dir::create(path, git_init).await,
+            Self::Remote(l) => l
+                .call(
+                    SpokeRequest::CreateDirectory {
+                        path: path.into(),
+                        git_init,
+                    },
+                    true,
+                    CREATE_DIRECTORY_TIMEOUT,
+                )
+                .await
+                .map(|_| ()),
         }
     }
 

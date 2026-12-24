@@ -79,7 +79,9 @@
   .bucket[data-bucket="now"] { color: var(--warn); }
   #rail [data-run-group] { display: block; border: 0; background: none; color: var(--muted); font-size: 11.5px; padding: 2px 12px 2px 46px; text-decoration: underline dotted; }
   #rail [data-run-group]:hover:not(:disabled) { background: none; color: var(--ink); }
-  .addp { padding: 8px 12px 4px; } .addp button.b { border: 0; background: none; color: var(--muted); font-size: 12px; padding: 2px 0; }
+  .addp { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 8px 12px 4px; } .addp button.b { border: 0; background: none; color: var(--muted); font-size: 12px; padding: 2px 0; }
+  [data-new-project] fieldset { border: 0; padding: 0; margin: 0; } [data-new-project] fieldset label { display: flex; align-items: center; gap: 6px; }
+  [data-new-project] dt { color: var(--muted); font-size: 12px; margin-top: 8px; } [data-new-project] dd { margin: 2px 0 0; overflow-wrap: anywhere; }
   .row .rank { flex: none; min-width: 1.4em; text-align: right; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; font-weight: 500; }
   .rank-ctl { display: none; flex: none; gap: 2px; }
   .row:hover > .rank-ctl, .row[aria-selected="true"] > .rank-ctl, .row:focus > .rank-ctl, .row:focus-within > .rank-ctl { display: inline-flex; }
