@@ -273,6 +273,42 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::CheckDirectory { host_id, path } => {
+                let exists = async {
+                    // A relative path would resolve against the hub's own directory.
+                    anyhow::ensure!(
+                        crate::checkout_dir::is_checkout_path(&path),
+                        "provide an absolute path"
+                    );
+                    self.herdr_for(&host_id)?
+                        .directory_exists(&path)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e.message))
+                };
+                match exists.await {
+                    Ok(exists) => Response::Directory { ok: true, exists },
+                    Err(e) => err(e),
+                }
+            }
+            Request::CreateDirectory {
+                host_id,
+                path,
+                git_init,
+            } => {
+                let created = async {
+                    self.herdr_for(&host_id)?
+                        .create_directory(&path, git_init)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e.message))
+                };
+                match created.await {
+                    Ok(()) => Response::Directory {
+                        ok: true,
+                        exists: true,
+                    },
+                    Err(e) => err(e),
+                }
+            }
             Request::Diagnostics { host_id } => match self
                 .diagnostics_with_timeout(&host_id, Duration::from_secs(30))
                 .await
@@ -1039,13 +1075,12 @@ impl Hub {
                 },
                 Err(e) => err(e),
             },
-            Request::CreateProject { name, slug } => {
-                match self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .create_project_with_slug(&name, slug.as_deref())
-                {
+            Request::CreateProject { name, slug, setup } => {
+                match self.store.lock().unwrap().create_project_with_setup(
+                    &name,
+                    slug.as_deref(),
+                    setup,
+                ) {
                     Ok(project) => Response::Project { ok: true, project },
                     Err(e) => err(e),
                 }

@@ -26,6 +26,7 @@ const INDEX_PARTS: &[&str] = &[
     include_str!("ui/script-api.js"),
     include_str!("ui/script-state.js"),
     include_str!("ui/script-rail.js"),
+    include_str!("ui/script-new-project.js"),
     include_str!("ui/script-detail.js"),
     include_str!("ui/script-lead.js"),
     include_str!("ui/script-prompts.js"),
@@ -163,6 +164,10 @@ fn build_router(
         .route("/workstreams/:id/edit", post(edit_workstream))
         .route("/references/resolve", post(resolve_reference))
         .route("/projects/:id/execution", post(configure_project))
+        .route(
+            "/hosts/:id/directory",
+            get(check_directory).post(create_directory),
+        )
         .route("/projects/:id/workflows", post(save_workflow))
         .route("/workstreams/:id/preview", post(preview_workflow))
         .route("/workstreams/:id/history", get(workstream_history))
@@ -923,12 +928,63 @@ struct NameBody {
     slug: Option<String>,
 }
 
-async fn create_project(State(app): State<Shared>, Json(b): Json<NameBody>) -> Response {
+#[derive(Deserialize)]
+struct ProjectBody {
+    name: String,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(flatten)]
+    setup: crate::state::ProjectSetup,
+}
+
+async fn create_project(State(app): State<Shared>, Json(b): Json<ProjectBody>) -> Response {
     forward(
         &app,
         Request::CreateProject {
             name: b.name,
             slug: b.slug,
+            setup: b.setup,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct DirectoryQuery {
+    path: String,
+}
+async fn check_directory(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<DirectoryQuery>,
+) -> Response {
+    forward(
+        &app,
+        Request::CheckDirectory {
+            host_id: id,
+            path: q.path,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct DirectoryBody {
+    path: String,
+    #[serde(default)]
+    git_init: bool,
+}
+async fn create_directory(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<DirectoryBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::CreateDirectory {
+            host_id: id,
+            path: b.path,
+            git_init: b.git_init,
         },
     )
     .await

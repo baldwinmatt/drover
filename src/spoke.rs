@@ -36,6 +36,7 @@ pub const CAPABILITIES: &[&str] = &[
     "markview-sessions",
     "herdr-workspaces",
     "herdr-tab-rename",
+    "create-directory",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +77,13 @@ pub enum SpokeRequest {
     },
     CheckDirectory {
         path: String,
+    },
+    /// Create a checkout directory, optionally with `git init` (capability
+    /// `create-directory`; additive, ADR 0002).
+    CreateDirectory {
+        path: String,
+        #[serde(default)]
+        git_init: bool,
     },
     /// Identify this spoke.
     Hello,
@@ -552,6 +560,11 @@ impl Spoke {
                 .await
                 .map_err(Into::into),
             ),
+            SpokeRequest::CreateDirectory { path, git_init } => SpokeReply::from(
+                crate::checkout_dir::create(&path, git_init)
+                    .await
+                    .map(|()| json!({})),
+            ),
             SpokeRequest::PromptRun {
                 request_id,
                 run_id,
@@ -970,7 +983,8 @@ mod tests {
                 "hello-capabilities",
                 "markview-sessions",
                 "herdr-workspaces",
-                "herdr-tab-rename"
+                "herdr-tab-rename",
+                "create-directory"
             ])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);

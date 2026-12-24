@@ -2588,6 +2588,7 @@ mod tests {
                     bad.payload = RemotePayload::Tool {
                         request: serde_json::to_value(Request::CreateProject {
                             slug: None,
+                            setup: Default::default(),
                             name: "Unauthorized".into(),
                         })
                         .unwrap(),
@@ -3086,6 +3087,7 @@ mod tests {
                 &ta,
                 Request::CreateProject {
                     slug: None,
+                    setup: Default::default(),
                     name: "not authorized".into()
                 }
             )

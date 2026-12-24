@@ -44,3 +44,9 @@ What each measure means, and when it is `"unknown"` (never a guess):
 ## Review counts for a map
 
 `GET /api/maps/:id/gates` is read-only and reads the ledger as `/api/outcomes` does. The reply is `{"ok": true, "gates": {"status", "message", "tickets": [{"ticket", "reviews", "issues_found", "passes", "latest", "incomplete"}]}}`; how they are counted is in [history](history.md).
+
+## Project creation and checkout folders
+
+- `POST /api/projects` takes `name` and optionally `slug`, `priority` (default `next`), `default_host` and `checkouts` (host ID to absolute path). They are saved together: a refused value creates nothing.
+- `GET /api/hosts/:id/directory?path=` returns `{"ok": true, "exists": bool}`: whether `path` is a folder on that host.
+- `POST /api/hosts/:id/directory` with `path` and optional `git_init` creates the folder and any missing parents, then runs `git init` if asked. An existing folder is accepted.
