@@ -122,6 +122,7 @@ fn build_router(
         .route("/projects/:id/default-workstream", post(default_workstream))
         .route("/projects/:id/maps", post(register_map))
         .route("/maps/:id/refresh", post(refresh_map))
+        .route("/maps/:id/gates", get(map_gates))
         .route("/maps/:id/lifecycle/preview", post(preview_map_lifecycle))
         .route("/maps/:id/lifecycle", post(apply_map_lifecycle))
         .route(
@@ -1501,6 +1502,9 @@ async fn ledger(State(app): State<Shared>) -> Response {
         },
     )
     .await
+}
+async fn map_gates(Path(map_id): Path<String>, State(app): State<Shared>) -> Response {
+    forward(&app, Request::MapGates { map_id }).await
 }
 /// What agents did across runs, from the ledger alone. `since` is Unix
 /// milliseconds; it is read from the raw query so a repeated or malformed one is

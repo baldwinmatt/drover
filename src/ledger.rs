@@ -534,7 +534,7 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             if old.is_none_or(|before| before.ticket_gate != r.ticket_gate) {
                 out.push(event(
                     new,
-                    "ticket_gate",
+                    crate::ticket_gates::EVENT_KIND,
                     "agent",
                     EventContext {
                         ws: Some(&r.workstream_id),
@@ -542,15 +542,7 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                         run: Some(&r.id),
                         artifact: None,
                     },
-                    Some(format!(
-                        "{map_id}:{ticket}:{}:round {}:issues {}",
-                        serde_json::to_value(gate.gate)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_default(),
-                        gate.round,
-                        gate.issues_found,
-                    )),
+                    Some(crate::ticket_gates::detail(map_id, *ticket, gate)),
                 ));
             }
         }

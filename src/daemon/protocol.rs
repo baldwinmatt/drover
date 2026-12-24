@@ -201,6 +201,9 @@ pub enum Request {
         since_ms: u64,
         until_ms: u64,
     },
+    MapGates {
+        map_id: String,
+    },
     Overview,
     CreateProject {
         name: String,
@@ -709,6 +712,10 @@ pub enum Response {
     Outcomes {
         ok: bool,
         outcomes: crate::outcomes::Outcomes,
+    },
+    MapGates {
+        ok: bool,
+        gates: crate::ticket_gates::MapGates,
     },
     WorkstreamHistory {
         ok: bool,

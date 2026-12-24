@@ -4,14 +4,14 @@ installSyntheticAuthentication();
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import {spawn,execFileSync} from 'node:child_process';
-import {existsSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync,realpathSync,chmodSync} from 'node:fs';
+import {existsSync,appendFileSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync,realpathSync,chmodSync} from 'node:fs';
 import {resolve,dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
-import {authTokenPath} from './tiers.mjs';
+import {authTokenPath,ledgerFile} from './tiers.mjs';
 const live=process.env.LIVE_HERDR==='1';
 assert(!live||process.env.HERDR_ENV==='1','LIVE_HERDR requires HERDR_ENV=1 inside a Herdr-managed pane');
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),binary=resolve(process.env.DROVER_BINARY??join(root,'target/debug/drover')),dir=mkdtempSync(join(realpathSync(tmpdir()),'drover-map28-')),checkout=join(dir,'checkout'),session='drover-map28-'+randomUUID().replaceAll('-','').slice(0,12);
@@ -179,6 +179,20 @@ try {
   // And the page itself survives a snapshot that names a missing blocker.
   const dangling=await page.evaluate(id=>{const m=structuredClone(mapOf(id)),t=m.snapshot.tickets.map(x=>x.number===6?{...x,blockers:[5,42]}:x),box=document.createElement('div');box.innerHTML=mapGraph(m,t);return {problem:box.querySelector('[data-graph-problem="missing"]')?.textContent,node:box.querySelector('[data-graph-node="42"]')?.dataset.graphState,label:box.querySelector('[data-graph-node="42"] .graph-label')?.textContent,edge:!!box.querySelector('[data-graph-edge="42-6"]')};},gmap);
   assert.deepEqual(dangling,{problem:'Missing blocker: 42 is named as a blocker but not in this map.',node:'missing',label:'Missing ticket',edge:true});
+  // Review counts come from the ledger's ticket_gate events, on the graph node and the ticket row.
+  assert.equal(await page.$('[data-gate-counts]'),null,'no report, no counts');
+  const gateEvent=(id,detail)=>JSON.stringify({id,at_ms:Date.now(),kind:'ticket_gate',actor:'agent',project_id:project,project_name:null,workstream_id:ws,workstream_name:null,run_id:'run_gate',artifact_id:null,reference:null,outcome:detail})+'\n';
+  appendFileSync(ledgerFile(join(dir,'state')),gateEvent('g1',`${gmap}:5:review:round 1:issues 4`)+gateEvent('g2',`${gmap}:5:fix:round 1:issues 4`)+gateEvent('g3',`${gmap}:5:pass_with_minors:round 2:issues 1`)+gateEvent('g4',`${gmap}:6:review:round 3:issues 1`));
+  const reopen=()=>page.evaluate(id=>{go('workspace:');go('map:'+id);},gmap);
+  await reopen();await page.waitForSelector('[data-graph-node="5"] [data-gate-counts]');
+  assert.equal(await page.$eval('[data-graph-node="5"] [data-gate-counts]',e=>e.innerText),'Passed with minors\n2 reviews · 5 issues · 1 pass');
+  assert.equal(await page.$eval('[data-map-ticket="5"] [data-gate-counts]',e=>e.textContent),'Passed with minors · 2 reviews · 5 issues · 1 pass');
+  assert.equal(await page.$eval('[data-graph-node="6"] [data-gate-counts]',e=>e.innerText),'In review · incomplete\n1 review · 1 issue · 0 passes');
+  assert.equal(await page.$('[data-gate-note]'),null);
+  assert(await page.$eval('[data-graph-node="5"]',e=>e.scrollHeight<=e.clientHeight),'the counts fit the node');
+  if(evidence){await page.setViewport({width:1500,height:900});await (await page.$('[data-map-graph]')).screenshot({path:join(evidence,'map-gate-counts.png')});await page.setViewport({width:800,height:600});}
+  appendFileSync(ledgerFile(join(dir,'state')),'not an event\n');await reopen();await page.waitForSelector('[data-gate-note]');
+  assert.match(await page.$eval('[data-graph-node="5"] [data-gate-counts]',e=>e.textContent),/incomplete/);
   await open();
  }
  // Failed source refresh retains exactly the valid counts and disables dispatch.

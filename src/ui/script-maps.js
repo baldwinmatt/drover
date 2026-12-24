@@ -21,8 +21,8 @@ function rememberMapGroup(element) {
 }
 document.addEventListener('toggle',event=>rememberMapGroup(event.target),true);
 // Dependency graph: columns are layers of the map's own blocking edges (`blockers`). Positions are computed, not measured, so a refresh redraws the same picture. Layering and cycle detection are Kahn's algorithm, linear in tickets plus edges.
-const GRAPH={W:216,H:100,COL:64,ROW:14,PAD:8};
-function mapGraphModel(allTickets) {
+const GRAPH={W:216,H:100,GATE_H:34,COL:64,ROW:14,PAD:8};
+function mapGraphModel(allTickets,nodeHeight=GRAPH.H) {
  const seen=new Set(),duplicates=[],tickets=[];
  for(const t of allTickets){if(seen.has(t.number)){if(!duplicates.includes(t.number))duplicates.push(t.number);}else{seen.add(t.number);tickets.push(t);}}
  const missing=[...new Set(tickets.flatMap(t=>t.blockers).filter(n=>!seen.has(n)))].sort((a,b)=>a-b);
@@ -49,12 +49,12 @@ function mapGraphModel(allTickets) {
  }
  const rows=new Map(),placed=nodes.sort((a,b)=>layer.get(a.number)-layer.get(b.number)||a.number-b.number).map(t=>{
   const l=layer.get(t.number),row=rows.get(l)??0;rows.set(l,row+1);
-  return {t,layer:l,x:GRAPH.PAD+l*(GRAPH.W+GRAPH.COL),y:GRAPH.PAD+row*(GRAPH.H+GRAPH.ROW)};
+  return {t,layer:l,x:GRAPH.PAD+l*(GRAPH.W+GRAPH.COL),y:GRAPH.PAD+row*(nodeHeight+GRAPH.ROW)};
  });
  const at=new Map(placed.map(p=>[p.t.number,p])),columns=Math.max(0,...layer.values())+1,tallest=Math.max(1,...rows.values());
  const edges=placed.flatMap(p=>deps.get(p.t.number).filter(b=>b!==p.t.number).map(b=>({from:at.get(b),to:p,cycle:cyclic.has(b)&&cyclic.has(p.t.number)})));
  return {nodes:placed,edges,missing,duplicates:duplicates.sort((a,b)=>a-b),cycle:[...cyclic].sort((a,b)=>a-b),belowCycle:new Set([...left].filter(n=>!cyclic.has(n))),
-  width:GRAPH.PAD*2+columns*GRAPH.W+(columns-1)*GRAPH.COL,height:GRAPH.PAD*2+tallest*GRAPH.H+(tallest-1)*GRAPH.ROW};
+  width:GRAPH.PAD*2+columns*GRAPH.W+(columns-1)*GRAPH.COL,height:GRAPH.PAD*2+tallest*nodeHeight+(tallest-1)*GRAPH.ROW};
 }
 // Every state has an icon and a text label as well as a tone; the tone is never the only signal. In progress needs a linked run that is live by the record the page already has: running or launching, not exited or archived, and verified against Herdr (`verification.state`). A claim without that reads as its own warning state.
 function mapGraphRunLive(run) {return (run.status==='running'||run.status==='launching')&&!run.exited_ms&&!run.archived_ms&&run.verification?.state==='verified';}
@@ -73,11 +73,32 @@ function mapGraphState(t,run,belowCycle) {
  if(t.blockers.some(n=>n!==t.number))return {key:'waiting',icon:'⏸',label:belowCycle?.has(t.number)?'Waiting · behind a cycle':'Waiting',tone:'muted'};
  return {key:'problem',icon:'⚠',label:t.reason??'Problem',tone:'bad'};
 }
+// Review counts per ticket, from GET /api/maps/:id/gates. Read again when a linked run reports a new gate or the page is entered.
+const GATE_LABEL={review:'In review',fix:'Fixing',pass:'Passed',pass_with_minors:'Passed with minors',blocked:'Blocked'};
+let mapGatesView={mapId:null,key:null,gates:null,error:null};
+async function refreshMapGates(mapId) {
+ const key=JSON.stringify(D.runs.filter(r=>r.ticket_gate&&(r.source??r.source_preview?.source)?.map_id===mapId).map(r=>[r.id,r.ticket_gate]));
+ if(mapGatesView.mapId===mapId&&mapGatesView.key===key)return;
+ const view=mapGatesView={mapId,key,gates:mapGatesView.mapId===mapId?mapGatesView.gates:null,error:null};
+ try {view.gates=(await api('/maps/'+encodeURIComponent(mapId)+'/gates')).gates;}
+ catch(err) {if(err.message==='not authenticated'){view.key=null;return;}view.error='Review counts could not be loaded.';view.gates=null;}
+ if(mapGatesView===view&&sel==='map:'+mapId)render();
+}
+function mapGateCounts(mapId,number) {return mapGatesView.mapId===mapId?mapGatesView.gates?.tickets.find(t=>t.ticket===number):undefined;}
+function mapGateText(counts,incompleteMap) {
+ const marker=counts.incomplete||incompleteMap?' · incomplete':'';
+ return {gate:GATE_LABEL[counts.latest]+marker,counts:`${plural(counts.reviews,'review')} · ${plural(counts.issues_found,'issue')} · ${counts.passes} ${counts.passes===1?'pass':'passes'}`};
+}
+function mapGateNote() {
+ const view=mapGatesView,note=view.error??(view.gates&&view.gates.status!=='ready'?view.gates.message:null);
+ return note?`<p class="muted" data-gate-note>${esc(note)}</p>`:'';
+}
 // One node of the graph is a Tab stop; the arrow keys, Home and End move between nodes (see script-events.js).
 let graphTabStop=null;
 function mapGraph(map,tickets) {
  if(!tickets.length)return '';
- const model=mapGraphModel(tickets),nn=n=>String(n).padStart(2,'0'),resolved=new Set(model.nodes.filter(p=>p.t.status==='resolved').map(p=>p.t.number)),tabStop=model.nodes.some(p=>p.t.number===graphTabStop)?graphTabStop:model.nodes[0].t.number;
+ const nodeHeight=GRAPH.H+(tickets.some(t=>mapGateCounts(map.id,t.number))?GRAPH.GATE_H:0);
+ const model=mapGraphModel(tickets,nodeHeight),nn=n=>String(n).padStart(2,'0'),resolved=new Set(model.nodes.filter(p=>p.t.status==='resolved').map(p=>p.t.number)),tabStop=model.nodes.some(p=>p.t.number===graphTabStop)?graphTabStop:model.nodes[0].t.number;
  const byTicket=new Map();
  for(const r of D.runs){const s=r.source??r.source_preview?.source;if(s?.kind==='map'&&s.map_id===map.id){const l=byTicket.get(s.ticket);if(l)l.push(r);else byTicket.set(s.ticket,[r]);}}
  const holder=t=>{const runs=byTicket.get(t.number)??[];return (t.claim!=null?runs.find(r=>r.source_request_id===t.claim):null)??(t.status==='claimed'||t.claim!=null?null:runs[runs.length-1])??null;};
@@ -86,12 +107,13 @@ function mapGraph(map,tickets) {
  if(model.missing.length)h+=`<p class="perr" data-graph-problem="missing">Missing blocker${model.missing.length===1?'':'s'}: ${model.missing.map(nn).join(', ')} ${model.missing.length===1?'is':'are'} named as a blocker but not in this map.</p>`;
  if(model.cycle.length)h+=`<p class="perr" data-graph-problem="cycle">Dependency cycle: ticket${model.cycle.length===1?'':'s'} ${model.cycle.map(nn).join(', ')} ${model.cycle.length===1?'blocks itself':'block each other'}, so ${model.cycle.length===1?'it':'none of them'} can start until the map is fixed.</p>`;
  h+=`<div class="map-graph-scroll" data-reading-key="map-graph-scroll:${esc(map.id)}" role="region" tabindex="0" aria-label="Ticket dependency graph, ${model.nodes.filter(p=>!p.t.missing).length} tickets"><div class="map-graph" role="group" aria-label="Tickets and their blockers" style="width:${model.width}px;height:${model.height}px"><svg class="map-graph-edges" width="${model.width}" height="${model.height}" aria-hidden="true" focusable="false">`;
- for(const e of model.edges){const x1=e.from.x+GRAPH.W,y1=e.from.y+GRAPH.H/2,x2=e.to.x,y2=e.to.y+GRAPH.H/2,dx=Math.max(24,Math.abs(x2-x1)/2);h+=`<path data-graph-edge="${e.from.t.number}-${e.to.t.number}" class="${e.cycle?'cycle':resolved.has(e.from.t.number)?'met':'open'}" d="M${x1} ${y1} C${x1+dx} ${y1} ${x2-dx} ${y2} ${x2} ${y2}"/>`;}
+ for(const e of model.edges){const x1=e.from.x+GRAPH.W,y1=e.from.y+nodeHeight/2,x2=e.to.x,y2=e.to.y+nodeHeight/2,dx=Math.max(24,Math.abs(x2-x1)/2);h+=`<path data-graph-edge="${e.from.t.number}-${e.to.t.number}" class="${e.cycle?'cycle':resolved.has(e.from.t.number)?'met':'open'}" d="M${x1} ${y1} C${x1+dx} ${y1} ${x2-dx} ${y2} ${x2} ${y2}"/>`;}
  h+='</svg>';
  for(const p of model.nodes){
   const t=p.t,run=t.missing?null:holder(t),st=mapGraphState(t,run,model.belowCycle),blockers=[...new Set(t.blockers)].map(nn),after=blockers.length?'after '+blockers.join(', '):'no blockers',title=t.missing?'Not in this map':t.title;
+  const counts=t.missing?undefined:mapGateCounts(map.id,t.number),gate=counts&&mapGateText(counts,mapGatesView.gates.status==='incomplete'),gatePart=gate?`<div class="graph-gate" data-gate-counts title="${esc(gate.gate+': '+gate.counts)}"><div>${esc(gate.gate)}</div><div class="muted">${esc(gate.counts)}</div></div>`:'';
   const runPart=t.missing?'':run?`<a class="lnk" href="#run:${esc(run.id)}" data-sel="run:${esc(run.id)}" data-graph-run="${esc(run.id)}" title="${esc(runName(run))}">${esc(runName(run))}</a>`:t.claim!=null?'<span class="muted">no run linked</span>':'<span class="muted">no run yet</span>';
-  h+=`<div class="graph-node" role="group" aria-label="${esc(`${nn(t.number)}, ${st.label}, ${title}, ${after}`)}" tabindex="${t.number===tabStop?0:-1}" data-graph-node="${t.number}" data-graph-state="${st.key}" data-tone="${st.tone}" data-reading-key="map-graph:${esc(map.id)}:${t.number}" style="left:${p.x}px;top:${p.y}px;width:${GRAPH.W}px;height:${GRAPH.H}px"><div class="graph-head"><span class="graph-icon" aria-hidden="true">${st.icon}</span><strong class="graph-label">${esc(st.label)}</strong><span class="graph-num">${nn(t.number)}</span></div><div class="graph-title" title="${esc(title)}">${esc(title)}</div><div class="graph-foot"><span class="muted" data-graph-after title="${esc(after)}">${esc(after)}</span>${t.missing?'':' <span class="muted" aria-hidden="true">·</span> '}${runPart}</div></div>`;
+  h+=`<div class="graph-node" role="group" aria-label="${esc(`${nn(t.number)}, ${st.label}, ${title}, ${after}`+(gate?`, ${gate.gate}, ${gate.counts}`:''))}" tabindex="${t.number===tabStop?0:-1}" data-graph-node="${t.number}" data-graph-state="${st.key}" data-tone="${st.tone}" data-reading-key="map-graph:${esc(map.id)}:${t.number}" style="left:${p.x}px;top:${p.y}px;width:${GRAPH.W}px;height:${nodeHeight}px"><div class="graph-head"><span class="graph-icon" aria-hidden="true">${st.icon}</span><strong class="graph-label">${esc(st.label)}</strong><span class="graph-num">${nn(t.number)}</span></div><div class="graph-title" title="${esc(title)}">${esc(title)}</div>${gatePart}<div class="graph-foot"><span class="muted" data-graph-after title="${esc(after)}">${esc(after)}</span>${t.missing?'':' <span class="muted" aria-hidden="true">·</span> '}${runPart}</div></div>`;
  }
  return h+'</div></div></section>';
 }
@@ -101,12 +123,13 @@ function mapPanel(map,selectedTicket) {
  let h=`<div class="map-toolbar"><div class="crumb">${lnk('proj:'+map.project_id,proj(map.project_id)?.name??'')}</div>${map.archive?`<button class="b" data-map-lifecycle="${esc(map.id)}" data-action="restore">Restore map</button>`:`<button class="b" data-refresh-map="${esc(map.id)}">Refresh map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="archive">Archive map</button><button class="b" data-map-lifecycle="${esc(map.id)}" data-action="detach">Detach map</button>`}</div><h2>${esc(snapshot?.title??map.source.path)}</h2><dl class="kv"><dt>Status</dt><dd>${progress?`<span data-map-summary>${progress.resolved}/${progress.total} resolved · Frontier: ${frontier.length?frontier.map(t=>number(t.number)).join(', '):'none'}${map.unavailable?' · stale — last valid snapshot':''}</span><small class="muted" data-map-frontier-count> · ${frontier.length} frontier</small>`:`<span data-map-summary>${esc(mapSummaryText(map))}</span>`}</dd><dt>Workstream</dt><dd>${wsOf(ws)?lnk('ws:'+ws,wsOf(ws).name):'No available default workstream'}</dd><dt>Source map</dt><dd class="mono">${esc(map.source.host)}:${esc(map.source.path)}</dd><dt>Observed</dt><dd>${snapshot?'Last valid '+ago(snapshot.read_ms)+' ago':'Not yet read'}</dd></dl>${map.archive?`<div class="perr" data-map-archived>Archived ${ago(map.archive.at_ms)} ago. Refresh, dispatch and decisions are off, and this map is out of Needs you. Its snapshot, claims, runs and attachments are kept. Restore re-reads the source.</div>`:''}${map.unavailable?`<div class="perr">Source unavailable: ${esc(map.unavailable)}. Dispatch is disabled; ${progress?'last valid state is shown':'no valid snapshot is available'}.</div>`:''}`;
  for(const number of map.retired_numbers??[]){const rc=D.planning.reconciliations?.[map.id]?.[number];if(rc){h+=`<p data-reconcile="${number}">Ticket ${number} now reads <strong>${esc(rc.new_title)}</strong> (${esc(rc.new_path)}) but earlier work was started on <strong>${esc(rc.old_title)}</strong> (${esc(rc.old_path)}): ${plural(rc.run_ids.length,'run')} and ${plural(rc.decision_ids.length,'recorded decision')} keep that history and are not rebound. Dispatch and decisions are off for this ticket only. Review them, then <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Accept new ticket ${number}</button>.</p>`;continue;}h+=`<p>Ticket ${number} is reserved after disappearing from this map. Restore its original file or <button class="b" data-release-retired="${esc(map.id)}:${number}" data-registration="${map.registration_revision}">Allow reuse of ticket ${number}</button>.</p>`;}
  if(progress&&!map.unavailable&&!map.archive&&frontier.length)h+=batchPanel(map,frontier,ws);
- if(progress)h+=mapGraph(map,tickets);
+ if(progress){void refreshMapGates(map.id);h+=mapGateNote()+mapGraph(map,tickets);}
  for(const group of progress?['frontier','claimed','blocked','resolved']:[]) {
  const members=tickets.filter(t=>mapTicketGroup(t)===group);
  if(group==='frontier'&&!members.length)continue;
  h+=`<details data-map-id="${esc(map.id)}" data-map-group="${group}" ${mapGroupOpen(map.id,group)?'open':''}><summary data-reading-key="map-group-summary:${esc(map.id)}:${group}">${group[0].toUpperCase()+group.slice(1)} (${members.length})</summary>`;
  for(const t of members){const eligible=mapTicketFrontier(t)||mapTicketDecisionPending(t),state=group==='resolved'?'resolved':group==='frontier'?(t.owner_decision?'needs your decision':'frontier'):t.owner_decision&&mapTicketDecisionPending(t)?'needs your decision':t.reason??group,runs=D.runs.filter(r=>(r.source ?? r.source_preview?.source)?.kind==='map'&&(r.source ?? r.source_preview?.source).map_id===map.id&&(r.source ?? r.source_preview?.source).ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><div class="map-ticket-heading"><h3 title="${esc(t.title)}">${number(t.number)} · ${esc(t.title)}</h3><span class="map-ticket-meta">${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</span></div>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
+ const counts=mapGateCounts(map.id,t.number);if(counts){const gate=mapGateText(counts,mapGatesView.gates.status==='incomplete');h+=`<p data-gate-counts>${esc(gate.gate)} · ${esc(gate.counts)}</p>`;}
  if(t.owner_decision)h+='<p data-owner-decision-notice>Owner-decision ticket: only the owner can record the answer, through Record decision below. An agent run can discuss and propose but cannot answer it.</p>';
  const sourcePending=sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}));
  if(sourcePending)h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);

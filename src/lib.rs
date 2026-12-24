@@ -24,6 +24,7 @@ pub mod provenance;
 pub mod registry;
 pub mod spoke;
 pub mod state;
+pub mod ticket_gates;
 pub mod verify;
 pub mod workflow;
 
