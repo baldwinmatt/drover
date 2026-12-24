@@ -1653,45 +1653,12 @@ impl Herdr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write_script;
     #[test]
     fn the_remote_create_tab_budget_covers_the_spokes_three_herdr_steps() {
         // F2b #21: three 5 s steps must fit before the hub gives up.
         assert!(CREATE_TAB_TIMEOUT >= Duration::from_secs(3 * 5 + 2));
         assert!(CREATE_TAB_TIMEOUT > CALL_TIMEOUT);
-    }
-    /// Write an executable test script that can be exec'd at once. Another
-    /// test's `fork` can copy our write descriptor and hold it until its own
-    /// `exec`, and Linux refuses to exec a script someone still has open for
-    /// writing (ETXTBSY). Probe with a side-effect-free run, bounded, until
-    /// no such copy remains.
-    fn write_script(path: &std::path::Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let body = body.replacen(
-            "#!/bin/sh\n",
-            "#!/bin/sh\n[ -n \"$DROVER_SCRIPT_PROBE\" ] && exit 0\n",
-            1,
-        );
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match std::process::Command::new(path)
-                .env("DROVER_SCRIPT_PROBE", "1")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                Ok(_) => return,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("test script {} cannot run: {error}", path.display()),
-            }
-        }
     }
     fn config() -> RemoteConfig {
         RemoteConfig {
