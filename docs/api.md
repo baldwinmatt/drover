@@ -40,3 +40,7 @@ What each measure means, and when it is `"unknown"` (never a guess):
 - A run is listed under the workstream of its latest placement in the ledger: a `run_moved` event moves it.
 - `artifacts` lists each artifact the run reported in the window (`artifact_id` and `reference`). `pushes` lists each push the run reported (`reference` and `sha`), each push once. The ledger text is agent-supplied, so a `reference` is passed through only as an `http` or `https` URL of at most 512 bytes with no whitespace or control character, and a `sha` only as 7 to 64 hexadecimal characters. Anything else is `"unknown"`, not cleaned up or cut.
 - Names are the labels the ledger recorded, capped at 120 characters with control characters removed, or `"unknown"`.
+
+## Review counts for a map
+
+`GET /api/maps/:id/gates` is read-only and reads the ledger as `/api/outcomes` does. The reply is `{"ok": true, "gates": {"status", "message", "tickets": [{"ticket", "reviews", "issues_found", "passes", "latest", "incomplete"}]}}`; how they are counted is in [history](history.md).

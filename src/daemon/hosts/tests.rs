@@ -225,6 +225,11 @@ async fn a_stalled_map_host_does_not_delay_another_hosts_poll() {
 
 #[tokio::test]
 async fn remote_outage_attention_excludes_completed_and_archived_runs() {
+    let gate = crate::state::TicketGate {
+        gate: crate::state::TicketGateKind::Fix,
+        round: 1,
+        issues_found: 2,
+    };
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let active = {
@@ -260,6 +265,7 @@ async fn remote_outage_attention_excludes_completed_and_archived_runs() {
                     run.status = RunStatus::Running;
                     run.completed_ms = completed;
                     run.archived_ms = archived;
+                    run.ticket_gate = Some(gate);
                 })
                 .unwrap();
             if completed.is_none() && archived.is_none() {
@@ -284,6 +290,11 @@ async fn remote_outage_attention_excludes_completed_and_archived_runs() {
     assert_eq!(
         runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
         [active]
+    );
+    assert_eq!(
+        runs[0].ticket_gate,
+        Some(gate),
+        "the map page re-reads its counts when this changes"
     );
 }
 

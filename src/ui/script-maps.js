@@ -80,13 +80,16 @@ async function refreshMapGates(mapId) {
  const key=JSON.stringify(D.runs.filter(r=>r.ticket_gate&&(r.source??r.source_preview?.source)?.map_id===mapId).map(r=>[r.id,r.ticket_gate]));
  if(mapGatesView.mapId===mapId&&mapGatesView.key===key)return;
  const view=mapGatesView={mapId,key,gates:mapGatesView.mapId===mapId?mapGatesView.gates:null,error:null};
+ // Redraw only for a visible change: a needless redraw replaces the controls under the owner's pointer.
+ const shown=()=>JSON.stringify([view.gates?.tickets??[],view.gates?.message,view.error]),before=shown();
  try {view.gates=(await api('/maps/'+encodeURIComponent(mapId)+'/gates')).gates;}
  catch(err) {if(err.message==='not authenticated'){view.key=null;return;}view.error='Review counts could not be loaded.';view.gates=null;}
- if(mapGatesView===view&&sel==='map:'+mapId)render();
+ if(mapGatesView===view&&shown()!==before)render();
 }
-function mapGateCounts(mapId,number) {return mapGatesView.mapId===mapId?mapGatesView.gates?.tickets.find(t=>t.ticket===number):undefined;}
-function mapGateText(counts,incompleteMap) {
- const marker=counts.incomplete||incompleteMap?' · incomplete':'';
+function mapGate(mapId,number) {
+ const gates=mapGatesView.mapId===mapId?mapGatesView.gates:null,counts=gates?.tickets.find(t=>t.ticket===number);
+ if(!counts)return undefined;
+ const marker=counts.incomplete||gates.status==='incomplete'?' · incomplete':'';
  return {gate:GATE_LABEL[counts.latest]+marker,counts:`${plural(counts.reviews,'review')} · ${plural(counts.issues_found,'issue')} · ${counts.passes} ${counts.passes===1?'pass':'passes'}`};
 }
 function mapGateNote() {
@@ -97,7 +100,7 @@ function mapGateNote() {
 let graphTabStop=null;
 function mapGraph(map,tickets) {
  if(!tickets.length)return '';
- const nodeHeight=GRAPH.H+(tickets.some(t=>mapGateCounts(map.id,t.number))?GRAPH.GATE_H:0);
+ const nodeHeight=GRAPH.H+(tickets.some(t=>mapGate(map.id,t.number))?GRAPH.GATE_H:0);
  const model=mapGraphModel(tickets,nodeHeight),nn=n=>String(n).padStart(2,'0'),resolved=new Set(model.nodes.filter(p=>p.t.status==='resolved').map(p=>p.t.number)),tabStop=model.nodes.some(p=>p.t.number===graphTabStop)?graphTabStop:model.nodes[0].t.number;
  const byTicket=new Map();
  for(const r of D.runs){const s=r.source??r.source_preview?.source;if(s?.kind==='map'&&s.map_id===map.id){const l=byTicket.get(s.ticket);if(l)l.push(r);else byTicket.set(s.ticket,[r]);}}
@@ -111,7 +114,7 @@ function mapGraph(map,tickets) {
  h+='</svg>';
  for(const p of model.nodes){
   const t=p.t,run=t.missing?null:holder(t),st=mapGraphState(t,run,model.belowCycle),blockers=[...new Set(t.blockers)].map(nn),after=blockers.length?'after '+blockers.join(', '):'no blockers',title=t.missing?'Not in this map':t.title;
-  const counts=t.missing?undefined:mapGateCounts(map.id,t.number),gate=counts&&mapGateText(counts,mapGatesView.gates.status==='incomplete'),gatePart=gate?`<div class="graph-gate" data-gate-counts title="${esc(gate.gate+': '+gate.counts)}"><div>${esc(gate.gate)}</div><div class="muted">${esc(gate.counts)}</div></div>`:'';
+  const gate=t.missing?undefined:mapGate(map.id,t.number),gatePart=gate?`<div class="graph-gate" data-gate-counts title="${esc(gate.gate+': '+gate.counts)}"><div>${esc(gate.gate)}</div><div class="muted">${esc(gate.counts)}</div></div>`:'';
   const runPart=t.missing?'':run?`<a class="lnk" href="#run:${esc(run.id)}" data-sel="run:${esc(run.id)}" data-graph-run="${esc(run.id)}" title="${esc(runName(run))}">${esc(runName(run))}</a>`:t.claim!=null?'<span class="muted">no run linked</span>':'<span class="muted">no run yet</span>';
   h+=`<div class="graph-node" role="group" aria-label="${esc(`${nn(t.number)}, ${st.label}, ${title}, ${after}`+(gate?`, ${gate.gate}, ${gate.counts}`:''))}" tabindex="${t.number===tabStop?0:-1}" data-graph-node="${t.number}" data-graph-state="${st.key}" data-tone="${st.tone}" data-reading-key="map-graph:${esc(map.id)}:${t.number}" style="left:${p.x}px;top:${p.y}px;width:${GRAPH.W}px;height:${nodeHeight}px"><div class="graph-head"><span class="graph-icon" aria-hidden="true">${st.icon}</span><strong class="graph-label">${esc(st.label)}</strong><span class="graph-num">${nn(t.number)}</span></div><div class="graph-title" title="${esc(title)}">${esc(title)}</div>${gatePart}<div class="graph-foot"><span class="muted" data-graph-after title="${esc(after)}">${esc(after)}</span>${t.missing?'':' <span class="muted" aria-hidden="true">·</span> '}${runPart}</div></div>`;
  }
@@ -129,7 +132,7 @@ function mapPanel(map,selectedTicket) {
  if(group==='frontier'&&!members.length)continue;
  h+=`<details data-map-id="${esc(map.id)}" data-map-group="${group}" ${mapGroupOpen(map.id,group)?'open':''}><summary data-reading-key="map-group-summary:${esc(map.id)}:${group}">${group[0].toUpperCase()+group.slice(1)} (${members.length})</summary>`;
  for(const t of members){const eligible=mapTicketFrontier(t)||mapTicketDecisionPending(t),state=group==='resolved'?'resolved':group==='frontier'?(t.owner_decision?'needs your decision':'frontier'):t.owner_decision&&mapTicketDecisionPending(t)?'needs your decision':t.reason??group,runs=D.runs.filter(r=>(r.source ?? r.source_preview?.source)?.kind==='map'&&(r.source ?? r.source_preview?.source).map_id===map.id&&(r.source ?? r.source_preview?.source).ticket===t.number);h+=`<div class="card" data-map-ticket="${t.number}" data-ticket-state="${esc(state)}"><div class="map-ticket-heading"><h3 title="${esc(t.title)}">${number(t.number)} · ${esc(t.title)}</h3><span class="map-ticket-meta">${esc(t.kind)} · ${esc(state)}${t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).length?' · blocked by '+t.blockers.filter(n=>snapshot.tickets.some(x=>x.number===n&&x.status!=='resolved')).join(', '):''}</span></div>${runs.map(r=>`<p>${lnk('run:'+r.id,runName(r))} ${kindTag(r)} · ${esc(STATUS(r))}</p>`).join('')}`;
- const counts=mapGateCounts(map.id,t.number);if(counts){const gate=mapGateText(counts,mapGatesView.gates.status==='incomplete');h+=`<p data-gate-counts>${esc(gate.gate)} · ${esc(gate.counts)}</p>`;}
+ const gate=mapGate(map.id,t.number);if(gate)h+=`<p data-gate-counts>${esc(gate.gate)} · ${esc(gate.counts)}</p>`;
  if(t.owner_decision)h+='<p data-owner-decision-notice>Owner-decision ticket: only the owner can record the answer, through Record decision below. An agent run can discuss and propose but cannot answer it.</p>';
  const sourcePending=sourcePendings().some(p=>p.origin===JSON.stringify({kind:'map',map_id:map.id,ticket:t.number}));
  if(sourcePending)h+=sourceForm({kind:'map',map_id:map.id,ticket:t.number},map.project_id,ws,map.source.host);

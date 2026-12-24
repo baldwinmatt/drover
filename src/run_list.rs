@@ -59,6 +59,8 @@ pub struct RunSummary {
     pub agent_session: Option<String>,
     pub reported_status: Option<String>,
     pub reported_ms: Option<u64>,
+    #[serde(default)]
+    pub ticket_gate: Option<TicketGate>,
     pub awaiting_owner: Option<String>,
     pub trust_decision: Option<TrustDecision>,
     pub host: String,
@@ -144,6 +146,7 @@ impl From<crate::daemon::RunView> for RunSummary {
             agent_session: r.agent_session,
             reported_status: r.reported_status,
             reported_ms: r.reported_ms,
+            ticket_gate: r.ticket_gate,
             awaiting_owner: r.awaiting_owner,
             trust_decision: r.trust_decision,
             host: r.host,

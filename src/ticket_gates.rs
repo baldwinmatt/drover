@@ -8,6 +8,7 @@ use crate::state::{TicketGate, TicketGateKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The ledger event kind this module counts.
 pub const EVENT_KIND: &str = "ticket_gate";
 
 /// The text a `ticket_gate` event carries in `outcome`.
@@ -38,6 +39,7 @@ fn parse(detail: &str) -> Option<(&str, u32, TicketGate)> {
     Some((fields.next()?, ticket, gate))
 }
 
+/// One ticket's totals over every run that reported on it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TicketCounts {
     pub ticket: u32,
@@ -51,6 +53,7 @@ pub struct TicketCounts {
     pub incomplete: bool,
 }
 
+/// The reply for one map; `status` says whether the ledger could be read in full.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MapGates {
     pub status: HistoryStatus,
