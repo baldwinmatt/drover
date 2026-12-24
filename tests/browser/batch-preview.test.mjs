@@ -4,7 +4,7 @@ import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import {startSyntheticHub} from './synthetic-hub.mjs';
 import {freePort,tempDir,writeExecutable,FAKE_CLAUDE} from './fixture.mjs';
-import {setValue} from './actions.mjs';
+import {clickStable,setValue} from './actions.mjs';
 import {existsSync,mkdirSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -41,7 +41,7 @@ try{
  const map=(await api(`/projects/${project}/maps`,{host:'local',path:'map.md',workstream_id:ws})).map.id;
  await page.evaluate(async id=>{await refresh(true);go('map:'+id);},map);
  const group=`details[data-panel-group="batch-dispatch:${map}"]`,pick=n=>`[data-batch-pick="${map}:${n}"]`,state_=n=>`[data-batch-record] [data-batch-state="${n}"]`;
- const openPanel=async(first=1)=>{await page.waitForSelector(group);if(!await page.$eval(group,e=>e.open))await page.click(group+' > summary');await page.waitForSelector(pick(first),{visible:true});};
+ const openPanel=async(first=1)=>{await page.waitForSelector(group);if(!await page.$eval(group,e=>e.open))await clickStable(page,group+' > summary');await page.waitForSelector(pick(first),{visible:true});};
  // A poll render can replace the checkbox between lookup and click; a click on a detached node is a no-op, so retry until the state holds.
  const picked=(n,on)=>page.evaluate((map,n,on)=>dispatchPicks.get(map)?.has(n)===on&&document.querySelector(`[data-batch-pick="${map}:${n}"]`)?.checked===on,map,n,on);
  const setPick=async(n,on)=>{for(let i=0;i<20&&!await picked(n,on);i++){await page.evaluate(sel=>document.querySelector(sel)?.click(),pick(n));await new Promise(r=>setTimeout(r,100));}assert(await picked(n,on),'pick '+n);};
