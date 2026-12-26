@@ -102,6 +102,7 @@ mod tests {
     use crate::github::{ProjectTarget, PullObservation, PullUpdate, SyncResult};
     fn observation(project: &str, sha: &str) -> SyncResult {
         SyncResult {
+            cut_short: false,
             watches: vec![],
             pulls: vec![PullUpdate {
                 repository: "example/repo".into(),
