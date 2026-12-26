@@ -88,7 +88,7 @@
   .rank-ctl button { display: inline-flex; align-items: center; gap: 2px; padding: 0 4px; min-height: 18px; font-size: 10px; line-height: 1; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--ink); cursor: pointer; }
   .rank-ctl button:disabled { opacity: .35; cursor: default; }
   .rank-ctl kbd { margin: 0; padding: 0 3px; font-size: 9.5px; color: var(--muted); }
-  .row.doc { padding-left: 15px; font-size: 11px; cursor: default; }
+  .row.doc { padding-left: 15px; font-size: 11px; }
 
   h2 { font-size: 20px; margin: 0 0 2px; letter-spacing: -.02em; } h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 22px 0 8px; font-weight: 600; }
   .history-list { list-style: none; padding: 0; }

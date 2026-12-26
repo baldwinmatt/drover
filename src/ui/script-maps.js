@@ -159,8 +159,11 @@ function mapLifecycleConfirmation(p) {
 function documentPanel(id) {
  const pending=sourcePendings().find(p=>p.origin===JSON.stringify({kind:'document',attachment_id:id}));if(pending)return sourceForm({kind:'document',attachment_id:id},'',pending.expected.settings.workstream_id,null);
  const a=D.artifact_data?.attachments.find(a=>a.id===id&&a.active),artifact=a&&artifactOf(a.artifact_id);if(!a||!artifact)return '<p>Document attachment is no longer active.</p>';
- const w=a.scope.kind==='workstream'?wsOf(a.scope.id):null,project=w?.project_id??a.scope.id,ws=w?.id??D.planning.project_workstreams[project]??D.workstreams.find(w=>w.project_id===project)?.id,host=['file','unresolved_file'].includes(artifact.identity.kind)?artifact.identity.host:null;
- return `<div class="crumb">${lnk('proj:'+project,proj(project)?.name??'')}</div><h2>Read ${esc(artifact.title)}</h2>${artifactCard(artifact,null)}${sourceForm({kind:'document',attachment_id:id},project,ws??'',host)}`;
+ const w=a.scope.kind==='workstream'?wsOf(a.scope.id):null,project=w?.project_id??a.scope.id,crumb=`<div class="crumb">${lnk('proj:'+project,proj(project)?.name??'')}</div>`;
+ // Only Docs and Links can start a run; any other attachment's page is just its details.
+ if(!startsRuns(artifact)) return `${crumb}<h2>Artifact</h2>${artifactCard(artifact,a,{onPage:true})}`;
+ const ws=w?.id??D.planning.project_workstreams[project]??D.workstreams.find(w=>w.project_id===project)?.id,host=['file','unresolved_file'].includes(artifact.identity.kind)?artifact.identity.host:null;
+ return `${crumb}<h2>Read ${esc(artifact.title)}</h2>${artifactCard(artifact,a,{onPage:true})}${sourceForm({kind:'document',attachment_id:id},project,ws??'',host)}`;
 }
 function localHostPanel() {
   const outage=D.panes?.outage, affected=(D.panes?.affected_run_ids ?? []).map(runOf).filter(Boolean);
