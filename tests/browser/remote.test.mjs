@@ -90,8 +90,8 @@ try {
   }, 60000);
   await clickStable(page, '#rail [data-sel^="ws:"]');
   await page.waitForSelector('select[data-key="host"]', { visible: true });
-  await page.select('select[data-key="host"]', 'linux');
-  // Typing would look the field up and focus it in two steps, and a poll can replace it in between.
+  // page.select and page.type look a field up and act on it in two steps, and a poll can replace it in between.
+  await setValue(page, 'select[data-key="host"]', 'linux');
   await setValue(page, 'input[placeholder^="Absolute working"]', dir);
   await click('Launch agent');
   await page.waitForSelector('#detail .item[data-run]', { visible: true });
