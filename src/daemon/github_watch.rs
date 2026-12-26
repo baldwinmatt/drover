@@ -107,6 +107,7 @@ impl Hub {
                     .lock()
                     .unwrap()
                     .apply_github(crate::github::SyncResult {
+                        cut_short: false,
                         pulls: Vec::new(),
                         watches: data
                             .artifact_data
@@ -127,35 +128,17 @@ impl Hub {
             }
         };
         let client = client.with_session(self.github_session.clone());
-        let sync = match tokio::time::timeout(Duration::from_secs(20), client.collect(&data)).await
-        {
-            Ok(sync) => sync,
-            Err(_) => {
-                let message =
-                    "GitHub sync deadline exceeded (20 seconds); last-known observations retained";
-                self.store
-                    .lock()
-                    .unwrap()
-                    .apply_github(crate::github::SyncResult {
-                        pulls: Vec::new(),
-                        watches: data
-                            .artifact_data
-                            .watches
-                            .iter()
-                            .map(|watch| {
-                                (
-                                    watch.identity(),
-                                    crate::github::WatchCheck {
-                                        code: Some(crate::github::HealthCode::Timeout),
-                                        credential_configured: None,
-                                    },
-                                )
-                            })
-                            .collect(),
-                    })?;
-                anyhow::bail!(message);
-            }
-        };
-        self.store.lock().unwrap().apply_github(sync)
+        let budget = crate::github::SYNC_BUDGET;
+        let sync = client
+            .collect(&data, tokio::time::Instant::now() + budget)
+            .await;
+        let cut_short = sync.cut_short;
+        self.store.lock().unwrap().apply_github(sync)?;
+        anyhow::ensure!(
+            !cut_short,
+            "GitHub sync deadline exceeded ({} seconds); what it did not reach keeps its last-known observations",
+            budget.as_secs()
+        );
+        Ok(())
     }
 }

@@ -62,13 +62,21 @@ fn one_github_sync_has_a_deadline_and_retains_watch_diagnostics() {
         elapsed < Duration::from_secs(24),
         "sync monopolized observation for {elapsed:?}"
     );
-    for watch in get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"]
-        .as_array()
-        .unwrap()
-    {
-        assert_eq!(watch["health_code"], "timeout");
-        assert_eq!(watch["error"], "GitHub did not respond in time");
-    }
+    let artifacts = get(&h, &cookie, "/api/artifacts");
+    let watch = |repository: &str| {
+        artifacts["artifact_data"]["watches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["repository"] == repository)
+            .unwrap()
+    };
+    assert_eq!(watch("example/a")["health_code"], serde_json::Value::Null);
+    assert_eq!(watch("example/b")["health_code"], "timeout");
+    assert_eq!(
+        watch("example/b")["error"],
+        "GitHub did not respond in time"
+    );
 }
 
 #[test]
