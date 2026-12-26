@@ -297,7 +297,17 @@ pub struct PullUpdate {
     pub observation: Result<PullObservation, String>,
     pub projects: Vec<ProjectTarget>,
 }
+/// Pull requests fetched at once; GitHub asks clients to keep concurrency low.
+const CONCURRENT_PULLS: usize = 8;
+/// How long one sync may take.
+pub const SYNC_BUDGET: Duration = Duration::from_secs(20);
+/// Responses kept for conditional requests. A pull request needs several, and a
+/// request that misses counts against the rate limit.
+const CACHED_BODIES: usize = 512;
+
 pub struct SyncResult {
+    /// The deadline left some watches or pull requests unread.
+    pub cut_short: bool,
     pub pulls: Vec<PullUpdate>,
     pub watches: Vec<(WatchIdentity, WatchCheck)>,
 }
@@ -317,6 +327,7 @@ fn provider_title(title: &str) -> String {
 pub(crate) struct Session {
     limited: BTreeMap<String, u64>,
     bodies: BTreeMap<(String, String), (String, Value)>,
+    pulls_fetched: BTreeMap<(String, u64), tokio::time::Instant>,
 }
 #[derive(Clone)]
 pub struct GitHub {
@@ -434,7 +445,12 @@ impl GitHub {
             .unwrap_or_default();
         format!("{}:{}", self.base, crate::sha256_hex(token))
     }
-    async fn response(&self, repository: &str, path: &str) -> Result<reqwest::Response> {
+    /// The response, with the cached body it was asked to validate.
+    async fn response(
+        &self,
+        repository: &str,
+        path: &str,
+    ) -> Result<(reqwest::Response, Option<Value>)> {
         let scope = self.credential_scope(repository);
         let now = now_ms() / 1000;
         {
@@ -450,13 +466,15 @@ impl GitHub {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "drover");
-        if let Some((etag, _)) = self
+        // Held until the reply, so a concurrent eviction cannot strand a 304.
+        let cached = self
             .session
             .lock()
             .unwrap()
             .bodies
             .get(&(scope.clone(), path.to_owned()))
-        {
+            .cloned();
+        if let Some((etag, _)) = &cached {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
@@ -531,7 +549,8 @@ impl GitHub {
                 })))
                 .max(now + 1);
             let mut session = self.session.lock().unwrap();
-            session.limited.insert(scope, until);
+            let limited_until = session.limited.entry(scope).or_default();
+            *limited_until = until.max(*limited_until);
             // A conditional 304 still has its cached body to serve.
             if !response.status().is_success()
                 && response.status() != reqwest::StatusCode::NOT_MODIFIED
@@ -544,19 +563,14 @@ impl GitHub {
         {
             return Err(anyhow::Error::new(HealthCode::Moved));
         }
-        Ok(response)
+        Ok((response, cached.map(|(_, value)| value)))
     }
     async fn json(&self, repository: &str, path: &str) -> Result<Option<Value>> {
         let key = (self.credential_scope(repository), path.to_owned());
-        let response = self.response(repository, path).await?;
+        let (response, cached) = self.response(repository, path).await?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            return self
-                .session
-                .lock()
-                .unwrap()
-                .bodies
-                .get(&key)
-                .map(|(_, value)| Some(value.clone()))
+            return cached
+                .map(Some)
                 .context("GitHub returned not-modified without a cached observation");
         }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -588,7 +602,7 @@ impl GitHub {
         let mut session = self.session.lock().unwrap();
         session.bodies.remove(&key);
         if let Some(etag) = etag.filter(|_| value.to_string().len() <= 256 * 1024) {
-            if session.bodies.len() >= 128 {
+            if session.bodies.len() >= CACHED_BODIES {
                 if let Some(first) = session.bodies.keys().next().cloned() {
                     session.bodies.remove(&first);
                 }
@@ -778,17 +792,19 @@ impl GitHub {
     }
     /// Fetch outside the Store lock. Only selected repos are searched; explicitly
     /// attached PRs are individually fetched without implicitly watching a repo.
-    pub async fn collect(&self, data: &StateData) -> SyncResult {
+    ///
+    /// Whatever has not arrived by `deadline` is left out, so its last
+    /// observation stands, and a watch not listed in time reports a timeout.
+    pub async fn collect(&self, data: &StateData, deadline: tokio::time::Instant) -> SyncResult {
         let mut targets: BTreeMap<(String, u64), Vec<ProjectTarget>> = BTreeMap::new();
         let mut watches = vec![];
+        let mut cut_short = false;
         for watch in &data.artifact_data.watches {
-            match self
-                .pages(
-                    &watch.repository,
-                    &format!("/repos/{}/pulls?state=open", watch.repository),
-                )
-                .await
-            {
+            let path = format!("/repos/{}/pulls?state=open", watch.repository);
+            let listing =
+                tokio::time::timeout_at(deadline, self.pages(&watch.repository, &path)).await;
+            cut_short |= listing.is_err();
+            match listing.unwrap_or_else(|_| Err(anyhow::Error::new(HealthCode::Timeout))) {
                 Ok(pulls) => {
                     let mut seen = BTreeSet::new();
                     for pull in pulls {
@@ -913,25 +929,53 @@ impl GitHub {
                 }
             }
         }
-        let mut pulls = vec![];
-        for ((repository, number), projects) in targets {
-            if projects.is_empty() {
-                continue;
-            }
-            let result = self.pull(&repository, number).await;
-            let (title, observation) = match result {
-                Ok((t, o)) => (t, Ok(o)),
-                Err(e) => (String::new(), Err(e.to_string())),
-            };
-            pulls.push(PullUpdate {
-                repository,
-                number,
-                title,
-                observation,
-                projects,
-            });
+        targets.retain(|_, projects| !projects.is_empty());
+        let mut queue: Vec<_> = targets.into_iter().collect();
+        // Longest unread first, so a sync that runs out of time starves nothing.
+        {
+            let session = self.session.lock().unwrap();
+            queue.sort_by_key(|(pull, _)| session.pulls_fetched.get(pull).copied());
         }
-        SyncResult { pulls, watches }
+        let mut queue = queue.into_iter();
+        let mut fetches = tokio::task::JoinSet::new();
+        let mut pulls = vec![];
+        loop {
+            let free = CONCURRENT_PULLS - fetches.len();
+            for ((repository, number), projects) in queue.by_ref().take(free) {
+                let client = self.clone();
+                fetches.spawn(async move {
+                    let (title, observation) = match client.pull(&repository, number).await {
+                        Ok((t, o)) => (t, Ok(o)),
+                        Err(e) => (String::new(), Err(e.to_string())),
+                    };
+                    PullUpdate {
+                        repository,
+                        number,
+                        title,
+                        observation,
+                        projects,
+                    }
+                });
+            }
+            let Ok(Some(fetched)) = tokio::time::timeout_at(deadline, fetches.join_next()).await
+            else {
+                break;
+            };
+            let fetched = fetched.expect("a pull request fetch panicked");
+            self.session.lock().unwrap().pulls_fetched.insert(
+                (fetched.repository.clone(), fetched.number),
+                tokio::time::Instant::now(),
+            );
+            pulls.push(fetched);
+        }
+        cut_short |= !fetches.is_empty() || queue.len() > 0;
+        // Completion order varies; new artifacts must not.
+        pulls.sort_by(|a, b| (&a.repository, a.number).cmp(&(&b.repository, b.number)));
+        SyncResult {
+            cut_short,
+            pulls,
+            watches,
+        }
     }
 }
 fn required_checks(
@@ -1161,6 +1205,7 @@ failing_since_ms: None,
         })
     }
     pub fn apply_github(&mut self, sync: SyncResult) -> Result<()> {
+        let cut_short = sync.cut_short;
         self.artifact_transaction(|s| {
             for (identity, check) in sync.watches {
                 let unavailable = sync.pulls.iter().any(|update| {
@@ -1183,7 +1228,8 @@ failing_since_ms: None,
                     w.last_sync_ms = Some(now_ms());
                     if check.code.is_none() {
                         w.last_success_ms = Some(now_ms());
-                        w.checks_unavailable = unavailable;
+                        // A partial sync cannot show that checks became readable.
+                        w.checks_unavailable = unavailable || (cut_short && w.checks_unavailable);
                     }
                     w.apply_check(&check);
                 }
@@ -1445,6 +1491,126 @@ failing_since_ms: None,
 mod tests {
     use super::*;
 
+    fn far_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(60)
+    }
+
+    #[tokio::test]
+    async fn a_sync_out_of_time_resumes_with_the_unread_and_keeps_check_warnings() {
+        use axum::{http::Uri, Json, Router};
+        async fn fixture(uri: Uri) -> Json<Value> {
+            let path = uri.path();
+            if path.ends_with("/pulls") {
+                let pulls: Vec<_> = (1..=16)
+                    .map(|number| serde_json::json!({"number":number,"requested_reviewers":[{"login":"owner"}]}))
+                    .collect();
+                return Json(serde_json::json!(pulls));
+            }
+            if path.contains("/pulls/") && !path.ends_with("/reviews") {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                return Json(serde_json::json!({
+                    "state":"open","title":"PR","requested_reviewers":[],
+                    "user":{"login":"owner"},"head":{"sha":"abc"},"base":{"ref":"main"}
+                }));
+            }
+            Json(serde_json::json!([]))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(fixture))
+                .await
+                .unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        s.data.artifact_data.watches[0].checks_unavailable = true;
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let mut read = BTreeSet::new();
+        for _ in 0..2 {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1700);
+            let sync = github.collect(&s.data, deadline).await;
+            assert!(sync.cut_short);
+            read.extend(sync.pulls.iter().map(|p| p.number));
+        }
+        server.abort();
+        assert_eq!(read, (1..=16).collect());
+        s.apply_github(SyncResult {
+            cut_short: true,
+            pulls: vec![],
+            watches: vec![(
+                s.data.artifact_data.watches[0].identity(),
+                WatchCheck {
+                    code: None,
+                    credential_configured: Some(false),
+                },
+            )],
+        })
+        .unwrap();
+        assert!(s.data.artifact_data.watches[0].checks_unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_sync_out_of_time_keeps_what_it_fetched() {
+        use axum::{http::Uri, Json, Router};
+        const PULLS: u64 = 16;
+        async fn fixture(uri: Uri) -> Json<Value> {
+            let path = uri.path();
+            if path.ends_with("/pulls") {
+                let pulls: Vec<_> = (1..=PULLS)
+                    .map(|number| serde_json::json!({"number":number,"requested_reviewers":[{"login":"owner"}]}))
+                    .collect();
+                return Json(serde_json::json!(pulls));
+            }
+            if path.ends_with("/pulls/1") {
+                std::future::pending::<()>().await;
+            }
+            if path.contains("/pulls/") && !path.ends_with("/reviews") {
+                // One at a time, these alone would outlast the deadline.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return Json(serde_json::json!({
+                    "state":"open","title":"PR","requested_reviewers":[],
+                    "user":{"login":"owner"},"head":{"sha":"abc"},"base":{"ref":"main"}
+                }));
+            }
+            Json(serde_json::json!([]))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(fixture))
+                .await
+                .unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let sync = github.collect(&s.data, deadline).await;
+        server.abort();
+        assert!(sync.cut_short);
+        let numbers: Vec<_> = sync.pulls.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, (2..=PULLS).collect::<Vec<_>>());
+        assert!(sync.pulls.iter().all(|p| p.observation.is_ok()));
+        assert_eq!(sync.watches[0].1.code, None);
+    }
+
     #[test]
     fn the_default_token_file_is_optional_private_and_yields_to_a_named_one() {
         use std::os::unix::fs::PermissionsExt;
@@ -1502,6 +1668,7 @@ mod tests {
     }
     fn apply(s: &mut Store, project: &str, observation: Result<PullObservation, String>) {
         s.apply_github(SyncResult {
+            cut_short: false,
             pulls: vec![PullUpdate {
                 repository: "example/repo".into(),
                 number: 1,
@@ -1594,6 +1761,7 @@ mod tests {
             .unwrap();
         let identity = s.data.artifact_data.watches[0].identity();
         s.apply_github(SyncResult {
+            cut_short: false,
             pulls: vec![],
             watches: vec![(identity.clone(), WatchCheck::healthy())],
         })
@@ -1601,6 +1769,7 @@ mod tests {
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         s.apply_github(SyncResult {
+            cut_short: false,
             pulls: vec![],
             watches: vec![(identity, WatchCheck::healthy())],
         })
@@ -1632,6 +1801,7 @@ mod tests {
             })
             .collect();
         s.apply_github(SyncResult {
+            cut_short: false,
             pulls,
             watches: vec![],
         })
@@ -1784,6 +1954,7 @@ mod tests {
                     .unwrap()
                     .clone();
                 s.apply_github(SyncResult {
+                    cut_short: false,
                     watches: vec![(
                         w.identity(),
                         list_error.map_or_else(WatchCheck::healthy, |_| {
@@ -1982,6 +2153,7 @@ mod tests {
         let sync = |s: &mut Store, error: Option<&str>, view: Result<PullObservation, String>| {
             let w = s.data.artifact_data.watches[0].clone();
             s.apply_github(SyncResult {
+                cut_short: false,
                 watches: vec![(
                     w.identity(),
                     error.map_or_else(WatchCheck::healthy, |_| {
@@ -2099,6 +2271,7 @@ mod tests {
             .unwrap();
         let new_id = s.data.artifact_data.watches[0].id.clone();
         let stale = || SyncResult {
+            cut_short: false,
             watches: vec![(old.identity(), WatchCheck::healthy())],
             pulls: vec![PullUpdate {
                 repository: old.repository.clone(),
@@ -2634,6 +2807,7 @@ mod tests {
         let mut observation = snapshot(false, &[], &[]);
         observation.required_checks_known = false;
         s.apply_github(SyncResult {
+            cut_short: false,
             watches: vec![(w.identity(), WatchCheck::healthy())],
             pulls: vec![PullUpdate {
                 repository: "example/repo".into(),
@@ -2665,6 +2839,7 @@ mod tests {
         s.data.artifact_data.watches[0].checks_unavailable = true;
         let w = s.data.artifact_data.watches[0].clone();
         s.apply_github(SyncResult {
+            cut_short: false,
             watches: vec![(w.identity(), WatchCheck::failed(HealthCode::Transport))],
             pulls: vec![],
         })
@@ -2782,7 +2957,7 @@ mod tests {
             tokens: BTreeMap::new(),
             session: Default::default(),
         };
-        let sync = github.collect(&s.data).await;
+        let sync = github.collect(&s.data, far_deadline()).await;
         server.abort();
         assert_eq!(sync.pulls.len(), 1);
         assert_eq!(sync.pulls[0].number, 100);
@@ -2814,7 +2989,7 @@ mod tests {
             tokens: BTreeMap::new(),
             session: Default::default(),
         };
-        let sync = client.collect(&s.data).await;
+        let sync = client.collect(&s.data, far_deadline()).await;
         assert!(
             sync.pulls.is_empty(),
             "unattached historical PRs must not produce poll requests"
@@ -3203,6 +3378,7 @@ mod tests {
         let observed = |s: &mut Store, view: PullObservation| {
             let watch = s.data.artifact_data.watches[0].clone();
             s.apply_github(SyncResult {
+                cut_short: false,
                 watches: vec![(watch.identity(), WatchCheck::healthy())],
                 pulls: vec![PullUpdate {
                     repository: "example/repo".into(),
