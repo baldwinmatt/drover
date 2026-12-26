@@ -1,6 +1,6 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 installSyntheticAuthentication();
-import {clickStable} from './actions.mjs';
+import {clickStable,setValue} from './actions.mjs';
 // Drives the host view, the grouped host warning and a remote launch in
 // headless Chrome: a real hub, a real spoke, the SSH relay through a fake ssh,
 // and the synthetic fake Herdr. Run `cargo build` first, then `npm test`.
@@ -91,7 +91,8 @@ try {
   await clickStable(page, '#rail [data-sel^="ws:"]');
   await page.waitForSelector('select[data-key="host"]', { visible: true });
   await page.select('select[data-key="host"]', 'linux');
-  await page.type('input[placeholder^="Absolute working"]', dir);
+  // Typing would look the field up and focus it in two steps, and a poll can replace it in between.
+  await setValue(page, 'input[placeholder^="Absolute working"]', dir);
   await click('Launch agent');
   await page.waitForSelector('#detail .item[data-run]', { visible: true });
   const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
