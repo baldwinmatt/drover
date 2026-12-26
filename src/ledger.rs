@@ -640,7 +640,8 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 }
                 _ => None,
             };
-            if old.is_none() {
+            // A replacement inherits its source; nobody dispatched it again.
+            if old.is_none() && r.replaces.is_none() {
                 out.push(event(
                     new,
                     if artifact.is_some() {
