@@ -130,7 +130,7 @@ Proof: the label and identity step is **real** on macOS aarch64 (a local run of 
 
 ## Backing up and deleting history
 
-Back up the owner-data directory (`config.toml`, `settings.toml`, `registry.toml`) and the durable-history directory (`ledger.jsonl`). The machine-state directory (`state.json`, sockets, locks, tokens) is optional: Drover starts without it and loses only live runtime identity. Drover has no backup hook; copy the files yourself.
+Back up the owner-data directory (`config.toml`, `settings.toml`, `registry.toml`) and the durable-history directory (`ledger.jsonl`). The machine-state directory (`state.json`, sockets, locks, tokens) is optional: Drover starts without it and loses only live runtime identity. Drover has no backup hook; copy the files yourself. `github-tokens.json`, if you keep one in the owner-data directory, holds secrets: leave it out unless the backup is private.
 
 The ledger is append-only and Drover never rewrites it. Deleting a history entry appends a tombstone, so the entry stays hidden even after `state.json` is lost, and `drover recover --ledger` leaves it out of its outline. The deleted entry's text is still in `ledger.jsonl`: delete hides, it never erases. A `ledger_deleted` list in an older `state.json` is converted to tombstones the first time the hub opens its ledger.
 

@@ -8,7 +8,7 @@ With no flag, Drover uses three XDG tiers and never the working directory:
 
 | Tier | Location (default) | Holds |
 | --- | --- | --- |
-| Config | `$XDG_CONFIG_HOME/drover` (`~/.config/drover`) | `registry.toml`, `config.toml`, `settings.toml` |
+| Config | `$XDG_CONFIG_HOME/drover` (`~/.config/drover`) | `registry.toml`, `config.toml`, `settings.toml`, optionally `github-tokens.json` |
 | Machine state | `$XDG_STATE_HOME/drover` (`~/.local/state/drover`) | `state.json`, `hub.sock`, locks, `auth-token` |
 | Ledger | `$XDG_DATA_HOME/drover` (`~/.local/share/drover`) | `ledger.jsonl` |
 

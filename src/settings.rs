@@ -293,6 +293,8 @@ pub struct Settings {
     /// The `--state-dir` value that selected `state_dir` (none: the default
     /// tiers), for command lines and the service unit the hub shows or checks.
     pub state_dir_flag: Option<PathBuf>,
+    /// Owner data: the directory the configuration files are read from.
+    pub config_dir: PathBuf,
 }
 /// Where the owner's configuration is stored.
 #[derive(Debug)]
@@ -385,6 +387,7 @@ impl Settings {
             flags,
             active_restart: active.restart,
             state_dir: state_dir.to_path_buf(),
+            config_dir: config_dir.to_path_buf(),
             state_dir_flag: None,
         })
     }
