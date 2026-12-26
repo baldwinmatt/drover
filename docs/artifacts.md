@@ -59,7 +59,7 @@ For an artifact on a managed host, the spoke on that host starts, owns and stops
 
 ## Read-only GitHub access
 
-Add a repository and your individual GitHub login on the project page. Drover searches only selected repositories for owner-authored PRs, individual review requests and reported PRs. Attached PRs outside the watch list are fetched individually without adding their repository to the watch list. The hub polls every 60 seconds; **Refresh GitHub** refreshes immediately. Provider failures retain last-known state and show access status.
+Add a repository and your individual GitHub login on the project page. Drover searches only selected repositories for owner-authored PRs, individual review requests and reported PRs. Attached PRs outside the watch list are fetched individually without adding their repository to the watch list. The hub polls every 60 seconds; **Refresh GitHub** refreshes immediately. Provider failures retain last-known state and show access status. In **Needs you**, watches failing with the same code on the same credential (one repository owner's token, anonymous access, or a broken token file) are one item, shown at the most urgent priority among their projects.
 
 Public repositories work without a token, subject to GitHub rate limits. For private access, set `DROVER_GITHUB_TOKENS_FILE` before starting the hub. It names a private (0600) JSON file mapping lowercase resource-owner logins to fine-grained read-only tokens:
 
@@ -69,7 +69,7 @@ Public repositories work without a token, subject to GitHub rate limits. For pri
 
 Use a separate token for each GitHub resource owner and select only the needed repositories in GitHub.
 
-A watch that cannot work without your help (no credential, a rejected or underprivileged credential, an inaccessible or moved repository, a configuration error) raises a **GitHub watch** item in **Needs you** at once. A failure that can clear itself (rate limited, transport, timeout) raises it only after 3 failing checks in a row and 15 minutes. The item clears when the watch checks successfully again or you stop watching it, and **Ack** hides it until the watch's condition changes. It is not written to the ledger.
+A watch that cannot work without your help (no credential, a rejected or underprivileged credential, an inaccessible or moved repository, a configuration error) raises a **GitHub watch** item in **Needs you** at once. A failure that can clear itself (rate limited, transport, timeout) raises it only after 3 failing checks in a row and 15 minutes. The item clears when its watches check successfully again or you stop watching them. **Ack** hides it while any watch that was failing then still is, including any that join later. It is not written to the ledger.
 
 To set up private access (the same steps appear under **? GitHub setup help** beside the watch form):
 

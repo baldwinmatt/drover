@@ -50,11 +50,24 @@ try {
  assert.equal(await page.evaluate(()=>D.artifact_data.attention.length),0,'the watch is not a pull request attention item');
  assert((await page.$eval('#workspace-attention',e=>e.textContent)).includes('example/private'));
  await page.evaluate(()=>{sel=allNeeds().find(n=>n.kind==='github_watch').id;render();});
- await page.waitForSelector('[data-sel="proj:p"].lnk');assert((await page.$eval('#detail',e=>e.textContent)).includes('No GitHub credential is configured'));
+ await page.waitForSelector('[data-sel="proj:p"].lnk');assert((await page.$eval('#detail',e=>e.textContent)).includes('No GitHub token is configured'));
  // A failure that clears itself waits for 3 failing checks in a row and 15 minutes.
  const waits=await page.evaluate(()=>{const w=D.artifact_data.watches[0],keep={...w},wait=Date.now()-16*60*1000;const asks=fields=>{Object.assign(w,{health_code:'rate_limited',health_since_ms:wait,failing_since_ms:wait,failed_checks_in_a_row:3},fields);return allNeeds().some(n=>n.kind==='github_watch');};
   const result={full:asks({}),fewChecks:asks({failed_checks_in_a_row:2}),recent:asks({health_since_ms:Date.now()-60*1000,failing_since_ms:Date.now()-60*1000}),flapping:asks({health_code:'timeout',health_since_ms:Date.now()-60*1000}),transport:asks({health_code:'transport'}),timeout:asks({health_code:'timeout'})};Object.assign(w,keep);return result;});
  assert.deepEqual(waits,{full:true,fewChecks:false,recent:false,flapping:true,transport:true,timeout:true});
+ // A second watch failing for the same cause joins the same item.
+ await activate(page,'#rail [data-sel="proj:p"]');await page.waitForSelector('[data-watch-repository]');
+ await setValue(page,'[data-key="github-repo:p"]','https://github.com/example/other');await setValue(page,'[data-key="github-owner:p"]','me');
+ await page.evaluate(()=>document.querySelector('[data-watch-repository]').requestSubmit());
+ await page.waitForFunction(()=>allNeeds().filter(n=>n.kind==='github_watch').map(n=>n.repositories.length).join()==='2');
+ const id='ghwatch:no_credential:anonymous';
+ await page.waitForFunction(id=>document.querySelector(`#workspace-attention [data-sel="${id}"]`)?.textContent.includes('2 repositories (example/private, example/other)'),{},id);
+ await page.evaluate(id=>{sel=id;render();},id);
+ assert.match(await page.$eval('#detail a[href*="docs/artifacts.md"]',e=>e.textContent),/Set up a GitHub token/);
+ // Ack dismisses the one item; a different cause raises a new one.
+ await activate(page,`#workspace-attention [data-ack-need="${id}"]`);
+ await page.waitForFunction(()=>!queue(allNeeds()).some(n=>n.kind==='github_watch'));
+ assert.deepEqual(await page.evaluate(()=>{const keep=D.artifact_data.watches.map(w=>({...w}));for(const w of D.artifact_data.watches)w.health_code='moved';const raised=queue(allNeeds()).filter(n=>n.kind==='github_watch').map(n=>n.id);D.artifact_data.watches=keep;return raised;}),['ghwatch:moved:anonymous']);
  // Recovery on "Refresh GitHub".
  status=200;await activate(page,'#rail [data-sel="proj:p"]');await activate(page,'[data-refresh-github]');
  await page.waitForFunction(()=>!document.querySelector('[data-health-code]'));
