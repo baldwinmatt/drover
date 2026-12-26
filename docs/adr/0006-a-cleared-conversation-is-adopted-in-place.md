@@ -8,6 +8,7 @@ Drover ties a run to one verified conversation. When the conversation id in a pa
 
 - When a local Claude Code pane keeps its recorded pane, terminal and CLI but reports a new conversation id, Drover archives the old run and adopts the new conversation in place: same workstream, same agent kind, linked to its predecessor.
 - The old run is archived even with open questions, pending approvals or claims, because a cleared conversation can never answer or resume them. They stay visible on the archived run, claims are kept and listed, and nothing is resolved or released.
+- A replacement of a map-ticket run keeps the run's source, so it is still a map-ticket run. It does not take the claim.
 - Only Claude Code, only local, and only when the terminal is unchanged. Everything else keeps today's refusal.
 - The replacement is one saved change and is idempotent.
 

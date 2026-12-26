@@ -818,7 +818,8 @@ pub fn prompt_capability(run: &Run, input: &PromptInputs<'_>) -> Capability {
 /// Cached source state can clear the reminder only after a trustworthy read.
 /// An unavailable source keeps the exited dispatch visible for reconciliation.
 pub fn claim_needs_attention(data: &crate::state::StateData, run: &Run) -> bool {
-    if run.exited_ms.is_none() {
+    // A cleared conversation's replacement has the ticket source but no claim.
+    if run.exited_ms.is_none() || run.source_request_id.is_none() {
         return false;
     }
     let Some(crate::planning::SourcePreview {

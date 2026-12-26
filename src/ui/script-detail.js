@@ -171,9 +171,10 @@ function kindSelect(key, value='none', inherit=false) {
 function runCrumb(r) { const w = wsOf(r.workstream_id); if (!w) return ''; return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
 function sourceCrumb(r) {
   const source=r.source ?? r.source_preview?.source;if(!source) return '';
+  const claim=r.source_request_id?` · claim request <span class="mono">${esc(r.source_request_id)}</span>`:'';
   const detached=source.kind==='map'&&!mapOf(source.map_id)&&D.planning.detached?.[source.map_id];
-  if(detached)return `<p data-detached-map>From detached map: ${esc(detached.title)} · ticket ${esc(source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>`;
-  return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)} · claim request <span class="mono">${esc(r.source_request_id)}</span></p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
+  if(detached)return `<p data-detached-map>From detached map: ${esc(detached.title)} · ticket ${esc(source.ticket)}${claim}</p>`;
+  return source.kind==='map' ? `<p>From ${lnk('map:'+source.map_id,'map ticket '+source.ticket)}${claim}</p>` : `<p>From document ${lnk('document:'+source.attachment_id,artifactOf(source.artifact_id)?.title ?? source.artifact_id)}</p>`;
 }
 function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in 0.1.1' : ''}` : 'Unverified target; controls unavailable'; }
 function updateRunDetails(id) {

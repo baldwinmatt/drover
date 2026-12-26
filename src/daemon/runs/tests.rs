@@ -695,7 +695,7 @@ async fn a_late_artifact_report_to_the_replaced_run_is_accepted_without_restorin
 }
 
 #[tokio::test]
-async fn a_replacement_edits_no_map_file_and_leaves_the_claim_on_the_old_run() {
+async fn a_replaced_ticket_run_stays_one_while_its_claim_stays_on_the_old_run() {
     let (h, dir, old) = cleared_rig("claude");
     let map = dir.path().join("map.md");
     std::fs::write(&map, "# Map\nType: map\nStatus: claimed\n").unwrap();
@@ -725,10 +725,25 @@ async fn a_replacement_edits_no_map_file_and_leaves_the_claim_on_the_old_run() {
             })
             .unwrap();
     }
+    let before_data = h.store.lock().unwrap().data.clone();
     observe(&h, live_pane("claude", "term_a", "sess-2"));
     observe(&h, live_pane("claude", "term_a", "sess-2"));
     let kept = h.recorded_run(&old.id).unwrap();
     assert!(kept.archived_ms.is_some() && kept.holds_ticket_claim());
     assert!(!kept.claim_abandoned);
     assert_eq!(std::fs::read(&map).unwrap(), before, "map bytes unchanged");
+    let new = h
+        .recorded_run(kept.replaced_by.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(new.source_preview, kept.source_preview);
+    assert!(new.is_map_ticket_run());
+    assert!(new.source_request_id.is_none() && !new.holds_ticket_claim());
+    let events = crate::ledger::changes(&before_data, &h.store.lock().unwrap().data);
+    assert!(!events.iter().any(|e| e.kind == "map_dispatch"));
+    let mut exited = new.clone();
+    exited.exited_ms = Some(1);
+    assert!(!crate::run_controls::claim_needs_attention(
+        &h.store.lock().unwrap().data,
+        &exited
+    ));
 }
