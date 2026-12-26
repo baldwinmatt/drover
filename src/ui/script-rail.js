@@ -39,10 +39,7 @@ function workstreamMaps(w) {return D.planning.maps.filter(map=>!map.archive&&map
 const needMark = (count, tone) => `<span class="need" data-tone="${tone}" title="${count} need you">● ${count}</span>`;
 function docRows(w) {
   const rows = (D.artifact_data?.attachments ?? []).filter(a => a.active && a.scope.kind === 'workstream' && a.scope.id === w.id).map(a => ({att: a, art: artifactOf(a.artifact_id)})).filter(x => x.art);
-  // Docs and links open their detail page; other artifacts (PRs) have no page of their own yet.
-  const row = ({att, art}) => (art.group === 'doc' || art.group === 'link')
-    ? `<div class="row doc" role="treeitem" tabindex="0" data-reading-key="rail-doc:${esc(att.id)}" data-sel="document:${esc(att.id)}" aria-selected="${sel === 'document:' + att.id}"><span class="t" title="${esc(art.title)}">${esc(art.title)}</span></div>`
-    : `<div class="row doc"><span class="t" title="${esc(art.title)}">${esc(art.title)}</span></div>`;
+  const row = ({att, art}) => `<div class="row doc" role="treeitem" tabindex="0" data-reading-key="rail-doc:${esc(att.id)}" data-sel="document:${esc(att.id)}" aria-selected="${sel === 'document:' + att.id}"><span class="t" title="${esc(art.title)}">${esc(art.title)}</span></div>`;
   const part = (group, label, items) => items.length ? panelGroup('rail-docs:workstream:' + w.id + ':' + group, label, items.length, items.map(row).join(''), false, 'map-tree') : '';
   return part('doc', 'Docs', rows.filter(x => x.art.group === 'doc')) + part('link', 'Links', rows.filter(x => x.art.group === 'link')) + part('other', 'Other', rows.filter(x => x.art.group !== 'doc' && x.art.group !== 'link'));
 }
