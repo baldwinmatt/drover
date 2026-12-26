@@ -55,32 +55,53 @@ function runListScope() {
   if(kind==='map'||kind==='map-decision')q.set('map_id',parts[0]);
   return q.toString();
 }
-async function readSummaryPages(query,pages) {
-  // Read `pages` pages' worth of runs in as few requests as the server allows (limit 200).
-  const runs=[],want=pages*50;let cursor=null,total=0;
-  while(runs.length<want) {
-    const limit=Math.min(200,want-runs.length);
-    const value=await api('/run-summaries/v1?limit='+limit+(query?'&'+query:'')+(cursor?'&cursor='+encodeURIComponent(cursor):''));
-    runs.push(...value.runs);total=value.total;cursor=value.next_cursor;
-    if(!cursor)break;
-  }
-  return {runs,total,next_cursor:cursor};
+// The last full snapshot; a 304 says it still holds, apart from its observation times.
+let heldSnapshot=null;
+async function readSnapshot(query) {
+  let current=heldSnapshot,response;
+  const body=await api('/snapshot?'+query,{headers:current?.etag?{'if-none-match':current.etag}:{},onResponse:value=>{response=value;}});
+  if(response.status===304) {
+    const values=JSON.parse(response.headers.get('x-drover-volatile'));
+    current.body.volatile.forEach((pointer,index)=>setAtPointer(current.body,pointer,values[index]));
+  } else current=heldSnapshot={etag:response.headers.get('etag'),body};
+  return structuredClone(current.body);
 }
-async function readRunPages() {
+function setAtPointer(target,pointer,value) {
+  const keys=pointer.slice(1).split('/').map(key=>key.replace(/~1/g,'/').replace(/~0/g,'~')),field=keys.pop();
+  keys.reduce((node,key)=>node[key],target)[field]=value;
+}
+// A part of the snapshot fails the refresh the way its own request would.
+function snapshotPart(reply) {
+  if(reply.ok!==true)throw new Error(reply.error);
+  return reply;
+}
+async function readGlobalState() {
   const scope=runListScope(), search=(drafts.filter||'').trim();
-  const listed=await readSummaryPages(scope,runPageCount);
-  const matching=search ? await readSummaryPages('search='+encodeURIComponent(search),searchPageCount) : null;
-  // Attention spans retained history independently of the browsing/filter window.
-  const attention=await readSummaryPages('attention=true',Infinity);
-  const summaries=new Map([...listed.runs,...(matching?.runs??[]),...attention.runs].map(r=>[r.id,r]));
-  const references=new Set([...document.querySelectorAll('[data-run-reference]')].map(e=>e.dataset.runReference));
-  await Promise.all([...references].filter(id=>!summaries.has(id)&&!missingRunSummaries.has(id)).map(async id=>{const run=await fetchLinkedSummary(id);if(run)summaries.set(id,run);}));
-  const [kind,...parts]=sel.split(':'),id=parts.join(':');
-  if((kind==='run'||kind==='t'||kind==='control')&&!summaries.has(id)) {
-    try {const value=await api('/runs/'+encodeURIComponent(id)+'/summary/v1');summaries.set(id,value.run);} catch(error) {if(!error.definitive)throw error;runDetails.delete(id);runDetailErrors.delete(id);missingRunSummaries.add(id);}
+  const [kind,...parts]=sel.split(':'),selected=kind==='run'||kind==='t'||kind==='control'?parts.join(':'):null;
+  const linked=new Set([...document.querySelectorAll('[data-run-reference]')].map(e=>e.dataset.runReference));
+  if(selected)linked.add(selected);
+  const query=new URLSearchParams(scope);
+  query.set('run_limit',runPageCount*50);
+  if(search){query.set('search',search);query.set('search_limit',searchPageCount*50);}
+  const wanted=[...linked].filter(id=>id===selected||!missingRunSummaries.has(id)).sort();
+  if(wanted.length)query.set('linked',wanted.join(','));
+  const value=await readSnapshot(query);
+  const listed=snapshotPart(value.runs.listed),matching=value.runs.matching&&snapshotPart(value.runs.matching),attention=snapshotPart(value.runs.attention);
+  const extra=value.runs.linked?snapshotPart(value.runs.linked).runs:[];
+  const summaries=new Map([...listed.runs,...(matching?.runs??[]),...attention.runs,...extra].map(r=>[r.id,r]));
+  // A run no part holds is one the hub does not record.
+  for(const id of wanted)if(!summaries.has(id)) {
+    missingRunSummaries.add(id);
+    if(id===selected){runDetails.delete(id);runDetailErrors.delete(id);}
   }
   const visible=matching??listed;
-  return {runs:[...summaries.values()],page:{scope,search,...visible,unfiltered_total:listed.total}};
+  return {
+    overview:snapshotPart(value.overview),questions:snapshotPart(value.questions),hosts:snapshotPart(value.hosts),artifacts:snapshotPart(value.artifacts),planning:snapshotPart(value.planning),settings:snapshotPart(value.settings),
+    panes:snapshotPart(value.panes),
+    runs:[...summaries.values()],
+    volatile:value.volatile,
+    page:{scope,search,runs:visible.runs,total:visible.total,next_cursor:visible.next_cursor,unfiltered_total:listed.total},
+  };
 }
 const mapOf = id => D.planning.maps.find(m=>m.id===id);
 const hostOf = (id) => D.hosts.find(h => h.id === id);

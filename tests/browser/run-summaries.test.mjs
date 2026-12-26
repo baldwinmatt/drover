@@ -33,7 +33,7 @@ try {
  await page.bringToFront();
  page.on('request',r=>requests.push(new URL(r.url()).pathname));page.on('pageerror',e=>errors.push(String(e)));
  const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(value.error);return value;},path,body);
- const observePolling=async()=>{const before=requests.filter(path=>path==='/api/run-summaries/v1').length,deadline=Date.now()+10000;while(Date.now()<deadline){if(requests.filter(path=>path==='/api/run-summaries/v1').length>=before+4)return;await new Promise(resolve=>setTimeout(resolve,100));}assert.fail('visible page did not poll summary pages');};
+ const observePolling=async()=>{const before=requests.filter(path=>path==='/api/snapshot').length,deadline=Date.now()+10000;while(Date.now()<deadline){if(requests.filter(path=>path==='/api/snapshot').length>=before+2)return;await new Promise(resolve=>setTimeout(resolve,100));}assert.fail('visible page did not poll the snapshot');};
  await page.goto(`http://127.0.0.1:${port}/#ws:w`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());
  await page.waitForSelector('[data-run="run_55"]');
  await page.waitForSelector('[data-pane="w1:p2"]');
@@ -41,12 +41,21 @@ try {
 
  await page.waitForSelector('[data-workstream-history] [data-sel="run:run_3"]',{timeout:3000});
  await page.waitForFunction(()=>document.querySelector('[data-workstream-history] [data-sel="run:run_3"]')?.textContent==='Agent 3',{timeout:3000});
- assert(requests.includes('/api/run-summaries/v1'),'polling must request compact summaries');
+ assert(requests.includes('/api/snapshot'),'polling must request the snapshot');
+ assert(!requests.includes('/api/overview'),'polling also read a part by itself');
  assert(!requests.includes('/api/runs'),'polling requested the legacy full list');
  assert(!requests.some(p=>p.endsWith('/detail/v1')),'unopened run details fetched eagerly');
  assert.equal(await page.$$eval('#workspace-attention [data-sel="t:run_0"]',e=>e.length),1,'older uncertainty vanished from attention');
  await observePolling();
  assert(!requests.some(p=>p.endsWith('/detail/v1')),'background polling fetched details');
+ // An unchanged state comes back as a 304, and the page takes the new observation times from it.
+ await page.waitForResponse(response=>response.url().includes('/api/snapshot')&&response.status()===304,{timeout:10000});
+ assert.equal(await page.evaluate(async()=>{
+  const original=window.fetch,kept=heldSnapshot;
+  heldSnapshot={etag:'"held"',body:{volatile:['/hosts/a~1b/0/last_seen_ms'],hosts:{'a/b':[{last_seen_ms:1}]}}};
+  window.fetch=async()=>new Response(null,{status:304,headers:{'x-drover-volatile':'[7]'}});
+  try{return (await readSnapshot('')).hosts['a/b'][0].last_seen_ms;}finally{window.fetch=original;heldSnapshot=kept;}
+ }),7);
  // The global page excludes old attention/reference cache rows until loaded.
  await page.evaluate(()=>go('runs:'));await page.waitForSelector('.all-runs-table');
  assert.equal(await page.$$eval('.all-runs-table tbody tr',rows=>rows.length),50);

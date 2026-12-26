@@ -60,8 +60,8 @@ await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.
  const sameForm=await page.evaluate(async()=>{
   const input=document.activeElement, originalFetch=window.fetch;
   try {
-   window.fetch=async(...args)=>{const response=await originalFetch(...args);if(args[0]==='/api/planning'){const body=await response.json();for(const map of body.planning.maps){map.last_checked_ms+=1000;if(map.snapshot)map.snapshot.read_ms+=1000;}return new Response(JSON.stringify(body),{status:response.status,headers:response.headers});}return response;};
-   await refresh();return input===document.activeElement;
+   window.fetch=async(...args)=>{const response=await originalFetch(...args);if(String(args[0]).startsWith('/api/snapshot')){const body=await response.json();for(const map of body.planning.planning.maps){map.last_checked_ms+=1000;if(map.snapshot)map.snapshot.read_ms+=1000;}return new Response(JSON.stringify(body),{status:response.status,headers:response.headers});}return response;};
+   heldSnapshot=null;await refresh();return input===document.activeElement;
   }finally{window.fetch=originalFetch;}
  });
  assert(sameForm,'timestamp-only poll replaced the focused map input');

@@ -5,13 +5,14 @@ async function refresh(force) {
   refreshing++;
   const generation=++refreshGeneration,epoch=connectionEpoch;
   try {
-    const [o, r, q, p, hs, a, planning, settings] = await Promise.all([api('/overview'), readRunPages(), api('/questions'), api('/panes'), api('/hosts'), api('/artifacts'),api('/planning'),api('/settings')]);
+    const {overview:o, runs, page, volatile, questions:q, panes:p, hosts:hs, artifacts:a, planning, settings} = await readGlobalState();
     if(generation!==refreshGeneration || epoch!==connectionEpoch || !authenticated || !navigator.onLine) return;
-    const next = {settings:settings.settings, planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, queueAcks: o.queue_acks??{}, workstreams: o.workstreams, workflows: o.workflows, staleRuns: o.stale_runs??{}, unverifiedArchives: o.unverified_archives??{}, runs: [...r.runs].sort((a, b) => a.created_ms - b.created_ms), batches:q.batches??[], questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
+    const next = {settings:settings.settings, planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, queueAcks: o.queue_acks??{}, workstreams: o.workstreams, workflows: o.workflows, staleRuns: o.stale_runs??{}, unverifiedArchives: o.unverified_archives??{}, runs: [...runs].sort((a, b) => a.created_ms - b.created_ms), batches:q.batches??[], questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const ledgerWarning = $('ledger-warning');
     ledgerWarning.textContent = o.ledger_error || '';
     ledgerWarning.hidden = !o.ledger_error;
-    const s = JSON.stringify({data:next,page:{...r.page,next_cursor:!!r.page.next_cursor}},(key,value)=>['last_checked_ms','read_ms','last_seen_ms','last_sync_ms','last_success_ms','observation_ms'].includes(key)?undefined:value);
+    const observationTimes = new Set(volatile.map(pointer => pointer.slice(pointer.lastIndexOf('/')+1)));
+    const s = JSON.stringify({data:next,page:{...page,next_cursor:!!page.next_cursor}},(key,value)=>observationTimes.has(key)?undefined:value);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;$('session').title=$('session').textContent;
     const recovering=connection.lastUpdated!==null && ['browser','hub'].includes(connection.scope);
     if(recovering){controlViews.clear();continuationViews.clear();runDetailErrors.clear();}
@@ -19,7 +20,7 @@ async function refresh(force) {
     if(recovering&&$('banner').dataset.connectionBlocked==='true')banner('');
     if(!p.error)hostObservations.set('local',Date.now());
     for(const host of next.hosts)if(host.last_seen_ms)hostObservations.set(host.id,host.last_seen_ms);
-    D = next;runPage=r.page;if(Array.isArray(q.batches)){reconcileBatchSubmissions();pruneBatchDrafts();}
+    D = next;runPage=page;if(Array.isArray(q.batches)){reconcileBatchSubmissions();pruneBatchDrafts();}
     if (force || recovering || s !== sig) { sig = s; if(sourcePreview && !sourceStillCurrent(sourcePreview.expected))invalidateSourcePreview(); render(); }
     $('session').classList.toggle('bad', !!p.error);
     updateConnection();applyConnectionControls();
