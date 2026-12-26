@@ -813,6 +813,74 @@ pub fn tab_from(data: &Value) -> Option<NewTab> {
 /// Longest accepted request line, in bytes, including the newline.
 const MAX_LINE: u64 = 1 << 20;
 
+impl SpokeRequest {
+    /// The wire name of the operation.
+    pub(crate) fn op(&self) -> &'static str {
+        match self {
+            Self::Authentication { .. } => "authentication",
+            Self::Diagnostics { .. } => "diagnostics",
+            Self::Source { .. } => "source",
+            Self::Agent { .. } => "agent",
+            Self::PrepareRun { .. } => "prepare_run",
+            Self::RetireAgents { .. } => "retire_agents",
+            Self::SyncAgents { .. } => "sync_agents",
+            Self::PromptRun { .. } => "prompt_run",
+            Self::CheckDirectory { .. } => "check_directory",
+            Self::CreateDirectory { .. } => "create_directory",
+            Self::Hello { .. } => "hello",
+            Self::Panes { .. } => "panes",
+            Self::CreateTab { .. } => "create_tab",
+            Self::FindTabPane { .. } => "find_tab_pane",
+            Self::WorkspaceProbe { .. } => "workspace_probe",
+            Self::Workspaces { .. } => "workspaces",
+            Self::CreateWorkspace { .. } => "create_workspace",
+            Self::StartAgent { .. } => "start_agent",
+            Self::ReadAgent { .. } => "read_agent",
+            Self::FocusPane { .. } => "focus_pane",
+            Self::RenameTab { .. } => "rename_tab",
+            Self::Outcome { .. } => "outcome",
+            Self::MarkviewOpen { .. } => "markview_open",
+            Self::MarkviewCheck { .. } => "markview_check",
+            Self::MarkviewStop { .. } => "markview_stop",
+        }
+    }
+
+    /// Whether the operation is a step on one run, so that both logs record it.
+    /// Reads and periodic syncs are not: they would fill the logs.
+    pub(crate) fn is_run_step(&self) -> bool {
+        matches!(
+            self,
+            Self::PrepareRun { .. }
+                | Self::CreateWorkspace { .. }
+                | Self::CreateTab { .. }
+                | Self::StartAgent { .. }
+                | Self::PromptRun { .. }
+                | Self::FocusPane { .. }
+                | Self::RenameTab { .. }
+        )
+    }
+
+    /// The run the operation acts on: named by the request, or else the prefix
+    /// of its action ID (`run_…:start`).
+    pub(crate) fn run_id<'a>(&'a self, action_id: &'a str) -> Option<&'a str> {
+        match self {
+            Self::PromptRun { run_id, .. } => Some(run_id),
+            Self::PrepareRun { run } => Some(&run.id),
+            _ => action_id
+                .split(':')
+                .next()
+                .filter(|id| id.starts_with("run_")),
+        }
+    }
+}
+
+/// What a hub sends beside an operation so both logs name it the same way. Additive
+/// (ADR 0002): an older spoke ignores it.
+#[derive(Deserialize)]
+struct Correlation {
+    action_id: Option<String>,
+}
+
 async fn serve_conn(spoke: Arc<Spoke>, stream: UnixStream) -> Result<()> {
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
@@ -857,7 +925,26 @@ async fn serve_conn(spoke: Arc<Spoke>, stream: UnixStream) -> Result<()> {
             })
         } else {
             match serde_json::from_slice::<SpokeRequest>(&buf) {
-                Ok(req) => spoke.handle(req).await,
+                Ok(req) => {
+                    let action = serde_json::from_slice::<Correlation>(&buf)
+                        .ok()
+                        .and_then(|sent| sent.action_id);
+                    let logged = action
+                        .as_deref()
+                        .map(|action| (req.op(), action, req.run_id(action).map(String::from)));
+                    let reply = spoke.handle(req).await;
+                    if let Some((op, action, run)) = logged {
+                        crate::log::Event::request(
+                            "spoke_request",
+                            reply.ok,
+                            op,
+                            action,
+                            run.as_deref(),
+                        )
+                        .emit();
+                    }
+                    reply
+                }
                 Err(e) => SpokeReply::err(HerdrError {
                     kind: "bad_request".into(),
                     message: format!("bad request: {e}"),

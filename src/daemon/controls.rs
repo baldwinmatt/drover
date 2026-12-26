@@ -505,7 +505,7 @@ impl Hub {
             .focus_pane(
                 pane,
                 crate::host::RequestIdentity {
-                    id: "focus",
+                    id: &format!("{}:focus", run.id),
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
                     target: run.herdr_target.as_ref(),
