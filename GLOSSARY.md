@@ -60,7 +60,7 @@ _Avoid_: Wayfinder map
 The UI name for the attention queue. It lives in the top strip and the Needs you page, not in the rail (the rail only marks workstreams that have items). The strip, the page and the tab title (`Drover (n)`) count only items you have not acknowledged; the Needs you page lists acknowledged items and items hidden below Next in collapsed groups. A **Finished** item (an agent that reported success and is not archived) joins it until you acknowledge it, resume or archive the run.
 
 **Ack**  
-Takes one attention item out of the queue without clearing its cause. The item leaves every Needs you list and count, and returns if it recurs with a newer version. Stored as `queue_acks` in the state file; `POST /api/attention/ack` with `{item_id, version}`.
+Takes one attention item out of the queue without clearing its cause. The item leaves every Needs you list and count, and returns if it recurs with a newer version. A GitHub watch item covers several watches and returns only once every watch failing at the ack has recovered and others still fail. Stored as `queue_acks` in the state file; `POST /api/attention/ack` with `{item_id, version}`.
 
 **Execution host**  
 A machine where agent runs execute: the hub's own machine (host `local`) or a remote machine managed through a spoke over SSH.

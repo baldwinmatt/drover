@@ -69,6 +69,7 @@
     }
    ],
    "queue_acks": {
+     "ghwatch:credential_rejected:owner:o": 60,
     "fin:acked": 70
    },
    "stale_runs": {}
@@ -395,6 +396,39 @@
      }
     ],
     "watches": [
+      {
+       "project_id": "p",
+       "owner_login": "o",
+       "last_sync_ms": null,
+       "error": "SECRET-PROVIDER-ERROR",
+       "id": "broken-too",
+       "repository": "o/s",
+       "health_code": "no_credential",
+       "health_since_ms": 38
+      },
+      {
+       "project_id": "p",
+       "owner_login": "o",
+       "last_sync_ms": null,
+       "error": "SECRET-PROVIDER-ERROR",
+       "id": "rejected",
+       "repository": "o/r",
+       "health_code": "credential_rejected",
+       "credential_configured": true,
+       "failing_since_ms": 20
+      },
+      {
+       "project_id": "p",
+       "owner_login": "o",
+       "last_sync_ms": null,
+       "error": "SECRET-PROVIDER-ERROR",
+       "id": "rejected-later",
+       "repository": "o/s",
+       "health_code": "credential_rejected",
+       "credential_configured": true,
+       "failing_since_ms": 60
+      },
+      
      {
       "id": "broken",
       "project_id": "p",
@@ -595,8 +629,8 @@
   "t:native",
   "q:b1",
   "q:q1",
-  "ghwatch:broken",
-  "ghwatch:stuck",
+  "ghwatch:no_credential:anonymous",
+  "ghwatch:timeout:anonymous",
   "q:saved",
   "artifact-attention:pr",
   "h:vm",

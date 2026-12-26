@@ -307,7 +307,31 @@ async function changePriority(step) {
 // A failure that clears itself (rate limit, network, timeout) is the owner's only after 3 failing
 // checks in a row and 15 minutes; any other health code is at once. `PERSISTENT_FAILED_CHECKS` in src/github.rs caps the count.
 const SELF_CLEARING_WATCH_FAILURES = ['rate_limited','transport','timeout'];
-const watchNeedsOwner = w => !!w.health_code && (!SELF_CLEARING_WATCH_FAILURES.includes(w.health_code) || (w.failed_checks_in_a_row >= 3 && Date.now() - (w.failing_since_ms ?? w.health_since_ms) >= 15*60*1000));
+const watchNeedsOwner = w => !!w.health_code && (!SELF_CLEARING_WATCH_FAILURES.includes(w.health_code) || (w.failed_checks_in_a_row >= 3 && Date.now() - failingSince(w) >= 15*60*1000));
+// Watches failing with one code on one credential are one problem with one fix. A token is per
+// repository owner; without one, every watch shares the anonymous access; a broken token file is
+// shared by all. `watch_needs` in src/cli_read.rs groups the same way.
+const watchScope = w => w.health_code === 'config_error' ? 'token-file' : w.credential_configured ? 'owner:' + w.repository.split('/')[0] : 'anonymous';
+const watchLacksToken = w => !w.credential_configured && ['rate_limited','no_credential'].includes(w.health_code);
+const watchText = w => !watchLacksToken(w) ? w.error ?? w.health_code : w.health_code === 'rate_limited' ? 'No GitHub token is configured, and anonymous requests are rate limited' : 'No GitHub token is configured';
+const failingSince = w => w.failing_since_ms ?? w.health_since_ms ?? 0;
+function watchNeeds() {
+  const groups = new Map();
+  for(const w of D.artifact_data?.watches ?? []) if(watchNeedsOwner(w) && !scopeIsArchived(undefined, w.project_id)) {
+    const id = `ghwatch:${w.health_code}:${watchScope(w)}`;
+    groups.set(id, [...(groups.get(id) ?? []), w]);
+  }
+  return [...groups].map(([id, watches]) => {
+    watches.sort((a,b) => failingSince(a) - failingSince(b));
+    // The item takes the most urgent project among its watches.
+    const rank = w => PRIORITIES.indexOf(needPriority(w));
+    const lead = watches.reduce((best, w) => rank(w) < rank(best) ? w : best);
+    return {id, kind:'github_watch', watches, repositories:[...new Set(watches.map(w => w.repository))], watch:lead, project_id:lead.project_id, ms:failingSince(watches[0]), newestMs:failingSince(watches.at(-1))};
+  });
+}
+// A watch group belongs to every project that has a watch in it.
+const needInProject = (n, id) => n.kind === 'github_watch' ? n.watches.some(w => w.project_id === id) : n.project_id === id;
+const watchSubject = n => n.repositories.length === 1 ? n.repositories[0] : `${n.repositories.length} repositories (${n.repositories.join(', ')})`;
 const uncertainInputIds = r => [...(r.launch_prompt_outcome==='delivery_unknown'?['initial_task']:[]),...(r.trust_decision?.outcome==='delivery_unknown'?['trust:'+r.trust_decision.request_id]:[])].sort();
 const unacknowledgedInputs = r => uncertainInputIds(r).filter(id=>!(r.delivery_acknowledgements??[]).includes(id));
 function allNeeds() {
@@ -332,15 +356,17 @@ function allNeeds() {
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
   for (const h of D.hosts) if (h.warning) items.push({ id: "h:" + h.id, kind: "host", host: h, ms: h.down_since_ms || 0 });
   for(const a of D.artifact_data?.attention ?? []) if(a.active && !a.acknowledged_ms) items.push({id:'artifact-attention:'+a.id,kind:'artifact',attention:a,artifact:artifactOf(a.artifact_id),run:a.run_id ? runOf(a.run_id) : null,project_id:a.project_id,workstream_id:a.workstream_id,ms:a.created_ms});
-  for(const w of D.artifact_data?.watches ?? []) if(watchNeedsOwner(w)) items.push({id:'ghwatch:'+w.id,kind:'github_watch',watch:w,project_id:w.project_id,ms:w.failing_since_ms ?? w.health_since_ms ?? 0});
+  items.push(...watchNeeds());
   return items.filter(n => n.kind==='host' || (!n.run?.archived_ms && !scopeIsArchived(n.workstream_id ?? n.run?.workstream_id,n.project_id)));
 }
 const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.workstream_id ? wsOf(n.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
 const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needPriority(n));
 function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
 // Acknowledging takes an item out of Needs you everywhere (the strip, the rail, the counts and the tab title); it returns if it recurs.
-const ackVersion = n => n.kind==='map' ? (n.map.attention_since_ms ?? n.map.source_problem_since_ms ?? 0) : (n.ms ?? 0);
-const isAcked = n => D.queueAcks && Object.hasOwn(D.queueAcks,n.id) && D.queueAcks[n.id] >= ackVersion(n);
+// A watch group stores its newest member and compares its oldest, so it stays acknowledged while
+// any watch that was failing then still is, and returns once only later failures remain.
+const ackVersion = n => n.kind==='map' ? (n.map.attention_since_ms ?? n.map.source_problem_since_ms ?? 0) : n.kind==='github_watch' ? n.newestMs : (n.ms ?? 0);
+const isAcked = n => D.queueAcks && Object.hasOwn(D.queueAcks,n.id) && D.queueAcks[n.id] >= (n.kind==='github_watch' ? n.ms : ackVersion(n));
 const queue = (items) => needs(items).filter(n => !isAcked(n));
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run || n.workstream_id) {const id=n.run?.workstream_id ?? n.workstream_id;c[id]=(c[id]||0)+1;} return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
@@ -352,7 +378,7 @@ const worstTone = items => items.some(n => needTone(n) === 'bad') ? 'bad' : item
 // `reported` clears when `completion_needs_attention` turns false: a new verified success report,
 // a resume (which resets the outcome) or archiving the run; there is no separate acknowledgement.
 const CLEARS_DEFAULT = 'it is resolved or you act on it';
-const CLEARS = { github_watch:'the watch checks successfully again, or you stop watching it', finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
+const CLEARS = { github_watch:'these watches check successfully again, or you stop watching them', finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;

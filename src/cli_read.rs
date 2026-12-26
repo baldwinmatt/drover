@@ -9,7 +9,7 @@
 use crate::artifacts::ArtifactData;
 use crate::daemon::invisible;
 use crate::daemon::{self, HostView, Request, StaleNotice};
-use crate::github::HealthCode;
+use crate::github::{HealthCode, RepositoryWatch};
 use crate::herdr::HerdrError;
 use crate::host::HostState;
 use crate::planning::{PlanningData, TrackedMap};
@@ -504,6 +504,71 @@ fn host_line(host: &HostView) -> String {
     }
 }
 
+/// One candidate for the watches that fail with one code on one credential, as
+/// `watchNeeds` in `src/ui/script-state.js` groups them.
+fn watch_needs<'a>(
+    watches: &'a [RepositoryWatch],
+    names: &Names<'_>,
+    now: u64,
+) -> Vec<Candidate<'a>> {
+    let since = |w: &RepositoryWatch| w.failing_since_ms.or(w.health_since_ms).unwrap_or(0);
+    let mut groups: BTreeMap<String, Vec<&RepositoryWatch>> = BTreeMap::new();
+    for watch in watches {
+        if !watch.needs_owner(now) || names.archived(None, Some(&watch.project_id)) {
+            continue;
+        }
+        let Some(code) = watch.health_code else {
+            continue;
+        };
+        let scope = match watch.repository.split_once('/') {
+            _ if code == HealthCode::ConfigError => "token-file".into(),
+            Some((owner, _)) if watch.credential_configured => format!("owner:{owner}"),
+            _ => "anonymous".into(),
+        };
+        groups
+            .entry(format!("ghwatch:{}:{scope}", code.as_str()))
+            .or_default()
+            .push(watch);
+    }
+    groups
+        .into_iter()
+        .filter_map(|(id, mut members)| {
+            members.sort_by_key(|w| since(w));
+            // The item takes the most urgent project among its watches.
+            let lead = *members
+                .iter()
+                .min_by_key(|w| names.priority(None, Some(&w.project_id)))?;
+            let code = lead.health_code?;
+            let mut repositories: Vec<&str> = Vec::new();
+            for member in &members {
+                if !repositories.contains(&member.repository.as_str()) {
+                    repositories.push(&member.repository);
+                }
+            }
+            let subject = match repositories[..] {
+                [one] => one.to_string(),
+                _ => format!(
+                    "{} repositories ({})",
+                    repositories.len(),
+                    repositories.join(", ")
+                ),
+            };
+            let lacks_token = !lead.credential_configured
+                && matches!(code, HealthCode::RateLimited | HealthCode::NoCredential);
+            let reason = if lacks_token {
+                "no GitHub token configured (see docs/artifacts.md)"
+            } else {
+                code.as_str()
+            };
+            let mut candidate = Candidate::new(id, "github_watch", since(members[0]));
+            candidate.project_id = Some(&lead.project_id);
+            candidate.item.stale = true;
+            candidate.item.subject = Some(format!("{subject} · {reason}"));
+            Some(candidate)
+        })
+        .collect()
+}
+
 /// The queue the browser would show for these sources.
 fn build_queue(sources: QueueSources) -> Queue {
     let QueueSources {
@@ -604,27 +669,9 @@ fn build_queue(sources: QueueSources) -> Queue {
         candidates.push(candidate);
     }
 
-    let now = now_ms();
-    for watch in data.watches.iter().filter(|w| w.needs_owner(now)) {
-        let mut candidate = Candidate::new(
-            format!("ghwatch:{}", watch.id),
-            "github_watch",
-            watch
-                .failing_since_ms
-                .or(watch.health_since_ms)
-                .unwrap_or(0),
-        );
-        candidate.project_id = Some(&watch.project_id);
-        candidate.item.stale = true;
-        candidate.item.subject = Some(format!(
-            "{} · {}",
-            watch.repository,
-            watch.health_code.map_or("failing", HealthCode::as_str)
-        ));
-        candidates.push(candidate);
-    }
-
     let names = Names::new(&overview);
+    candidates.extend(watch_needs(&data.watches, &names, now_ms()));
+
     let mut items: Vec<Item> = candidates
         .into_iter()
         .filter_map(|candidate| {
