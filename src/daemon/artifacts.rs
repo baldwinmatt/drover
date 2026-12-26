@@ -102,7 +102,10 @@ impl Hub {
         }
         // One open per artifact at a time: resolve, spawn and record stay serial.
         let _serial = markview_open_lock(&artifact).lock_owned().await;
-        let guard = av::RootGuard::from_environment(&self.settings.lock().unwrap().state_dir);
+        let guard = {
+            let settings = self.settings.lock().unwrap();
+            av::RootGuard::from_environment(&settings.state_dir, &settings.config_dir)
+        };
         let target = tokio::task::spawn_blocking(move || av::markview_target(&host, &path, &guard))
             .await
             .context("source check failed")??;

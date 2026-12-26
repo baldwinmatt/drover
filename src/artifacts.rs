@@ -1645,28 +1645,46 @@ fn canonical_or_parent(path: &Path) -> PathBuf {
         _ => absolute,
     }
 }
+/// `path` with its directory resolved and its own name kept.
+fn canonical_parent(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical_or_parent(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl RootGuard {
-    pub fn from_environment(state_dir: &Path) -> Self {
+    /// Guards every token file a hub here may read, whether or not it exists:
+    /// the named one, `config_dir`'s, and the default tiers' (another hub's).
+    pub fn from_environment(state_dir: &Path, config_dir: &Path) -> Self {
         Self::from_parts(
             std::env::var_os("HOME").map(PathBuf::from),
             state_dir,
-            std::env::var_os("DROVER_GITHUB_TOKENS_FILE").map(PathBuf::from),
+            crate::github::named_tokens_file().into_iter().chain(
+                [
+                    config_dir.to_path_buf(),
+                    crate::paths::Layout::resolve(None, None).config,
+                ]
+                .map(|dir| dir.join(crate::github::TOKENS_FILE)),
+            ),
         )
     }
     pub fn from_parts(
         home: Option<PathBuf>,
         state_dir: &Path,
-        token_file: Option<PathBuf>,
+        token_files: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
         let home = home.filter(|h| !h.as_os_str().is_empty());
         Self {
             home_unknown: home.is_none(),
             home: home.map(|h| canonical_or_parent(&h)),
             state_dir: Some(canonical_or_parent(state_dir)),
-            credentials: token_file
+            credentials: token_files
+                .into_iter()
                 .filter(|f| !f.as_os_str().is_empty())
-                .map(|f| vec![canonical_or_parent(&f)])
-                .unwrap_or_default(),
+                // A linked token file exposes both the link and what it names.
+                .flat_map(|f| [canonical_or_parent(&f), canonical_parent(&f)])
+                .collect(),
         }
     }
     pub fn check(&self, root: &Path) -> Result<()> {
@@ -2481,7 +2499,8 @@ pub fn spoke_open_markview(
     } else {
         MarkviewKind::Serve
     };
-    let guard = RootGuard::from_environment(state_dir);
+    let config_dir = crate::paths::Layout::resolve(None, crate::paths::state_dir_env()).config;
+    let guard = RootGuard::from_environment(state_dir, &config_dir);
     let target = markview_target_here(path, &guard).map_err(fail)?;
     let bin = markview_binary();
     markview_probe(&bin, review).map_err(fail)?;
@@ -4069,6 +4088,22 @@ mod tests {
         if has_lan {
             assert!(!listener_is_loopback_only(port));
         }
+    }
+
+    #[test]
+    fn a_linked_token_file_guards_the_folder_holding_the_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let [home, config, elsewhere] = ["home", "config", "elsewhere"].map(|d| base.join(d));
+        for dir in [&home, &config, &elsewhere] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(elsewhere.join("real.json"), "{}").unwrap();
+        let link = config.join(crate::github::TOKENS_FILE);
+        std::os::unix::fs::symlink(elsewhere.join("real.json"), &link).unwrap();
+        let guard = RootGuard::from_parts(Some(home), &base.join("state"), [link]);
+        assert!(guard.check(&config).is_err());
+        assert!(guard.check(&elsewhere).is_err());
     }
 
     #[test]

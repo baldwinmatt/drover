@@ -36,7 +36,8 @@ impl Hub {
                 .cloned()
         };
         let Some(watch) = watch else { return };
-        let check = match crate::github::GitHub::configured() {
+        let config_dir = self.settings.lock().unwrap().config_dir.clone();
+        let check = match crate::github::GitHub::configured(&config_dir) {
             Ok(client) => {
                 let client = client.with_session(self.github_session.clone());
                 match tokio::time::timeout(Duration::from_secs(10), client.check_watch(&watch))
@@ -98,7 +99,8 @@ impl Hub {
         {
             return Ok(());
         }
-        let client = match crate::github::GitHub::configured() {
+        let config_dir = self.settings.lock().unwrap().config_dir.clone();
+        let client = match crate::github::GitHub::configured(&config_dir) {
             Ok(client) => client,
             Err(error) => {
                 self.store

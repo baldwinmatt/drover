@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -341,8 +342,37 @@ fn tokens_from_bytes(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
 fn rate_limit_error(_until: u64) -> anyhow::Error {
     anyhow::Error::new(HealthCode::RateLimited)
 }
+
+/// The token file the hub reads from its config directory when none is named.
+pub const TOKENS_FILE: &str = "github-tokens.json";
+
+/// The token file the owner named in the environment, if any.
+pub fn named_tokens_file() -> Option<PathBuf> {
+    std::env::var_os("DROVER_GITHUB_TOKENS_FILE").map(PathBuf::from)
+}
+
+/// Owner login to token. A named file must exist; the default one need not.
+fn read_tokens(named: Option<PathBuf>, config_dir: &Path) -> Result<BTreeMap<String, String>> {
+    use std::os::unix::fs::PermissionsExt;
+    let optional = named.is_none();
+    let path = named.unwrap_or_else(|| config_dir.join(TOKENS_FILE));
+    let meta = match std::fs::metadata(&path) {
+        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new())
+        }
+        meta => meta.context("cannot read GitHub token file")?,
+    };
+    anyhow::ensure!(
+        meta.permissions().mode() & 0o077 == 0,
+        "GitHub token file must be private (0600)"
+    );
+    tokens_from_bytes(&std::fs::read(&path).context("cannot read GitHub token file")?)
+}
+
 impl GitHub {
-    pub fn configured() -> Result<Self> {
+    /// A client with the owner's tokens, read afresh: from the file
+    /// `DROVER_GITHUB_TOKENS_FILE` names, else [`TOKENS_FILE`] in `config_dir`.
+    pub fn configured(config_dir: &Path) -> Result<Self> {
         let base = std::env::var("DROVER_GITHUB_API_BASE")
             .unwrap_or_else(|_| "https://api.github.com".into());
         let url = url::Url::parse(&base)?;
@@ -356,25 +386,11 @@ impl GitHub {
                         && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))),
             "GitHub API must be api.github.com or an isolated loopback test server"
         );
-        let tokens: BTreeMap<String, String> = if let Ok(path) =
-            std::env::var("DROVER_GITHUB_TOKENS_FILE")
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(&path).context("cannot read GitHub token file")?;
-            anyhow::ensure!(
-                meta.permissions().mode() & 0o077 == 0,
-                "GitHub token file must be private (0600)"
-            );
-            let tokens =
-                tokens_from_bytes(&std::fs::read(path).context("cannot read GitHub token file")?)?;
-            anyhow::ensure!(
-                url.host_str() == Some("api.github.com"),
-                "credentials cannot be sent to a test API"
-            );
-            tokens
-        } else {
-            BTreeMap::new()
-        };
+        let tokens = read_tokens(named_tokens_file(), config_dir)?;
+        anyhow::ensure!(
+            tokens.is_empty() || url.host_str() == Some("api.github.com"),
+            "credentials cannot be sent to a test API"
+        );
         let mut client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none());
@@ -1428,6 +1444,29 @@ failing_since_ms: None,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_token_file_is_optional_private_and_yields_to_a_named_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_tokens(None, dir.path()).unwrap().is_empty());
+        let write = |name: &str, owner: &str, mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!(r#"{{"{owner}":"token"}}"#)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        write(TOKENS_FILE, "default-owner", 0o600);
+        let found = read_tokens(None, dir.path()).unwrap();
+        assert!(found.contains_key("default-owner"));
+        let named = write("named.json", "named-owner", 0o600);
+        let found = read_tokens(Some(named), dir.path()).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["named-owner"]);
+        assert!(read_tokens(Some(dir.path().join("absent")), dir.path()).is_err());
+        write(TOKENS_FILE, "default-owner", 0o644);
+        assert!(read_tokens(None, dir.path()).is_err());
+    }
+
     fn snapshot(requested: bool, reviews: &[&str], failures: &[&str]) -> PullObservation {
         PullObservation {
             state: "open".into(),
