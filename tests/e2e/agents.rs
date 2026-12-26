@@ -1810,9 +1810,6 @@ mod owner_prompts {
 }
 
 // ---- Hub log: privacy and failure isolation ----
-//
-// NOTE: only `hub_start` is emitted today, so this cannot fail yet. Observability
-// slices 02 and 03 must re-run it once their events fire during this flow.
 
 /// Every line of `hub.log`, which the hub writes into its state directory.
 fn hub_log(dir: &std::path::Path) -> String {
@@ -1929,6 +1926,13 @@ fn the_hub_log_never_holds_question_answer_prompt_or_token_text() {
         text.contains("\"event\":\"github_watch_health\""),
         "the watch health transition must be logged for this test to bite: {text:?}"
     );
+    for event in ["run_launched", "run_status"] {
+        assert!(
+            text.lines()
+                .any(|line| line.contains(event) && line.contains(&run_id)),
+            "{event} must be logged for this test to bite: {text:?}"
+        );
+    }
     for needle in [
         PROVIDER,
         "osprey",

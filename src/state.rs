@@ -155,6 +155,17 @@ pub enum RunStatus {
     Unknown,
 }
 
+impl RunStatus {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Launching => "launching",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// An owner-selected role. Prompt text and agent reports never select this value.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -1500,6 +1511,9 @@ impl Store {
             &mut self.watch_log_gate,
             now_ms(),
         ) {
+            event.emit();
+        }
+        for event in crate::ledger::run_log_events(&self.committed, &self.data) {
             event.emit();
         }
         self.committed = self.data.clone();

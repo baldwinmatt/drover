@@ -288,6 +288,43 @@ fn a_remote_host_is_verified_and_a_run_launches_on_it() {
     let run = run_view(&r.hub, &r.cookie, &id);
     assert_eq!(run["pane_id"], "w1:p9");
     assert_eq!(run["verification"]["state"], "verified", "{run}");
+
+    // The hub and the spoke name each remote write the same way.
+    let lines = |path: std::path::PathBuf| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let hub_lines = lines(r._dir.path().join("hub/state/hub.log"));
+    let spoke_lines = lines(r._dir.path().join("spoke/spoke.log"));
+    for step in ["prepare", "tab", "start"] {
+        let action = format!("{id}:{step}");
+        for (log, event) in [
+            (&hub_lines, "remote_request"),
+            (&spoke_lines, "spoke_request"),
+        ] {
+            assert!(
+                log.iter()
+                    .any(|l| l["event"] == event && l["action_id"] == action && l["run_id"] == id),
+                "{event} {action}: {log:?}"
+            );
+        }
+    }
+    assert!(hub_lines
+        .iter()
+        .any(|l| l["event"] == "run_launched" && l["run_id"] == id && l["host"] == "linux"));
+    // Neither log holds the checkout path, and the 2 s agent sync writes nothing.
+    let checkout = r._dir.path().to_str().unwrap();
+    for line in hub_lines.iter().chain(&spoke_lines) {
+        let text = line.to_string();
+        assert!(!text.contains(checkout), "{text}");
+        assert!(
+            !text.contains("agent-sync") && !text.contains("sync_agents"),
+            "{text}"
+        );
+    }
     assert_eq!(run["verification"]["controls"][0], "focus");
     // The tab was made and Claude started by the spoke's Herdr, once.
     assert_eq!(count(&r.spoke_log, "tab create"), 1);

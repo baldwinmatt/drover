@@ -2,7 +2,7 @@
 //!
 //! The API is typed so that no free text can reach the file. An event is a level,
 //! a fixed event name (`&'static str`), an optional fixed code (`&'static str`) and
-//! optional run, action, host, project and GitHub watch IDs. IDs are cut to `[A-Za-z0-9_.:-]` and 64
+//! optional run, action, host, project and GitHub watch IDs. IDs are cut to `[A-Za-z0-9_.:-]` and 200
 //! characters; anything else is replaced by `invalid`. Owner text, prompts,
 //! answers, questions, pane contents, paths and tokens have no field to go in.
 //!
@@ -20,8 +20,11 @@ use std::sync::{Mutex, OnceLock};
 
 pub const FILE: &str = "hub.log";
 pub const ROTATED: &str = "hub.log.1";
+/// A spoke's log, apart from `hub.log` so one host can run both.
+pub const SPOKE_FILE: &str = "spoke.log";
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
-const MAX_ID: usize = 64;
+/// Room for the longest request ID a caller may choose.
+const MAX_ID: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -69,6 +72,19 @@ impl<'a> Event<'a> {
     pub fn code(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
+    }
+    /// One operation sent to a spoke, as both the hub and the spoke log it.
+    pub(crate) fn request(
+        event: &'static str,
+        ok: bool,
+        op: &'static str,
+        action_id: &'a str,
+        run_id: Option<&'a str>,
+    ) -> Self {
+        let level = if ok { Level::Info } else { Level::Warn };
+        let mut line = Self::new(level, event).code(op).action(action_id);
+        line.run_id = run_id;
+        line
     }
     pub fn run(mut self, id: &'a str) -> Self {
         self.run_id = Some(id);
@@ -133,7 +149,7 @@ impl<'a> Event<'a> {
     }
 }
 
-/// An ID as it is logged: only `[A-Za-z0-9_.:-]`, at most 64 characters.
+/// An ID as it is logged: only `[A-Za-z0-9_.:-]`, at most 200 characters.
 fn id_text(value: &str) -> String {
     let ok = !value.is_empty()
         && value.len() <= MAX_ID
@@ -145,6 +161,7 @@ fn id_text(value: &str) -> String {
 
 pub struct Logger {
     dir: PathBuf,
+    file: &'static str,
     limit: u64,
     inner: Mutex<Inner>,
     errors: AtomicU64,
@@ -185,6 +202,14 @@ pub fn init(dir: &Path) {
     let _ = LOGGER.set(Logger::new(dir, MAX_BYTES));
 }
 
+/// As [`init`], writing `spoke.log`.
+pub fn init_spoke(dir: &Path) {
+    let _ = LOGGER.set(Logger {
+        file: SPOKE_FILE,
+        ..Logger::new(dir, MAX_BYTES)
+    });
+}
+
 /// Write errors swallowed so far by the process-wide logger.
 pub fn dropped() -> u64 {
     LOGGER.get().map_or(0, Logger::dropped)
@@ -195,6 +220,7 @@ impl Logger {
     pub fn new(dir: &Path, limit: u64) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            file: FILE,
             limit,
             inner: Mutex::new(Inner {
                 file: None,
@@ -224,7 +250,7 @@ impl Logger {
     }
 
     fn open(&self, inner: &mut Inner) -> std::io::Result<()> {
-        let file = open_regular(&self.dir.join(FILE), true, true)?;
+        let file = open_regular(&self.dir.join(self.file), true, true)?;
         inner.size = file.metadata()?.len();
         inner.file = Some(file);
         Ok(())
@@ -232,7 +258,7 @@ impl Logger {
 
     fn append(&self, inner: &mut Inner, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
-        let path = self.dir.join(FILE);
+        let path = self.dir.join(self.file);
         // Keep writing only to the file the path still names: if another writer
         // rotated it or it was removed, reopen rather than write through a stale
         // handle (into `hub.log.1`, or into an unlinked file).
@@ -251,7 +277,7 @@ impl Logger {
             // appending to the unrotated file.
             let disk_len = on_disk.as_ref().map_or(0, |m| m.len());
             if disk_len + bytes.len() as u64 > self.limit
-                && std::fs::rename(&path, self.dir.join(ROTATED)).is_ok()
+                && std::fs::rename(&path, self.dir.join(format!("{}.1", self.file))).is_ok()
             {
                 self.open(inner)?;
             } else {
@@ -392,7 +418,7 @@ mod tests {
     fn an_id_that_is_not_an_id_never_reaches_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let logger = Logger::new(dir.path(), MAX_BYTES);
-        let long = "a".repeat(65);
+        let long = "a".repeat(201);
         for bad in [
             "has space",
             "line\nbreak",

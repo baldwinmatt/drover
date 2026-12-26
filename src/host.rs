@@ -586,7 +586,7 @@ impl Link {
     /// One request/reply on `conn`. Errors are `Lost` once bytes may have gone.
     async fn roundtrip(
         conn: &mut Conn,
-        req: &SpokeRequest,
+        req: &impl Serialize,
         timeout: Duration,
     ) -> Result<SpokeReply, String> {
         let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
@@ -749,12 +749,14 @@ impl Link {
     async fn call_raw(
         &self,
         req: &SpokeRequest,
+        action_id: Option<&str>,
         mutating: bool,
         timeout: Duration,
         expected_session: Option<&str>,
         expected_target: Option<&HerdrTarget>,
     ) -> Result<Value, CallErr> {
-        if serde_json::to_vec(req)
+        let outgoing = Outgoing { req, action_id };
+        if serde_json::to_vec(&outgoing)
             .map_err(|e| CallErr::NotSent(e.to_string()))?
             .len() as u64
             >= MAX_FRAME
@@ -818,7 +820,7 @@ impl Link {
                     "the execution session changed before control; no control was sent".into(),
                 ));
             }
-            return match Self::roundtrip(&mut conn, req, timeout).await {
+            return match Self::roundtrip(&mut conn, &outgoing, timeout).await {
                 Ok(r) if r.ok => {
                     self.cache_reply(conn);
                     Ok(r.data)
@@ -831,12 +833,8 @@ impl Link {
                     // An older spoke cannot deserialize an operation added after
                     // its build. Name the disabled operation with its build and
                     // capabilities, read from a fresh Hello on the same socket.
-                    let sent = serde_json::to_value(req)
-                        .ok()
-                        .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_string))
-                        .unwrap_or_default();
                     let mut keep = true;
-                    if let Some(op) = skew_reason(&error.kind, &error.message, &sent) {
+                    if let Some(op) = skew_reason(&error.kind, &error.message, req.op()) {
                         let hello =
                             match Self::roundtrip(&mut conn, &SpokeRequest::Hello, HELLO_TIMEOUT)
                                 .await
@@ -890,11 +888,13 @@ impl Link {
         mutating: bool,
         timeout: Duration,
     ) -> Result<Value, HerdrError> {
-        self.call_for(req, mutating, timeout, None, None).await
+        self.call_for(req, None, mutating, timeout, None, None)
+            .await
     }
     async fn call_for(
         &self,
         req: SpokeRequest,
+        action_id: Option<&str>,
         mutating: bool,
         timeout: Duration,
         expected_session: Option<&str>,
@@ -902,7 +902,14 @@ impl Link {
     ) -> Result<Value, HerdrError> {
         let epoch = self.pinned.lock().unwrap().epoch;
         match self
-            .call_raw(&req, mutating, timeout, expected_session, expected_target)
+            .call_raw(
+                &req,
+                action_id,
+                mutating,
+                timeout,
+                expected_session,
+                expected_target,
+            )
             .await
         {
             Err(CallErr::NotSent(m)) => {
@@ -944,14 +951,35 @@ impl Link {
                 message: "the run no longer belongs to this spoke".into(),
             });
         }
-        self.call_for(
-            req,
-            mutating,
-            timeout,
-            Some(expected.session),
-            expected.target,
-        )
-        .await
+        // The owner's own request ID, without the journal prefix.
+        let action = expected
+            .id
+            .strip_prefix(OWNER_PROMPT_PREFIX)
+            .unwrap_or(expected.id);
+        let action_id = req.is_run_step().then_some(action);
+        let logged = action_id.map(|action| (req.op(), req.run_id(action).map(String::from)));
+        let result = self
+            .call_for(
+                req,
+                action_id,
+                mutating,
+                timeout,
+                Some(expected.session),
+                expected.target,
+            )
+            .await;
+        if let Some((op, run)) = logged {
+            crate::log::Event::request(
+                "remote_request",
+                result.is_ok(),
+                op,
+                action,
+                run.as_deref(),
+            )
+            .host(&self.cfg.id)
+            .emit();
+        }
+        result
     }
 
     pub async fn authentication(
@@ -968,6 +996,7 @@ impl Link {
         let value = self
             .call_for(
                 SpokeRequest::Authentication { selection, force },
+                None,
                 false,
                 Duration::from_secs(5),
                 Some(&target.session),
@@ -1009,6 +1038,7 @@ impl Link {
         let value = self
             .call_for(
                 SpokeRequest::Diagnostics { checkouts },
+                None,
                 false,
                 Duration::from_secs(25),
                 Some(&target.session),
@@ -1214,6 +1244,16 @@ fn hello_target(data: &Value) -> Option<HerdrTarget> {
     .then_some(target)
 }
 
+const OWNER_PROMPT_PREFIX: &str = "owner-prompt:";
+
+#[derive(Serialize)]
+struct Outgoing<'a> {
+    #[serde(flatten)]
+    req: &'a SpokeRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_id: Option<&'a str>,
+}
+
 /// A remote operation's durable ID and the spoke to which it belongs.
 pub struct RequestIdentity<'a> {
     pub target: Option<&'a HerdrTarget>,
@@ -1361,8 +1401,9 @@ impl Herdr {
         match self {
             Self::Local(_) => Err(bad("prepare run", "local setup must use the hub")),
             Self::Remote(link) => {
+                let action_id = format!("{}:prepare", run.id);
                 let identity = RequestIdentity {
-                    id: "prepare-run",
+                    id: &action_id,
                     spoke: run.spoke_id.as_deref(),
                     session: &run.herdr_session,
                     target: run.herdr_target.as_ref(),
@@ -1418,7 +1459,7 @@ impl Herdr {
     /// The spoke's idempotency key for an owner prompt, kept apart from the
     /// other journalled operations so a request ID can never collide with one.
     pub fn owner_prompt_key(request_id: &str) -> String {
-        format!("owner-prompt:{request_id}")
+        format!("{OWNER_PROMPT_PREFIX}{request_id}")
     }
 
     /// Send one owner prompt to a remote run's pane. The spoke journals the

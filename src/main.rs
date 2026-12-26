@@ -384,6 +384,7 @@ async fn main() -> Result<()> {
                 None => drover::spoke::default_dir()?,
             };
             let state_lock = drover::spoke::Spoke::lock_state(&dir)?;
+            drover::log::init_spoke(&dir);
             let socket = socket.unwrap_or_else(|| dir.join("spoke.sock"));
             let listener = daemon::bind_spoke(&socket)?;
             let herdr = HerdrClient::new(herdr_bin, herdr_session.trim());
@@ -510,6 +511,8 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("binding {listen}"))?;
             let token = load_or_create_token(&state::auth_token_path(&state_dir))?;
+            // Before the store opens, so the recovery changes it saves are logged.
+            drover::log::init(&state_dir);
             let store = state::Store::open_full(
                 state::state_path(&state_dir),
                 registry,

@@ -1479,6 +1479,99 @@ pub(crate) fn watch_health_log_events<'a>(
     events
 }
 
+/// Run lifecycle steps in a saved change, each with its run ID and, where a
+/// request caused it, that request's ID. Codes are fixed names only.
+pub(crate) fn run_log_events<'a>(
+    old: &StateData,
+    new: &'a StateData,
+) -> Vec<crate::log::Event<'a>> {
+    use crate::log::{Event, Level};
+    use crate::run_controls::{Action, Outcome};
+    use crate::state::RunStatus;
+    let before: std::collections::HashMap<&str, &crate::state::Run> =
+        old.runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut events = Vec::new();
+    for run in &new.runs {
+        let previous = before.get(run.id.as_str());
+        let mut push = |name, code: Option<&'static str>, action: Option<&'a str>| {
+            let level = if code == Some("failed") {
+                Level::Warn
+            } else {
+                Level::Info
+            };
+            let mut event = Event::new(level, name).run(&run.id).host(&run.host);
+            if let Some(code) = code {
+                event = event.code(code);
+            }
+            if let Some(action) = action {
+                event = event.action(action);
+            }
+            events.push(event);
+        };
+        // What started the run: its workflow or source request, or the Launch
+        // again on its predecessor.
+        let launch_action = run
+            .workflow_request_id
+            .as_deref()
+            .or(run.source_request_id.as_deref())
+            .or_else(|| {
+                let predecessor = run.predecessor_run_id.as_deref()?;
+                new.runs
+                    .iter()
+                    .find(|r| r.id == predecessor)?
+                    .continuations
+                    .iter()
+                    .rev()
+                    .find(|a| a.preview.action == crate::continuation::Action::LaunchAgain)
+                    .map(|a| a.request_id.as_str())
+            });
+        match previous {
+            None => {
+                let name = if run.adopted {
+                    "run_adopted"
+                } else {
+                    "run_launched"
+                };
+                push(name, Some(run.status.code()), launch_action);
+            }
+            Some(previous) if previous.status != run.status => {
+                // Only a change into or out of Launching was asked for: by the
+                // latest resume, else by the launch.
+                let asked = [previous.status, run.status].contains(&RunStatus::Launching);
+                let cause = run
+                    .continuations
+                    .last()
+                    .map(|a| a.request_id.as_str())
+                    .or(launch_action);
+                push(
+                    "run_status",
+                    Some(run.status.code()),
+                    cause.filter(|_| asked),
+                );
+            }
+            Some(_) => {}
+        }
+        if previous.is_some_and(|p| p.archived_ms.is_none()) && run.archived_ms.is_some() {
+            push("run_archived", None, None);
+        }
+        if previous.is_some_and(|p| p.exited_ms.is_none()) && run.exited_ms.is_some() {
+            let exit = run.control_actions.iter().rev().find(|a| {
+                a.action == Action::Exit && (a.unsettled() || a.outcome == Outcome::Confirmed)
+            });
+            push("run_exited", None, exit.map(|a| a.request_id.as_str()));
+        }
+        let seen = previous.map_or(0, |p| p.continuations.len());
+        for attempt in run.continuations.iter().skip(seen) {
+            let code = match attempt.preview.action {
+                crate::continuation::Action::Resume => "resume",
+                crate::continuation::Action::LaunchAgain => "launch_again",
+            };
+            push("run_continued", Some(code), Some(&attempt.request_id));
+        }
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
