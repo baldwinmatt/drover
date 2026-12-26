@@ -11,6 +11,7 @@ mod launch;
 mod maps;
 mod priority_workflows;
 mod remote;
+mod snapshot;
 mod startup;
 mod workspaces;
 use remote::{cut_relays, launched_snapshot, remote, remote_launch, start_remote_hub, wait_host};

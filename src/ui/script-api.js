@@ -11,12 +11,14 @@ async function api(path, opts = {}) {
   // Only metadata is retained, before I/O; an in-flight write is unconfirmed too.
   if(attempt)trackMutation(attempt);
   let res;
-  try {res = await fetch('/api' + path, { credentials: 'same-origin', signal:AbortSignal.timeout(110000), ...opts, headers: opts.body ? { 'content-type': 'application/json' } : {} });}
+  try {res = await fetch('/api' + path, { credentials: 'same-origin', signal:AbortSignal.timeout(110000), ...opts, headers: {...opts.headers, ...(opts.body ? { 'content-type': 'application/json' } : {})} });}
   catch(error) {
     markMutationFailure(attempt,error);
     connectionFailed(!navigator.onLine || error.name === 'TypeError' ? 'browser' : 'hub', error.name === 'TypeError' && navigator.onLine);
     throw error;
   }
+  opts.onResponse?.(res);
+  if(res.status===304)return null;
   let body = null, bodyError = null;
   try { body = await res.json(); } catch(error) {bodyError=error;}
   if (res.status === 401 && path !== '/login') {

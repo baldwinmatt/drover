@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use crate::run_list::LARGEST_PAGE;
+
 const SCHEMA_VERSION: u8 = 1;
-const LARGEST_PAGE: usize = 200;
 
 #[derive(Deserialize)]
 struct Overview {

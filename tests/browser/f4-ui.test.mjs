@@ -40,7 +40,7 @@ try {
  await page.setRequestInterception(true);
  page.on('request',r=>{
   const url=new URL(r.url());requests.push(url.pathname+(url.search.includes('search=')?'?search':''));
-  if(failNext>0&&url.pathname==='/api/run-summaries/v1'){failNext--;return r.respond({status:400,contentType:'application/json',body:JSON.stringify({ok:false,error:'run source or cursor changed; restart pagination'})});}
+  if(failNext>0&&url.pathname==='/api/snapshot'){failNext--;return r.respond({status:400,contentType:'application/json',body:JSON.stringify({ok:false,error:'run source or cursor changed; restart pagination'})});}
   r.continue();
  });
  page.on('pageerror',e=>errors.push(String(e)));
@@ -50,9 +50,9 @@ try {
   const real=window.fetch;
   window.fetch=async(input,init)=>{
    const response=await real(input,init);
-   if(!/\/api\/run-summaries\/v1/.test(String(input?.url??input)))return response;
+   if(!/\/api\/snapshot/.test(String(input?.url??input))||response.status!==200)return response;
    const body=await response.clone().json();
-   for(const run of body.runs??[])if(run.id==='run_130')run.awaiting_owner='trust_folder';
+   for(const run of Object.values(body.runs??{}).flatMap(page=>page?.runs??[]))if(run.id==='run_130')run.awaiting_owner='trust_folder';
    return new Response(JSON.stringify(body),{status:response.status,headers:response.headers});
   };
   window.__banners=[];
@@ -80,7 +80,8 @@ try {
  await activate(page,'#rail .desktop-tree [data-sel="ws:w"]');await page.waitForSelector('[data-run="run_129"]');
 
  // #2: history references to runs outside the first page are fetched once, not every poll.
- const measure=async()=>{const a=requests.length;await new Promise(r=>setTimeout(r,6500));const slice=requests.slice(a);return {polls:slice.filter(p=>p==='/api/overview').length,summaries:slice.filter(p=>p==='/api/run-summaries/v1').length,linked:slice.filter(p=>/^\/api\/runs\/[^/]+\/summary\/v1$/.test(p)).length};};
+ const measure=async()=>{const a=requests.length;await new Promise(r=>setTimeout(r,6500));const slice=requests.slice(a);
+  return {polls:slice.filter(p=>p==='/api/snapshot').length,separate:slice.filter(p=>['/api/overview','/api/run-summaries/v1','/api/questions','/api/panes','/api/hosts','/api/artifacts','/api/planning','/api/settings'].includes(p)).length,linked:slice.filter(p=>/^\/api\/runs\/[^/]+\/summary\/v1$/.test(p)).length};};
  await page.waitForSelector('[data-workstream-history] [data-run-reference]',{timeout:5000});
  const linkedCost=await measure();
  assert(linkedCost.polls>=2,'no polls observed '+JSON.stringify(linkedCost));
@@ -90,7 +91,7 @@ try {
  while(await page.$('[data-load-more-runs]')){await activate(page,'[data-load-more-runs]');await new Promise(r=>setTimeout(r,400));}
  assert.equal(await page.$$eval('#detail [data-run]',e=>e.length)>=100,true);
  const cost=await measure();
- must(cost.summaries<=cost.polls*2,'each poll re-reads too many summary pages: '+JSON.stringify(cost));
+ must(cost.separate===0,'a poll read more than the snapshot: '+JSON.stringify(cost));
 
  // #4: a cursor error while polling reloads instead of claiming the hub is down.
  failNext=1;

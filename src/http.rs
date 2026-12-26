@@ -1,6 +1,8 @@
 //! Loopback HTTP service: serves the web UI and proxies owner actions to the
 //! hub daemon over its Unix socket. It holds no durable state of its own.
 
+mod snapshot;
+
 use crate::daemon::{call, Request};
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -118,6 +120,7 @@ fn build_router(
         .route("/service", get(service_status))
         .route("/service/restart", post(restart_service))
         .route("/settings", get(get_settings).post(save_settings))
+        .route("/snapshot", get(snapshot::snapshot))
         .route("/overview", get(overview))
         .route("/planning", get(planning))
         .route("/projects/:id/default-workstream", post(default_workstream))
@@ -531,12 +534,16 @@ async fn forward(app: &App, req: Request) -> Response {
     match call(&app.socket, &req).await {
         Ok(v) if v.get("ok") == Some(&Value::Bool(true)) => Json(v).into_response(),
         Ok(v) => (StatusCode::BAD_REQUEST, Json(v)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"ok": false, "error": format!("{e:#}")})),
-        )
-            .into_response(),
+        Err(e) => unreachable_hub(e),
     }
+}
+
+fn unreachable_hub(error: anyhow::Error) -> Response {
+    (StatusCode::BAD_GATEWAY, Json(error_body(&error))).into_response()
+}
+
+fn error_body(error: &anyhow::Error) -> Value {
+    json!({"ok": false, "error": format!("{error:#}")})
 }
 
 #[derive(Deserialize)]
@@ -1888,6 +1895,7 @@ async fn run_summaries(State(app): State<Shared>, Query(q): Query<RunPageQuery>)
                 host: q.host,
                 map_id: q.map_id,
                 search: q.search,
+                ids: Vec::new(),
             },
             cursor: q.cursor,
             limit: q.limit,

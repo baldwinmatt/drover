@@ -159,6 +159,11 @@ impl From<crate::daemon::RunView> for RunSummary {
     }
 }
 
+/// Runs in a page when the reader names no limit.
+pub(crate) const DEFAULT_PAGE: usize = 50;
+/// The most runs one page may hold.
+pub(crate) const LARGEST_PAGE: usize = 200;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunFilter {
     #[serde(default)]
@@ -167,10 +172,15 @@ pub struct RunFilter {
     pub host: Option<String>,
     pub map_id: Option<String>,
     pub search: Option<String>,
+    /// Only these runs, unless empty. An unknown ID selects nothing.
+    // Skipped when empty so that cursors issued without it stay valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
 }
 impl RunFilter {
     fn matches(&self, run: &Run) -> bool {
-        self.workstream_id.as_ref().is_none_or(|id| &run.workstream_id==id)
+        (self.ids.is_empty() || self.ids.contains(&run.id))
+        && self.workstream_id.as_ref().is_none_or(|id| &run.workstream_id==id)
         && self.host.as_ref().is_none_or(|id| &run.host==id)
         && self.map_id.as_ref().is_none_or(|id| run.source_preview.as_ref().is_some_and(|p| matches!(&p.source,crate::planning::RunSource::Map {map_id,..} if map_id==id)))
     }
@@ -202,9 +212,9 @@ pub(crate) fn select(
     search_matches: Option<&std::collections::HashSet<String>>,
     attention: Option<&std::collections::HashSet<String>>,
 ) -> anyhow::Result<Selection> {
-    let limit = limit.unwrap_or(50);
+    let limit = limit.unwrap_or(DEFAULT_PAGE);
     anyhow::ensure!(
-        (1..=200).contains(&limit),
+        (1..=LARGEST_PAGE).contains(&limit),
         "run page limit must be between 1 and 200"
     );
     let cursor: Option<Cursor> = cursor
@@ -294,6 +304,16 @@ mod tests {
             s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
         }
         s.data.runs.clone()
+    }
+    #[test]
+    fn named_ids_select_only_the_runs_that_exist() {
+        let runs = runs(3);
+        let filter = RunFilter {
+            ids: vec![runs[1].id.clone(), "run_missing".into()],
+            ..Default::default()
+        };
+        let page = select(&runs, None, None, &filter, None, None).unwrap();
+        assert_eq!((page.indices, page.total), (vec![1], 1));
     }
     #[test]
     fn a_long_search_still_pages() {

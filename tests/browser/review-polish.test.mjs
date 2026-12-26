@@ -54,7 +54,7 @@ try {
  await set('[data-key="launch:wa:workstream"]','wb');await preview('Cross-workstream accepted task');
  let accepted=null,confirmationPosts=0;const heldLaunches=[];let holdPlainLaunch=false,holdOverview=false,heldOverview=null;
  await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
-  if(holdOverview && new URL(request.url()).pathname==='/api/overview') {
+  if(holdOverview && new URL(request.url()).pathname==='/api/snapshot') {
    holdOverview=false;const cookies=await a.cookies();const response=await fetch(request.url(),{headers:{Cookie:cookies.map(c=>c.name+'='+c.value).join(';')}});
    heldOverview={request,body:await response.text()};return;
   }
