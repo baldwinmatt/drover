@@ -40,7 +40,7 @@ impl Hub {
         group: u32,
     ) -> Result<Option<String>> {
         // Every Claude Code session asks; only a tracked pane costs Herdr calls.
-        if self.claude_runs(pane_id).is_empty() {
+        if pid != group || self.claude_runs(pane_id).is_empty() {
             return Ok(None);
         }
         let foreground = self
@@ -48,7 +48,7 @@ impl Hub {
             .foreground_group(pane_id)
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        if pid != group || foreground != Some(group) {
+        if foreground != Some(group) {
             return Ok(None);
         }
         let panes = self.host_panes(LOCAL_HOST).await;

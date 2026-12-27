@@ -1,4 +1,5 @@
 use super::*;
+use crate::doctor::RunResult;
 use std::sync::Mutex;
 
 /// Stands in for `claude mcp`: records each call and writes the entry it adds.
@@ -99,7 +100,7 @@ async fn a_dry_run_or_a_failed_add_leaves_the_settings_alone() {
     let (calls, err) = rig.fix(true, false).await;
     assert!(calls.is_empty() && err.contains("would run") && err.contains("would add"));
     let (_, err) = rig.fix(false, true).await;
-    assert!(err.contains("FAILED"), "{err}");
+    assert!(err.contains("failed (exit 1)"), "{err}");
     assert!(!rig.standing.settings.exists());
 }
 

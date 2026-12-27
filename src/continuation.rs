@@ -428,16 +428,13 @@ fn validate_request(id: &str) -> Result<()> {
 impl Run {
     /// Production caller has verified the new native binding before committing this boundary.
     pub(crate) fn confirm_resumed(&mut self, at: u64) {
-        self.completed_ms = None;
+        self.begin_process(at);
         self.reported_status = None;
         self.reported_ms = None;
-        self.completion_outcome = None;
-        self.completion_identity = None;
         self.continuations
             .last_mut()
             .expect("verified Resume attempt")
             .confirmed_ms = Some(at);
-        self.auto_close.resumed(at);
     }
 }
 

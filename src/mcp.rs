@@ -53,6 +53,18 @@ const STANDING_GUIDANCE: &str = concat!(
     tool_guidance!()
 );
 
+/// The hub's reply, or its refusal as an error.
+fn accepted(reply: Value) -> Result<Value> {
+    anyhow::ensure!(
+        reply["ok"] == true,
+        "{}",
+        reply["error"]
+            .as_str()
+            .unwrap_or("the Drover hub refused the request")
+    );
+    Ok(reply)
+}
+
 struct Bridge {
     socket: PathBuf,
     run: String,
@@ -167,14 +179,7 @@ impl Standing {
         )
         .await
         .context("the Drover hub did not answer")??;
-        anyhow::ensure!(
-            reply["ok"] == true,
-            "{}",
-            reply["error"]
-                .as_str()
-                .unwrap_or("the Drover hub refused the request")
-        );
-        Ok(reply["run_id"].as_str().map(str::to_string))
+        Ok(accepted(reply)?["run_id"].as_str().map(str::to_string))
     }
 
     /// Tell the client to list again whenever the pane becomes tracked or stops
@@ -205,7 +210,7 @@ impl Standing {
 /// Which run a session's tool calls act on.
 enum Session {
     Run(Arc<Bridge>),
-    Standing(Box<Standing>),
+    Standing(Arc<Standing>),
 }
 
 impl Session {
@@ -283,16 +288,7 @@ impl Bridge {
         } else {
             call(&self.socket, &req).await?
         };
-        if v.get("ok") == Some(&Value::Bool(true)) {
-            Ok(v)
-        } else {
-            anyhow::bail!(
-                "{}",
-                v.get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the Drover hub refused the request")
-            )
-        }
+        accepted(v)
     }
 
     fn artifact_request(&self, args: &Value) -> Result<Request> {
@@ -630,10 +626,9 @@ async fn handle(session: Arc<Session>, out: Out, msg: Value, sending: &AtomicBoo
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let bridge = session.bridge().await;
-            let outcome = match &bridge {
-                Ok(bridge) => bridge.tool(name, &args).await,
-                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            let (outcome, bridge) = match session.bridge().await {
+                Ok(bridge) => (bridge.tool(name, &args).await, Some(bridge)),
+                Err(e) => (Err(e), None),
             };
             let (text, is_error, delivered) = match outcome {
                 Ok((t, q)) => (t, false, q),
@@ -643,7 +638,7 @@ async fn handle(session: Arc<Session>, out: Out, msg: Value, sending: &AtomicBoo
                 "content": [{"type": "text", "text": text}], "isError": is_error}});
             // Confirm delivery only once the result is on its way to the agent.
             if send(&out, &reply, Some(sending)).await.is_ok() {
-                let Ok(bridge) = bridge else { return };
+                let Some(bridge) = bridge else { return };
                 for q in delivered.unwrap_or_default() {
                     let _ = bridge
                         .daemon(Request::AckDelivery {
@@ -740,7 +735,7 @@ pub async fn serve_standing(socket: &Path) -> Result<()> {
         hello,
         listed: AtomicBool::new(false),
     };
-    serve_session(Session::Standing(Box::new(standing)), None).await
+    serve_session(Session::Standing(Arc::new(standing)), None).await
 }
 
 async fn serve_session(session: Session, startup: Option<StandingHello>) -> Result<()> {
@@ -763,11 +758,9 @@ async fn serve_session(session: Session, startup: Option<StandingHello>) -> Resu
         if background.0.is_none() && method == Some("notifications/initialized") {
             if let Session::Standing(standing) = &*session {
                 if standing.hello.is_some() {
-                    let (session, out) = (session.clone(), out.clone());
+                    let (standing, out) = (standing.clone(), out.clone());
                     background.0 = Some(tokio::spawn(async move {
-                        if let Session::Standing(standing) = &*session {
-                            standing.announce_changes(&out).await;
-                        }
+                        standing.announce_changes(&out).await;
                     }));
                 }
             }
@@ -1792,7 +1785,7 @@ mod tests {
     }
 
     fn standing(socket: PathBuf, hello: Option<StandingHello>) -> Session {
-        Session::Standing(Box::new(Standing {
+        Session::Standing(Arc::new(Standing {
             socket,
             hello,
             listed: AtomicBool::new(false),

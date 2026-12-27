@@ -163,7 +163,7 @@ pub fn state_dir_env() -> Option<PathBuf> {
 }
 
 /// The home directory: `HOME` when it is absolute, else the passwd entry.
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         if home.is_absolute() {
             return home;

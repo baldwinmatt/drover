@@ -321,7 +321,7 @@ pub struct ExitClosure {
 pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_closure: Option<ExitClosure>,
-    /// When an exited run was last reopened; an earlier Exit no longer closes it.
+    /// When an exited run was last reopened or resumed; an earlier Exit no longer closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopened_ms: Option<u64>,
     #[serde(default)]
@@ -546,15 +546,20 @@ impl Run {
                 && self.reopened_ms.is_none_or(|reopened| a.at_ms > reopened)
         })
     }
-    /// The exited conversation is running again. Its completion belonged to the
-    /// process that exited; the last report stays.
+    /// The exited conversation is running again outside Drover; the last report stays.
     pub fn reopen_exited(&mut self) {
-        self.reopened_ms = Some(now_ms());
         self.exited_ms = None;
+        self.begin_process(now_ms());
+    }
+    /// A new process carries the conversation from `at`: the exit, completion
+    /// and auto-close state of the previous one no longer apply.
+    pub(crate) fn begin_process(&mut self, at: u64) {
+        self.reopened_ms = Some(at);
         self.exit_closure = None;
         self.completed_ms = None;
         self.completion_outcome = None;
         self.completion_identity = None;
+        self.auto_close.resumed(at);
     }
     /// A sent Exit has waited past the verification window without a verified exit.
     pub fn exit_unconfirmed(&self, now_ms: u64) -> bool {

@@ -1,7 +1,7 @@
 //! The standing MCP entry (ADR 0012): `drover` in Claude Code's user
 //! configuration, plus the permission rule that lets its tools run unprompted.
 
-use super::{result, shell_quote, Check, FixRunner, Options, Outcome, RunResult};
+use super::{result, shell_quote, Check, FixRunner, Options, Outcome};
 use anyhow::{Context, Result};
 use serde_json::{value::RawValue, Value};
 use std::{
@@ -42,9 +42,7 @@ impl Standing {
             crate::paths::Layout::resolve(o.state_dir.clone(), crate::paths::state_dir_env())
                 .socket()
         });
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute())?;
+        let home = crate::paths::home_dir();
         let (config, settings) = match std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
             Some(dir) => (dir.join(".claude.json"), dir.join("settings.json")),
             None => (
@@ -142,6 +140,7 @@ impl Standing {
             }
             Err(error) => result(ENTRY_CHECK, Outcome::Warn, format!("{error:#}"), method, None),
         };
+        let permission = crate::mcp::tool_permission();
         let rule = match self.rule_present() {
             Ok(true) => result(
                 RULE_CHECK,
@@ -163,7 +162,7 @@ impl Standing {
                 );
                 check.guidance = Some(format!(
                     "Run drover doctor --fix, or add {} to permissions.allow in {}",
-                    crate::mcp::tool_permission(),
+                    permission,
                     self.settings.display()
                 ));
                 check
@@ -201,37 +200,22 @@ impl Standing {
                 continue;
             }
             let _ = writeln!(err, "$ {}", command_line(args));
-            match runner.run("claude", args, ADD_TIMEOUT).await {
-                RunResult::Exited { code: Some(0), .. } => {}
-                RunResult::SpawnFailed(error) => {
-                    let _ = writeln!(err, "  skipped, claude could not be run: {error}");
-                    return;
-                }
-                failed => {
-                    let _ = writeln!(err, "  FAILED: {failed:?}");
-                    return;
-                }
+            let ran = runner.run("claude", args, ADD_TIMEOUT).await;
+            if !super::report(err, ADD_TIMEOUT, &ran) {
+                return;
             }
         }
+        let permission = crate::mcp::tool_permission();
+        let target = format!("permissions.allow in {}", self.settings.display());
         match self.rule_present() {
             Ok(true) => {}
             Ok(false) if dry_run => {
-                let _ = writeln!(
-                    err,
-                    "would add {} to permissions.allow in {}",
-                    crate::mcp::tool_permission(),
-                    self.settings.display()
-                );
+                let _ = writeln!(err, "would add {permission} to {target}");
             }
             Ok(false) if self.entry().is_ok_and(|entry| entry == Entry::Current) => {
-                match allow(&self.settings, &crate::mcp::tool_permission()) {
+                match allow(&self.settings, &permission) {
                     Ok(()) => {
-                        let _ = writeln!(
-                            err,
-                            "added {} to permissions.allow in {}",
-                            crate::mcp::tool_permission(),
-                            self.settings.display()
-                        );
+                        let _ = writeln!(err, "added {permission} to {target}");
                     }
                     Err(error) => {
                         let _ = writeln!(err, "  FAILED: {error:#}");
