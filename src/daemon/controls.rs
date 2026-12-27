@@ -552,6 +552,9 @@ impl Hub {
             text.len() <= MAX_PANE_TEXT_BYTES && keys.len() <= MAX_PANE_KEYS,
             "too much input at once; send it in smaller pieces"
         );
+        // Checked before waiting as well: delivery holds the lock while it
+        // types, and input queued behind it would land on what it produced.
+        self.require_no_delivery(run_id)?;
         let _guard = self.interactions.lock().await;
         let run = self.recorded_run(run_id)?;
         if run.host != LOCAL_HOST {
@@ -562,28 +565,32 @@ impl Hub {
             "refused: the run is archived or its agent exited ({})",
             run.id
         );
-        if let Some(hold) = self.store.lock().unwrap().data.typing_hold(&run.id) {
-            anyhow::bail!("{}; try again when it finishes", hold.reason());
-        }
-        // The raw snapshot, as for other input: the screen view may stand in
-        // for an agent Herdr no longer reports, but typing must not.
+        self.require_no_delivery(&run.id)?;
+        // Not `verify_now`: it may restore an agent Herdr no longer reports,
+        // which is enough to show a pane but not to type into one.
         let panes = self
             .host_panes(&run.host)
             .await
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
-        let verification = verify(&run, &panes, &self.endpoint_for_run(&run)?.session());
-        anyhow::ensure!(
-            verification.state == VerificationState::Verified,
-            "refused: {} ({})",
-            verification.reason,
-            run.id
-        );
+        let endpoint = self.endpoint_for_run(&run)?;
+        ensure_verified(&run, &verify(&run, &panes, &endpoint.session()))?;
         anyhow::ensure!(
             pane_identity(&run, &panes) == identity,
             "refused: the pane or conversation changed ({})",
             run.id
         );
         let pane = run.pane_id.as_deref().unwrap_or_default();
+        let in_foreground = self
+            .herdr
+            .cli_in_foreground(pane, &run.cli)
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr could not inspect the pane: {}", e.message))?;
+        anyhow::ensure!(
+            in_foreground,
+            "refused: the agent CLI is not in the pane's foreground ({})",
+            run.id
+        );
+        self.validate_recorded_endpoint(&self.store.lock().unwrap().data, &run)?;
         if !text.is_empty() {
             self.herdr
                 .send_text(pane, text)
@@ -600,14 +607,16 @@ impl Hub {
         Ok(())
     }
 
+    fn require_no_delivery(&self, run_id: &str) -> Result<()> {
+        if let Some(hold) = self.store.lock().unwrap().data.typing_hold(run_id) {
+            anyhow::bail!("{}; try again when it finishes", hold.reason());
+        }
+        Ok(())
+    }
+
     async fn verified_identity(&self, run: &Run) -> Result<String> {
         let (verification, panes) = self.verify_now(run).await?;
-        anyhow::ensure!(
-            verification.state == VerificationState::Verified,
-            "refused: {} ({})",
-            verification.reason,
-            run.id
-        );
+        ensure_verified(run, &verification)?;
         Ok(pane_identity(run, &panes))
     }
 
@@ -621,6 +630,16 @@ impl Hub {
         let verification = verify(run, &frame, &self.endpoint_for_run(run)?.session());
         Ok((verification, panes))
     }
+}
+
+fn ensure_verified(run: &Run, verification: &Verification) -> Result<()> {
+    anyhow::ensure!(
+        verification.state == VerificationState::Verified,
+        "refused: {} ({})",
+        verification.reason,
+        run.id
+    );
+    Ok(())
 }
 
 /// What the run's pane holds now: pane, terminal and conversation. The live

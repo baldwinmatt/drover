@@ -407,9 +407,31 @@ impl HerdrClient {
     /// unless it carries them. Unlike a resize or a control session, this
     /// leaves the pane's size and attached clients alone.
     pub async fn send_text(&self, pane: &str, text: &str) -> Result<(), HerdrError> {
-        self.exec(&["pane", "send-text", pane, text], self.timeout)
-            .await
-            .map(|_| ())
+        // Herdr 0.9.5 reads text such as `--session=x` as its own flag, so a
+        // leading pair of dashes is never sent in one argument.
+        let split = if text.starts_with("--") { 1 } else { 0 };
+        for part in [&text[..split], &text[split..]] {
+            if !part.is_empty() {
+                self.exec(&["pane", "send-text", pane, part], self.timeout)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `cli` is among the processes reading `pane`'s terminal. Herdr
+    /// keeps naming a suspended agent in its pane while a shell holds the
+    /// foreground, so its snapshot alone does not show who would get input.
+    pub async fn cli_in_foreground(&self, pane: &str, cli: &str) -> Result<bool, HerdrError> {
+        let out = self
+            .exec(&["pane", "process-info", "--pane", pane], self.timeout)
+            .await?;
+        let reply: serde_json::Value = serde_json::from_slice(&out)
+            .map_err(|e| HerdrError::new("bad_output", e.to_string()))?;
+        let processes = reply["result"]["process_info"]["foreground_processes"]
+            .as_array()
+            .ok_or_else(|| HerdrError::new("bad_output", "no foreground processes"))?;
+        Ok(processes.iter().any(|process| runs_cli(process, cli)))
     }
 
     /// Focus the agent in `pane` in the Herdr UI.
@@ -575,6 +597,18 @@ pub fn launch_line_len(kind: &str, agent_args: &[String]) -> usize {
         }
     };
     kind.len() + agent_args.iter().map(|a| 1 + quoted(a)).sum::<usize>() + 1
+}
+
+/// A CLI is named by its program, or by the script a Node launcher runs.
+fn runs_cli(process: &serde_json::Value, cli: &str) -> bool {
+    let program = |value: &serde_json::Value| {
+        let path = std::path::Path::new(value.as_str()?);
+        path.file_name()?.to_str().map(str::to_owned)
+    };
+    let is_cli = |value| program(value).as_deref() == Some(cli);
+    is_cli(&process["argv0"])
+        || is_cli(&process["name"])
+        || (program(&process["argv0"]).as_deref() == Some("node") && is_cli(&process["argv"][1]))
 }
 
 /// True when `screen` shows Claude Code's "trust this folder" dialog.
@@ -1118,6 +1152,18 @@ exit 1
         assert_eq!(t.pane_id, "w1:p4");
         assert_eq!(t.terminal_id.as_deref(), Some("term_q"));
         assert!(find_tab_pane(raw, "claude run_y").is_none());
+    }
+
+    #[test]
+    fn only_the_runs_cli_counts_as_reading_the_pane() {
+        let process = |argv0: &str, name: &str, script: &str| serde_json::json!({"argv0": argv0, "name": name, "argv": [argv0, script]});
+        assert!(runs_cli(&process("claude", "2.1.358", ""), "claude"));
+        assert!(runs_cli(
+            &process("/usr/bin/node", "node", "/opt/bin/codex"),
+            "codex"
+        ));
+        assert!(!runs_cli(&process("-zsh", "zsh", ""), "claude"));
+        assert!(!runs_cli(&process("vim", "vim", "claude"), "claude"));
     }
 
     #[test]
