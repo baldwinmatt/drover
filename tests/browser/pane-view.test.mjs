@@ -13,7 +13,7 @@ import {authTokenPath,stateFile} from './tiers.mjs';
 import {freePort,tempDir} from './fixture.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls'),panes=join(dir,'panes');
+const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls'),panes=join(dir,'panes'),suspended=join(dir,'suspended');
 const snapshot=session=>writeFileSync(panes,JSON.stringify({result:{snapshot:{panes:[{pane_id:'w1:p1',terminal_id:'term_a',workspace_id:'w1',tab_id:'w1:t1',focused:true,agent_status:'blocked'},{pane_id:'w1:p2',terminal_id:'term_b',workspace_id:'w1',tab_id:'w1:t1',focused:false,agent_status:'idle'}],agents:[{pane_id:'w1:p1',agent:'claude',agent_session:{kind:'id',value:session}}]}}}));
 snapshot('sess-1');
 const port=await freePort();
@@ -24,7 +24,7 @@ const run=(id,pane,terminal,extra={})=>({id,workstream_id:'w',cli:'claude',cwd:d
 writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Panes'}],workstreams:[{id:'w',project_id:'p',name:'View'}],runs:[run('live','w1:p1','term_a'),run('replaced','w1:p2','term_b'),run('remote','w1:p1','term_a',{host:'elsewhere'}),run('unpinned','w1:p1','term_a',{agent_session:undefined})]}));
 let hub,browser;
 try {
- hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_SCREEN:screen,FAKE_HERDR_LOG:log,FAKE_HERDR_PANES:panes}});
+ hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_SCREEN:screen,FAKE_HERDR_LOG:log,FAKE_HERDR_PANES:panes,FAKE_HERDR_SUSPENDED:suspended}});
  const base=`http://127.0.0.1:${port}`;
  for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(base+'/api/session')).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  assert.equal((await fetch(base+'/api/runs/live/screen')).status,401,'the screen needs a session');
@@ -70,15 +70,18 @@ try {
 
  // Input reaches only the verified pane, under the identity the screen was read with.
  const sends=()=>readFileSync(log,'utf8').split('\ndemo ').filter(l=>/^(pane send-text|agent send-keys) /.test(l)).map(l=>l.trimEnd());
- const sent=async expected=>{for(let i=0;sends().length<expected.length&&i<100;i++)await pause(100);assert.deepEqual(sends().splice(0),expected);writeFileSync(log,'\n');};
+ const sent=async expected=>{for(let i=0;sends().length<expected.length&&i<100;i++)await pause(100);assert.deepEqual(sends(),expected);writeFileSync(log,'\n');};
  const input=(id,body)=>page.evaluate(async(id,body)=>{const r=await fetch('/api/runs/'+id+'/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,...await r.json().catch(()=>({}))};},id,body);
  writeFileSync(log,'\n');
  const {identity}=await read('live');
  assert.equal((await fetch(base+'/api/runs/live/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({identity,text:'x'})})).status,401,'typing needs a session');
  assert.equal((await input('live',{identity,text:'--help',keys:['enter']})).status,200);
- await sent(['pane send-text w1:p1 --help','agent send-keys w1:p1 enter']);
+ await sent(['pane send-text w1:p1 -','pane send-text w1:p1 -help','agent send-keys w1:p1 enter']);
  for(const [id,body,reason] of [['live',{identity:'stale',text:'x'},'pane or conversation changed'],['replaced',{identity,text:'x'},'agent exited'],['remote',{identity,text:'x'},'remote pane'],['live',{identity,text:'x'.repeat(20000)},'too much input']]) {const refused=await input(id,body);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);}
  await sent([]);
+ writeFileSync(suspended,'');
+ const backgrounded=await input('live',{identity,text:'rm -r .',keys:['enter']});assert(backgrounded.error.includes('not in the pane\'s foreground'),backgrounded.error);await sent([]);rmSync(suspended);
+ assert.equal((await input('live',{identity,text:'--session=x'})).status,200);await sent(['pane send-text w1:p1 -','pane send-text w1:p1 -session=x']);
 
  await page.setViewport({width:1200,height:900});
  await page.evaluate(()=>go('run:live'));await page.waitForSelector('[data-show-screen="live"]');await activate(page,'[data-show-screen="live"]');await page.waitForSelector('[data-start-input]');
@@ -88,6 +91,7 @@ try {
 
  // Keys typed on the screen go to the pane, not to the page's shortcuts.
  for(const key of ['y','j','/','Enter','Escape','ArrowDown','Home'])await page.keyboard.press(key);
+ await page.keyboard.down('Control');await page.keyboard.press('z');await page.keyboard.up('Control');
  await page.keyboard.down('Shift');await page.keyboard.press('Tab');await page.keyboard.up('Shift');
  await page.keyboard.down('Control');await page.keyboard.press('c');await page.keyboard.up('Control');
  const typed=()=>sends().map(l=>l.replace(/^(pane send-text|agent send-keys) w1:p1 /,(_,kind)=>kind==='pane send-text'?'text:':'keys:'));
@@ -97,7 +101,8 @@ try {
  assert.equal(await page.evaluate(()=>sel),'run:live');
  assert(await page.evaluate(()=>document.activeElement.matches('#detail .screen')));
  writeFileSync(log,'\n');
- await page.$eval('#detail .screen',e=>{const data=new DataTransfer();data.setData('text/plain','one\r\ntwo\x1b[201~');e.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});
+ // A paste targets whatever was clicked, here a coloured span inside the screen.
+ await page.$eval('#detail .screen',e=>{const data=new DataTransfer();data.setData('text/plain','one\r\ntwo\x1b[201~');(e.querySelector('span')??e).dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});
  await sent(['pane send-text w1:p1 \x1b[200~one\ntwo[201~\x1b[201~']);
  await page.keyboard.down('Shift');await page.keyboard.press('Escape');await page.keyboard.up('Shift');
  assert(await page.evaluate(()=>!document.activeElement.matches('#detail .screen')),'Shift+Esc releases the keyboard');
@@ -115,7 +120,9 @@ try {
  // Another conversation in the pane turns input off, and nothing more is sent.
  snapshot('sess-2');await page.waitForFunction(()=>!document.querySelector('[data-screen-form]'));
  assert(await page.$eval('#detail .pane-screen',e=>e.textContent.includes('Input is off')));
- await page.$eval('#detail .pane-screen',e=>e.querySelector('[tabindex]')?.focus());await page.keyboard.press('y');await sent([]);
+ // Keys still being typed do not drive the page.
+ for(const key of ['y','j','Escape','Enter'])await page.keyboard.press(key);
+ assert.equal(await page.evaluate(()=>sel),'run:live');assert.equal(await page.evaluate(()=>m),'detail');await sent([]);
  snapshot('sess-1');
 
  // A run that recorded no conversation still stops when the live one changes.
