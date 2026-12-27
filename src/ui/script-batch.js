@@ -118,7 +118,7 @@ async function runBatch() {
    if(row.state!=='checking')continue;
    row.state='starting';row.detail='';persistBatch(rec);render();
    try {const result=await post('/source-launches',{request_id:row.request_id,expected:fresh});validateLaunchStatus(result);if(!result.run)throw Error('The launch response was incomplete');[row.state,row.detail]=batchRunState(result.run);row.run_id=result.run.id;if(row.state==='unknown outcome')stop=true;}
-   catch(e) {if(e.message==='not authenticated'){row.state='failed';row.detail='Authentication was lost; nothing was launched for this row';stop=true;}else if(e.definitive){row.state='failed';row.detail=e.message;}else{row.state='unknown outcome';row.detail='Check this request before launching the ticket again';stop=true;}}
+   catch(e) {if(e.definitive){const signedOut=e.message==='not authenticated';row.state='failed';row.detail=signedOut?'Authentication was lost; nothing was launched for this row':e.message;stop||=signedOut;}else{row.state='unknown outcome';row.detail='Check this request before launching the ticket again';stop=true;}}
    persistBatch(rec);render();
   }
  } finally {clearInterval(beat);dispatchRun=null;await refresh(true);render();}
