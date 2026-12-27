@@ -94,9 +94,8 @@ try {
   await setValue(page, 'select[data-key="host"]', 'linux');
   await setValue(page, 'input[placeholder^="Absolute working"]', dir);
   await click('Launch agent');
-  await page.waitForSelector('#detail .item[data-run]', { visible: true });
-  const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
-  await clickStable(page, `#detail .item[data-run="${runId}"]`);
+  await page.waitForFunction(()=>sel.startsWith('run:'));
+  const runId = await page.evaluate(() => sel.slice(4));
   await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
   await eventually(async () => assert.match(await page.$eval('#detail', e => e.innerText), /host linux/));
   await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });

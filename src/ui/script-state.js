@@ -268,6 +268,7 @@ try {
 } catch {}
 window.addEventListener('storage',event=>{if(event.key===null || event.key.startsWith(pendingPrefix)) render();});
 function clearLaunchDrafts(origin) {for(const key of Object.keys(drafts)) if(key.startsWith('launch:'+origin+':')) delete drafts[key];}
+function clearDirectLaunchDrafts(ws) {for(const key of Object.keys(drafts)) if(key.startsWith('direct:'+ws+':') || key.startsWith('direct:'+ws+'|') || key==='launch-kind:'+ws || key==='direct-prompt:'+ws) delete drafts[key];}
 function settleAcceptedWorkflow(requestId) {
   // Only the still-pending intent owns the old draft. A late accepted reply
   // must not clear a new draft entered after another reader settled it.

@@ -124,10 +124,9 @@ try {
   // Launch: the run appears, then reaches running.
   await page.type(cwdInput, dir);
   await click('Launch agent');
-  await page.waitForSelector('#detail .item[data-run]', { visible: true });
-  const runId = await page.$eval('#detail .item[data-run]', r => r.dataset.run);
+  await page.waitForFunction(()=>sel.startsWith('run:'));
+  const runId = await page.evaluate(() => sel.slice(4));
   assert.match(runId, /^run_[0-9a-f]{12}$/);
-  await clickStable(page, `#detail .item[data-run="${runId}"]`);
   await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
   const head = await page.$eval('#detail', e => e.innerText);
   assert.match(head, /feat[\s\S]*claude[\s\S]*Claude Code is ready/);

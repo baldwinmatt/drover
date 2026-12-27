@@ -51,9 +51,11 @@ try {
  await setValue(page,field('w2','host'),'');await open('w1');await setValue(page,field('w1','host'),'local');assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),dirOwner,'returning to Local restores its explicit draft');
  await page.evaluate(()=>refresh(true));assert.equal(await page.$eval(field('w1','cwd'),e=>e.value),dirOwner,'refresh keeps the draft');
  // 3. Beta with a blank checkout launches in Beta's checkout, not Alpha's.
- await open('w2');await setValue(page,field('w2','cwd'),'');
+ await open('w2');await setValue(page,field('w2','cwd'),'');await setValue(page,'[data-launch="w2"] [data-key="direct-prompt:w2"]','Beta task');
  const beta=await submit('w2');assert.equal(beta.body.cwd,'');
  const accepted=await settle(beta.result);assert.equal(accepted.ok,true,JSON.stringify(accepted));assert.equal(accepted.run.cwd,dirB);
+ await page.waitForFunction(id=>sel==='run:'+id,{},accepted.run.id);
+ await open('w2');assert.equal(await page.$eval('[data-launch="w2"] [data-key="direct-prompt:w2"]',e=>e.value),'','an accepted launch leaves a blank form');assert.equal(await page.$eval(field('w2','host'),e=>e.value),'');
  // 4. Missing setting: specific refusal, never another project's checkout.
  await open('w3');
  const missing=await submit('w3');assert.equal(missing.result.ok,false);assert.match(missing.result.error,/checkout is missing for host local/);assert(!missing.result.error.includes(dirA)&&!missing.result.error.includes(dirB));
