@@ -234,11 +234,15 @@ fn natural(text: &str) -> SortValue {
     SortValue::Text(parts)
 }
 
-/// The State column's wording, mirroring `STATUS` in `src/ui/script-state.js`.
-fn state_label(run: &Run) -> &'static str {
-    match run.status {
-        _ if run.exited_ms.is_some() => "Exited",
-        RunStatus::Launching if run.awaiting_owner.is_some() => "Waiting for owner",
+/// A run's state in words, mirroring `STATUS` in `src/ui/script-state.js`.
+pub(crate) fn status_label(
+    status: RunStatus,
+    exited_ms: Option<u64>,
+    awaiting_owner: bool,
+) -> &'static str {
+    match status {
+        _ if exited_ms.is_some() => "Exited",
+        RunStatus::Launching if awaiting_owner => "Waiting for owner",
         RunStatus::Launching => "Launching",
         RunStatus::Running => "Running",
         RunStatus::Failed => "Failed",
@@ -264,7 +268,11 @@ pub(crate) fn sort_values(data: &StateData, column: SortColumn) -> HashMap<&str,
                     natural(&projects.get(workstream?.project_id.as_str())?.name)
                 }
                 SortColumn::Workstream => natural(&workstream?.name),
-                SortColumn::State => natural(state_label(run)),
+                SortColumn::State => natural(status_label(
+                    run.status,
+                    run.exited_ms,
+                    run.awaiting_owner.is_some(),
+                )),
                 SortColumn::Report => SortValue::Time(run.reported_ms?),
                 SortColumn::Cli => natural(&run.cli),
             };
@@ -302,7 +310,7 @@ pub(crate) fn search_matches<'a>(
     Some(matching.map(|r| r.id.as_str()).collect())
 }
 impl RunFilter {
-    fn matches(&self, run: &Run) -> bool {
+    pub(crate) fn matches(&self, run: &Run) -> bool {
         (self.ids.is_empty() || self.ids.contains(&run.id))
         && self.workstream_id.as_ref().is_none_or(|id| &run.workstream_id==id)
         && (!self.unarchived || run.archived_ms.is_none())

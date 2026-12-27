@@ -437,15 +437,7 @@ impl Hub {
     ) -> Result<ArchiveOutcome> {
         let _guard = self.interactions.lock().await;
         let mut store = self.store.lock().unwrap();
-        // A change during the asynchronous host read invalidates what it saw.
-        Self::recheck_run_identity(&store, read)?;
-        let current = store
-            .data
-            .runs
-            .iter()
-            .find(|r| r.id == read.id)
-            .context("unknown run")?;
-        let (warnings, overrides) = self.collect_warnings(&store.data, current, findings);
+        let (warnings, overrides) = self.current_warnings(&store, read, findings)?;
         if !confirmed(&warnings) {
             return Ok(ArchiveOutcome::NeedsAcknowledgement(warnings));
         }
@@ -454,25 +446,32 @@ impl Hub {
         )))
     }
 
-    /// [`Self::commit_run_archive`] for one run of a bulk request, with the
-    /// run's name, or its ID when it is unknown.
-    async fn bulk_run_archive(
+    /// The warnings of `read` as the run is recorded now.
+    fn current_warnings(
         &self,
-        id: &str,
-        snapshots: &mut PaneSnapshots,
-        confirmed: impl FnOnce(&[crate::lifecycle::ArchiveWarning]) -> bool,
-    ) -> (String, Result<ArchiveOutcome>) {
-        let run = match self.recorded_run(id) {
-            Ok(run) => run,
-            Err(e) => return (id.to_owned(), Err(e)),
-        };
-        let name = run.display_name();
-        if run.archived_ms.is_some() {
-            return (name, Err(anyhow::anyhow!("Already archived")));
-        }
-        let findings = self.native_findings_in(&run, snapshots).await;
-        let outcome = self.commit_run_archive(&run, findings, confirmed).await;
-        (name, outcome)
+        store: &Store,
+        read: &Run,
+        findings: Vec<Finding>,
+    ) -> Result<(
+        Vec<crate::lifecycle::ArchiveWarning>,
+        Option<crate::state::ArchiveOverrides>,
+    )> {
+        // A change during the asynchronous host read invalidates what it saw.
+        Self::recheck_run_identity(store, read)?;
+        let current = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == read.id)
+            .context("unknown run")?;
+        Ok(self.collect_warnings(&store.data, current, findings))
+    }
+
+    /// A run a bulk request names, if it can still be archived.
+    fn unarchived_run(&self, id: &str) -> Result<Run> {
+        let run = self.recorded_run(id)?;
+        anyhow::ensure!(run.archived_ms.is_none(), "Already archived");
+        Ok(run)
     }
 
     /// [`Self::archive_run`]'s warnings for each run, without archiving any.
@@ -484,21 +483,33 @@ impl Hub {
         let mut snapshots = PaneSnapshots::default();
         let mut previews = Vec::new();
         for id in ids {
-            // Nothing is ever confirmed here, so nothing is archived.
-            let (run_name, outcome) = self.bulk_run_archive(id, &mut snapshots, |_| false).await;
-            let (warnings, problem) = match outcome {
-                Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => (warnings, None),
-                Ok(ArchiveOutcome::Archived(_)) => unreachable!("never confirmed"),
-                Err(e) => (Vec::new(), Some(format!("{e:#}"))),
-            };
-            previews.push(crate::lifecycle::ArchivePreview {
+            let mut preview = crate::lifecycle::ArchivePreview {
                 run_id: id.clone(),
-                run_name,
-                warnings,
-                problem,
-            });
+                run_name: self.bulk_run_name(id),
+                warnings: Vec::new(),
+                problem: None,
+            };
+            let warnings = match self.unarchived_run(id) {
+                Ok(run) => {
+                    let findings = self.native_findings_in(&run, &mut snapshots).await;
+                    let store = self.store.lock().unwrap();
+                    self.current_warnings(&store, &run, findings)
+                }
+                Err(e) => Err(e),
+            };
+            match warnings {
+                Ok((warnings, _)) => preview.warnings = warnings,
+                Err(e) => preview.problem = Some(format!("{e:#}")),
+            }
+            previews.push(preview);
         }
         Ok(previews)
+    }
+
+    /// The run's display name, or its ID when it is unknown.
+    fn bulk_run_name(&self, id: &str) -> String {
+        self.recorded_run(id)
+            .map_or_else(|_| id.to_owned(), |run| run.display_name())
     }
 
     /// Archive runs one by one. Unlike a single archive, a run is archived only
@@ -512,15 +523,20 @@ impl Hub {
         ensure_bulk_size(runs.len())?;
         let mut results = Vec::new();
         for confirmed in runs {
-            // A fresh pane read per run: one shared by the batch would age while
-            // earlier runs are archived, and could miss a pane that came back.
-            let mut snapshots = PaneSnapshots::default();
-            let (run_name, outcome) = self
-                .bulk_run_archive(&confirmed.run_id, &mut snapshots, |warnings| {
-                    let now: HashSet<&String> = warnings.iter().map(|w| &w.key).collect();
-                    now == confirmed.acknowledged.iter().collect()
-                })
-                .await;
+            let run_name = self.bulk_run_name(&confirmed.run_id);
+            let outcome = match self.unarchived_run(&confirmed.run_id) {
+                Ok(run) => {
+                    // Read afresh: a snapshot shared by the batch would age while
+                    // earlier runs are archived, and could miss a returned pane.
+                    let findings = self.native_findings(&run).await;
+                    self.commit_run_archive(&run, findings, |warnings| {
+                        let now: HashSet<&String> = warnings.iter().map(|w| &w.key).collect();
+                        now == confirmed.acknowledged.iter().collect()
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            };
             results.push(crate::lifecycle::ArchiveResult {
                 run_id: confirmed.run_id.clone(),
                 run_name,

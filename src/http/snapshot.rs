@@ -66,12 +66,14 @@ pub(super) async fn snapshot(
         descending: query.descending,
         ..Default::default()
     });
+    let run_want = query.run_limit.unwrap_or(DEFAULT_PAGE);
+    let search_want = query.search_limit.unwrap_or(DEFAULT_PAGE);
+    // The sorted page replaces whichever of the two the page would show.
     let sorted_want = if search.is_some() {
-        query.search_limit
+        search_want
     } else {
-        query.run_limit
-    }
-    .unwrap_or(DEFAULT_PAGE);
+        run_want
+    };
     let (overview, questions, panes, hosts, artifacts, planning, settings, pages) = tokio::join!(
         call(socket, &Request::Overview),
         part(socket, Request::Questions),
@@ -82,14 +84,13 @@ pub(super) async fn snapshot(
         part(socket, Request::Settings),
         async {
             tokio::join!(
-                run_pages(socket, scope, query.run_limit.unwrap_or(DEFAULT_PAGE)),
+                run_pages(socket, scope, run_want),
                 async {
                     let filter = RunFilter {
                         search: Some(search?),
                         ..Default::default()
                     };
-                    let want = query.search_limit.unwrap_or(DEFAULT_PAGE);
-                    Some(run_pages(socket, filter, want).await)
+                    Some(run_pages(socket, filter, search_want).await)
                 },
                 async { Some(run_pages(socket, sorted_filter?, sorted_want).await) },
                 // Attention spans retained history, independently of the browsing window.
