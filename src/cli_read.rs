@@ -13,7 +13,7 @@ use crate::github::{HealthCode, RepositoryWatch};
 use crate::herdr::HerdrError;
 use crate::host::HostState;
 use crate::planning::{PlanningData, TrackedMap};
-use crate::run_list::{RunFilter, RunSummary};
+use crate::run_list::{status_label, RunFilter, RunSummary};
 use crate::state::{
     now_ms, run_display_name, uncertain_input_ids, ArchiveOverrides, HostOutage, Priority, Project,
     Question, QuestionStatus, RunStatus, Workstream, LOCAL_HOST,
@@ -248,7 +248,7 @@ pub async fn runs(socket: &Path, include_archived: bool) -> Result<Runs> {
         .into_iter()
         .map(|run| RunRow {
             name: display_name(&run),
-            status: status_label(&run),
+            status: status_label(run.status, run.exited_ms, run.awaiting_owner.is_some()),
             project: names.project_of(Some(&run.workstream_id), None),
             workstream: names.workstream(&run.workstream_id),
             verification: run.verification.state,
@@ -339,19 +339,6 @@ impl<'a> Names<'a> {
 
 fn display_name(run: &RunSummary) -> String {
     run_display_name(run.custom_name.as_deref(), run.agent_kind, run.kind_number)
-}
-
-fn status_label(run: &RunSummary) -> &'static str {
-    if run.exited_ms.is_some() {
-        return "Exited";
-    }
-    match run.status {
-        RunStatus::Launching if run.awaiting_owner.is_some() => "Waiting for owner",
-        RunStatus::Launching => "Launching",
-        RunStatus::Running => "Running",
-        RunStatus::Failed => "Failed",
-        RunStatus::Unknown => "Launch outcome unknown",
-    }
 }
 
 /// A row before the scope, priority and acknowledgement rules apply.

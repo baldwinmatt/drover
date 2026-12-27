@@ -1373,13 +1373,17 @@ impl Hub {
             Request::ArchivableRunsV1 { search } => {
                 let store = self.store.lock().unwrap();
                 let matching = crate::run_list::search_matches(&store.data, search.as_deref());
+                let unarchived = crate::run_list::RunFilter {
+                    unarchived: true,
+                    ..Default::default()
+                };
                 Response::ArchivableRunsV1 {
                     ok: true,
                     run_ids: store
                         .data
                         .runs
                         .iter()
-                        .filter(|r| r.archived_ms.is_none())
+                        .filter(|r| unarchived.matches(r))
                         .filter(|r| {
                             matching
                                 .as_ref()

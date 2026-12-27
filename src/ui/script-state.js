@@ -153,9 +153,10 @@ const staleOf=r=>r.stale??D.staleRuns?.[r.id], unverifiedOf=r=>r.unverified_arch
 const WARNING_LABELS={live_pane:'A live pane may still be running this agent',pane_identity_unclear:'The recorded pane now holds something else',host_unreachable:'Drover could not read the host',target_changed:'The recorded Herdr session is not the current target',session_unreachable:'The recorded Herdr session is not running',spoke_unreachable:'The host spoke is unreachable',launch_unproven:'Drover cannot prove no process started',unfinished:'The run has not reported completion',open_question:'Open questions',saved_answer:'Saved answers not yet delivered',pending_approval:'Pending approvals or controls',uncertain_input:'Input with uncertain delivery',map_claim:'A ticket claim stays held'};
 const overrideCodes=u=>(u.codes?.length?u.codes:[u.kind]).filter(Boolean);
 const warningLabel=code=>WARNING_LABELS[code]??code;
+const ARCHIVE_RECORDS_ONLY="Archive changes Drover's records only: it sends no input to and closes no pane, and it never edits a map or releases a ticket.";
 // The confirmation lists every warning with what is left behind. Archive changes Drover's records only.
 function archiveWarningText(warnings) {
- return 'Archive changes Drover\'s records only: it sends no input to and closes no pane, and it never edits a map or releases a ticket. Confirm what it leaves behind:\n\n'+warnings.map(w=>'• '+w.run_name+' · '+warningLabel(w.code)+'. '+w.detail).join('\n')+'\n\nArchive anyway?';
+ return ARCHIVE_RECORDS_ONLY+' Confirm what it leaves behind:\n\n'+warnings.map(w=>'• '+w.run_name+' · '+warningLabel(w.code)+'. '+w.detail).join('\n')+'\n\nArchive anyway?';
 }
 // One action: Archive lists the warnings, the owner confirms them, and the same request repeats with their keys. Resolves to false when the owner cancels.
 async function archiveConfirmed(url,body) {
