@@ -86,6 +86,7 @@ try {
  assert.equal(heldLaunches.length,1,'duplicate plain launch was posted while the first was pending');
  holdPlainLaunch=false;await heldLaunches[0].continue();
  await a.waitForFunction(async()=>(await(await fetch('/api/run-summaries/v1?limit=1')).json()).total===3);
+ await a.waitForFunction(()=>sel.startsWith('run:'));await a.evaluate(()=>go('ws:wb'));
  await a.waitForFunction(()=>document.querySelectorAll('#detail [data-run]').length===2);
  // Browser cache failure after acceptance must not claim launch refusal.
  const cacheFailure=await a.evaluate(async()=>{
