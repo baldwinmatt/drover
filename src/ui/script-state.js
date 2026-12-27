@@ -105,7 +105,7 @@ async function readGlobalState() {
     panes:snapshotPart(value.panes),
     runs:[...summaries.values()],
     volatile:value.volatile,
-    page:{scope,search,runs:visible.runs,total:visible.total,next_cursor:visible.next_cursor,unfiltered_total:listed.total},
+    page:{scope,search,runs:visible.runs,total:visible.total,next_cursor:visible.next_cursor,unfiltered_total:listed.total,unarchived:!!sorted&&query.get('unarchived')==='true'},
   };
 }
 const mapOf = id => D.planning.maps.find(m=>m.id===id);

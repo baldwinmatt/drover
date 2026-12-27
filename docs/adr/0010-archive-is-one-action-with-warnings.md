@@ -13,6 +13,8 @@ Archive used to be several paths: **Archive**, **Archive anyway** for a gone run
 - **The ledger records every override** by fixed code (`run_archived_unverified`), never pane contents, prompts or question text.
 - **Exit and Delete are unchanged.** Exit stays a separate action. After a verified Exit, Drover confirms only an unreported completion; a held ticket claim, open questions, approvals and uncertain input leave the run exited and un-archived with the reason shown. Delete still requires archive first and rechecks native absence.
 
+A bulk archive of selected runs is the exception to both rules: it is not atomic, and it archives a run only if its warnings are exactly the confirmed ones, so one that has gone away is asked about again.
+
 ## Reversal: Archive no longer releases or abandons claims
 
 Before, archiving a failed Map run retried the claim release first and refused until it was confirmed, and "Archive anyway" abandoned the claim. That edited the map as a side effect of Archive. It is reversed: a held claim is the `map_claim` warning, the claim stays on the archived run, and Archive does not touch the map. The background release sweep skips archived runs, so nothing edits the map after an Archive; Restore lets it act again.

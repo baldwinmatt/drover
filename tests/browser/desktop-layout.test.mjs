@@ -70,7 +70,7 @@ try {
   assert.deepEqual(pendingScope,{tableVisible:false,loading:true},'do not label old workstream rows as the global list');
   await page.waitForFunction(()=>typeof window.releaseDesktopGlobalRead==='function');await page.evaluate(()=>{api=window.desktopOriginalApi;window.releaseDesktopGlobalRead();delete window.releaseDesktopGlobalRead;});await page.waitForSelector('.all-runs-table');
   assert.deepEqual(await page.$$eval('.all-runs-table thead th',els=>els.map(e=>e.textContent)),['','Agent run','Project','Workstream','State','Latest report','CLI']);
-  assert.deepEqual(await page.$$eval('.all-runs-table tbody tr',rows=>rows.map(row=>[row.dataset.run,row.querySelectorAll('td')[0].textContent,row.querySelectorAll('td')[1].textContent]).sort()),[['run-a','Atlas','Implementation'],['run-b','Beacon','Research']]);
+  assert.deepEqual(await page.$$eval('.all-runs-table tbody tr',rows=>rows.map(row=>[row.dataset.run,row.querySelectorAll('td')[1].textContent,row.querySelectorAll('td')[2].textContent]).sort()),[['run-a','Atlas','Implementation'],['run-b','Beacon','Research']]);
   assert.equal(await page.$eval('#rail [data-reading-key="navigation:runs"] .meta',e=>e.textContent),'2');await capture(theme+'-all-runs');
   for(const [column,target] of [['project','proj:pa'],['workstream','ws:wa'],['run','run:run-a']]){const selector=`[data-reading-key="all-runs:run-a:${column}"]`;await settled();await page.focus(selector);assert.equal(await page.$eval(selector,e=>e.tabIndex),0);await page.keyboard.press('Enter');await page.waitForFunction(target=>sel===target,{},target);await page.evaluate(()=>go('runs:'));await page.waitForSelector('.all-runs-table');await settled();}
   await page.setViewport({width:1050,height:900,deviceScaleFactor:1});

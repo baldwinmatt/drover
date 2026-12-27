@@ -106,9 +106,18 @@ try {
   assert.match(await bar(),/1 selected/,'the run left behind stays selected');
   assert.deepEqual(await archived(),['run_0','run_58','run_59']);
 
-  // Confirming the new summary archives it.
+  // Alone, a changed run is still visibly asked about again, and the selection is frozen meanwhile.
+  writeFileSync(panes,snapshot([]));
   await activate(page,'[data-bulk-preview]');
   await page.waitForSelector('[data-bulk-confirm]');
+  assert(await page.$eval('[data-select-run="run_1"]',e=>e.disabled));
+  assert(await page.$eval('[data-clear-selection]',e=>e.disabled));
+  writeFileSync(panes,snapshot([1]));
+  await activate(page,'[data-bulk-confirm]');
+  await page.waitForFunction(()=>document.querySelector('[data-bulk-archive] h3')?.textContent.startsWith('Warnings changed for 1 run'));
+  assert.deepEqual(await archived(),['run_0','run_58','run_59']);
+
+  // Confirming the new summary archives it.
   await activate(page,'[data-bulk-confirm]');
   await page.waitForFunction(()=>document.querySelector('[data-bulk-archive] h3')?.textContent==='Bulk archive result');
   assert.deepEqual(await archived(),['run_0','run_1','run_58','run_59']);

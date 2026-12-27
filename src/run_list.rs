@@ -187,6 +187,7 @@ pub struct RunFilter {
     pub descending: bool,
 }
 
+/// A sortable column of the All agent runs page.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SortColumn {
@@ -208,18 +209,26 @@ pub(crate) enum SortValue {
 
 /// "Agent 2" orders before "Agent 10".
 fn natural(text: &str) -> SortValue {
-    let mut rest = text.to_lowercase();
+    let lower = text.to_lowercase();
+    let mut rest = lower.as_str();
     let mut parts = Vec::new();
     while !rest.is_empty() {
         let digits_at = rest
             .find(|c: char| c.is_ascii_digit())
             .unwrap_or(rest.len());
-        let mut tail = rest.split_off(digits_at);
+        let (words, tail) = rest.split_at(digits_at);
         let words_at = tail
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(tail.len());
-        let after = tail.split_off(words_at);
-        parts.push((rest, tail.parse().map_or(0, |n: u128| n.saturating_add(1))));
+        let (digits, after) = tail.split_at(words_at);
+        // 0 stands for "no digits", so every number, zero included, orders after it.
+        let number = match digits {
+            "" => 0,
+            digits => digits
+                .parse::<u128>()
+                .map_or(u128::MAX, |n| n.saturating_add(1)),
+        };
+        parts.push((words.to_owned(), number));
         rest = after;
     }
     SortValue::Text(parts)
