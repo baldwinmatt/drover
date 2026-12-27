@@ -1,7 +1,12 @@
 use super::*;
+use crate::verify::VerificationState;
 
 #[cfg(test)]
 mod tests;
+
+/// One request's text travels as a process argument.
+const MAX_PANE_TEXT_BYTES: usize = 16 * 1024;
+const MAX_PANE_KEYS: usize = 64;
 
 struct ControlDelivery<'a> {
     store: &'a Mutex<Store>,
@@ -511,30 +516,99 @@ impl Hub {
         Ok(self.view(run, &Ok(panes)).await)
     }
 
-    /// The screen of a run's verified pane. A pane that is not the run's own,
-    /// or that now holds another conversation, is never shown.
-    pub(super) async fn read_screen(&self, run_id: &str) -> Result<String> {
+    /// The screen of a run's verified pane, with the [`pane_identity`] it was
+    /// read under. A pane that is not the run's own, or that now holds another
+    /// conversation, is never shown.
+    pub(super) async fn read_screen(&self, run_id: &str) -> Result<(String, String)> {
         let run = self.recorded_run(run_id)?;
         if run.host != LOCAL_HOST {
             anyhow::bail!("viewing a remote pane is not supported yet");
         }
-        self.require_verified_pane(&run).await?;
+        let identity = self.verified_identity(&run).await?;
         let screen = self
             .herdr
             .read_screen(run.pane_id.as_deref().unwrap_or_default())
             .await
             .map_err(|e| anyhow::anyhow!("Herdr could not read the pane: {}", e.message))?;
         // The read names only a pane, whose occupant can change under it.
-        self.require_verified_pane(&run).await?;
-        Ok(screen)
+        anyhow::ensure!(
+            self.verified_identity(&run).await? == identity,
+            "refused: the pane changed while it was read ({})",
+            run.id
+        );
+        Ok((screen, identity))
     }
 
-    async fn require_verified_pane(&self, run: &Run) -> Result<()> {
-        let (verification, _) = self.verify_now(run).await?;
-        if verification.state != crate::verify::VerificationState::Verified {
-            anyhow::bail!("refused: {} ({})", verification.reason, run.id);
+    /// Type what the owner typed in the pane view. Herdr cannot send on a
+    /// condition, so the pane is verified immediately before the send.
+    pub(super) async fn send_pane_input(
+        &self,
+        run_id: &str,
+        identity: &str,
+        text: &str,
+        keys: &[String],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            text.len() <= MAX_PANE_TEXT_BYTES && keys.len() <= MAX_PANE_KEYS,
+            "too much input at once; send it in smaller pieces"
+        );
+        let _guard = self.interactions.lock().await;
+        let run = self.recorded_run(run_id)?;
+        if run.host != LOCAL_HOST {
+            anyhow::bail!("typing into a remote pane is not supported yet");
+        }
+        anyhow::ensure!(
+            run.archived_ms.is_none() && run.exited_ms.is_none(),
+            "refused: the run is archived or its agent exited ({})",
+            run.id
+        );
+        if let Some(hold) = self.store.lock().unwrap().data.typing_hold(&run.id) {
+            anyhow::bail!("{}; try again when it finishes", hold.reason());
+        }
+        // The raw snapshot, as for other input: the screen view may stand in
+        // for an agent Herdr no longer reports, but typing must not.
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let verification = verify(&run, &panes, &self.endpoint_for_run(&run)?.session());
+        anyhow::ensure!(
+            verification.state == VerificationState::Verified,
+            "refused: {} ({})",
+            verification.reason,
+            run.id
+        );
+        anyhow::ensure!(
+            pane_identity(&run, &panes) == identity,
+            "refused: the pane or conversation changed ({})",
+            run.id
+        );
+        let pane = run.pane_id.as_deref().unwrap_or_default();
+        if !text.is_empty() {
+            self.herdr
+                .send_text(pane, text)
+                .await
+                .map_err(|e| anyhow::anyhow!("Herdr could not send the text: {}", e.message))?;
+        }
+        if !keys.is_empty() {
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            self.herdr
+                .send_keys(pane, &keys)
+                .await
+                .map_err(|e| anyhow::anyhow!("Herdr could not send the keys: {}", e.message))?;
         }
         Ok(())
+    }
+
+    async fn verified_identity(&self, run: &Run) -> Result<String> {
+        let (verification, panes) = self.verify_now(run).await?;
+        anyhow::ensure!(
+            verification.state == VerificationState::Verified,
+            "refused: {} ({})",
+            verification.reason,
+            run.id
+        );
+        Ok(pane_identity(run, &panes))
     }
 
     /// The run checked against a fresh snapshot of its host.
@@ -547,4 +621,18 @@ impl Hub {
         let verification = verify(run, &frame, &self.endpoint_for_run(run)?.session());
         Ok((verification, panes))
     }
+}
+
+/// What the run's pane holds now: pane, terminal and conversation. The live
+/// conversation counts even when the run recorded none, or has since adopted it.
+fn pane_identity(run: &Run, panes: &[Pane]) -> String {
+    let live = panes
+        .iter()
+        .find(|p| Some(&p.pane_id) == run.pane_id.as_ref());
+    serde_json::json!([
+        run.pane_id,
+        live.and_then(|p| p.terminal_id.as_deref()),
+        live.and_then(|p| p.agent_session.as_deref()),
+    ])
+    .to_string()
 }

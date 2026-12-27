@@ -8,11 +8,15 @@ If the original conversation is still live, the owner can inspect it and explici
 
 Exit is disabled while the conversation is working, showing a native approval or missing identity. Use the pane to interrupt an unsupported CLI. An unavailable host, changed target, replacement pane/session, untrusted CLI major version or unresolved prior input cannot authorize control.
 
-## Viewing a pane
+## Viewing and typing into a pane
 
-**View pane** on a local run shows what its Herdr pane shows, read-only, with or without a Herdr client attached. The page re-reads the screen once a second while it is open and visible, and stops when you hide it or leave the run. **Fit width** shrinks a wide pane to the window instead of scrolling it sideways. No cursor is shown.
+**View pane** on a local run shows what its Herdr pane shows, with or without a Herdr client attached. The page re-reads the screen once a second while it is open and visible, sooner after input, and stops when you hide it or leave the run. **Fit width** shrinks a wide pane to the window instead of scrolling it sideways. No cursor is shown.
 
-The hub shows only a verified pane, checked before and after each read: the recorded server, terminal and CLI must match, and the conversation too when Drover recorded one. Remote runs cannot be viewed. Neither can a run Drover could not verify, which can happen when a Codex or OpenCode startup dialog leaves its launch outcome unknown; open that pane in Herdr. The view needs a signed-in browser, sends nothing to the pane, and keeps no copy of the screen. A screen can show secrets, so anyone who can sign in to the hub can read them.
+**Turn input on** types into that pane, so a permission prompt, trust dialog or menu can be answered without Herdr. Use the key buttons, the text box (**Type**, or **Type + Enter**) or, with the screen focused, your keyboard; Shift+Esc releases the keyboard. Text of more than one character from the box or the clipboard is sent as a paste, so its newlines do not submit. The pane keeps its size, and someone attached in Herdr can type at the same time. Several viewers can too: nothing reserves the pane, and their input interleaves.
+
+The hub shows only a verified pane, checked before and after each read: the recorded server, terminal and CLI must match, and the conversation too when Drover recorded one. Each input is verified again immediately before it is sent, against the pane, terminal and conversation on screen when input was turned on. Any change, or a failed send, turns input off until you turn it on again. Herdr cannot send on a condition, so a change in the instant between that check and the send is not caught. Drover also refuses input while it is typing an owner prompt or saved answer itself.
+
+Remote runs cannot be viewed. Neither can a run Drover could not verify, which can happen when a Codex or OpenCode startup dialog leaves its launch outcome unknown; open that pane in Herdr. The view needs a signed-in browser, and the hub keeps no copy of the screen or of what you type. A pane is a terminal: anyone who can sign in to the hub can read its secrets and run commands in it.
 
 ## Measured capability cells
 

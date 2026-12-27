@@ -256,6 +256,7 @@ PYLIMIT
   if [ "$FAKE_HERDR_PROMPT_FAIL" = 1 ]; then echo 'lost acknowledgment' >&2; exit 1; fi
   echo '{"result":{"type":"prompt_submitted"}}'
 ;;
+"pane send-text") echo '{"result":{"type":"ok"}}' ;;
 "pane read")
   cat "$FAKE_HERDR_SCREEN"
 ;;

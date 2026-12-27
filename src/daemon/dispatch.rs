@@ -1622,7 +1622,20 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::ReadScreen { run_id } => match self.read_screen(&run_id).await {
-                Ok(screen) => Response::Screen { ok: true, screen },
+                Ok((screen, identity)) => Response::Screen {
+                    ok: true,
+                    screen,
+                    identity,
+                },
+                Err(e) => err(e),
+            },
+            Request::SendPaneInput {
+                run_id,
+                identity,
+                text,
+                keys,
+            } => match self.send_pane_input(&run_id, &identity, &text, &keys).await {
+                Ok(()) => Response::Done { ok: true },
                 Err(e) => err(e),
             },
             Request::ReportStatus {

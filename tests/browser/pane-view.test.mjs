@@ -1,6 +1,6 @@
 import {installSyntheticAuthentication} from './synthetic-authentication.mjs';
 installSyntheticAuthentication();
-// The read-only pane view: a real Chrome and hub over a synthetic Herdr screen.
+// The pane view and typing into it: a real Chrome and hub over a synthetic Herdr screen.
 import puppeteer from 'puppeteer-core';
 import {activate} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
@@ -13,16 +13,18 @@ import {authTokenPath,stateFile} from './tiers.mjs';
 import {freePort,tempDir} from './fixture.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls');
+const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls'),panes=join(dir,'panes');
+const snapshot=session=>writeFileSync(panes,JSON.stringify({result:{snapshot:{panes:[{pane_id:'w1:p1',terminal_id:'term_a',workspace_id:'w1',tab_id:'w1:t1',focused:true,agent_status:'blocked'},{pane_id:'w1:p2',terminal_id:'term_b',workspace_id:'w1',tab_id:'w1:t1',focused:false,agent_status:'idle'}],agents:[{pane_id:'w1:p1',agent:'claude',agent_session:{kind:'id',value:session}}]}}}));
+snapshot('sess-1');
 const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const E='\x1b[',wide='w'.repeat(160);
 writeFileSync(screen,`${E}0m${E}31mred${E}0m ${E}1m${E}38;2;1;2;3mrgb${E}0m ${E}7mpicked${E}0m <img src=x onerror=alert(1)> \x1b]8;;http://x\x1b\\link\n\n${wide}\n`);
 const run=(id,pane,terminal,extra={})=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:pane,terminal_id:terminal,agent_session:'sess-1',created_ms:1,...extra});
-writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Panes'}],workstreams:[{id:'w',project_id:'p',name:'View'}],runs:[run('live','w1:p1','term_a'),run('replaced','w1:p2','term_b'),run('remote','w1:p1','term_a',{host:'elsewhere'})]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Panes'}],workstreams:[{id:'w',project_id:'p',name:'View'}],runs:[run('live','w1:p1','term_a'),run('replaced','w1:p2','term_b'),run('remote','w1:p1','term_a',{host:'elsewhere'}),run('unpinned','w1:p1','term_a',{agent_session:undefined})]}));
 let hub,browser;
 try {
- hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_SCREEN:screen,FAKE_HERDR_LOG:log}});
+ hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_SCREEN:screen,FAKE_HERDR_LOG:log,FAKE_HERDR_PANES:panes}});
  const base=`http://127.0.0.1:${port}`;
  for(let i=0;;i++){try{if(existsSync(authTokenPath(dir))&&(await fetch(base+'/api/session')).ok)break;}catch{}assert(i<100&&hub.exitCode===null,'hub startup');await pause(100);}
  assert.equal((await fetch(base+'/api/runs/live/screen')).status,401,'the screen needs a session');
@@ -65,5 +67,61 @@ try {
  await page.evaluate(()=>go('run:live'));await page.waitForSelector('[data-show-screen]');assert.equal(await page.$('#detail .screen'),null);
  await activate(page,'[data-show-screen="live"]');await page.waitForSelector('#detail .screen');await activate(page,'[data-hide-screen]');assert.equal(await page.$('#detail .screen'),null);
  assert.deepEqual(errors,[]);
- console.log('pane view browser test passed: verified-only reads, escaped colour rendering, phone width, live update and stop');
+
+ // Input reaches only the verified pane, under the identity the screen was read with.
+ const sends=()=>readFileSync(log,'utf8').split('\ndemo ').filter(l=>/^(pane send-text|agent send-keys) /.test(l)).map(l=>l.trimEnd());
+ const sent=async expected=>{for(let i=0;sends().length<expected.length&&i<100;i++)await pause(100);assert.deepEqual(sends().splice(0),expected);writeFileSync(log,'\n');};
+ const input=(id,body)=>page.evaluate(async(id,body)=>{const r=await fetch('/api/runs/'+id+'/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,...await r.json().catch(()=>({}))};},id,body);
+ writeFileSync(log,'\n');
+ const {identity}=await read('live');
+ assert.equal((await fetch(base+'/api/runs/live/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({identity,text:'x'})})).status,401,'typing needs a session');
+ assert.equal((await input('live',{identity,text:'--help',keys:['enter']})).status,200);
+ await sent(['pane send-text w1:p1 --help','agent send-keys w1:p1 enter']);
+ for(const [id,body,reason] of [['live',{identity:'stale',text:'x'},'pane or conversation changed'],['replaced',{identity,text:'x'},'agent exited'],['remote',{identity,text:'x'},'remote pane'],['live',{identity,text:'x'.repeat(20000)},'too much input']]) {const refused=await input(id,body);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);}
+ await sent([]);
+
+ await page.setViewport({width:1200,height:900});
+ await page.evaluate(()=>go('run:live'));await page.waitForSelector('[data-show-screen="live"]');await activate(page,'[data-show-screen="live"]');await page.waitForSelector('[data-start-input]');
+ assert.equal(await page.$('[data-screen-form]'),null,'input starts off');
+ await activate(page,'[data-start-input]');await page.waitForSelector('[data-screen-form]');
+ assert(await page.evaluate(()=>document.activeElement.matches('#detail .screen')),'turning input on focuses the screen');
+
+ // Keys typed on the screen go to the pane, not to the page's shortcuts.
+ for(const key of ['y','j','/','Enter','Escape','ArrowDown','Home'])await page.keyboard.press(key);
+ await page.keyboard.down('Shift');await page.keyboard.press('Tab');await page.keyboard.up('Shift');
+ await page.keyboard.down('Control');await page.keyboard.press('c');await page.keyboard.up('Control');
+ const typed=()=>sends().map(l=>l.replace(/^(pane send-text|agent send-keys) w1:p1 /,(_,kind)=>kind==='pane send-text'?'text:':'keys:'));
+ for(let i=0;!sends().join().includes('ctrl+c')&&i<100;i++)await pause(100);
+ const order=typed().map(l=>l.startsWith('keys:')?l.slice(5).split(' ').map(k=>'<'+k+'>').join(''):l.slice(5)).join('');
+ assert.equal(order,'yj/<enter><esc><down>\x1b[H<shift+tab><ctrl+c>');
+ assert.equal(await page.evaluate(()=>sel),'run:live');
+ assert(await page.evaluate(()=>document.activeElement.matches('#detail .screen')));
+ writeFileSync(log,'\n');
+ await page.$eval('#detail .screen',e=>{const data=new DataTransfer();data.setData('text/plain','one\r\ntwo\x1b[201~');e.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});
+ await sent(['pane send-text w1:p1 \x1b[200~one\ntwo[201~\x1b[201~']);
+ await page.keyboard.down('Shift');await page.keyboard.press('Escape');await page.keyboard.up('Shift');
+ assert(await page.evaluate(()=>!document.activeElement.matches('#detail .screen')),'Shift+Esc releases the keyboard');
+ await sent([]);
+
+ // The buttons and the text box.
+ await activate(page,'[data-screen-key="up"]');await sent(['agent send-keys w1:p1 up']);
+ await page.type('[data-screen-form] textarea','/status');await page.evaluate(()=>render());
+ assert.equal(await page.$eval('[data-screen-form] textarea',e=>e.value),'/status','a redraw keeps the draft');
+ await activate(page,'[data-screen-form] [value="text"]');await sent(['pane send-text w1:p1 \x1b[200~/status\x1b[201~']);
+ assert.equal(await page.$eval('[data-screen-form] textarea',e=>e.value),'');
+ await page.type('[data-screen-form] textarea','2');await page.keyboard.press('Enter');
+ await sent(['pane send-text w1:p1 2','agent send-keys w1:p1 enter']);
+
+ // Another conversation in the pane turns input off, and nothing more is sent.
+ snapshot('sess-2');await page.waitForFunction(()=>!document.querySelector('[data-screen-form]'));
+ assert(await page.$eval('#detail .pane-screen',e=>e.textContent.includes('Input is off')));
+ await page.$eval('#detail .pane-screen',e=>e.querySelector('[tabindex]')?.focus());await page.keyboard.press('y');await sent([]);
+ snapshot('sess-1');
+
+ // A run that recorded no conversation still stops when the live one changes.
+ await page.evaluate(()=>go('run:unpinned'));await page.waitForSelector('[data-show-screen="unpinned"]');await activate(page,'[data-show-screen="unpinned"]');await page.waitForSelector('[data-start-input]');await activate(page,'[data-start-input]');await page.waitForSelector('[data-screen-form]');
+ snapshot('sess-2');await page.waitForFunction(()=>document.querySelector('#detail .pane-screen')?.textContent.includes('pane or conversation changed'));
+ assert.equal(await page.$('[data-screen-form]'),null);assert(await page.$('[data-start-input]'),'input can be turned on again after review');
+ assert.deepEqual(errors,[]);
+ console.log('pane view browser test passed: verified-only reads and input, escaped colour rendering, phone width, live update, typing and stop');
 }finally{await browser?.close();if(hub?.exitCode===null){const done=new Promise(r=>hub.once('exit',r));hub.kill();await done;}rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});}

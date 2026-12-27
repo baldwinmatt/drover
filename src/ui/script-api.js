@@ -7,7 +7,8 @@ async function api(path, opts = {}) {
   if(mutating && path !== '/login' && !mutationsAvailable()) {
     const error=new Error(connectionReason());error.mutationOutcome='not_sent';throw error;
   }
-  const attempt=mutating && path!=='/login' ? mutationIdentity(path,opts.body) : null;
+  // An unrecorded write leaves no receipt to reconcile: its caller reports the outcome.
+  const attempt=mutating && path!=='/login' && !opts.unrecorded ? mutationIdentity(path,opts.body) : null;
   // Only metadata is retained, before I/O; an in-flight write is unconfirmed too.
   if(attempt)trackMutation(attempt);
   let res;

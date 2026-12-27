@@ -1,5 +1,6 @@
-// ---- pane screen (read-only) --------------------------------------------------
-// The one open screen. It can show secrets, so it lives only in memory.
+// ---- pane screen ---------------------------------------------------------------
+// The one open screen. It and what is typed into it can hold secrets, so both
+// live only in memory.
 let screenView = null;
 const canViewScreen = r => (r.host || 'local') === 'local' && r.verification.state === 'verified';
 
@@ -60,13 +61,22 @@ function screenBody(view) {
   // The parser drops a newline that directly follows <pre>, so one is given to it.
   return `<pre class="screen${view.fit ? ' fit' : ''}" style="--columns:${screenColumns(view.screen)}" tabindex="0" data-screen-text="${esc(view.runId)}" aria-label="Pane screen">\n${ansiHtml(view.screen)}</pre>`;
 }
+const SCREEN_KEYS = [['enter', 'Enter'], ['esc', 'Esc'], ['up', '↑'], ['down', '↓'], ['left', '←'], ['right', '→'], ['tab', 'Tab'], ['shift+tab', 'Shift+Tab'], ['ctrl+c', 'Ctrl+C'], ['backspace', 'Backspace']];
+function screenInput(view) {
+  const notice = view.notice ? `<p class="warn" role="status">${esc(view.notice)}</p>` : '';
+  if (!view.input) return view.identity ? `${notice}<div class="actions"><button class="b" data-start-input>Turn input on</button></div>` : notice;
+  return `<div class="actions" role="group" aria-label="Send a key">${SCREEN_KEYS.map(([key, label]) => `<button class="b" data-screen-key="${key}"${label.length === 1 ? ` aria-label="${key} arrow"` : ''}>${label}</button>`).join('')}</div>
+    <form data-screen-form><textarea rows="2" data-key="pane-input:${esc(view.runId)}" aria-label="Text to type into the pane" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+    <div class="actions"><button class="b" name="type" value="text">Type</button><button class="b primary" name="type" value="enter">Type + Enter</button><button type="button" class="b" data-stop-input>Turn input off</button></div></form>
+    <p class="muted">With the screen focused, keys go to the pane. Shift+Esc releases the keyboard.</p>`;
+}
 function screenPanel(r) {
   const view = screenView?.runId === r.id ? screenView : null;
   if (!view && !canViewScreen(r)) return '';
   const buttons = view
-    ? `<button class="b" data-hide-screen>Hide pane</button><button class="b" data-fit-screen aria-pressed="${view.fit}">Fit width</button><span class="muted">Read-only · updates every second</span>`
+    ? `<button class="b" data-hide-screen>Hide pane</button><button class="b" data-fit-screen aria-pressed="${view.fit}">Fit width</button><span class="muted">Updates every second</span>`
     : `<button class="b" data-show-screen="${esc(r.id)}">View pane</button>`;
-  return `<section class="pane-screen"><div class="actions">${buttons}</div>${view ? `<div data-screen-body>${screenBody(view)}</div>` : ''}</section>`;
+  return `<section class="pane-screen${view?.input ? ' typing' : ''}"><div class="actions">${buttons}</div>${view ? `<div data-screen-body>${screenBody(view)}</div>${screenInput(view)}` : ''}</section>`;
 }
 // A full redraw rebuilds the page around the screen. The same element goes back
 // in, so its text, sideways scroll and any selection in it survive.
@@ -101,7 +111,7 @@ function drawScreen(view) {
   screen.innerHTML = ansiHtml(view.screen);
 }
 function showScreen(runId) {
-  screenView = { runId, selection: sel, screen: null, error: null, fit: false };
+  screenView = { runId, selection: sel, screen: null, identity: null, error: null, fit: false, input: null, notice: null, queue: [], sending: false };
   render();
   void pollScreen(screenView);
 }
@@ -113,21 +123,138 @@ function toggleScreenFit() {
   screenView.fit = !screenView.fit;
   render();
 }
+// Input is bound to the identity on screen when it was turned on.
+function startInput() {
+  Object.assign(screenView, { input: screenView.identity, notice: null });
+  render();
+  document.querySelector('#detail .screen')?.focus({ preventScroll: true });
+}
+function stopInput(view, notice = null) {
+  Object.assign(view, { input: null, notice, queue: [] });
+  if (screenView === view) render();
+}
+// Requests go one at a time, so keys arrive in the order they were typed. Text
+// typed while one is in flight joins the next.
+function sendInput(text, keys = []) {
+  const view = screenView;
+  if (!view?.input) return;
+  const selection = getSelection();
+  // A selection would hold the screen still and hide what the input does.
+  if (selection.containsNode(document.querySelector('#detail .screen'), true)) selection.removeAllRanges();
+  const last = view.queue.at(-1);
+  if (last && !last.keys.length) Object.assign(last, { text: last.text + text, keys });
+  else view.queue.push({ text, keys });
+  void flushInput(view);
+}
+async function flushInput(view) {
+  if (view.sending) return;
+  view.sending = true;
+  while (screenView === view && view.input && view.queue.length) {
+    const body = JSON.stringify({ identity: view.input, ...view.queue.shift() });
+    try {
+      await api(`/runs/${encodeURIComponent(view.runId)}/input`, { method: 'POST', body, unrecorded: true });
+      readSoon(view, 100);
+    } catch (error) {
+      stopInput(view, `Input is off. ${error.definitive ? '' : 'The last input may or may not have reached the pane. '}${error.message}`);
+    }
+  }
+  view.sending = false;
+}
+// A paste, marked as one so that its newlines do not submit. Control characters
+// are dropped: one could end the paste early and be read as typing.
+function pasteText(text) {
+  const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+  return [...clean].length > 1 ? `\x1b[200~${clean}\x1b[201~` : clean;
+}
+function submitScreenText(form, enter) {
+  const box = form.querySelector('textarea'), text = pasteText(box.value);
+  if (!text && !enter) return;
+  delete drafts[dk(box)];
+  box.value = '';
+  sendInput(text, enter ? ['enter'] : []);
+}
+
+// Herdr names these keys; the rest are sent as the sequences a terminal sends.
+const KEY_NAMES = { Enter: 'enter', Escape: 'esc', Tab: 'tab', Backspace: 'backspace', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+const KEY_SEQUENCES = { Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~', Delete: '\x1b[3~' };
+// What a key press sends, or null when it stays with the browser: the Command
+// key, copying a selection, pasting and anything a terminal has no code for.
+function keyInput(e) {
+  if (e.metaKey || e.isComposing) return null;
+  const printable = [...e.key].length === 1;
+  if (printable && e.getModifierState('AltGraph')) return { text: e.key };
+  const name = KEY_NAMES[e.key];
+  if (e.ctrlKey) {
+    const letter = /^[a-z]$/i.test(e.key) && e.key.toLowerCase();
+    if (letter === 'v' || (letter === 'c' && !getSelection().isCollapsed)) return null;
+    return letter || name ? { keys: [`ctrl+${letter || name}`] } : null;
+  }
+  if (e.altKey && /^[a-z]$/i.test(e.key)) return { keys: [`alt+${e.key}`] };
+  if (printable) return { text: e.key };
+  // Enter with Shift is a new line that does not submit.
+  if (e.shiftKey && e.key === 'Enter') return { text: '\n' };
+  if (name) return { keys: [e.shiftKey ? `shift+${name}` : name] };
+  return KEY_SEQUENCES[e.key] ? { text: KEY_SEQUENCES[e.key] } : null;
+}
+const typingScreen = e => screenView?.input && e.target.matches?.('#detail .screen') ? e.target : null;
+// Registered ahead of the page's own shortcuts, which must not see these keys.
+document.addEventListener('keydown', (e) => {
+  const form = screenView?.input && e.target.closest?.('[data-screen-form]');
+  if (form && e.target.matches('textarea') && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    return submitScreenText(form, true);
+  }
+  const screen = typingScreen(e);
+  if (!screen) return;
+  if (e.key === 'Escape' && e.shiftKey) { e.stopImmediatePropagation(); return screen.blur(); }
+  const input = keyInput(e);
+  if (!input) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  sendInput(input.text ?? '', input.keys);
+});
+document.addEventListener('paste', (e) => {
+  if (!typingScreen(e)) return;
+  e.preventDefault();
+  sendInput(pasteText(e.clipboardData.getData('text/plain')));
+});
+document.addEventListener('submit', (e) => {
+  if (!e.target.matches('[data-screen-form]')) return;
+  e.preventDefault();
+  submitScreenText(e.target, e.submitter?.value === 'enter');
+});
+
+function readSoon(view, ms) {
+  // A read already in flight may predate the input, so another follows it.
+  if (view.reading) { view.again = true; return; }
+  clearTimeout(view.timer);
+  view.timer = setTimeout(() => pollScreen(view), ms);
+}
 // One read at a time; the next is scheduled only after the last has answered.
 async function pollScreen(view) {
   if (screenView !== view) return;
   if (sel !== view.selection) { screenView = null; return; }
   // A screen nobody can see, such as one behind the phone's list, is not read.
   if (!document.hidden && document.querySelector('#detail [data-screen-body]')?.getClientRects().length) {
+    const before = screenControls(view);
+    view.reading = true;
     try {
-      view.screen = (await api(`/runs/${encodeURIComponent(view.runId)}/screen`)).screen;
-      view.error = null;
+      const read = await api(`/runs/${encodeURIComponent(view.runId)}/screen`);
+      Object.assign(view, { screen: read.screen, identity: read.identity, error: null });
     } catch (error) {
-      view.screen = null;
-      view.error = error.message;
+      Object.assign(view, { screen: null, identity: null, error: error.message });
     }
+    view.reading = false;
     if (screenView !== view) return;
+    if (view.input && view.input !== view.identity) {
+      Object.assign(view, { input: null, queue: [], notice: view.error ? 'Input is off: the pane could not be verified.' : 'Input is off: the pane or conversation changed.' });
+    }
+    if (screenControls(view) !== before) render();
     drawScreen(view);
   }
-  setTimeout(() => pollScreen(view), view.error ? 5000 : 1000);
+  const again = view.again;
+  view.again = false;
+  readSoon(view, again ? 0 : view.error ? 5000 : 1000);
 }
+// What decides which controls the panel offers.
+const screenControls = view => `${Boolean(view.input)}${Boolean(view.identity)}`;
