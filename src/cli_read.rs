@@ -361,6 +361,8 @@ struct Candidate<'a> {
     workstream_id: Option<&'a str>,
     project_id: Option<&'a str>,
     ack_version: u64,
+    /// An agent cannot go on until the owner acts.
+    blocking: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -385,6 +387,7 @@ impl<'a> Candidate<'a> {
             workstream_id: None,
             project_id: None,
             ack_version: since_ms,
+            blocking: false,
         }
     }
 
@@ -440,12 +443,11 @@ fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
             .map(|c| c.at_ms)
             .or(run.exited_ms)
             .unwrap_or(run.created_ms);
-        found.push(Candidate::for_run(
-            format!("control:{}", run.id),
-            "control",
-            since,
-            run,
-        ));
+        let mut candidate =
+            Candidate::for_run(format!("control:{}", run.id), "control", since, run);
+        candidate.blocking =
+            run.native_request_pending && !run.native_blocked && !run.exited_approval_pending;
+        found.push(candidate);
     }
     let uncertain = !run.owner_prompt_unknown.is_empty()
         || !uncertain_input_ids(run.launch_prompt_outcome, run.trust_decision.as_ref())
@@ -468,7 +470,8 @@ fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
     let verified = run.verification.state == VerificationState::Verified;
     let launch_wait =
         run.awaiting_owner.is_some() && run.status == RunStatus::Launching && verified;
-    if uncertain || run.completion_problem || launch_wait || (run.native_blocked && verified) {
+    let at_prompt = launch_wait || (run.native_blocked && verified);
+    if uncertain || run.completion_problem || at_prompt {
         let kind = if uncertain {
             "uncertain"
         } else if run.awaiting_owner.as_deref() == Some("trust_folder") {
@@ -482,12 +485,9 @@ fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
             .attention_since_ms
             .or(run.reported_ms)
             .unwrap_or(run.created_ms);
-        found.push(Candidate::for_run(
-            format!("t:{}", run.id),
-            kind,
-            since,
-            run,
-        ));
+        let mut candidate = Candidate::for_run(format!("t:{}", run.id), kind, since, run);
+        candidate.blocking = at_prompt;
+        found.push(candidate);
     }
     found
 }
@@ -571,6 +571,16 @@ fn watch_needs<'a>(
 }
 
 /// The queue the browser would show for these sources.
+/// Needs you lists what blocks an agent on the owner, then everything else, then finished
+/// agents, as `kindGroup` in `src/ui/script-state.js` does.
+fn kind_group(kind: &str, blocking: bool) -> u8 {
+    match kind {
+        _ if blocking => 0,
+        "finished" => 2,
+        _ => 1,
+    }
+}
+
 fn build_queue(sources: QueueSources) -> Queue {
     let QueueSources {
         overview,
@@ -618,6 +628,7 @@ fn build_queue(sources: QueueSources) -> Queue {
             question.asked_ms,
         );
         candidate.run = run_of(&question.run_id);
+        candidate.blocking = waiting;
         candidate.item.question_id = Some(question.id.clone());
         candidates.push(candidate);
     }
@@ -673,7 +684,7 @@ fn build_queue(sources: QueueSources) -> Queue {
     let names = Names::new(&overview);
     candidates.extend(watch_needs(&data.watches, &names, now_ms()));
 
-    let mut items: Vec<Item> = candidates
+    let mut items: Vec<(u8, Item)> = candidates
         .into_iter()
         .filter_map(|candidate| {
             let Candidate {
@@ -682,6 +693,7 @@ fn build_queue(sources: QueueSources) -> Queue {
                 workstream_id,
                 project_id,
                 ack_version,
+                blocking,
             } = candidate;
             let workstream = workstream_id.or(run.map(|r| r.workstream_id.as_str()));
             if item.kind != "host" {
@@ -712,21 +724,21 @@ fn build_queue(sources: QueueSources) -> Queue {
                 item.verification = Some(run.verification.state);
                 item.stale |= overview.stale_runs.contains_key(&run.id);
             }
-            Some(item)
+            Some((kind_group(item.kind, blocking), item))
         })
         .collect();
-    items.sort_by_key(|item| {
+    items.sort_by_key(|(group, item)| {
         let rank = match item.priority {
             Some(Priority::Now) => 0,
             Some(_) => 1,
             None => 4,
         };
-        (rank, item.since_ms)
+        (*group, rank, item.since_ms)
     });
 
     Queue {
         version: SCHEMA_VERSION,
-        items,
+        items: items.into_iter().map(|(_, item)| item).collect(),
         warnings: warnings(overview.ledger_error, &panes),
     }
 }

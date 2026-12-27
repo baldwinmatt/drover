@@ -261,6 +261,30 @@
      "controls": []
     },
     "control_unsettled": true
+   },
+   {
+    "id": "approval",
+    "workstream_id": "w-next",
+    "created_ms": 16,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "native_request_pending": true
+   },
+   {
+    "id": "unsure-blocked",
+    "workstream_id": "w-next",
+    "created_ms": 17,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "native_blocked": true,
+    "launch_prompt_outcome": "delivery_unknown",
+    "attention_since_ms": 24
    }
   ],
   "questions": {
@@ -618,22 +642,24 @@
   }
  },
  "expected": [
+  "control:approval",
+  "t:trust",
+  "t:native",
+  "t:unsure-blocked",
+  "q:b1",
+  "q:q1",
   "t:failed",
-  "fin:done",
   "map:frontier",
   "map:broken",
   "control:control",
   "t:unsure",
   "t:prompt",
-  "t:trust",
-  "t:native",
-  "q:b1",
-  "q:q1",
   "ghwatch:no_credential:anonymous",
   "ghwatch:timeout:anonymous",
   "q:saved",
   "artifact-attention:pr",
   "h:vm",
-  "host:local"
+  "host:local",
+  "fin:done"
  ]
 }

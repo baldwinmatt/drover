@@ -367,13 +367,14 @@ function allNeeds() {
     if(q.batch_id && seenBatches.has(q.batch_id)) continue;
     if(q.batch_id) seenBatches.add(q.batch_id);
     const waiting=q.batch_id ? D.questions.some(x=>x.batch_id===q.batch_id && x.status==='waiting') : q.status==='waiting';
-    items.push({ id: 'q:' + q.id, kind: waiting ? 'question' : 'saved', q, run: runOf(q.run_id), ms: q.asked_ms });
+    items.push({ id: 'q:' + q.id, kind: waiting ? 'question' : 'saved', blocking: waiting, q, run: runOf(q.run_id), ms: q.asked_ms });
   }
   for (const r of D.runs) {
-    if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
+    if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',blocking:r.native_request_pending && !r.native_blocked && !r.exited_approval_pending,run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
     const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
     if(r.completed_ms && r.completion_outcome==='succeeded' && !r.closed_by_exit && !reported && !r.archived_ms && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});
-    if (uncertain || reported || (r.awaiting_owner && r.status === 'launching' && r.verification.state === 'verified') || (r.native_blocked && r.verification.state === 'verified')) items.push({ id: 't:' + r.id, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : reported ? 'reported' : 'native', run: r, ms: r.attention_since_ms ?? r.reported_ms ?? r.created_ms });
+    const atPrompt = r.verification.state === 'verified' && (r.native_blocked || (r.awaiting_owner && r.status === 'launching'));
+    if (uncertain || reported || atPrompt) items.push({ id: 't:' + r.id, blocking: atPrompt, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : reported ? 'reported' : 'native', run: r, ms: r.attention_since_ms ?? r.reported_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
   for (const h of D.hosts) if (h.warning) items.push({ id: "h:" + h.id, kind: "host", host: h, ms: h.down_since_ms || 0 });
@@ -383,7 +384,11 @@ function allNeeds() {
 }
 const needPriority = n => n.kind === 'host' ? null : n.run ? wsOf(n.run.workstream_id)?.priority ?? 'next' : n.workstream_id ? wsOf(n.workstream_id)?.priority ?? 'next' : n.project_id ? proj(n.project_id)?.priority ?? 'next' : 'next';
 const admitted = n => needPriority(n) === null || ['now', 'next'].includes(needPriority(n));
-function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => (needPriority(a) === null ? 4 : PRIORITIES.indexOf(needPriority(a))) - (needPriority(b) === null ? 4 : PRIORITIES.indexOf(needPriority(b))) || a.ms - b.ms); }
+// Needs you lists what blocks an agent on the owner, then everything else, then finished agents.
+// `kind_group` in src/cli_read.rs mirrors this.
+const kindGroup = n => n.blocking ? 0 : n.kind === 'finished' ? 2 : 1;
+const priorityOrder = n => needPriority(n) === null ? PRIORITIES.length : PRIORITIES.indexOf(needPriority(n));
+function needs(items = allNeeds()) { return items.filter(admitted).sort((a,b) => kindGroup(a) - kindGroup(b) || priorityOrder(a) - priorityOrder(b) || a.ms - b.ms); }
 // Acknowledging takes an item out of Needs you everywhere (the strip, the rail, the counts and the tab title); it returns if it recurs.
 // A watch group stores its newest member and compares its oldest, so it stays acknowledged while
 // any watch that was failing then still is, and returns once only later failures remain.

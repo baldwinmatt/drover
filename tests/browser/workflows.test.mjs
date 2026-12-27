@@ -46,10 +46,10 @@ try{
  // Project setup sections are collapsed by default; this test works inside them.
 await page.evaluateOnNewDocument(()=>{const g=Storage.prototype.getItem;Storage.prototype.getItem=function(k){return typeof k==='string'&&k.startsWith('drover.panelGroup:proj:')?'true':g.call(this,k);};});await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim(),{submit:()=>click('#login-form button')});await page.waitForSelector('#project-name');
  const queue=()=>page.evaluate(()=>queue().map(n=>n.id));
- assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext']);assert.equal(await page.evaluate(()=>allNeeds().filter(n=>!admitted(n)).length),1);
+ assert.deepEqual(await queue(),['q:qnow','q:qnext','t:runcertain','q:qsaved']);assert.equal(await page.evaluate(()=>allNeeds().filter(n=>!admitted(n)).length),1);
  // Project priority does not override the questions' workstream priority.
  if(!await page.$('#rail [data-sel="ws:wpark"]')) await click('[data-tog="p"]');await click('#rail [data-sel="ws:wpark"]');await click('[aria-label="Raise workstream priority"]');await page.waitForSelector('[data-priority="later"]');await click('[aria-label="Raise workstream priority"]');await page.waitForSelector('[data-priority="next"]');
- assert.deepEqual(await queue(),['t:runcertain','q:qnow','q:qsaved','q:qnext','q:qpark']);assert.match(await page.$eval('#queue-toast',e=>e.innerText),/5 in Needs you \(\+1\)/);
+ assert.deepEqual(await queue(),['q:qnow','q:qnext','q:qpark','t:runcertain','q:qsaved']);assert.match(await page.$eval('#queue-toast',e=>e.innerText),/5 in Needs you \(\+1\)/);
  await click('[aria-label="Lower workstream priority"]');await page.waitForSelector('[data-priority="later"]');assert.equal((await queue()).length,4);assert.equal(await page.evaluate(()=>allNeeds().filter(n=>!admitted(n)).length),1);
  // Phone cards are globally ordered and do not depend on desktop expansion.
  await page.setViewport({width:390,height:844});await page.evaluate(()=>{open.clear();render();});

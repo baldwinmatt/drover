@@ -6,10 +6,10 @@ function attentionRow(n,presentation) {
 function workspaceAttention() {
  const N=queue();
  document.title=`Drover (${N.length})`;
- $('workspace-attention').innerHTML=`<div class="attention-heading"><strong data-tone="${worstTone(N)}">◉ Needs you · ${N.length}</strong><small>Priority, then oldest first</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?N.slice(0,2).map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}${N.length>2?`<div class="attention-more" data-sel="attention:">(${plural(N.length-2,'more item')}, open queue to see full list)</div>`:''}`;
+ $('workspace-attention').innerHTML=`<div class="attention-heading"><strong data-tone="${worstTone(N)}">◉ Needs you · ${N.length}</strong><small>Blocked first, finished last; then priority, then oldest</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?N.slice(0,2).map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}${N.length>2?`<div class="attention-more" data-sel="attention:">(${plural(N.length-2,'more item')}, open queue to see full list)</div>`:''}`;
 }
 function attentionPanel() {
-  const A=allNeeds(),all=needs(A),N=all.filter(n=>!isAcked(n)),acked=all.filter(isAcked),hidden=A.filter(n=>!admitted(n)).sort((a,b)=>a.ms-b.ms);
+  const A=allNeeds(),all=needs(A),N=all.filter(n=>!isAcked(n)),acked=all.filter(isAcked),hidden=A.filter(n=>!admitted(n)).sort((a,b)=>kindGroup(a)-kindGroup(b)||a.ms-b.ms);
   const group=(name,items)=>{if(!items.length)return '';const key='attention:'+name,open=runGroupOpen(key);return `<button class="b" data-run-group="${esc(key)}" aria-expanded="${open}">${name} (${items.length})</button>${open?items.map(n=>attentionRow(n,'detail-attention')).join(''):''}`;};
   return `<h2 data-tone="${worstTone(N)}">Needs you</h2><p class="muted">${N.length} ${N.length===1?'item':'items'}</p>${N.map(n=>attentionRow(n,'detail-attention')).join('')||'<p class="muted">Nothing needs your attention.</p>'}${group('Acknowledged',acked)}${group('Hidden below next',hidden)}`;
 }

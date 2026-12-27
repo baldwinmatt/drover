@@ -12,4 +12,4 @@ Each path is checked on its own host before the project is created. For a missin
 
 ## Priority
 
-Priority: select a project or workstream and use the **+** / **−** buttons (or `+` / `-` keys) to move between `now`, `next`, `later`, and `parked`. New and older records default to `next`. The rail shows priority and sorts workstreams within each project. Priority persists across reloads and restarts; Needs you admits only `now` and `next` workstreams, ordered by priority then age. Hidden counts show below the queue and in the rail.
+Priority: select a project or workstream and use the **+** / **−** buttons (or `+` / `-` keys) to move between `now`, `next`, `later`, and `parked`. New and older records default to `next`. The rail shows priority and sorts workstreams within each project. Priority persists across reloads and restarts; Needs you admits only `now` and `next` workstreams, ordered by kind (blocked agents first, finished agents last), then priority, then age. Hidden counts show below the queue and in the rail.
