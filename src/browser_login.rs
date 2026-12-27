@@ -1,5 +1,6 @@
-//! Browser tickets share the HTTP session authority. Only the private local
-//! control socket can mint them; the daemon/MCP protocol has no mint operation.
+//! Browser sessions and the single-use tickets that can open one. Only the private
+//! local control socket can mint tickets; the daemon/MCP protocol has no mint
+//! operation.
 use anyhow::{ensure, Context, Result};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -8,12 +9,72 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
+
+/// A session ends this long after the owner last used the page.
+const IDLE_LIMIT: Duration = Duration::from_secs(8 * 60 * 60);
+/// A session ends this long after sign-in, however much it is used.
+const ABSOLUTE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+// Wall-clock times: the monotonic clock stops while a Mac sleeps, which would
+// stretch both limits by the time asleep.
+struct Session {
+    signed_in: SystemTime,
+    active: SystemTime,
+}
+impl Session {
+    fn live(&self, now: SystemTime) -> bool {
+        // A clock stepped backwards counts as no time passed.
+        let age = |since| now.duration_since(since).unwrap_or_default();
+        age(self.active) < IDLE_LIMIT && age(self.signed_in) < ABSOLUTE_LIMIT
+    }
+}
+
+/// The signed-in browsers. Checking a session never extends it: only `touch`
+/// does, so the page's polling cannot keep an unattended browser signed in.
+#[derive(Default)]
+pub struct Sessions(Mutex<HashMap<String, Session>>);
+impl Sessions {
+    pub fn open(&self, now: SystemTime) -> String {
+        let mut sessions = self.0.lock().unwrap();
+        sessions.retain(|_, session| session.live(now));
+        let id = crate::random_hex(24);
+        sessions.insert(
+            id.clone(),
+            Session {
+                signed_in: now,
+                active: now,
+            },
+        );
+        id
+    }
+    pub fn live(&self, id: &str, now: SystemTime) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|session| session.live(now))
+    }
+    /// Record the owner's activity. An expired session stays expired.
+    pub fn touch(&self, id: &str, now: SystemTime) {
+        if let Some(session) = self.0.lock().unwrap().get_mut(id) {
+            if session.live(now) {
+                session.active = now;
+            }
+        }
+    }
+    pub fn end(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+    pub fn end_all(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
 
 #[derive(Default)]
 pub struct Tickets(Mutex<HashMap<String, Instant>>);
@@ -25,6 +86,9 @@ impl Tickets {
         let ticket = crate::random_hex(32);
         tickets.insert(ticket.clone(), now + Duration::from_secs(60));
         ticket
+    }
+    pub fn revoke_all(&self) {
+        self.0.lock().unwrap().clear();
     }
     pub fn redeem(&self, ticket: &str) -> bool {
         self.0
@@ -378,5 +442,44 @@ mod durability_tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 2, "no temp file left: {names:?}");
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn checking_a_session_does_not_keep_it_from_idling_out() {
+        let sessions = Sessions::default();
+        let start = SystemTime::now();
+        let id = sessions.open(start);
+        assert!(sessions.live(&id, start + IDLE_LIMIT - MINUTE));
+        assert!(!sessions.live(&id, start + IDLE_LIMIT));
+    }
+
+    #[test]
+    fn activity_extends_the_idle_limit_but_not_the_absolute_one() {
+        let sessions = Sessions::default();
+        let start = SystemTime::now();
+        let id = sessions.open(start);
+        let mut now = start;
+        while now + IDLE_LIMIT - MINUTE < start + ABSOLUTE_LIMIT {
+            now += IDLE_LIMIT - MINUTE;
+            sessions.touch(&id, now);
+            assert!(sessions.live(&id, now));
+        }
+        assert!(!sessions.live(&id, start + ABSOLUTE_LIMIT));
+    }
+
+    #[test]
+    fn activity_cannot_revive_an_expired_session() {
+        let sessions = Sessions::default();
+        let start = SystemTime::now();
+        let id = sessions.open(start);
+        sessions.touch(&id, start + IDLE_LIMIT);
+        assert!(!sessions.live(&id, start + IDLE_LIMIT));
     }
 }

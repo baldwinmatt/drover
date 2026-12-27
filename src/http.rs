@@ -3,6 +3,7 @@
 
 mod snapshot;
 
+use crate::browser_login::Sessions;
 use crate::daemon::{call, Request};
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -12,10 +13,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 /// The browser page, assembled from the parts under `src/ui/` in this fixed
 /// order: head, styles, body (which ends by opening the `<script>`), the script
@@ -59,7 +60,7 @@ pub struct App {
     pub socket: PathBuf,
     pub token: String,
     cookie_name: String,
-    sessions: Mutex<HashSet<String>>,
+    sessions: Sessions,
     tickets: Arc<crate::browser_login::Tickets>,
     service: Option<(crate::paths::Layout, Option<String>)>,
 }
@@ -107,10 +108,13 @@ fn build_router(
         token,
         cookie_name: format!("drover_session_{port}"),
         tickets,
-        sessions: Mutex::new(HashSet::new()),
+        sessions: Sessions::default(),
         service,
     });
     let api = Router::new()
+        .route("/session/activity", post(record_activity))
+        .route("/logout", post(logout))
+        .route("/logout-all", post(logout_everywhere))
         .route("/diagnostics/:id", get(diagnostics))
         .route("/authentication/:id", get(authentication_status))
         .route("/authentication/confirm", post(confirm_authentication))
@@ -435,8 +439,8 @@ fn cookie_values<'a>(
 }
 
 fn is_authed(app: &App, headers: &HeaderMap) -> bool {
-    let sessions = app.sessions.lock().unwrap();
-    cookie_values(headers, &app.cookie_name).any(|c| sessions.contains(c))
+    let now = SystemTime::now();
+    cookie_values(headers, &app.cookie_name).any(|id| app.sessions.live(id, now))
 }
 
 async fn require_auth(
@@ -502,8 +506,7 @@ async fn ticket_login(State(app): State<Shared>, Query(body): Query<TicketLogin>
 }
 
 fn session_response(app: &App, mut resp: Response) -> Response {
-    let sid = crate::random_hex(24);
-    app.sessions.lock().unwrap().insert(sid.clone());
+    let sid = app.sessions.open(SystemTime::now());
     let cookie = format!(
         "{}={sid}; HttpOnly; SameSite=Strict; Path=/",
         app.cookie_name
@@ -519,6 +522,39 @@ fn session_response(app: &App, mut resp: Response) -> Response {
 
 async fn session(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
     Json(json!({"authenticated": is_authed(&app, &headers)}))
+}
+
+/// The page calls this on the owner's own input. No other request counts as
+/// activity.
+async fn record_activity(State(app): State<Shared>, headers: HeaderMap) -> Json<Value> {
+    let now = SystemTime::now();
+    for id in cookie_values(&headers, &app.cookie_name) {
+        app.sessions.touch(id, now);
+    }
+    Json(json!({"ok": true}))
+}
+
+async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    for id in cookie_values(&headers, &app.cookie_name) {
+        app.sessions.end(id);
+    }
+    signed_out(&app)
+}
+
+/// End every browser's session and any sign-in link not yet used. The login
+/// token stays valid.
+async fn logout_everywhere(State(app): State<Shared>) -> Response {
+    app.tickets.revoke_all();
+    app.sessions.end_all();
+    signed_out(&app)
+}
+
+fn signed_out(app: &App) -> Response {
+    let cookie = format!(
+        "{}=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/",
+        app.cookie_name
+    );
+    ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
 /// A 400 with the standard `{"ok": false, "error": ...}` body.

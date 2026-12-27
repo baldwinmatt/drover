@@ -2,6 +2,7 @@
 document.addEventListener('click', (e) => {
   const c = (s) => e.target.closest(s);
   let t;
+  if((t=c('[data-sign-out]')))return signOut(t.dataset.signOut);
   if((t=c('[data-scroll-section]'))) {const section=$(t.dataset.scrollSection);section?.scrollIntoView({block:'start'});section?.querySelector('input,select,textarea')?.focus({preventScroll:true});return;}
   if(c('[data-cancel-continuation]')){continuationPreview=null;return render();}
   if((t=c('[data-preview-continuation]'))){const id=t.dataset.previewContinuation,action=t.dataset.action;return act(async()=>{const value=await post('/runs/'+encodeURIComponent(id)+'/continuations/preview',{action});continuationPreview={request_id:crypto.randomUUID(),expected:value.continuation_preview};},'Continuation preview refused');}
@@ -164,19 +165,39 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus], #detail .primary:not(:disabled)'); if (a) { e.preventDefault(); a.focus(); } }
 });
 
-function showLogin() { authenticated=false;screenView=null;$('detail').innerHTML='';document.title='Drover';connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
+function showLogin() {
+  if(authenticated)$('session-ended').hidden=false;
+  // An open modal would leave the login form inert.
+  $('authentication-confirmation')?.dispatchEvent(new Event('cancel',{cancelable:true}));
+  authenticated=false;screenView=null;$('detail').innerHTML='';document.title='Drover';connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
 async function start() {
   authenticated=true;
-  $('login').hidden = true; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = false;
+  $('login').hidden = true; $('session-ended').hidden = true; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = false;
   await refresh(true);
   if(!authenticated)return;
   expandFor(sel);
   if (!sel) { const n = needs()[0]; sel = n ? n.id : D.projects[0] ? 'proj:' + D.projects[0].id : ''; if (D.projects[0]) open.add(D.projects[0].id); render(); }
-  m = 'list'; render();
+  render();
   clearInterval(timer); timer = setInterval(() => refresh(false), 2000);
 }
 async function login() {
   try { await post('/login', { token: $('token').value }); $('token').value = ''; $('login-err').hidden = true; start(); }
   catch (err) { $('login-err').textContent = err.message; $('login-err').hidden = false; }
+}
+// The hub counts only this as activity, so polling never keeps a session alive.
+// Not through api(): losing one is harmless and it is not an action to confirm.
+const ACTIVITY_REPORT_MS=60000;
+let activityReportedMs=0;
+function reportActivity(event) {
+  if(!event.isTrusted||!authenticated||Date.now()-activityReportedMs<ACTIVITY_REPORT_MS)return;
+  activityReportedMs=Date.now();
+  fetch('/api/session/activity',{method:'POST',credentials:'same-origin'}).then(response=>{if(response.status===401&&authenticated)showLogin();}).catch(()=>{});
+}
+for(const type of ['pointerdown','keydown','input','wheel','touchstart'])document.addEventListener(type,reportActivity,{capture:true,passive:true});
+// Signing out reloads so nothing read or typed stays in the page.
+async function signOut(path) {
+  try { await post(path); }
+  catch (err) { if(err.message!=='not authenticated')banner('Sign out failed: '+err.message); return; }
+  location.reload();
 }
 api('/session').then(s => s.authenticated ? start() : showLogin()).catch(showLogin);
