@@ -570,7 +570,6 @@ fn watch_needs<'a>(
         .collect()
 }
 
-/// The queue the browser would show for these sources.
 /// Needs you lists what blocks an agent on the owner, then everything else, then finished
 /// agents, as `kindGroup` in `src/ui/script-state.js` does.
 fn kind_group(kind: &str, blocking: bool) -> u8 {
@@ -581,6 +580,7 @@ fn kind_group(kind: &str, blocking: bool) -> u8 {
     }
 }
 
+/// The queue the browser would show for these sources.
 fn build_queue(sources: QueueSources) -> Queue {
     let QueueSources {
         overview,
