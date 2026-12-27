@@ -1370,6 +1370,35 @@ impl Hub {
                 }
                 Err(e) => err(e),
             },
+            Request::ArchivableRunsV1 { search } => {
+                let store = self.store.lock().unwrap();
+                let matching = crate::run_list::search_matches(&store.data, search.as_deref());
+                Response::ArchivableRunsV1 {
+                    ok: true,
+                    run_ids: store
+                        .data
+                        .runs
+                        .iter()
+                        .filter(|r| r.archived_ms.is_none())
+                        .filter(|r| {
+                            matching
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(r.id.as_str()))
+                        })
+                        .map(|r| r.id.clone())
+                        .collect(),
+                }
+            }
+            Request::PreviewArchiveRuns { run_ids } => {
+                match self.preview_archive_runs(&run_ids).await {
+                    Ok(runs) => Response::ArchivePreview { ok: true, runs },
+                    Err(e) => err(e),
+                }
+            }
+            Request::ArchiveRuns { runs } => match self.archive_runs(&runs).await {
+                Ok(results) => Response::ArchiveResults { ok: true, results },
+                Err(e) => err(e),
+            },
             Request::RestoreRun { run_id } => match self
                 .store
                 .lock()
@@ -1455,38 +1484,11 @@ impl Hub {
                     } else {
                         HashSet::new()
                     };
-                    let search = filter.search.as_deref().unwrap_or("").trim().to_lowercase();
-                    let search_matches = (!search.is_empty()).then(|| {
-                        store
-                            .data
-                            .runs
-                            .iter()
-                            .filter(|r| {
-                                let workstream = store
-                                    .data
-                                    .workstreams
-                                    .iter()
-                                    .find(|w| w.id == r.workstream_id);
-                                let project = workstream.and_then(|w| {
-                                    store.data.projects.iter().find(|p| p.id == w.project_id)
-                                });
-                                std::iter::once(r.display_name())
-                                    .chain(std::iter::once(r.id.clone()))
-                                    .chain(
-                                        workstream
-                                            .into_iter()
-                                            .flat_map(|w| [w.name.clone(), w.slug.clone()]),
-                                    )
-                                    .chain(
-                                        project
-                                            .into_iter()
-                                            .flat_map(|p| [p.name.clone(), p.slug.clone()]),
-                                    )
-                                    .any(|name| name.to_lowercase().contains(&search))
-                            })
-                            .map(|r| r.id.clone())
-                            .collect::<HashSet<_>>()
-                    });
+                    let search_matches =
+                        crate::run_list::search_matches(&store.data, filter.search.as_deref());
+                    let sort_values = filter
+                        .sort
+                        .map(|column| crate::run_list::sort_values(&store.data, column));
                     let page = crate::run_list::select(
                         &store.data.runs,
                         cursor.as_deref(),
@@ -1494,6 +1496,7 @@ impl Hub {
                         &filter,
                         search_matches.as_ref(),
                         filter.attention.then_some(&attention_ids),
+                        sort_values.as_ref(),
                     )
                     .map(|page| {
                         (

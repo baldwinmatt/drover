@@ -28,6 +28,7 @@ const INDEX_PARTS: &[&str] = &[
     include_str!("ui/body.html"),
     include_str!("ui/script-api.js"),
     include_str!("ui/script-state.js"),
+    include_str!("ui/script-runs.js"),
     include_str!("ui/script-rail.js"),
     include_str!("ui/script-new-project.js"),
     include_str!("ui/script-detail.js"),
@@ -223,6 +224,9 @@ fn build_router(
         )
         .route("/runs/:id/archive", post(archive_run))
         .route("/runs/:id/restore", post(restore_run))
+        .route("/run-archive/candidates", get(archivable_runs))
+        .route("/run-archive/preview", post(preview_archive_runs))
+        .route("/run-archive", post(archive_runs))
         .route("/runs/:id/trust", post(decide_trust))
         .route(
             "/runs/:id/owner-prompts",
@@ -898,6 +902,34 @@ async fn scope_lifecycle(State(app): State<Shared>, Json(b): Json<ScopeLifecycle
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct ArchivableRunsQuery {
+    search: Option<String>,
+}
+async fn archivable_runs(
+    State(app): State<Shared>,
+    Query(q): Query<ArchivableRunsQuery>,
+) -> Response {
+    forward(&app, Request::ArchivableRunsV1 { search: q.search }).await
+}
+#[derive(Deserialize)]
+struct PreviewArchiveBody {
+    run_ids: Vec<String>,
+}
+async fn preview_archive_runs(
+    State(app): State<Shared>,
+    Json(b): Json<PreviewArchiveBody>,
+) -> Response {
+    forward(&app, Request::PreviewArchiveRuns { run_ids: b.run_ids }).await
+}
+#[derive(Deserialize)]
+struct BulkArchiveBody {
+    runs: Vec<crate::lifecycle::ConfirmedArchive>,
+}
+async fn archive_runs(State(app): State<Shared>, Json(b): Json<BulkArchiveBody>) -> Response {
+    forward(&app, Request::ArchiveRuns { runs: b.runs }).await
 }
 
 #[derive(Deserialize)]
@@ -1953,6 +1985,11 @@ struct RunPageQuery {
     host: Option<String>,
     map_id: Option<String>,
     search: Option<String>,
+    #[serde(default)]
+    unarchived: bool,
+    sort: Option<crate::run_list::SortColumn>,
+    #[serde(default)]
+    descending: bool,
     cursor: Option<String>,
     limit: Option<usize>,
 }
@@ -1967,6 +2004,9 @@ async fn run_summaries(State(app): State<Shared>, Query(q): Query<RunPageQuery>)
                 map_id: q.map_id,
                 search: q.search,
                 ids: Vec::new(),
+                unarchived: q.unarchived,
+                sort: q.sort,
+                descending: q.descending,
             },
             cursor: q.cursor,
             limit: q.limit,

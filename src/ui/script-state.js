@@ -85,16 +85,21 @@ async function readGlobalState() {
   if(search){query.set('search',search);query.set('search_limit',searchPageCount*50);}
   const wanted=[...linked].filter(id=>id===selected||!missingRunSummaries.has(id)).sort();
   if(wanted.length)query.set('linked',wanted.join(','));
+  if(sel==='runs:'&&runSort) {
+    query.set('sort',runSort.column);query.set('descending',runSort.descending);
+    query.set('unarchived',!drafts.includeArchived);
+  }
   const value=await readSnapshot(query);
   const listed=snapshotPart(value.runs.listed),matching=value.runs.matching&&snapshotPart(value.runs.matching),attention=snapshotPart(value.runs.attention);
   const extra=value.runs.linked?snapshotPart(value.runs.linked).runs:[];
-  const summaries=new Map([...listed.runs,...(matching?.runs??[]),...attention.runs,...extra].map(r=>[r.id,r]));
+  const sorted=value.runs.sorted&&snapshotPart(value.runs.sorted);
+  const summaries=new Map([...listed.runs,...(matching?.runs??[]),...(sorted?.runs??[]),...attention.runs,...extra].map(r=>[r.id,r]));
   // A run no part holds is one the hub does not record.
   for(const id of wanted)if(!summaries.has(id)) {
     missingRunSummaries.add(id);
     if(id===selected){runDetails.delete(id);runDetailErrors.delete(id);}
   }
-  const visible=matching??listed;
+  const visible=sorted??matching??listed;
   return {
     overview:snapshotPart(value.overview),questions:snapshotPart(value.questions),hosts:snapshotPart(value.hosts),artifacts:snapshotPart(value.artifacts),planning:snapshotPart(value.planning),settings:snapshotPart(value.settings),
     panes:snapshotPart(value.panes),
@@ -123,11 +128,6 @@ function runGroups(rs, scope, row, includeArchived) {
  return newestFirst(active).map(row).join('')+group('Finished',finished)+group('Archived',archived);
 }
 function runRow(r) { return `<div class="item click compact-run" role="button" tabindex="0" data-reading-key="workspace-run:${esc(r.id)}" data-sel="run:${esc(r.id)}" data-run="${esc(r.id)}"><div class="run-name"><strong>${esc(runName(r))}</strong><div class="run-kind">${kindTag(r)} · ${esc(r.cli)}</div></div><span class="run-state ${r.exited_ms?'exited':dotOf(r)}">${esc(STATUS(r))}</span><span class="t run-report" title="${esc(r.reported_status||r.detail)}">${r.archived_ms?'Archived · ':''}${esc(r.reported_status||r.detail)}${r.adopted?' (adopted)':''}</span><span class="verification" data-verification="${esc(r.verification.state)}" title="${esc(r.verification.reason)}">${r.verification.state==='verified'?'Verified':r.verification.state==='unchecked'?'Not checked':esc(r.verification.state)}</span>${r.archived_ms?`<button class="b" data-restore-run="${esc(r.id)}" ${scopeIsArchived(r.workstream_id)?'disabled title="Restore the parent project/workstream first"':''}>Restore</button>`:''}</div>`; }
-function allRunsPanel() {
- if(runPage?.scope!==''||runPage.search!==(drafts.filter||'').trim())return '<h2>All agent runs</h2><p role="status">Loading the global run list…</p>';
- const rows=runPage.runs.filter(r=>(!r.archived_ms||drafts.includeArchived)&&(!scopeIsArchived(r.workstream_id)||drafts.includeArchived));
- return `<h2>All agent runs</h2><p class="muted">${rows.length} shown · ${runPage.runs.length} of ${runPage.total} retained runs loaded${runPage.next_cursor?' · load older runs for more history':''}</p><div class="all-runs-scroll" data-reading-key="all-runs-scroll" role="region" aria-label="Agent runs with project and workstream context" tabindex="0"><table class="all-runs-table"><colgroup><col style="width:18%"><col style="width:13%"><col style="width:16%"><col style="width:13%"><col style="width:32%"><col style="width:8%"></colgroup><thead><tr><th>Agent run</th><th>Project</th><th>Workstream</th><th>State</th><th>Latest report</th><th>CLI</th></tr></thead><tbody>${rows.map(r=>{const w=wsOf(r.workstream_id),p=w&&proj(w.project_id);return `<tr data-run="${esc(r.id)}" data-reading-key="all-runs:${esc(r.id)}"><th scope="row"><span class="table-name table-label">${lnk('run:'+r.id,runName(r),'all-runs:'+r.id+':run')}</span><small>${kindTag(r)}</small></th><td><span class="table-label" title="${esc(p?.name??w?.project_id??'')}">${p?lnk('proj:'+p.id,p.name,'all-runs:'+r.id+':project'):'Project unavailable'}</span></td><td><span class="table-label" title="${esc(w?.name??r.workstream_id)}">${w?lnk('ws:'+w.id,w.name,'all-runs:'+r.id+':workstream'):'Workstream unavailable'}</span></td><td><span class="run-state ${r.exited_ms?'exited':dotOf(r)}">${esc(STATUS(r))}</span>${r.archived_ms?'<small>Archived</small>':''}</td><td><span class="table-label muted" title="${esc(r.reported_status||r.detail)}">${esc(r.reported_status||r.detail)}</span><small data-verification="${esc(r.verification.state)}">${esc(r.verification.state)}</small></td><td class="mono">${esc(r.cli)}</td></tr>`;}).join('')||'<tr><td colspan="6">No matching runs in the loaded view.</td></tr>'}</tbody></table></div>${runPage.next_cursor?'<button class="b" data-load-more-runs>Load older runs</button>':''}`;
-}
 function scopeIsArchived(workstream,project) {const w=wsOf(workstream);return !!(w?.archive || proj(project ?? w?.project_id)?.archive);}
 let deletionPreview=null;
 const deletionBlockers=new Map();

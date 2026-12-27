@@ -4,7 +4,7 @@
 
 use super::{error_body, unreachable_hub, Shared};
 use crate::daemon::{call, Request};
-use crate::run_list::{RunFilter, DEFAULT_PAGE, LARGEST_PAGE};
+use crate::run_list::{RunFilter, SortColumn, DEFAULT_PAGE, LARGEST_PAGE};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -35,6 +35,13 @@ pub(super) struct SnapshotQuery {
     search: Option<String>,
     run_limit: Option<usize>,
     search_limit: Option<usize>,
+    /// Also read the All agent runs page in this order, over all retained runs.
+    sort: Option<SortColumn>,
+    #[serde(default)]
+    descending: bool,
+    /// Leave archived runs out of the sorted page.
+    #[serde(default)]
+    unarchived: bool,
     /// Comma-separated IDs of runs the page links to or shows, listed or not.
     linked: Option<String>,
 }
@@ -52,6 +59,19 @@ pub(super) async fn snapshot(
         ..Default::default()
     };
     let search = query.search.filter(|search| !search.is_empty());
+    let sorted_filter = query.sort.map(|sort| RunFilter {
+        search: search.clone(),
+        unarchived: query.unarchived,
+        sort: Some(sort),
+        descending: query.descending,
+        ..Default::default()
+    });
+    let sorted_want = if search.is_some() {
+        query.search_limit
+    } else {
+        query.run_limit
+    }
+    .unwrap_or(DEFAULT_PAGE);
     let (overview, questions, panes, hosts, artifacts, planning, settings, pages) = tokio::join!(
         call(socket, &Request::Overview),
         part(socket, Request::Questions),
@@ -71,6 +91,7 @@ pub(super) async fn snapshot(
                     let want = query.search_limit.unwrap_or(DEFAULT_PAGE);
                     Some(run_pages(socket, filter, want).await)
                 },
+                async { Some(run_pages(socket, sorted_filter?, sorted_want).await) },
                 // Attention spans retained history, independently of the browsing window.
                 run_pages(
                     socket,
@@ -88,15 +109,20 @@ pub(super) async fn snapshot(
         Ok(overview) => overview,
         Err(error) => return unreachable_hub(error),
     };
-    let (listed, matching, attention) = pages;
+    let (listed, matching, sorted, attention) = pages;
 
-    let held: HashSet<&str> = [Some(&listed), matching.as_ref(), Some(&attention)]
-        .into_iter()
-        .flatten()
-        .filter_map(|page| page["runs"].as_array())
-        .flatten()
-        .filter_map(|run| run["id"].as_str())
-        .collect();
+    let held: HashSet<&str> = [
+        Some(&listed),
+        matching.as_ref(),
+        sorted.as_ref(),
+        Some(&attention),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|page| page["runs"].as_array())
+    .flatten()
+    .filter_map(|run| run["id"].as_str())
+    .collect();
     let unlisted: Vec<String> = query
         .linked
         .iter()
@@ -122,7 +148,7 @@ pub(super) async fn snapshot(
         "artifacts": artifacts,
         "planning": planning,
         "settings": settings,
-        "runs": {"listed": listed, "matching": matching, "attention": attention, "linked": linked},
+        "runs": {"listed": listed, "matching": matching, "sorted": sorted, "attention": attention, "linked": linked},
     });
     respond_if_changed(body, &headers)
 }
@@ -137,7 +163,10 @@ async fn part(socket: &Path, request: Request) -> Value {
 async fn run_pages(socket: &Path, filter: RunFilter, want: usize) -> Value {
     let mut runs = Vec::new();
     let mut cursor = None;
+    // A sorted order moves as agents report, which voids a cursor mid-walk.
+    let mut restarts = 3;
     loop {
+        let continuing = cursor.is_some();
         let request = Request::RunSummariesV1 {
             filter: filter.clone(),
             cursor,
@@ -145,6 +174,12 @@ async fn run_pages(socket: &Path, filter: RunFilter, want: usize) -> Value {
         };
         let mut page = part(socket, request).await;
         let Some(page_runs) = page["runs"].as_array_mut() else {
+            if continuing && restarts > 0 {
+                restarts -= 1;
+                runs.clear();
+                cursor = None;
+                continue;
+            }
             return page;
         };
         runs.append(page_runs);

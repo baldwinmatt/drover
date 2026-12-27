@@ -356,6 +356,18 @@ pub enum Request {
         #[serde(default)]
         acknowledged: Vec<String>,
     },
+    /// IDs of every unarchived run matching `search`, across all retained history.
+    ArchivableRunsV1 {
+        search: Option<String>,
+    },
+    /// What archiving each run would warn about. Changes nothing.
+    PreviewArchiveRuns {
+        run_ids: Vec<String>,
+    },
+    /// Archive each run whose warnings are still exactly the ones confirmed.
+    ArchiveRuns {
+        runs: Vec<crate::lifecycle::ConfirmedArchive>,
+    },
     RestoreRun {
         run_id: String,
     },
@@ -813,6 +825,18 @@ pub enum Response {
     RunView {
         ok: bool,
         run: RunView,
+    },
+    ArchivableRunsV1 {
+        ok: bool,
+        run_ids: Vec<String>,
+    },
+    ArchivePreview {
+        ok: bool,
+        runs: Vec<crate::lifecycle::ArchivePreview>,
+    },
+    ArchiveResults {
+        ok: bool,
+        results: Vec<crate::lifecycle::ArchiveResult>,
     },
     RunSummaryV1 {
         ok: bool,

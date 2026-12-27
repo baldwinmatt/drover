@@ -1,6 +1,7 @@
 //! Compact owner-facing run records. Full launch instructions stay in RunView.
 use crate::state::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunSummary {
     pub completion_outcome: Option<crate::state::CompletionOutcome>,
@@ -176,11 +177,126 @@ pub struct RunFilter {
     // Skipped when empty so that cursors issued without it stay valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<String>,
+    /// Leave out archived runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unarchived: bool,
+    /// Order by this column over every matching run. Newest first without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SortColumn>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SortColumn {
+    Name,
+    Project,
+    Workstream,
+    State,
+    Report,
+    Cli,
+}
+
+/// What a run is ordered by in one column.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SortValue {
+    /// Case-folded text split so that embedded numbers order by value.
+    Text(Vec<(String, u128)>),
+    Time(u64),
+}
+
+/// "Agent 2" orders before "Agent 10".
+fn natural(text: &str) -> SortValue {
+    let mut rest = text.to_lowercase();
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        let digits_at = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let mut tail = rest.split_off(digits_at);
+        let words_at = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let after = tail.split_off(words_at);
+        parts.push((rest, tail.parse().map_or(0, |n: u128| n.saturating_add(1))));
+        rest = after;
+    }
+    SortValue::Text(parts)
+}
+
+/// The State column's wording, mirroring `STATUS` in `src/ui/script-state.js`.
+fn state_label(run: &Run) -> &'static str {
+    match run.status {
+        _ if run.exited_ms.is_some() => "Exited",
+        RunStatus::Launching if run.awaiting_owner.is_some() => "Waiting for owner",
+        RunStatus::Launching => "Launching",
+        RunStatus::Running => "Running",
+        RunStatus::Failed => "Failed",
+        RunStatus::Unknown => "Launch outcome unknown",
+    }
+}
+
+/// Each run's value in `column`. A run without one is absent and orders last.
+pub(crate) fn sort_values(data: &StateData, column: SortColumn) -> HashMap<&str, SortValue> {
+    let workstreams: HashMap<&str, _> = data
+        .workstreams
+        .iter()
+        .map(|w| (w.id.as_str(), w))
+        .collect();
+    let projects: HashMap<&str, _> = data.projects.iter().map(|p| (p.id.as_str(), p)).collect();
+    data.runs
+        .iter()
+        .filter_map(|run| {
+            let workstream = workstreams.get(run.workstream_id.as_str());
+            let value = match column {
+                SortColumn::Name => natural(&run.display_name()),
+                SortColumn::Project => {
+                    natural(&projects.get(workstream?.project_id.as_str())?.name)
+                }
+                SortColumn::Workstream => natural(&workstream?.name),
+                SortColumn::State => natural(state_label(run)),
+                SortColumn::Report => SortValue::Time(run.reported_ms?),
+                SortColumn::Cli => natural(&run.cli),
+            };
+            Some((run.id.as_str(), value))
+        })
+        .collect()
+}
+
+/// Runs whose name, ID, workstream or project contains `search`; `None` without one.
+pub(crate) fn search_matches<'a>(
+    data: &'a StateData,
+    search: Option<&str>,
+) -> Option<HashSet<&'a str>> {
+    let search = search.unwrap_or("").trim().to_lowercase();
+    if search.is_empty() {
+        return None;
+    }
+    let matching = data.runs.iter().filter(|r| {
+        let workstream = data.workstreams.iter().find(|w| w.id == r.workstream_id);
+        let project = workstream.and_then(|w| data.projects.iter().find(|p| p.id == w.project_id));
+        [r.display_name(), r.id.clone()]
+            .into_iter()
+            .chain(
+                workstream
+                    .into_iter()
+                    .flat_map(|w| [w.name.clone(), w.slug.clone()]),
+            )
+            .chain(
+                project
+                    .into_iter()
+                    .flat_map(|p| [p.name.clone(), p.slug.clone()]),
+            )
+            .any(|name| name.to_lowercase().contains(&search))
+    });
+    Some(matching.map(|r| r.id.as_str()).collect())
 }
 impl RunFilter {
     fn matches(&self, run: &Run) -> bool {
         (self.ids.is_empty() || self.ids.contains(&run.id))
         && self.workstream_id.as_ref().is_none_or(|id| &run.workstream_id==id)
+        && (!self.unarchived || run.archived_ms.is_none())
         && self.host.as_ref().is_none_or(|id| &run.host==id)
         && self.map_id.as_ref().is_none_or(|id| run.source_preview.as_ref().is_some_and(|p| matches!(&p.source,crate::planning::RunSource::Map {map_id,..} if map_id==id)))
     }
@@ -203,14 +319,16 @@ pub(crate) struct Selection {
     pub next_cursor: Option<String>,
 }
 /// The immutable prefix fixes membership; current status/name values remain live.
-/// Reject a replaced/reordered source instead of silently skipping records.
+/// Reject a replaced or reordered source instead of silently skipping records.
+/// `sort_values` carries the values of `filter.sort`.
 pub(crate) fn select(
     runs: &[Run],
     cursor: Option<&str>,
     limit: Option<usize>,
     filter: &RunFilter,
-    search_matches: Option<&std::collections::HashSet<String>>,
-    attention: Option<&std::collections::HashSet<String>>,
+    search_matches: Option<&HashSet<&str>>,
+    attention: Option<&HashSet<String>>,
+    sort_values: Option<&HashMap<&str, SortValue>>,
 ) -> anyhow::Result<Selection> {
     let limit = limit.unwrap_or(DEFAULT_PAGE);
     anyhow::ensure!(
@@ -230,11 +348,24 @@ pub(crate) fn select(
     let prefix = runs
         .get(..high_water)
         .ok_or_else(|| anyhow::anyhow!("run source changed; restart pagination"))?;
+    let mut indices: Vec<usize> = (0..prefix.len())
+        .filter(|&i| {
+            filter.matches(&runs[i])
+                && search_matches.is_none_or(|ids| ids.contains(runs[i].id.as_str()))
+        })
+        .collect();
+    let value = |i: usize| sort_values.and_then(|values| values.get(runs[i].id.as_str()));
+    indices.sort_by(|&a, &b| {
+        let by_column = match (value(a), value(b)) {
+            (Some(x), Some(y)) if filter.descending => y.cmp(x),
+            (Some(x), Some(y)) => x.cmp(y),
+            (x, y) => y.is_some().cmp(&x.is_some()),
+        };
+        by_column
+            .then_with(|| (runs[b].created_ms, &runs[b].id).cmp(&(runs[a].created_ms, &runs[a].id)))
+    });
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    for run in prefix
-        .iter()
-        .filter(|r| filter.matches(r) && search_matches.is_none_or(|ids| ids.contains(&r.id)))
-    {
+    for run in indices.iter().map(|&i| &runs[i]) {
         hash.update(&(run.id.len() as u64).to_be_bytes());
         hash.update(run.id.as_bytes());
         hash.update(&run.created_ms.to_be_bytes());
@@ -249,14 +380,6 @@ pub(crate) fn select(
             && c.filter == digest),
         "run source or cursor changed; restart pagination"
     );
-    let mut indices: Vec<usize> = (0..high_water)
-        .filter(|&i| {
-            filter.matches(&runs[i]) && search_matches.is_none_or(|ids| ids.contains(&runs[i].id))
-        })
-        .collect();
-    indices.sort_by(|&a, &b| {
-        (runs[b].created_ms, &runs[b].id).cmp(&(runs[a].created_ms, &runs[a].id))
-    });
     let wanted = |i: usize| attention.is_none_or(|ids| ids.contains(&runs[i].id));
     // Total and the continuation cursor count only runs that can be returned.
     let total = indices.iter().filter(|&&i| wanted(i)).count();
@@ -294,7 +417,6 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     fn runs(count: usize) -> Vec<Run> {
         let dir = tempfile::tempdir().unwrap();
         let mut s = crate::state::Store::open(dir.path().join("s.json")).unwrap();
@@ -312,7 +434,7 @@ mod tests {
             ids: vec![runs[1].id.clone(), "run_missing".into()],
             ..Default::default()
         };
-        let page = select(&runs, None, None, &filter, None, None).unwrap();
+        let page = select(&runs, None, None, &filter, None, None, None).unwrap();
         assert_eq!((page.indices, page.total), (vec![1], 1));
     }
     #[test]
@@ -323,17 +445,17 @@ mod tests {
             search: Some("x".repeat(3000)),
             ..RunFilter::default()
         };
-        let first = select(&runs, None, Some(2), &filter, None, None).unwrap();
+        let first = select(&runs, None, Some(2), &filter, None, None, None).unwrap();
         let cursor = first.next_cursor.unwrap();
         assert!(cursor.len() <= 1024, "{}", cursor.len());
-        let second = select(&runs, Some(&cursor), Some(2), &filter, None, None).unwrap();
+        let second = select(&runs, Some(&cursor), Some(2), &filter, None, None, None).unwrap();
         assert_eq!(second.indices.len(), 2);
         // A different filter is still refused.
         let other = RunFilter {
             search: Some("y".into()),
             ..RunFilter::default()
         };
-        assert!(select(&runs, Some(&cursor), Some(2), &other, None, None).is_err());
+        assert!(select(&runs, Some(&cursor), Some(2), &other, None, None, None).is_err());
     }
     #[test]
     fn attention_pages_count_and_continue_only_over_matching_runs() {
@@ -342,17 +464,26 @@ mod tests {
             attention: true,
             ..RunFilter::default()
         };
-        let all = select(&runs, None, Some(50), &RunFilter::default(), None, None).unwrap();
+        let all = select(
+            &runs,
+            None,
+            Some(50),
+            &RunFilter::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let id = |n: usize| runs[all.indices[n]].id.clone();
         // Only the first two of six match: no trailing empty page.
         let early: HashSet<String> = [id(0), id(1)].into();
-        let page = select(&runs, None, Some(2), &filter, None, Some(&early)).unwrap();
+        let page = select(&runs, None, Some(2), &filter, None, Some(&early), None).unwrap();
         assert_eq!(page.indices.len(), 2);
         assert_eq!(page.total, 2);
         assert!(page.next_cursor.is_none());
         // A later match still continues, and the last page ends the walk.
         let late: HashSet<String> = [id(0), id(1), id(5)].into();
-        let first = select(&runs, None, Some(2), &filter, None, Some(&late)).unwrap();
+        let first = select(&runs, None, Some(2), &filter, None, Some(&late), None).unwrap();
         assert_eq!(first.total, 3);
         let second = select(
             &runs,
@@ -361,10 +492,74 @@ mod tests {
             &filter,
             None,
             Some(&late),
+            None,
         )
         .unwrap();
         assert_eq!(second.indices.len(), 1);
         assert!(second.next_cursor.is_none());
+    }
+    #[test]
+    fn names_order_by_the_value_of_their_numbers() {
+        assert!(natural("Agent 2") < natural("agent 10"));
+        assert!(natural("Agent") < natural("Agent 0"));
+        assert!(natural("a2b") < natural("a2c"));
+    }
+    #[test]
+    fn a_sort_covers_every_page_and_runs_without_a_value_come_last() {
+        let runs = runs(5);
+        // Runs 1, 3 and 4 have reported; 0 and 2 never did.
+        let values: HashMap<&str, SortValue> = [(1, 10), (3, 30), (4, 20)]
+            .map(|(i, at)| (runs[i].id.as_str(), SortValue::Time(at)))
+            .into();
+        for (descending, reported) in [(false, [1, 4, 3]), (true, [3, 4, 1])] {
+            let filter = RunFilter {
+                sort: Some(SortColumn::Report),
+                descending,
+                ..RunFilter::default()
+            };
+            let mut cursor = None;
+            let mut walked = Vec::new();
+            loop {
+                let page = select(
+                    &runs,
+                    cursor.as_deref(),
+                    Some(2),
+                    &filter,
+                    None,
+                    None,
+                    Some(&values),
+                )
+                .unwrap();
+                walked.extend(page.indices);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(walked[..3], reported);
+            let mut unreported = walked[3..].to_vec();
+            unreported.sort();
+            assert_eq!(unreported, [0, 2]);
+        }
+    }
+    #[test]
+    fn a_page_cursor_is_refused_once_the_sorted_order_moved() {
+        let runs = runs(3);
+        let filter = RunFilter {
+            sort: Some(SortColumn::Report),
+            ..RunFilter::default()
+        };
+        let order = |times: [u64; 3]| -> HashMap<&str, SortValue> {
+            runs.iter()
+                .zip(times)
+                .map(|(r, at)| (r.id.as_str(), SortValue::Time(at)))
+                .collect()
+        };
+        let page = |cursor, values: &HashMap<&str, SortValue>| {
+            select(&runs, cursor, Some(1), &filter, None, None, Some(values))
+        };
+        let first = page(None, &order([1, 2, 3])).unwrap();
+        assert!(page(first.next_cursor.as_deref(), &order([3, 2, 1])).is_err());
     }
 }
 #[cfg(test)]

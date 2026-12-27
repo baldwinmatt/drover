@@ -35,6 +35,18 @@ Finished runs appear in a collapsed counted group. Archived runs are hidden behi
 
 Report completion with `drover_report_status({"message":"Finished the task","completed":true})`. Ordinary progress reports clear that completion marker. For the `completion_outcome` argument that auto-close needs, see [auto-close](auto-close.md).
 
+## Archive several runs
+
+On **All agent runs**, tick runs and choose **Archive selected…**. The header box selects the shown runs only; **Select all N matching runs** then adds every unarchived run that matches the current search, including runs not loaded, as of that click. Selected runs stay selected when a search hides them, and the page says how many are not shown.
+
+One summary lists every warning, grouped by run, before anything changes. Confirming archives each run whose warnings are exactly the ones listed, by the same checks as [a single archive](#archive-a-run). A run whose warnings have since been added, removed or reworded is not archived; its new warnings are listed for you to confirm again. The result names the runs that were archived and those that were not, with the reason.
+
+Unlike a workstream or project archive, this is not atomic.
+
+## Sort all agent runs
+
+Click a column header on **All agent runs** to sort, again to reverse, and a third time to return to newest first. The hub orders every retained run, not only the loaded ones. **Latest report** orders by when the report arrived; runs that never reported come last in either direction. The order lasts until the page is reloaded.
+
 ## Archive a workstream or project
 
 Archive and restore are available on workstreams and projects. Archive lists the warnings of every run in the scope that is not already archived, grouped by run, and you confirm the whole list in the same action. If any warning is left unconfirmed, nothing is archived.

@@ -1263,3 +1263,75 @@ async fn only_a_gone_or_rebound_spoke_or_a_changed_connected_target_is_evidence_
     assert!(archive_confirmed(&hub, &run).await.archived_ms.is_some());
     assert!(calls(&log).is_empty(), "no remote or local call");
 }
+
+#[tokio::test]
+async fn a_bulk_preview_changes_nothing_even_for_a_run_without_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let id = failed_map_run(&hub, "offline-host");
+
+    let previews = hub
+        .preview_archive_runs(&[id.clone(), "run_missing".into()])
+        .await
+        .unwrap();
+
+    assert_eq!(previews[0].warnings, listed(&hub, &id).await);
+    assert!(previews[1].problem.is_some());
+    let clean = {
+        let mut s = hub.store.lock().unwrap();
+        let w = s.data.workstreams[0].id.clone();
+        let r = s.create_run(&w, "claude", "/tmp", "demo").unwrap();
+        s.update_run(&r.id, |r| {
+            r.status = RunStatus::Failed;
+            r.no_herdr_launch_attempt = true;
+        })
+        .unwrap();
+        r.id
+    };
+    let previews = hub
+        .preview_archive_runs(std::slice::from_ref(&clean))
+        .await
+        .unwrap();
+    assert!(previews[0].warnings.is_empty(), "{:?}", previews[0]);
+    assert!(hub.recorded_run(&clean).unwrap().archived_ms.is_none());
+}
+
+#[tokio::test]
+async fn a_bulk_archive_skips_runs_whose_warnings_differ_from_the_confirmed_ones() {
+    use crate::lifecycle::{BulkOutcome, ConfirmedArchive};
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let unchanged = failed_map_run(&hub, "offline-host");
+    let gained = failed_map_run(&hub, "offline-host");
+    let lost = failed_map_run(&hub, "offline-host");
+    let mut confirmed = Vec::new();
+    for preview in hub
+        .preview_archive_runs(&[unchanged.clone(), gained.clone(), lost.clone()])
+        .await
+        .unwrap()
+    {
+        confirmed.push(ConfirmedArchive {
+            run_id: preview.run_id,
+            acknowledged: keys(&preview.warnings),
+        });
+    }
+    // One run gains a warning; another loses the one that was confirmed.
+    confirmed[1].acknowledged.clear();
+    confirmed[2]
+        .acknowledged
+        .push(format!("{lost}/open_question:1#00000000"));
+
+    let results = hub.archive_runs(&confirmed).await.unwrap();
+
+    assert!(matches!(results[0].outcome, BulkOutcome::Archived));
+    for (result, id) in [(&results[1], &gained), (&results[2], &lost)] {
+        assert!(
+            matches!(&result.outcome, BulkOutcome::Changed { warnings } if !warnings.is_empty()),
+            "{result:?}"
+        );
+        assert!(hub.recorded_run(id).unwrap().archived_ms.is_none());
+    }
+    assert!(hub.recorded_run(&unchanged).unwrap().archived_ms.is_some());
+    let again = hub.archive_runs(&confirmed[..1]).await.unwrap();
+    assert!(matches!(&again[0].outcome, BulkOutcome::Failed { .. }));
+}

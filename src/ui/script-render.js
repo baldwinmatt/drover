@@ -129,6 +129,7 @@ function render() {
   for(const id of disclosures) {const e=document.querySelector(`details[data-disclosure="${CSS.escape(id)}"]`);if(e)e.open=true;}
   for (const i of document.querySelectorAll('[data-key]')) i.value = valueOf(dk(i), i.dataset.default ?? '');
   restoreScreen?.();
+  syncRunSelection();
   restoreReadingPosition(attentionReading);
   restoreReadingPosition(railReading);
   if(samePane) restoreReadingPosition(detailReading);
@@ -148,5 +149,5 @@ function expandFor(s) {
   if (t === 'ws' && wsOf(id)) open.add(wsOf(id).project_id);
   if(['map','map-decision'].includes(t) && mapOf(r[0])) open.add(mapOf(r[0]).project_id);
 }
-const go = (s) => { const priorScope=runListScope();clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;invalidateSourcePreview();historyGeneration++;} if(s==='outcomes:'&&sel!==s)outcomesView.fresh=false;if(s!==sel)mapGatesView.key=null;sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s);if(priorScope!==runListScope()){runPageCount=1;void refresh(true);} render(); void refreshHistory(); };
+const go = (s) => { const priorScope=runListScope();clearQueueToast();if(s!==sel) {previewGeneration++;launchPreview=null;invalidateSourcePreview();historyGeneration++;} if(s==='outcomes:'&&sel!==s)outcomesView.fresh=false;if(s!==sel)mapGatesView.key=null;sel = s; m = 'detail'; history.replaceState(null, '', '#' + s); expandFor(s);if(priorScope!==runListScope()){runPageCount=1;void refresh(true);}else if(s==='runs:'&&runSort)void refresh(true); render(); void refreshHistory(); };
 
