@@ -347,8 +347,7 @@ function watchNeeds() {
   return [...groups].map(([id, watches]) => {
     watches.sort((a,b) => failingSince(a) - failingSince(b));
     // The item takes the most urgent project among its watches.
-    const rank = w => PRIORITIES.indexOf(needPriority(w));
-    const lead = watches.reduce((best, w) => rank(w) < rank(best) ? w : best);
+    const lead = watches.reduce((best, w) => priorityOrder(w) < priorityOrder(best) ? w : best);
     return {id, kind:'github_watch', watches, repositories:[...new Set(watches.map(w => w.repository))], watch:lead, project_id:lead.project_id, ms:failingSince(watches[0]), newestMs:failingSince(watches.at(-1))};
   });
 }
@@ -374,7 +373,7 @@ function allNeeds() {
     if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',blocking:r.native_request_pending && !r.native_blocked && !r.exited_approval_pending,run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
     const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
     if(r.completed_ms && r.completion_outcome==='succeeded' && !r.closed_by_exit && !reported && !r.archived_ms && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});
-    const atPrompt = r.verification.state === 'verified' && (r.native_blocked || (r.awaiting_owner && r.status === 'launching'));
+    const atPrompt = liveNativeRequest(r) || liveTrustRequest(r);
     if (uncertain || reported || atPrompt) items.push({ id: 't:' + r.id, blocking: atPrompt, kind: uncertain ? 'uncertain' : r.awaiting_owner === 'trust_folder' ? 'trust' : reported ? 'reported' : 'native', run: r, ms: r.attention_since_ms ?? r.reported_ms ?? r.created_ms });
   }
   if(D.panes?.error && D.panes.outage && !D.panes.outage.dismissed) items.push({id:'host:local',kind:'host',ms:D.panes.outage.started_ms,affected:D.panes.affected_run_ids.length});
