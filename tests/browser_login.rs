@@ -598,45 +598,25 @@ async fn sign_out_ends_one_session_and_sign_out_everywhere_ends_all() {
             .header("cookie", cookie)
             .send()
     };
+    let status = |path: &'static str, cookie: String| {
+        let reply = post(path, &cookie);
+        async move { reply.await.unwrap().status().as_u16() }
+    };
     let (first, second) = (sign_in().await, sign_in().await);
-    assert_eq!(
-        post("/api/session/activity", &first)
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
+    assert_eq!(status("/api/session/activity", first.clone()).await, 200);
     let signed_out = post("/api/logout", &first).await.unwrap();
     assert_eq!(signed_out.status(), 200);
-    assert!(signed_out.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .starts_with("drover_session_19792=; "));
-    assert!(signed_out.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .ends_with("; Max-Age=0"));
-    for path in ["/api/session/activity", "/api/logout"] {
-        assert_eq!(post(path, &first).await.unwrap().status(), 401, "{path}");
-    }
-    assert_eq!(
-        post("/api/session/activity", &second)
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
+    let cleared = signed_out.headers()["set-cookie"].to_str().unwrap();
+    assert!(cleared.starts_with("drover_session_19792=; "));
+    assert!(cleared.ends_with("; Max-Age=0"));
+    assert_eq!(status("/api/session/activity", first.clone()).await, 401);
+    assert_eq!(status("/api/logout", first).await, 401);
+    assert_eq!(status("/api/session/activity", second.clone()).await, 200);
     let third = sign_in().await;
     let unused = tickets.mint();
-    assert_eq!(post("/api/logout-all", &third).await.unwrap().status(), 200);
-    for cookie in [&second, &third] {
-        assert_eq!(
-            post("/api/session/activity", cookie)
-                .await
-                .unwrap()
-                .status(),
-            401
-        );
+    assert_eq!(status("/api/logout-all", third.clone()).await, 200);
+    for cookie in [second, third] {
+        assert_eq!(status("/api/session/activity", cookie).await, 401);
     }
     assert!(!tickets.redeem(&unused));
     server.abort();

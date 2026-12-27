@@ -198,9 +198,7 @@ function reportActivity(event) {
 }
 for(const type of ['pointerdown','keydown','input','wheel','touchstart'])document.addEventListener(type,reportActivity,{capture:true,passive:true});
 // Signing out reloads so nothing read or typed stays in the page.
-async function signOut(path) {
-  try { await post(path); }
-  catch (err) { if(err.message!=='not authenticated')banner('Sign out failed: '+err.message); return; }
-  location.reload();
+function signOut(path) {
+  return act(async()=>{await post(path);location.reload();},'Sign out failed','sign-out');
 }
 api('/session').then(s => s.authenticated ? start() : showLogin()).catch(showLogin);
