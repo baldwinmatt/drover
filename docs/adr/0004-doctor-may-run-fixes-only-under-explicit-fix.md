@@ -29,4 +29,5 @@ This ADR records the design decided on 2026-12-07 with the owner (ticket 05). Th
 
 - The "does not run remedies" statement in `docs/diagnostics.md` and the `src/doctor.rs` module comment now carry the `--fix` exception; the read-only guarantee for the API and Settings is unchanged.
 - Adding a fix means adding a table row and a test for it; a new fix that changes the meaning of the guarantee needs its own ADR.
+- [ADR 0012](0012-a-standing-mcp-entry-serves-sessions-drover-did-not-configure.md) adds a fix that writes Claude Code's user configuration, for two Warn checks. It is an exception to "only what a check can already fail on" and to "writing MCP config stays report-only".
 - Remote fixes need a later decision and, probably, a spoke operation, which ADR 0002 would then classify.

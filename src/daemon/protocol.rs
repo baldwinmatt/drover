@@ -319,6 +319,10 @@ pub enum Request {
     ObserveMcpClient {
         hello: crate::run_controls::ClientHello,
     },
+    /// The run the standing MCP bridge of a local CLI may act for.
+    ResolveStandingClient {
+        hello: crate::mcp::StandingHello,
+    },
     DismissExitedApproval {
         run_id: String,
         expected_exited_ms: u64,
@@ -614,6 +618,10 @@ pub enum Response {
     AuthenticationResult {
         ok: bool,
         result: serde_json::Value,
+    },
+    StandingClient {
+        ok: bool,
+        run_id: Option<String>,
     },
     Diagnostics {
         ok: bool,

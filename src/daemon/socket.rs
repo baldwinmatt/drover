@@ -90,6 +90,24 @@ pub(super) async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> 
                     },
                 }
             }
+            Ok(Request::ResolveStandingClient { hello }) => {
+                let resolved = match peer
+                    .as_ref()
+                    .and_then(|p| p.pid().map(|pid| (pid, p.uid())))
+                {
+                    Some((pid, uid)) if pid > 0 && uid == unsafe { libc::geteuid() } => {
+                        hub.resolve_standing_client(hello, pid as u32).await
+                    }
+                    _ => Err(anyhow::anyhow!("Native peer process identity unavailable")),
+                };
+                match resolved {
+                    Ok(run_id) => Response::StandingClient { ok: true, run_id },
+                    Err(e) => Response::Err {
+                        ok: false,
+                        error: e.to_string(),
+                    },
+                }
+            }
             Ok(req @ (Request::WaitAnswer { .. } | Request::DecideTrust { .. })) => {
                 tokio::select! {
                     resp = hub.handle(req) => resp,

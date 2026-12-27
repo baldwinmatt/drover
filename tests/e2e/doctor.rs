@@ -344,6 +344,9 @@ fn doctor_fix_runs_the_herdr_integration_fix_and_keeps_stdout_the_recheck_array(
                 "PATH",
                 synthetic_authentication_path(authentication.path(), &[]),
             )
+            // --fix adds the standing MCP entry under HOME.
+            .env("HOME", dir.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .current_dir(dir.path())
             .output()
             .unwrap()
