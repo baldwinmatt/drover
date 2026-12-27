@@ -5,7 +5,8 @@
 //! `GET /api/diagnostics` and Settings stay read-only. ADR 0008
 //! (docs/adr/0008-doctor-migrates-the-legacy-layout.md) adds one narrow exception: with
 //! `--fix --yes`, doctor migrates a legacy one-directory layout, creating the tier
-//! directories and writing owner data.
+//! directories and writing owner data. ADR 0012 adds the standing MCP entry: `--fix`
+//! runs `claude mcp add` and allows its tools in Claude Code's settings.
 use crate::cli_auth::quote as shell_quote;
 use crate::{
     daemon,

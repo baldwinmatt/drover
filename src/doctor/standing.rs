@@ -97,10 +97,6 @@ impl Standing {
             .to_vec()
     }
 
-    fn rule() -> String {
-        format!("mcp__{}", crate::mcp::SERVER_NAME)
-    }
-
     fn rule_present(&self) -> Result<bool> {
         let Some(settings) = read_optional(&self.settings)? else {
             return Ok(false);
@@ -109,7 +105,11 @@ impl Standing {
             .with_context(|| format!("parsing {}", self.settings.display()))?;
         Ok(settings["permissions"]["allow"]
             .as_array()
-            .is_some_and(|rules| rules.iter().any(|rule| rule == &Self::rule())))
+            .is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule == &crate::mcp::tool_permission())
+            }))
     }
 
     pub(super) fn checks(&self) -> Vec<Check> {
@@ -163,7 +163,7 @@ impl Standing {
                 );
                 check.guidance = Some(format!(
                     "Run drover doctor --fix, or add {} to permissions.allow in {}",
-                    Self::rule(),
+                    crate::mcp::tool_permission(),
                     self.settings.display()
                 ));
                 check
@@ -219,17 +219,17 @@ impl Standing {
                 let _ = writeln!(
                     err,
                     "would add {} to permissions.allow in {}",
-                    Self::rule(),
+                    crate::mcp::tool_permission(),
                     self.settings.display()
                 );
             }
             Ok(false) if self.entry().is_ok_and(|entry| entry == Entry::Current) => {
-                match allow(&self.settings, &Self::rule()) {
+                match allow(&self.settings, &crate::mcp::tool_permission()) {
                     Ok(()) => {
                         let _ = writeln!(
                             err,
                             "added {} to permissions.allow in {}",
-                            Self::rule(),
+                            crate::mcp::tool_permission(),
                             self.settings.display()
                         );
                     }
@@ -362,14 +362,19 @@ fn allow(settings: &Path, rule: &str) -> Result<()> {
     replace(&target, &format!("{}\n", root.render(0)?))
 }
 
-/// Write beside `target` and rename over it, keeping its permission bits.
+/// Replace `target`, keeping the permission bits the owner gave it.
 fn replace(target: &Path, text: &str) -> Result<()> {
-    let staged = target.with_extension("json.drover");
-    std::fs::write(&staged, text)?;
-    if let Ok(metadata) = std::fs::metadata(target) {
-        std::fs::set_permissions(&staged, metadata.permissions())?;
+    let mode = std::fs::metadata(target).map(|m| m.permissions()).ok();
+    crate::durable::replace(
+        target,
+        text.as_bytes(),
+        crate::durable::Temp::Fixed("json.drover"),
+    )?
+    .require_synced()?;
+    if let Some(mode) = mode {
+        std::fs::set_permissions(target, mode)?;
     }
-    std::fs::rename(&staged, target).with_context(|| format!("replacing {}", target.display()))
+    Ok(())
 }
 
 #[cfg(test)]
