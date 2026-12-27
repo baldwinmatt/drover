@@ -326,7 +326,7 @@ async function changePriority(step) {
 }
 
 // Needs you: agent questions awaiting an answer, saved answers not yet delivered (kept until delivery
-// is confirmed), and native requests (with Open pane when this mode cannot address them). Oldest first.
+// is confirmed), and native requests (with Open pane when this mode cannot address them).
 // A failure that clears itself (rate limit, network, timeout) is the owner's only after 3 failing
 // checks in a row and 15 minutes; any other health code is at once. `PERSISTENT_FAILED_CHECKS` in src/github.rs caps the count.
 const SELF_CLEARING_WATCH_FAILURES = ['rate_limited','transport','timeout'];
