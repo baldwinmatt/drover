@@ -421,6 +421,17 @@ pub enum Request {
     ReadScreen {
         run_id: String,
     },
+    /// Type into a run's verified pane: `text` verbatim, then `keys` by name.
+    /// `identity` is the one the screen was read under, so input never follows
+    /// the pane to another terminal or conversation.
+    SendPaneInput {
+        run_id: String,
+        identity: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        keys: Vec<String>,
+    },
     /// Agent, via its run-scoped MCP server: report status.
     ReportStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,6 +661,7 @@ pub enum Response {
     Screen {
         ok: bool,
         screen: String,
+        identity: String,
     },
     OwnerPrompts {
         ok: bool,

@@ -198,6 +198,7 @@ fn build_router(
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
         .route("/runs/:id/screen", get(run_screen))
+        .route("/runs/:id/input", post(run_input))
         .route("/runs/:id/name", post(name_run))
         .route("/deletions/preview", post(preview_deletion))
         .route("/deletions", post(delete_records))
@@ -971,6 +972,31 @@ async fn focus_run(State(app): State<Shared>, Path(id): Path<String>) -> Respons
 async fn run_screen(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     let response = forward(&app, Request::ReadScreen { run_id: id }).await;
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+#[derive(Deserialize)]
+struct InputBody {
+    identity: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    keys: Vec<String>,
+}
+async fn run_input(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<InputBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::SendPaneInput {
+            run_id: id,
+            identity: b.identity,
+            text: b.text,
+            keys: b.keys,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]

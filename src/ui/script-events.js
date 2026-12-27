@@ -98,6 +98,9 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-show-screen]'))) return showScreen(t.dataset.showScreen);
   if (c('[data-hide-screen]')) return hideScreen();
   if (c('[data-fit-screen]')) return toggleScreenFit();
+  if (c('[data-start-input]')) return startInput();
+  if (c('[data-stop-input]')) return stopInput(screenView);
+  if ((t = c('[data-screen-key]'))) return sendInput('', [t.dataset.screenKey]);
   if ((t = c('[data-focus]'))) {e.stopPropagation();return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');}
   if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
     return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane, agent_kind:drafts['adopt-kind:'+w] || null }), 'Adopt refused'); }

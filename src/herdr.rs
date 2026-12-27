@@ -403,6 +403,15 @@ impl HerdrClient {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
+    /// Type `text` into `pane` byte for byte: no Enter and no bracketed paste
+    /// unless it carries them. Unlike a resize or a control session, this
+    /// leaves the pane's size and attached clients alone.
+    pub async fn send_text(&self, pane: &str, text: &str) -> Result<(), HerdrError> {
+        self.exec(&["pane", "send-text", pane, text], self.timeout)
+            .await
+            .map(|_| ())
+    }
+
     /// Focus the agent in `pane` in the Herdr UI.
     pub async fn focus_pane(&self, pane: &str) -> Result<(), HerdrError> {
         self.exec(&["agent", "focus", pane], self.timeout)
