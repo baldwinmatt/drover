@@ -109,7 +109,7 @@ function render() {
   deferredRender = false;
   deferredHistorySections.clear();
   const a = document.activeElement, key = a && a.dataset && a.dataset.key, caret = key ? [a.selectionStart, a.selectionEnd] : null;
-  const fsel = !key && a && a.dataset && ['reading-key', 'scroll-section', 'batch-recommended', 'batch-save', 'check-batch', 'batch-review', 'batch-retry', 'ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'dismiss-question', 'confirm-question-dismissal', 'focus', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'copy-forward', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer', 'service-refresh', 'service-restart', 'run-group', 'archive-run', 'restore-run', 'include-archived'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
+  const fsel = !key && a && a.dataset && ['reading-key', 'scroll-section', 'batch-recommended', 'batch-save', 'check-batch', 'batch-review', 'batch-retry', 'ack-uncertain', 'dismiss-host', 'rebind-host', 'confirm-launch', 'reconcile-launch', 'retry-confirmation', 'answer', 'dismiss-question', 'confirm-question-dismissal', 'focus', 'show-screen', 'hide-screen', 'fit-screen', 'pane', 'sel', 'priority-step', 'trust', 'detach-artifact', 'copy-forward', 'ack-artifact', 'refresh-github', 'unwatch', 'read-document', 'refresh-map', 'confirm-source', 'check-source', 'retry-source', 'source-submit', 'map-answer', 'service-refresh', 'service-restart', 'run-group', 'archive-run', 'restore-run', 'include-archived'].map(n => a.hasAttribute('data-' + n) && `[data-${n}="${CSS.escape(a.getAttribute('data-' + n))}"]` + (n === 'answer' ? `[data-v="${CSS.escape(a.dataset.v ?? '')}"]` : n === 'trust' ? `[data-allow="${CSS.escape(a.dataset.allow)}"]` : '')).find(Boolean);
   const launchForm = a?.tagName==='BUTTON' ? a.closest('form[data-launch]') : null, launchFocus = launchForm ? launchForm.dataset.launch : null;
   const historyFocus = historyFocusSelector(a), historyScope = a?.closest?.('[data-workstream-history]')?.dataset.workstreamHistory;
   const fin = a && a.closest ? (a.closest('#rail') ? '#rail ' : a.closest('#workspace-attention') ? '#workspace-attention ' : '#detail ') : '';
@@ -119,6 +119,7 @@ function render() {
   const disclosures=[...document.querySelectorAll('details[data-disclosure][open]')].map(e=>e.dataset.disclosure);
   const samePane=renderedSelection===sel && renderedMode===m;
   const allRunsScroll=samePane&&document.querySelector('.all-runs-scroll'),allRunsReading=allRunsScroll?{left:allRunsScroll.scrollLeft,top:allRunsScroll.scrollTop}:null;
+  const screenLeft=samePane?document.querySelector('#detail .screen')?.scrollLeft:0;
   // The map graph scrolls on its own and holds focus on a node: keep both across a redraw.
   const graphScroll=samePane&&document.querySelector('.map-graph-scroll'),graphReading=graphScroll?{left:graphScroll.scrollLeft,top:graphScroll.scrollTop,node:document.activeElement?.closest?.('[data-graph-node]')?.dataset.graphNode??null,region:document.activeElement===graphScroll}:null;
   const attentionReading=captureReadingPosition($('workspace-attention'));
@@ -133,6 +134,7 @@ function render() {
   else readingScroller($(m==='list' ? 'rail' : 'detail')).scrollTop=0;
   if(allRunsReading){const table=document.querySelector('.all-runs-scroll');if(table){table.scrollLeft=allRunsReading.left;table.scrollTop=allRunsReading.top;}}
   if(graphReading){const region=document.querySelector('.map-graph-scroll');if(region){region.scrollLeft=graphReading.left;region.scrollTop=graphReading.top;if(graphReading.node)document.querySelector(`[data-graph-node="${CSS.escape(graphReading.node)}"]`)?.focus({preventScroll:true});else if(graphReading.region)region.focus({preventScroll:true});}}
+  if(screenLeft){const screen=document.querySelector('#detail .screen');if(screen)screen.scrollLeft=screenLeft;}
   renderedSelection=sel;renderedMode=m;
   if(launchFocus)launchButton(launchFocus)?.focus({preventScroll:true});
   else if(historyFocus) { const section = document.querySelector(`[data-workstream-history="${CSS.escape(historyScope)}"]`);(section?.querySelector(historyFocus) || section?.querySelector('[data-history-title]'))?.focus({preventScroll:true}); }

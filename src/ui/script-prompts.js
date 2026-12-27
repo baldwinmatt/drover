@@ -187,7 +187,7 @@ function runPanel(r) {
   const paneControl = r.verification.focusable && !paneInStrip ? focusButton(r, trust || r.native_blocked ? 'Open pane' : 'Focus pane') : '';
   const resume = resumeControl(r);
   return `${runCrumb(r)}${sourceCrumb(r)}<div class="run-head"><h2>${esc(runName(r))} ${kindTag(r)}</h2>${runMenu(r)}</div>${archiveWarnings(r)}
-   ${leadStrip(r, lead)}
+   ${leadStrip(r, lead)}${screenPanel(r)}
    ${replacementNote(r)}${exitReasonNote(r)}
    ${trust ? `<div class="card urgent"><span class="chip bad">Trust dialog</span><p>Claude Code is asking whether to trust this directory. Choose Trust folder or Exit for this verified request, or open the pane. Unknown dialog layouts require the pane.</p></div>` : ''}
    ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p>${ackCardButton}</div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}

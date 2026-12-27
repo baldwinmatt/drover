@@ -393,6 +393,16 @@ impl HerdrClient {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
+    /// What `pane` shows now, at its own size: lines of text whose only escape
+    /// sequences are colours and attributes. Reads nothing into the pane.
+    pub async fn read_screen(&self, pane: &str) -> Result<String, HerdrError> {
+        let args = [
+            "pane", "read", pane, "--source", "visible", "--format", "ansi",
+        ];
+        let out = self.exec(&args, self.timeout).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     /// Focus the agent in `pane` in the Herdr UI.
     pub async fn focus_pane(&self, pane: &str) -> Result<(), HerdrError> {
         self.exec(&["agent", "focus", pane], self.timeout)

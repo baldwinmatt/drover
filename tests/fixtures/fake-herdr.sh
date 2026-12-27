@@ -256,6 +256,10 @@ PYLIMIT
   if [ "$FAKE_HERDR_PROMPT_FAIL" = 1 ]; then echo 'lost acknowledgment' >&2; exit 1; fi
   echo '{"result":{"type":"prompt_submitted"}}'
 ;;
+"pane read")
+  # $FAKE_HERDR_SCREEN, when set to a file, replaces the default screen.
+  if [ -n "$FAKE_HERDR_SCREEN" ]; then cat "$FAKE_HERDR_SCREEN"; else printf '\033[0m\033[32mfixture screen\033[0m\n'; fi
+;;
 "agent focus") echo '{"id":"cli:agent:focus","result":{"type":"agent_info"}}' ;;
 *) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;
 esac

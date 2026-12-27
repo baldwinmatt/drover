@@ -515,4 +515,26 @@ impl Hub {
             .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
         Ok(self.view(run, &Ok(panes)).await)
     }
+
+    /// The screen of a run's verified pane. A pane that is not the run's own,
+    /// or that now holds another conversation, is never read.
+    pub(super) async fn read_screen(&self, run_id: &str) -> Result<String> {
+        let run = self.recorded_run(run_id)?;
+        if run.host != LOCAL_HOST {
+            anyhow::bail!("viewing a remote pane is not supported yet");
+        }
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let frame = crate::continuation::presence_frame(&run, &panes);
+        let verification = verify(&run, &frame, &self.endpoint_for_run(&run)?.session());
+        if verification.controls.is_empty() {
+            anyhow::bail!("refused: {} ({})", verification.reason, run.id);
+        }
+        self.herdr
+            .read_screen(run.pane_id.as_deref().unwrap_or_default())
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr could not read the pane: {}", e.message))
+    }
 }
