@@ -70,6 +70,18 @@ try {
  await Promise.all([page.waitForNavigation(),activate(page,'[data-sign-out="/logout-all"]')]);
  await page.waitForSelector('#login',{visible:true});
  await phone.waitForSelector('#login',{visible:true});
+
+ // A tab left on the login screen resumes once another tab has signed in.
+ await loginWhenReady(page,token);
+ const second=await browser.newPage();second.setDefaultTimeout(10000);await second.goto(base);await second.waitForSelector('#project-name');
+ await page.bringToFront();
+ await page.evaluate(()=>showLogin());
+ await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+ await page.waitForSelector('#shell',{visible:true});await page.waitForFunction(()=>mutationsAvailable());
+
+ // A write the hub refuses is known not to have happened, so no caller holds it as unconfirmed.
+ const refused=await page.evaluate(async()=>{clearInterval(timer);await fetch('/api/logout',{method:'POST'});return post('/projects',{name:'never'}).catch(e=>({definitive:e.definitive,unconfirmed:unconfirmedMutations.size}));});
+ assert.deepEqual(refused,{definitive:true,unconfirmed:0});
  assert.deepEqual(errors,[]);
  console.log('session expiry browser test passed: no activity from polling, drafts kept across sign-in, sign out here and everywhere');
 }finally{await browser?.close();if(hub?.exitCode===null){const exited=new Promise(r=>hub.once('exit',r));hub.kill();await exited;}rmSync(dir,{recursive:true,force:true});}

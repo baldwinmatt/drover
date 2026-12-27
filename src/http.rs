@@ -505,12 +505,16 @@ async fn ticket_login(State(app): State<Shared>, Query(body): Query<TicketLogin>
     }
 }
 
+fn session_cookie(app: &App, value: &str) -> String {
+    format!(
+        "{}={value}; HttpOnly; SameSite=Strict; Path=/",
+        app.cookie_name
+    )
+}
+
 fn session_response(app: &App, mut resp: Response) -> Response {
     let sid = app.sessions.open(SystemTime::now());
-    let cookie = format!(
-        "{}={sid}; HttpOnly; SameSite=Strict; Path=/",
-        app.cookie_name
-    );
+    let cookie = session_cookie(app, &sid);
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
     resp.headers_mut().append(
@@ -550,10 +554,7 @@ async fn logout_everywhere(State(app): State<Shared>) -> Response {
 }
 
 fn signed_out(app: &App) -> Response {
-    let cookie = format!(
-        "{}=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/",
-        app.cookie_name
-    );
+    let cookie = format!("{}; Max-Age=0", session_cookie(app, ""));
     ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
 }
 
