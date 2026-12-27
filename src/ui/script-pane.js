@@ -1,7 +1,7 @@
 // ---- pane screen (read-only) --------------------------------------------------
 // The one open screen. It can show secrets, so it lives only in memory.
 let screenView = null;
-const canViewScreen = r => (r.host || 'local') === 'local' && r.verification.controls.includes('focus');
+const canViewScreen = r => (r.host || 'local') === 'local' && r.verification.state === 'verified';
 
 const ANSI_PALETTE = ['#1d1f27', '#e06c75', '#98c379', '#e5c07b', '#61afef', '#c678dd', '#56b6c2', '#c8ccd4', '#6b7280', '#ff8b92', '#b6e3a0', '#ffd68a', '#8cc8ff', '#e0a0f0', '#7fd8e0', '#ffffff'];
 function xtermColor(n) {
@@ -51,13 +51,14 @@ function ansiHtml(screen) {
     return '';
   }).join('');
 }
-const screenColumns = screen => Math.max(1, ...screen.split('\n').map(line => [...line.split(ANSI_SEQUENCE).filter((_, i) => i % 2 === 0).join('')].length));
+const visibleText = line => line.split(ANSI_SEQUENCE).filter((_, i) => i % 2 === 0).join('');
+const screenColumns = screen => Math.max(1, ...screen.split('\n').map(line => [...visibleText(line)].length));
 
 function screenBody(view) {
   if (view.error) return `<p class="warn" role="status">${esc(view.error)}</p>`;
   if (view.screen === null) return '<p class="muted" role="status">Reading the pane…</p>';
   // The parser drops a newline that directly follows <pre>, so one is given to it.
-  return `<pre class="screen${view.fit ? ' fit' : ''}" style="--columns:${screenColumns(view.screen)}" tabindex="0" aria-label="Pane screen">\n${ansiHtml(view.screen)}</pre>`;
+  return `<pre class="screen${view.fit ? ' fit' : ''}" style="--columns:${screenColumns(view.screen)}" tabindex="0" data-screen-text="${esc(view.runId)}" aria-label="Pane screen">\n${ansiHtml(view.screen)}</pre>`;
 }
 function screenPanel(r) {
   const view = screenView?.runId === r.id ? screenView : null;
@@ -67,14 +68,37 @@ function screenPanel(r) {
     : `<button class="b" data-show-screen="${esc(r.id)}">View pane</button>`;
   return `<section class="pane-screen"><div class="actions">${buttons}</div>${view ? `<div data-screen-body>${screenBody(view)}</div>` : ''}</section>`;
 }
-// Redraws only the screen, so the rest of the page and its sideways scroll stay put.
+// A full redraw rebuilds the page around the screen. The same element goes back
+// in, so its text, sideways scroll and any selection in it survive.
+function keepScreen() {
+  const screen = document.querySelector('#detail .screen');
+  if (!screen) return () => {};
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = getSelection(), left = screen.scrollLeft;
+  const selected = screen.contains(anchorNode) && screen.contains(focusNode);
+  return () => {
+    const fresh = document.querySelector('#detail .screen');
+    if (!fresh) return;
+    screen.classList.toggle('fit', screenView.fit);
+    fresh.replaceWith(screen);
+    screen.scrollLeft = left;
+    if (selected) getSelection().setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+  };
+}
+// Changes the screen's text and leaves its element, so focus, sideways scroll and
+// a swipe in progress survive. A selection in it holds the text until released.
 function drawScreen(view) {
   const body = document.querySelector('#detail [data-screen-body]');
-  if (!body) return;
-  const left = body.querySelector('.screen')?.scrollLeft ?? 0;
-  body.innerHTML = screenBody(view);
-  const screen = body.querySelector('.screen');
-  if (screen) screen.scrollLeft = left;
+  const screen = body?.querySelector('.screen');
+  if (!screen || view.screen === null) {
+    // An unchanged message is left alone, so a screen reader does not repeat it.
+    if (body && body.textContent !== view.error) body.innerHTML = screenBody(view);
+    return;
+  }
+  const selection = getSelection();
+  if (screen.drawn === view.screen || !selection.isCollapsed && selection.containsNode(screen, true)) return;
+  screen.drawn = view.screen;
+  screen.style.setProperty('--columns', screenColumns(view.screen));
+  screen.innerHTML = ansiHtml(view.screen);
 }
 function showScreen(runId) {
   screenView = { runId, selection: sel, screen: null, error: null, fit: false };
@@ -93,8 +117,8 @@ function toggleScreenFit() {
 async function pollScreen(view) {
   if (screenView !== view) return;
   if (sel !== view.selection) { screenView = null; return; }
-  if (!document.hidden) {
-    const before = view.screen, failed = view.error;
+  // A screen nobody can see, such as one behind the phone's list, is not read.
+  if (!document.hidden && document.querySelector('#detail [data-screen-body]')?.getClientRects().length) {
     try {
       view.screen = (await api(`/runs/${encodeURIComponent(view.runId)}/screen`)).screen;
       view.error = null;
@@ -103,7 +127,7 @@ async function pollScreen(view) {
       view.error = error.message;
     }
     if (screenView !== view) return;
-    if (view.screen !== before || view.error !== failed) drawScreen(view);
+    drawScreen(view);
   }
-  setTimeout(() => pollScreen(view), 1000);
+  setTimeout(() => pollScreen(view), view.error ? 5000 : 1000);
 }

@@ -491,12 +491,7 @@ impl Hub {
     /// never receives the action.
     pub(super) async fn focus(&self, run_id: &str) -> Result<RunView> {
         let run = self.recorded_run(run_id)?;
-        let panes = self
-            .host_panes(&run.host)
-            .await
-            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
-        let frame = crate::continuation::presence_frame(&run, &panes);
-        let verification = verify(&run, &frame, &self.endpoint_for_run(&run)?.session());
+        let (verification, panes) = self.verify_now(&run).await?;
         if !verification.focusable {
             anyhow::bail!("refused: {} ({})", verification.reason, run.id);
         }
@@ -517,24 +512,39 @@ impl Hub {
     }
 
     /// The screen of a run's verified pane. A pane that is not the run's own,
-    /// or that now holds another conversation, is never read.
+    /// or that now holds another conversation, is never shown.
     pub(super) async fn read_screen(&self, run_id: &str) -> Result<String> {
         let run = self.recorded_run(run_id)?;
         if run.host != LOCAL_HOST {
             anyhow::bail!("viewing a remote pane is not supported yet");
         }
+        self.require_verified_pane(&run).await?;
+        let screen = self
+            .herdr
+            .read_screen(run.pane_id.as_deref().unwrap_or_default())
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr could not read the pane: {}", e.message))?;
+        // The read names only a pane, whose occupant can change under it.
+        self.require_verified_pane(&run).await?;
+        Ok(screen)
+    }
+
+    async fn require_verified_pane(&self, run: &Run) -> Result<()> {
+        let (verification, _) = self.verify_now(run).await?;
+        if verification.state != crate::verify::VerificationState::Verified {
+            anyhow::bail!("refused: {} ({})", verification.reason, run.id);
+        }
+        Ok(())
+    }
+
+    /// The run checked against a fresh snapshot of its host.
+    async fn verify_now(&self, run: &Run) -> Result<(Verification, Vec<Pane>)> {
         let panes = self
             .host_panes(&run.host)
             .await
             .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
-        let frame = crate::continuation::presence_frame(&run, &panes);
-        let verification = verify(&run, &frame, &self.endpoint_for_run(&run)?.session());
-        if verification.controls.is_empty() {
-            anyhow::bail!("refused: {} ({})", verification.reason, run.id);
-        }
-        self.herdr
-            .read_screen(run.pane_id.as_deref().unwrap_or_default())
-            .await
-            .map_err(|e| anyhow::anyhow!("Herdr could not read the pane: {}", e.message))
+        let frame = crate::continuation::presence_frame(run, &panes);
+        let verification = verify(run, &frame, &self.endpoint_for_run(run)?.session());
+        Ok((verification, panes))
     }
 }

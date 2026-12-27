@@ -5,17 +5,16 @@ import puppeteer from 'puppeteer-core';
 import {activate} from './actions.mjs';
 import {loginWhenReady} from './login.mjs';
 import {spawn} from 'node:child_process';
-import {existsSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {existsSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import net from 'node:net';
 import assert from 'node:assert/strict';
 import {authTokenPath,stateFile} from './tiers.mjs';
+import {freePort,tempDir} from './fixture.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
-const dir=mkdtempSync(join(tmpdir(),'d26-screen-')),screen=join(dir,'screen'),log=join(dir,'calls');
-const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
+const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls');
+const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const E='\x1b[',wide='w'.repeat(160);
 writeFileSync(screen,`${E}0m${E}31mred${E}0m ${E}1m${E}38;2;1;2;3mrgb${E}0m ${E}7mpicked${E}0m <img src=x onerror=alert(1)> \x1b]8;;http://x\x1b\\link\n\n${wide}\n`);
@@ -47,6 +46,17 @@ try {
  await page.$eval('#detail .screen',e=>{e.scrollLeft=200;});await page.evaluate(()=>render());assert.equal(await page.$eval('#detail .screen',e=>e.scrollLeft),200);
  writeFileSync(screen,`${wide}\nsecond screen\n`);await page.waitForFunction(()=>document.querySelector('#detail .screen')?.textContent.includes('second screen'));
  assert.equal(await page.$eval('#detail .screen',e=>e.scrollLeft),200);
+
+ // While text is selected the screen holds still; focus survives an update.
+ await page.$eval('#detail .screen',e=>{e.focus();getSelection().selectAllChildren(e);});
+ writeFileSync(screen,`${wide}\nthird screen\n`);await pause(2500);
+ await page.evaluate(()=>render());
+ assert(await page.evaluate(()=>getSelection().toString().includes('second screen')),'a selection holds the text across updates and redraws');
+ await page.evaluate(()=>getSelection().removeAllRanges());await page.waitForFunction(()=>document.querySelector('#detail .screen')?.textContent.includes('third screen'));
+ assert(await page.evaluate(()=>document.activeElement?.matches('#detail .screen')),'focus stays on the screen');
+
+ await activate(page,'[data-back]');await pause(1500);const behind=reads();await pause(1500);assert.equal(reads(),behind,'a screen behind the phone list is not read');
+ await page.evaluate(()=>{m='detail';render();});
 
  await activate(page,'[data-fit-screen]');await page.waitForSelector('#detail .screen.fit');
  assert(await page.$eval('#detail .screen',e=>e.scrollWidth<=e.clientWidth+1),'fit width shows every column');
