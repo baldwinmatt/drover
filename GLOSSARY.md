@@ -23,10 +23,10 @@ The `drover` MCP server in Claude Code's user configuration. It names no run: th
 A Claude Code run whose pane, terminal and CLI still match but whose pane now reports a new conversation id (the owner ran `/clear` or started a new conversation). Drover archives it itself, without the **Archive warning** flow or any owner confirmation, and adopts the new conversation as a new run in the same workstream and kind, linked both ways (`replaced_by` and `replaces`), in one saved change. Open questions, approvals and ticket claims stay recorded on the archived run, and a replacement of a map-ticket run keeps its ticket source without the claim; no map is edited. That conversation can never resume, so nothing is asked.
 
 **Priority**  
-An owner-set rank (now, next, later, parked) on a workstream or project that orders the attention queue. Items below next stay out of the queue.
+An owner-set rank (now, next, later, parked) on a workstream or project that gates and orders the attention queue. Items below next stay out of the queue.
 
 **Rank**  
-An item's position among the unarchived projects, or the unarchived workstreams of one project, that share its priority. Projects and workstreams list by priority, then rank. Moving an item up or down swaps it with its nearest ranked neighbour in the same priority bucket; changing bucket means changing priority. Rank orders lists only: the attention queue stays priority, then oldest first.
+An item's position among the unarchived projects, or the unarchived workstreams of one project, that share its priority. Projects and workstreams list by priority, then rank. Moving an item up or down swaps it with its nearest ranked neighbour in the same priority bucket; changing bucket means changing priority. Rank orders lists only: the attention queue ignores it.
 
 **Slug**  
 A short, editable, readable reference for a project or workstream, separate from its friendly name and its permanent identity.
@@ -38,7 +38,7 @@ An owner-chosen role for an agent run (review, research, implementation, grillin
 A project-scoped template for starting agent runs with reusable instructions and optional launch defaults.
 
 **Attention queue**  
-The owner's view of items awaiting a response or acknowledgment.
+The owner's view of items awaiting a response or acknowledgment. Items that block an agent on the owner come first and finished agents last; priority, then age, orders each group.
 
 **Agent question**  
 A structured request for owner input associated with an agent run. The run can retrieve the answer by question ID.
