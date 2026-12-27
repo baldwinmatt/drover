@@ -568,10 +568,12 @@ impl Hub {
         self.require_no_delivery(&run.id)?;
         // Not `verify_now`: it may restore an agent Herdr no longer reports,
         // which is enough to show a pane but not to type into one.
-        let panes = self
-            .host_panes(&run.host)
-            .await
-            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let pane = run.pane_id.as_deref().unwrap_or_default();
+        let (panes, in_foreground) = tokio::join!(
+            self.host_panes(&run.host),
+            self.herdr.cli_in_foreground(pane, &run.cli)
+        );
+        let panes = panes.map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
         let endpoint = self.endpoint_for_run(&run)?;
         ensure_verified(&run, &verify(&run, &panes, &endpoint.session()))?;
         anyhow::ensure!(
@@ -579,11 +581,7 @@ impl Hub {
             "refused: the pane or conversation changed ({})",
             run.id
         );
-        let pane = run.pane_id.as_deref().unwrap_or_default();
-        let in_foreground = self
-            .herdr
-            .cli_in_foreground(pane, &run.cli)
-            .await
+        let in_foreground = in_foreground
             .map_err(|e| anyhow::anyhow!("Herdr could not inspect the pane: {}", e.message))?;
         anyhow::ensure!(
             in_foreground,
