@@ -115,6 +115,9 @@ pub struct Item {
     pub verification: Option<VerificationState>,
     /// The row rests on a last-known observation that could not be refreshed.
     pub stale: bool,
+    /// An agent cannot go on until the owner acts.
+    #[serde(skip)]
+    blocking: bool,
 }
 
 /// The `drover runs --json` document; its schema is in `docs/run-api.md`.
@@ -361,8 +364,6 @@ struct Candidate<'a> {
     workstream_id: Option<&'a str>,
     project_id: Option<&'a str>,
     ack_version: u64,
-    /// An agent cannot go on until the owner acts.
-    blocking: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -382,12 +383,12 @@ impl<'a> Candidate<'a> {
                 subject: None,
                 verification: None,
                 stale: false,
+                blocking: false,
             },
             run: None,
             workstream_id: None,
             project_id: None,
             ack_version: since_ms,
-            blocking: false,
         }
     }
 
@@ -445,7 +446,7 @@ fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
             .unwrap_or(run.created_ms);
         let mut candidate =
             Candidate::for_run(format!("control:{}", run.id), "control", since, run);
-        candidate.blocking =
+        candidate.item.blocking =
             run.native_request_pending && !run.native_blocked && !run.exited_approval_pending;
         found.push(candidate);
     }
@@ -486,7 +487,7 @@ fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
             .or(run.reported_ms)
             .unwrap_or(run.created_ms);
         let mut candidate = Candidate::for_run(format!("t:{}", run.id), kind, since, run);
-        candidate.blocking = at_prompt;
+        candidate.item.blocking = at_prompt;
         found.push(candidate);
     }
     found
@@ -572,11 +573,13 @@ fn watch_needs<'a>(
 
 /// Needs you lists what blocks an agent on the owner, then everything else, then finished
 /// agents, as `kindGroup` in `src/ui/script-state.js` does.
-fn kind_group(kind: &str, blocking: bool) -> u8 {
-    match kind {
-        _ if blocking => 0,
-        "finished" => 2,
-        _ => 1,
+fn kind_group(item: &Item) -> u8 {
+    if item.blocking {
+        0
+    } else if item.kind == "finished" {
+        2
+    } else {
+        1
     }
 }
 
@@ -628,7 +631,7 @@ fn build_queue(sources: QueueSources) -> Queue {
             question.asked_ms,
         );
         candidate.run = run_of(&question.run_id);
-        candidate.blocking = waiting;
+        candidate.item.blocking = waiting;
         candidate.item.question_id = Some(question.id.clone());
         candidates.push(candidate);
     }
@@ -684,7 +687,7 @@ fn build_queue(sources: QueueSources) -> Queue {
     let names = Names::new(&overview);
     candidates.extend(watch_needs(&data.watches, &names, now_ms()));
 
-    let mut items: Vec<(u8, Item)> = candidates
+    let mut items: Vec<Item> = candidates
         .into_iter()
         .filter_map(|candidate| {
             let Candidate {
@@ -693,7 +696,6 @@ fn build_queue(sources: QueueSources) -> Queue {
                 workstream_id,
                 project_id,
                 ack_version,
-                blocking,
             } = candidate;
             let workstream = workstream_id.or(run.map(|r| r.workstream_id.as_str()));
             if item.kind != "host" {
@@ -724,21 +726,21 @@ fn build_queue(sources: QueueSources) -> Queue {
                 item.verification = Some(run.verification.state);
                 item.stale |= overview.stale_runs.contains_key(&run.id);
             }
-            Some((kind_group(item.kind, blocking), item))
+            Some(item)
         })
         .collect();
-    items.sort_by_key(|(group, item)| {
+    items.sort_by_key(|item| {
         let rank = match item.priority {
             Some(Priority::Now) => 0,
             Some(_) => 1,
             None => 4,
         };
-        (*group, rank, item.since_ms)
+        (kind_group(item), rank, item.since_ms)
     });
 
     Queue {
         version: SCHEMA_VERSION,
-        items: items.into_iter().map(|(_, item)| item).collect(),
+        items,
         warnings: warnings(overview.ledger_error, &panes),
     }
 }
