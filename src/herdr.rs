@@ -343,15 +343,10 @@ impl HerdrClient {
                 pane.agent.is_none(),
                 "Fresh resume pane already contains an agent"
             );
-            let bytes = self
-                .exec(
-                    &["pane", "process-info", "--pane", &tab.pane_id],
-                    self.timeout,
-                )
+            let info = self
+                .process_info(&tab.pane_id)
                 .await
                 .map_err(|e| anyhow::anyhow!(e.message))?;
-            let value: Value = serde_json::from_slice(&bytes)?;
-            let info = &value["result"]["process_info"];
             let pid = info["shell_pid"]
                 .as_u64()
                 .filter(|p| *p > 0 && *p <= i32::MAX as u64)
@@ -373,6 +368,23 @@ impl HerdrClient {
         self.exec(&["pane", "run", &tab.pane_id, &command], self.timeout)
             .await
             .map(|_| ())
+    }
+
+    async fn process_info(&self, pane: &str) -> Result<Value, HerdrError> {
+        let bytes = self
+            .exec(&["pane", "process-info", "--pane", pane], self.timeout)
+            .await?;
+        let mut value: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| HerdrError::new("bad_reply", format!("unreadable process-info: {e}")))?;
+        Ok(value["result"]["process_info"].take())
+    }
+
+    /// The process group in the foreground of `pane`'s terminal.
+    pub async fn foreground_group(&self, pane: &str) -> Result<Option<u32>, HerdrError> {
+        let info = self.process_info(pane).await?;
+        Ok(info["foreground_process_group_id"]
+            .as_u64()
+            .and_then(|group| u32::try_from(group).ok()))
     }
 
     /// The visible terminal text of the agent in `pane`.

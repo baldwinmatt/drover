@@ -219,6 +219,45 @@ impl Hub {
         }
     }
 
+    /// Reopen an exited run once two spaced snapshots show its conversation
+    /// back, so a snapshot taken before the exit cannot undo it.
+    fn reopen_returned(
+        &self,
+        store: &mut Store,
+        current: Run,
+        live: &[Pane],
+        session: &str,
+    ) -> Run {
+        if current.exited_ms.is_none() {
+            return current;
+        }
+        let returned = self
+            .validate_recorded_endpoint(&store.data, &current)
+            .is_ok()
+            && crate::verify::returned_conversation(&current, live, session)
+            && !store.data.runs.iter().any(|other| {
+                other.id != current.id
+                    && other.archived_ms.is_none()
+                    && other.exited_ms.is_none()
+                    && other.host == current.host
+                    && other.herdr_session == current.herdr_session
+                    && other.pane_id == current.pane_id
+            });
+        if !self
+            .returns
+            .observe(&current.id, returned, true, crate::state::now_ms())
+        {
+            return current;
+        }
+        match store.update_run(&current.id, Run::reopen_exited) {
+            Ok(reopened) => reopened,
+            Err(error) => {
+                eprintln!("could not reopen resumed {}: {error:#}", current.id);
+                current
+            }
+        }
+    }
+
     pub(super) fn record_observation(
         &self,
         expected: &Run,
@@ -241,6 +280,7 @@ impl Hub {
         );
         if mode.may_replace() {
             if let (Some(endpoint), Ok(live)) = (&endpoint, panes) {
+                current = self.reopen_returned(&mut store, current, live, &endpoint.session());
                 if let Some(old) = self.replace_cleared_conversation(
                     &mut store,
                     &current,

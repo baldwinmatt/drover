@@ -3,8 +3,14 @@
 //! The agent CLI starts `drover mcp --socket <hub.sock> --run <run-id>` from
 //! the MCP config Drover wrote for that run. Every tool call is forwarded to
 //! the hub daemon, scoped to that one run. The bridge holds no state.
+//!
+//! `drover mcp --standing` is the entry in Claude Code's user configuration,
+//! for sessions Drover did not configure itself (ADR 0012). It names no run:
+//! the hub resolves the run of the CLI's Herdr pane on every call, and the
+//! tools are listed only while there is one.
 
 use crate::daemon::{call, Request};
+use crate::process_identity::ProcessIdentity;
 use crate::state::{
     Question, QuestionStatus, MAX_BATCH_QUESTIONS, MAX_CHOICES, MAX_CHOICE_CHARS,
     MAX_REQUEST_ID_BYTES, MAX_TEXT,
@@ -15,6 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::task::AbortHandle;
 
@@ -25,8 +32,21 @@ const MAX_WAIT_SECS: u64 = 3600;
 /// The MCP server name; tools surface in Claude Code as `mcp__drover__*`.
 pub const SERVER_NAME: &str = "drover";
 
+macro_rules! tool_guidance {
+    () => {
+        r#"Use the drover_report_status tool to report what you are doing; set completed=true when your task is finished. For successful auto-close eligibility also set completion_outcome="succeeded" only after all required work/checks succeeded with no blocker or failure; use "blocked", "failed" or "unknown" otherwise. Further progress clears that attestation. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later. For several questions, call drover_ask_question_batch with a stable request_id and optional explicit recommendations, then retrieve answers and notes with drover_get_question_batch using batch_id."#
+    };
+}
+
 /// Guidance appended to the agent's system prompt at launch.
-pub const AGENT_GUIDANCE: &str = r#"This session is tracked by Drover. Use the drover_report_status tool to report what you are doing; set completed=true when your task is finished. For successful auto-close eligibility also set completion_outcome="succeeded" only after all required work/checks succeeded with no blocker or failure; use "blocked", "failed" or "unknown" otherwise. Further progress clears that attestation. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later. For several questions, call drover_ask_question_batch with a stable request_id and optional explicit recommendations, then retrieve answers and notes with drover_get_question_batch using batch_id."#;
+pub const AGENT_GUIDANCE: &str = concat!("This session is tracked by Drover. ", tool_guidance!());
+
+/// Instructions of the standing server. They are fixed when the session starts,
+/// which may be before Drover tracks its pane.
+const STANDING_GUIDANCE: &str = concat!(
+    "The drover tools are listed only while Drover tracks this session; if none are listed, ignore this. ",
+    tool_guidance!()
+);
 
 struct Bridge {
     socket: PathBuf,
@@ -106,6 +126,124 @@ pub(crate) fn tools() -> Value {
             }, "required": ["question_id"]}
         }
     ])
+}
+
+/// What the standing bridge tells the hub about itself, captured from the OS
+/// and its inherited environment; no client-provided field takes part.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StandingHello {
+    pub bridge: ProcessIdentity,
+    pub native: ProcessIdentity,
+    pub pane_id: String,
+}
+
+/// How often the standing bridge looks for its pane becoming tracked, and then
+/// for it no longer being so.
+const UNTRACKED_POLL: Duration = Duration::from_secs(5);
+const TRACKED_POLL: Duration = Duration::from_secs(30);
+
+struct Standing {
+    socket: PathBuf,
+    /// `None` outside a Herdr pane or under another CLI: no tools, ever.
+    hello: Option<StandingHello>,
+    /// Whether the tools were listed to the client, or announced since.
+    listed: AtomicBool,
+}
+
+impl Standing {
+    /// The run the hub currently tracks in this CLI's pane.
+    async fn run(&self) -> Result<Option<String>> {
+        let Some(hello) = self.hello.clone() else {
+            return Ok(None);
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            call(&self.socket, &Request::ResolveStandingClient { hello }),
+        )
+        .await
+        .context("the Drover hub did not answer")??;
+        anyhow::ensure!(
+            reply["ok"] == true,
+            "{}",
+            reply["error"]
+                .as_str()
+                .unwrap_or("the Drover hub refused the request")
+        );
+        Ok(reply["run_id"].as_str().map(str::to_string))
+    }
+
+    /// Tell the client to list again whenever the pane becomes tracked or stops
+    /// being tracked. An unreachable hub changes nothing.
+    async fn announce_changes(&self, out: &Out) {
+        loop {
+            let pause = if self.listed.load(Ordering::Acquire) {
+                TRACKED_POLL
+            } else {
+                UNTRACKED_POLL
+            };
+            tokio::time::sleep(pause).await;
+            let Ok(run) = self.run().await else {
+                continue;
+            };
+            let tracked = run.is_some();
+            if self.listed.swap(tracked, Ordering::AcqRel) != tracked {
+                let changed =
+                    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                if send(out, &changed, None).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Which run a session's tool calls act on.
+enum Session {
+    Run(Arc<Bridge>),
+    Standing(Box<Standing>),
+}
+
+impl Session {
+    fn instructions(&self) -> Option<String> {
+        match self {
+            Session::Run(bridge) => Some(bridge.instructions()),
+            Session::Standing(standing) => {
+                standing.hello.as_ref().map(|_| STANDING_GUIDANCE.into())
+            }
+        }
+    }
+
+    async fn tools(&self) -> Value {
+        match self {
+            Session::Run(_) => tools(),
+            Session::Standing(standing) => {
+                let tracked = matches!(standing.run().await, Ok(Some(_)));
+                standing.listed.store(tracked, Ordering::Release);
+                if tracked {
+                    tools()
+                } else {
+                    json!([])
+                }
+            }
+        }
+    }
+
+    /// The bridge for one call. A standing session resolves it every time, so a
+    /// cleared conversation reports to its new run and never to the old one.
+    async fn bridge(&self) -> Result<Arc<Bridge>> {
+        match self {
+            Session::Run(bridge) => Ok(bridge.clone()),
+            Session::Standing(standing) => Ok(Arc::new(Bridge {
+                socket: standing.socket.clone(),
+                run: standing
+                    .run()
+                    .await?
+                    .context("Drover does not track this session")?,
+                token: None,
+                worker_context: None,
+            })),
+        }
+    }
 }
 
 fn optional_argument<T: serde::de::DeserializeOwned>(
@@ -462,23 +600,37 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool) {
+async fn handle(session: Arc<Session>, out: Out, msg: Value, sending: &AtomicBool) {
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
-        "initialize" => json!({
-            "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": bridge.instructions()
-        }),
+        "initialize" => {
+            let capability = match *session {
+                Session::Run(_) => json!({}),
+                Session::Standing(_) => json!({"listChanged": true}),
+            };
+            let mut result = json!({
+                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+                "capabilities": {"tools": capability},
+                "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")}
+            });
+            if let Some(instructions) = session.instructions() {
+                result["instructions"] = instructions.into();
+            }
+            result
+        }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => json!({"tools": session.tools().await}),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let (text, is_error, delivered) = match bridge.tool(name, &args).await {
+            let bridge = session.bridge().await;
+            let outcome = match &bridge {
+                Ok(bridge) => bridge.tool(name, &args).await,
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            };
+            let (text, is_error, delivered) = match outcome {
                 Ok((t, q)) => (t, false, q),
                 Err(e) => (format!("{e:#}"), true, None),
             };
@@ -486,6 +638,7 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool)
                 "content": [{"type": "text", "text": text}], "isError": is_error}});
             // Confirm delivery only once the result is on its way to the agent.
             if send(&out, &reply, Some(sending)).await.is_ok() {
+                let Ok(bridge) = bridge else { return };
                 for q in delivered.unwrap_or_default() {
                     let _ = bridge
                         .daemon(Request::AckDelivery {
@@ -517,8 +670,9 @@ async fn handle(bridge: Arc<Bridge>, out: Out, msg: Value, sending: &AtomicBool)
     .await;
 }
 
-struct ClientReporter(Option<tokio::task::JoinHandle<()>>);
-impl Drop for ClientReporter {
+/// A task that lives as long as the MCP session.
+struct SessionTask(Option<tokio::task::JoinHandle<()>>);
+impl Drop for SessionTask {
     fn drop(&mut self) {
         if let Some(task) = self.0.take() {
             task.abort();
@@ -528,13 +682,9 @@ impl Drop for ClientReporter {
 
 /// Capture the bridge's OS ancestry and inherited pane before reading stdin.
 /// Client-provided fields can never select a different process or pane.
-fn client_startup() -> Option<(
-    crate::process_identity::ProcessIdentity,
-    crate::process_identity::ProcessIdentity,
-    String,
-)> {
-    let bridge = crate::process_identity::ProcessIdentity::current().ok()?;
-    let native = crate::process_identity::ProcessIdentity::read(bridge.parent).ok()?;
+fn client_startup() -> Option<(ProcessIdentity, ProcessIdentity, String)> {
+    let bridge = ProcessIdentity::current().ok()?;
+    let native = ProcessIdentity::read(bridge.parent).ok()?;
     native.native_kind()?;
     let pane = std::env::var("HERDR_PANE_ID")
         .ok()
@@ -570,7 +720,32 @@ pub async fn serve_scoped_with_context(
         worker_context,
     });
     let startup = bridge.token.is_none().then(client_startup).flatten();
-    let mut reporter = ClientReporter(None);
+    serve_session(Session::Run(bridge), startup).await
+}
+
+/// Serve the standing MCP entry on stdin and stdout until stdin closes.
+pub async fn serve_standing(socket: &Path) -> Result<()> {
+    let hello = client_startup()
+        .filter(|(_, native, _)| native.native_kind() == Some("claude"))
+        .map(|(bridge, native, pane_id)| StandingHello {
+            bridge,
+            native,
+            pane_id,
+        });
+    let standing = Standing {
+        socket: socket.to_path_buf(),
+        hello,
+        listed: AtomicBool::new(false),
+    };
+    serve_session(Session::Standing(Box::new(standing)), None).await
+}
+
+async fn serve_session(
+    session: Session,
+    startup: Option<(ProcessIdentity, ProcessIdentity, String)>,
+) -> Result<()> {
+    let session = Arc::new(session);
+    let mut background = SessionTask(None);
     let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let inflight: InFlight = Arc::default();
     let mut input = BufReader::new(tokio::io::stdin());
@@ -584,8 +759,22 @@ pub async fn serve_scoped_with_context(
             let _ = send(&out, &rpc_error(&Value::Null, -32700, "parse error"), None).await;
             continue;
         };
-        if reporter.0.is_none() && msg.get("method").and_then(Value::as_str) == Some("initialize") {
-            if let (Some((bridge_process, native, pane)), Ok(client)) = (
+        let method = msg.get("method").and_then(Value::as_str);
+        if background.0.is_none() && method == Some("notifications/initialized") {
+            if let Session::Standing(standing) = &*session {
+                if standing.hello.is_some() {
+                    let (session, out) = (session.clone(), out.clone());
+                    background.0 = Some(tokio::spawn(async move {
+                        if let Session::Standing(standing) = &*session {
+                            standing.announce_changes(&out).await;
+                        }
+                    }));
+                }
+            }
+        }
+        if background.0.is_none() && method == Some("initialize") {
+            if let (Session::Run(bridge), Some((bridge_process, native, pane)), Ok(client)) = (
+                &*session,
                 startup.clone(),
                 serde_json::from_value::<crate::run_controls::ClientInfo>(
                     msg.pointer("/params/clientInfo")
@@ -598,7 +787,7 @@ pub async fn serve_scoped_with_context(
                 // to name it in the Exit reason.
                 if native.native_kind().is_some() {
                     let b = bridge.clone();
-                    reporter.0 = Some(tokio::spawn(async move {
+                    background.0 = Some(tokio::spawn(async move {
                         let hello = crate::run_controls::ClientHello {
                             run_id: b.run.clone(),
                             client,
@@ -644,7 +833,7 @@ pub async fn serve_scoped_with_context(
             continue;
         }
         let key = msg.get("id").map(|i| i.to_string());
-        let (b, o, map) = (bridge.clone(), out.clone(), inflight.clone());
+        let (s, o, map) = (session.clone(), out.clone(), inflight.clone());
         let k2 = key.clone();
         let sending = Arc::new(AtomicBool::new(false));
         let reply = sending.clone();
@@ -652,7 +841,7 @@ pub async fn serve_scoped_with_context(
         // entry before it is inserted.
         let mut running = inflight.lock().unwrap();
         let task = tasks.spawn(async move {
-            handle(b, o, msg, &reply).await;
+            handle(s, o, msg, &reply).await;
             if let Some(k) = k2 {
                 let mut running = map.lock().unwrap();
                 if running
@@ -1592,5 +1781,58 @@ mod tests {
             hello_interval(&verified, None, late),
             Duration::from_secs(60)
         );
+    }
+
+    fn standing(socket: PathBuf, hello: Option<StandingHello>) -> Session {
+        Session::Standing(Box::new(Standing {
+            socket,
+            hello,
+            listed: AtomicBool::new(false),
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_standing_session_outside_a_claude_pane_has_no_tools_or_instructions() {
+        let session = standing("/nonexistent/hub.sock".into(), None);
+        assert_eq!(session.instructions(), None);
+        assert_eq!(session.tools().await, json!([]));
+        let error = session.bridge().await.err().unwrap();
+        assert_eq!(error.to_string(), "Drover does not track this session");
+    }
+
+    #[tokio::test]
+    async fn a_standing_session_follows_the_run_the_hub_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            for run in [None, Some("run_1"), Some("run_2"), None] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["op"], "resolve_standing_client");
+                let reply = format!("{}\n", json!({"ok": true, "run_id": run}));
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let identity = ProcessIdentity::current().unwrap();
+        let session = standing(
+            socket,
+            Some(StandingHello {
+                bridge: identity.clone(),
+                native: identity,
+                pane_id: "w1:p1".into(),
+            }),
+        );
+        assert!(session
+            .instructions()
+            .unwrap()
+            .contains("drover_report_status"));
+        assert_eq!(session.tools().await, json!([]));
+        assert_eq!(session.tools().await, tools());
+        assert_eq!(session.bridge().await.unwrap().run, "run_2");
+        assert!(session.bridge().await.is_err());
     }
 }

@@ -594,6 +594,9 @@ fn doctor_fix(root: &std::path::Path, extra: &[&str]) -> (bool, String, serde_js
             "--state-dir",
         ])
         .arg(root)
+        // --fix adds the standing MCP entry under HOME.
+        .env("HOME", root)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env(
             "PATH",
             synthetic_authentication_path(authentication.path(), &[]),

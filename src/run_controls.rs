@@ -113,8 +113,8 @@ impl Observation {
 /// this, while two reads of one snapshot or of one transient gap do not.
 pub const ABSENCE_CONFIRM_MS: u64 = 1_500;
 
-/// In-memory pending absences, keyed by run. One absent snapshot is never
-/// enough to record an exit: a transient missing pane or agent would otherwise
+/// In-memory pending absences (or returns), keyed by run. One absent snapshot is
+/// never enough to record an exit: a transient missing pane or agent would otherwise
 /// disable controls and enable the exited-shell archive proof for a live run.
 /// Pending state is deliberately not persisted; a restart starts over.
 pub struct AbsenceTracker {

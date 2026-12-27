@@ -67,6 +67,8 @@ use runs::claim_attention;
 mod settings;
 
 mod sources;
+
+mod standing;
 #[cfg(test)]
 use sources::ReleaseOutcome;
 
@@ -112,6 +114,8 @@ struct Hub {
     github_pressed: Mutex<Option<std::time::Instant>>,
     reconcile_retries: Mutex<HashMap<String, (tokio::time::Instant, Duration)>>,
     absences: crate::run_controls::AbsenceTracker,
+    /// Exited runs whose conversation has been seen back once.
+    returns: crate::run_controls::AbsenceTracker,
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One lock per run with a live-tab rename in flight (entries leave when idle).
     tab_renames: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

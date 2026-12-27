@@ -18,6 +18,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+mod standing;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -947,10 +949,11 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         format!("This binary: {}", crate::spoke::BUILD_LABEL),
     ));
     let standalone = crate::herdr::HerdrTarget::tui(&o.herdr_session);
+    let standing = standing::Standing::of(&o);
     let clients = if o.cli.is_empty() {
         vec!["claude".into(), "codex".into(), "opencode".into()]
     } else {
-        o.cli
+        o.cli.clone()
     };
     checks.extend(
         inspect_host(
@@ -960,6 +963,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
         )
         .await,
     );
+    checks.extend(standing.iter().flat_map(standing::Standing::checks));
     checks.extend(layout_checks(o.state_dir.as_deref()));
     let layout = crate::paths::Layout::resolve(o.state_dir.clone(), crate::paths::state_dir_env());
     checks.extend(log_checks(&layout));
@@ -1747,6 +1751,11 @@ pub async fn run<R: FixRunner>(o: Options, runner: &R, err: &mut dyn std::io::Wr
     };
     if o.fix {
         migration_fix(&o, err);
+        if o.host.as_deref() != Some("local") {
+            if let Some(standing) = standing::Standing::of(&o) {
+                standing.fix(o.dry_run, runner, err).await;
+            }
+        }
     }
     fix_run(
         &o,

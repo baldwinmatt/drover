@@ -15,7 +15,25 @@ Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane 
 
 ## Questions
 
-A launched run gets its own MCP server (`drover mcp`, configured for its CLI at launch). An adopted pane has no MCP server.
+A launched run gets its own MCP server (`drover mcp`, configured for its CLI at launch).
+
+### Adopted, cleared and resumed sessions
+
+A Claude Code session that Drover did not configure gets the same tools from a standing entry. Add it once, on the machine that runs the hub:
+
+```sh
+drover doctor --fix
+```
+
+This runs `claude mcp add --scope user drover -- <drover> mcp --standing --socket <hub.sock>` and adds `mcp__drover` to `permissions.allow` in your Claude Code `settings.json`. If the hub uses `--state-dir` or `--socket`, pass the same to doctor.
+
+- Sessions already running have no tools until you restart or resume them (`claude --resume <conversation>`).
+- A session has the tools only while Drover tracks its pane. Adopting a pane announces them to the running session within a few seconds.
+- They act on the run that holds the pane's conversation now, so a `/clear` moves them to the new run.
+- A resumed conversation whose run was shown exited is reopened; see [Conversation controls](run-controls.md#an-exited-conversation-resumed-outside-drover-is-reopened).
+- Claude Code only, on the hub's machine. Remote hosts, Codex and OpenCode are not covered.
+
+To remove it: `claude mcp remove --scope user drover`, and delete the permission rule.
 
 How a question is answered:
 

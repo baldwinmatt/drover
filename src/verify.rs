@@ -239,6 +239,19 @@ pub fn cleared_conversation<'a>(
         .flatten()
 }
 
+/// Whether an exited local Claude Code run's own conversation is running again in
+/// its recorded pane and terminal: the owner resumed it outside Drover.
+pub fn returned_conversation(run: &Run, panes: &[Pane], server_session: &str) -> bool {
+    run.host == crate::state::LOCAL_HOST
+        && run.cli == "claude"
+        && run.status == RunStatus::Running
+        && run.exited_ms.is_some()
+        && run.archived_ms.is_none()
+        && run.replaced_by.is_none()
+        && run.agent_session.is_some()
+        && matching_instance(run, panes, server_session).is_ok()
+}
+
 /// The live pane when Herdr restored a running run's pane under a new terminal
 /// ID (a Herdr restart renumbers terminals): the same pane, CLI and conversation,
 /// only the terminal differs. The conversation ID is the identity that survives

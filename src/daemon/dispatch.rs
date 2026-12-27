@@ -1296,9 +1296,11 @@ impl Hub {
                 }
                 Err(e) => err(e),
             },
-            Request::ObserveMcpClient { .. } => err(anyhow::anyhow!(
-                "Native client metadata requires its authenticated local bridge connection"
-            )),
+            Request::ObserveMcpClient { .. } | Request::ResolveStandingClient { .. } => {
+                err(anyhow::anyhow!(
+                    "Native client metadata requires its authenticated local bridge connection"
+                ))
+            }
             Request::DismissExitedApproval {
                 run_id,
                 expected_exited_ms,

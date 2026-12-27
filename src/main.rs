@@ -131,12 +131,16 @@ enum Cmd {
         state_dir: Option<PathBuf>,
     },
     /// Run-scoped MCP server on stdio. Agent CLIs start this from the MCP
-    /// config Drover writes for each run; it is not meant to be run by hand.
+    /// config Drover writes for each run, or from the standing entry that
+    /// `drover doctor --fix` adds; it is not meant to be run by hand.
     Mcp {
         #[arg(long)]
         socket: PathBuf,
-        #[arg(long)]
-        run: String,
+        #[arg(long, required_unless_present = "standing")]
+        run: Option<String>,
+        /// Serve whichever run Drover tracks in this CLI's Herdr pane.
+        #[arg(long, conflicts_with_all = ["run", "spoke_token", "worker_context"])]
+        standing: bool,
         #[arg(long)]
         spoke_token: Option<String>,
         /// Immutable map-dispatch identifiers for this run's MCP bootstrap.
@@ -349,11 +353,16 @@ async fn main() -> Result<()> {
         Cmd::Mcp {
             socket,
             run,
+            standing: _,
             spoke_token,
             worker_context,
-        } => {
-            drover::mcp::serve_scoped_with_context(&socket, &run, spoke_token, worker_context).await
-        }
+        } => match run {
+            Some(run) => {
+                drover::mcp::serve_scoped_with_context(&socket, &run, spoke_token, worker_context)
+                    .await
+            }
+            None => drover::mcp::serve_standing(&socket).await,
+        },
         Cmd::Relay { socket, state_dir } => {
             let socket = match (socket, state_dir) {
                 (Some(s), _) => s,

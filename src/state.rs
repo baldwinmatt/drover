@@ -534,12 +534,22 @@ impl Run {
                 .as_ref()
                 .is_some_and(|identity| CompletionIdentity::of(self).as_ref() == Some(identity))
     }
-    /// An Exit was verified: the run is closed whether or not it ever reported completion.
+    /// An Exit was verified: the run is closed whether or not it ever reported
+    /// completion. A conversation resumed since is open again.
     pub fn closed_by_exit(&self) -> bool {
-        self.control_actions.iter().any(|a| {
-            a.action == crate::run_controls::Action::Exit
-                && a.outcome == crate::run_controls::Outcome::Confirmed
-        })
+        self.exited_ms.is_some()
+            && self.control_actions.iter().any(|a| {
+                a.action == crate::run_controls::Action::Exit
+                    && a.outcome == crate::run_controls::Outcome::Confirmed
+            })
+    }
+    /// The exited conversation is running again. Its completion belonged to the
+    /// process that exited; the last report stays.
+    pub fn reopen_exited(&mut self) {
+        self.exited_ms = None;
+        self.completed_ms = None;
+        self.completion_outcome = None;
+        self.completion_identity = None;
     }
     /// A sent Exit has waited past the verification window without a verified exit.
     pub fn exit_unconfirmed(&self, now_ms: u64) -> bool {
