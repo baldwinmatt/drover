@@ -65,7 +65,8 @@ impl std::error::Error for Finding {}
 fn ensure_bulk_size(runs: usize) -> Result<()> {
     anyhow::ensure!(
         runs <= crate::run_list::LARGEST_PAGE,
-        "one bulk archive request holds at most 200 runs"
+        "one bulk archive request holds at most {} runs",
+        crate::run_list::LARGEST_PAGE
     );
     Ok(())
 }
@@ -453,6 +454,27 @@ impl Hub {
         )))
     }
 
+    /// [`Self::commit_run_archive`] for one run of a bulk request, with the
+    /// run's name, or its ID when it is unknown.
+    async fn bulk_run_archive(
+        &self,
+        id: &str,
+        snapshots: &mut PaneSnapshots,
+        confirmed: impl FnOnce(&[crate::lifecycle::ArchiveWarning]) -> bool,
+    ) -> (String, Result<ArchiveOutcome>) {
+        let run = match self.recorded_run(id) {
+            Ok(run) => run,
+            Err(e) => return (id.to_owned(), Err(e)),
+        };
+        let name = run.display_name();
+        if run.archived_ms.is_some() {
+            return (name, Err(anyhow::anyhow!("Already archived")));
+        }
+        let findings = self.native_findings_in(&run, snapshots).await;
+        let outcome = self.commit_run_archive(&run, findings, confirmed).await;
+        (name, outcome)
+    }
+
     /// [`Self::archive_run`]'s warnings for each run, without archiving any.
     pub(super) async fn preview_archive_runs(
         &self,
@@ -462,31 +484,19 @@ impl Hub {
         let mut snapshots = PaneSnapshots::default();
         let mut previews = Vec::new();
         for id in ids {
-            let mut preview = crate::lifecycle::ArchivePreview {
-                run_id: id.clone(),
-                run_name: id.clone(),
-                warnings: Vec::new(),
-                problem: None,
+            // Nothing is ever confirmed here, so nothing is archived.
+            let (run_name, outcome) = self.bulk_run_archive(id, &mut snapshots, |_| false).await;
+            let (warnings, problem) = match outcome {
+                Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => (warnings, None),
+                Ok(ArchiveOutcome::Archived(_)) => unreachable!("never confirmed"),
+                Err(e) => (Vec::new(), Some(format!("{e:#}"))),
             };
-            match self.recorded_run(id) {
-                Ok(run) => {
-                    preview.run_name = run.display_name();
-                    if run.archived_ms.is_some() {
-                        preview.problem = Some("Already archived".into());
-                    } else {
-                        let findings = self.native_findings_in(&run, &mut snapshots).await;
-                        match self.commit_run_archive(&run, findings, |_| false).await {
-                            Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
-                                preview.warnings = warnings;
-                            }
-                            Ok(ArchiveOutcome::Archived(_)) => unreachable!("never confirmed"),
-                            Err(e) => preview.problem = Some(format!("{e:#}")),
-                        }
-                    }
-                }
-                Err(e) => preview.problem = Some(format!("{e:#}")),
-            }
-            previews.push(preview);
+            previews.push(crate::lifecycle::ArchivePreview {
+                run_id: id.clone(),
+                run_name,
+                warnings,
+                problem,
+            });
         }
         Ok(previews)
     }
@@ -500,26 +510,17 @@ impl Hub {
     ) -> Result<Vec<crate::lifecycle::ArchiveResult>> {
         use crate::lifecycle::BulkOutcome;
         ensure_bulk_size(runs.len())?;
-        let mut snapshots = PaneSnapshots::default();
         let mut results = Vec::new();
         for confirmed in runs {
-            let mut run_name = confirmed.run_id.clone();
-            let outcome = match self.recorded_run(&confirmed.run_id) {
-                Ok(run) => {
-                    run_name = run.display_name();
-                    if run.archived_ms.is_some() {
-                        Err(anyhow::anyhow!("Already archived"))
-                    } else {
-                        let findings = self.native_findings_in(&run, &mut snapshots).await;
-                        self.commit_run_archive(&run, findings, |warnings| {
-                            let now: HashSet<&String> = warnings.iter().map(|w| &w.key).collect();
-                            now == confirmed.acknowledged.iter().collect()
-                        })
-                        .await
-                    }
-                }
-                Err(e) => Err(e),
-            };
+            // A fresh pane read per run: one shared by the batch would age while
+            // earlier runs are archived, and could miss a pane that came back.
+            let mut snapshots = PaneSnapshots::default();
+            let (run_name, outcome) = self
+                .bulk_run_archive(&confirmed.run_id, &mut snapshots, |warnings| {
+                    let now: HashSet<&String> = warnings.iter().map(|w| &w.key).collect();
+                    now == confirmed.acknowledged.iter().collect()
+                })
+                .await;
             results.push(crate::lifecycle::ArchiveResult {
                 run_id: confirmed.run_id.clone(),
                 run_name,

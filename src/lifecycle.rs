@@ -60,6 +60,7 @@ pub struct ArchivePreview {
     pub problem: Option<String>,
 }
 
+/// What a bulk archive did to one run.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArchiveResult {
     pub run_id: String,
