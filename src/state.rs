@@ -321,6 +321,9 @@ pub struct ExitClosure {
 pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_closure: Option<ExitClosure>,
+    /// When an exited run was last reopened; an earlier Exit no longer closes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_ms: Option<u64>,
     #[serde(default)]
     pub native_session: Option<crate::continuation::NativeSession>,
     #[serde(default)]
@@ -537,16 +540,18 @@ impl Run {
     /// An Exit was verified: the run is closed whether or not it ever reported
     /// completion. A conversation resumed since is open again.
     pub fn closed_by_exit(&self) -> bool {
-        self.exited_ms.is_some()
-            && self.control_actions.iter().any(|a| {
-                a.action == crate::run_controls::Action::Exit
-                    && a.outcome == crate::run_controls::Outcome::Confirmed
-            })
+        self.control_actions.iter().any(|a| {
+            a.action == crate::run_controls::Action::Exit
+                && a.outcome == crate::run_controls::Outcome::Confirmed
+                && self.reopened_ms.is_none_or(|reopened| a.at_ms > reopened)
+        })
     }
     /// The exited conversation is running again. Its completion belonged to the
     /// process that exited; the last report stays.
     pub fn reopen_exited(&mut self) {
+        self.reopened_ms = Some(now_ms());
         self.exited_ms = None;
+        self.exit_closure = None;
         self.completed_ms = None;
         self.completion_outcome = None;
         self.completion_identity = None;
@@ -1900,6 +1905,7 @@ impl Store {
         let run = Run {
             native_session: None,
             exit_closure: None,
+            reopened_ms: None,
             predecessor_run_id: None,
             continuations: Vec::new(),
             completion_outcome: None,

@@ -127,3 +127,21 @@ async fn an_exited_run_stays_exited_for_another_conversation() {
     }
     assert_eq!(rig.hub.recorded_run(&rig.run).unwrap().exited_ms, Some(1));
 }
+
+#[tokio::test]
+async fn an_exit_from_before_a_reopen_no_longer_closes_the_run() {
+    let rig = Rig::new();
+    let mut run = rig.hub.recorded_run(&rig.run).unwrap();
+    let identity = crate::run_controls::Identity::of(&run, "test".into());
+    run.control_actions.push(
+        serde_json::from_value(serde_json::json!({
+            "request_id": "r", "action": "exit", "identity": identity,
+            "outcome": "confirmed", "detail": "", "at_ms": 1
+        }))
+        .unwrap(),
+    );
+    run.exited_ms = Some(2);
+    assert!(run.closed_by_exit());
+    run.reopen_exited();
+    assert!(!run.closed_by_exit());
+}

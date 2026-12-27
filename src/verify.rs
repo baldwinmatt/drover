@@ -299,6 +299,7 @@ mod tests {
         Run {
             native_session: None,
             exit_closure: None,
+            reopened_ms: None,
             predecessor_run_id: None,
             continuations: Vec::new(),
             completion_outcome: None,

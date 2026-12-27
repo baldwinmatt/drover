@@ -32,6 +32,11 @@ const MAX_WAIT_SECS: u64 = 3600;
 /// The MCP server name; tools surface in Claude Code as `mcp__drover__*`.
 pub const SERVER_NAME: &str = "drover";
 
+/// The permission rule that lets Claude Code run the server's tools unprompted.
+pub(crate) fn tool_permission() -> String {
+    format!("mcp__{SERVER_NAME}")
+}
+
 macro_rules! tool_guidance {
     () => {
         r#"Use the drover_report_status tool to report what you are doing; set completed=true when your task is finished. For successful auto-close eligibility also set completion_outcome="succeeded" only after all required work/checks succeeded with no blocker or failure; use "blocked", "failed" or "unknown" otherwise. Further progress clears that attestation. Report documents, PRs and links with drover_report_artifact, using a unique report_id for each new report and reusing it only for an exact retry. Set handoff only for an explicit PR handoff. Report a push you explicitly performed using drover_report_push; a matching commit alone does not identify its pusher. When you need a decision from the owner, call drover_ask_question instead of guessing. If it returns without an answer, call drover_get_answer with the question_id later. For several questions, call drover_ask_question_batch with a stable request_id and optional explicit recommendations, then retrieve answers and notes with drover_get_question_batch using batch_id."#
@@ -682,14 +687,18 @@ impl Drop for SessionTask {
 
 /// Capture the bridge's OS ancestry and inherited pane before reading stdin.
 /// Client-provided fields can never select a different process or pane.
-fn client_startup() -> Option<(ProcessIdentity, ProcessIdentity, String)> {
+fn client_startup() -> Option<StandingHello> {
     let bridge = ProcessIdentity::current().ok()?;
     let native = ProcessIdentity::read(bridge.parent).ok()?;
     native.native_kind()?;
     let pane = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|v| !v.is_empty() && v.len() <= 200)?;
-    Some((bridge, native, pane))
+    Some(StandingHello {
+        bridge,
+        native,
+        pane_id: pane,
+    })
 }
 
 /// Serve one run's MCP session on stdin and stdout until stdin closes.
@@ -725,13 +734,7 @@ pub async fn serve_scoped_with_context(
 
 /// Serve the standing MCP entry on stdin and stdout until stdin closes.
 pub async fn serve_standing(socket: &Path) -> Result<()> {
-    let hello = client_startup()
-        .filter(|(_, native, _)| native.native_kind() == Some("claude"))
-        .map(|(bridge, native, pane_id)| StandingHello {
-            bridge,
-            native,
-            pane_id,
-        });
+    let hello = client_startup().filter(|hello| hello.native.native_kind() == Some("claude"));
     let standing = Standing {
         socket: socket.to_path_buf(),
         hello,
@@ -740,10 +743,7 @@ pub async fn serve_standing(socket: &Path) -> Result<()> {
     serve_session(Session::Standing(Box::new(standing)), None).await
 }
 
-async fn serve_session(
-    session: Session,
-    startup: Option<(ProcessIdentity, ProcessIdentity, String)>,
-) -> Result<()> {
+async fn serve_session(session: Session, startup: Option<StandingHello>) -> Result<()> {
     let session = Arc::new(session);
     let mut background = SessionTask(None);
     let out: Out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
@@ -773,7 +773,15 @@ async fn serve_session(
             }
         }
         if background.0.is_none() && method == Some("initialize") {
-            if let (Session::Run(bridge), Some((bridge_process, native, pane)), Ok(client)) = (
+            if let (
+                Session::Run(bridge),
+                Some(StandingHello {
+                    bridge: bridge_process,
+                    native,
+                    pane_id: pane,
+                }),
+                Ok(client),
+            ) = (
                 &*session,
                 startup.clone(),
                 serde_json::from_value::<crate::run_controls::ClientInfo>(
@@ -947,7 +955,7 @@ pub(crate) fn launch_args_with_context(
         "--append-system-prompt-file".into(),
         guidance_arg,
         "--allowedTools".into(),
-        format!("mcp__{SERVER_NAME}"),
+        tool_permission(),
     ])
 }
 

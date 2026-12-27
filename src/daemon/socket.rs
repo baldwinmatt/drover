@@ -50,6 +50,14 @@ async fn hung_up(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
     }
 }
 
+/// The process and user on the other end of a connection, refused unless it
+/// runs as the hub's own user.
+fn own_user_peer(peer: Option<&tokio::net::unix::UCred>) -> Result<(u32, u32)> {
+    peer.and_then(|p| Some((u32::try_from(p.pid()?).ok()?, p.uid())))
+        .filter(|&(pid, uid)| pid > 0 && uid == unsafe { libc::geteuid() })
+        .context("Native peer process identity unavailable")
+}
+
 pub(super) async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
     let peer = stream.peer_cred().ok();
     let (r, mut w) = stream.into_split();
@@ -73,14 +81,9 @@ pub(super) async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> 
             // A client that hangs up mid-request (a cancelled agent call) must
             // not leave its handler waiting, or consume an answer unseen.
             Ok(Request::ObserveMcpClient { hello }) => {
-                let result = match peer
-                    .as_ref()
-                    .and_then(|p| p.pid().map(|pid| (pid, p.uid())))
-                {
-                    Some((pid, uid)) if pid > 0 && uid == unsafe { libc::geteuid() } => {
-                        hub.observe_mcp_client(hello, pid as u32, uid).await
-                    }
-                    _ => Err(anyhow::anyhow!("Native peer process identity unavailable")),
+                let result = match own_user_peer(peer.as_ref()) {
+                    Ok((pid, uid)) => hub.observe_mcp_client(hello, pid, uid).await,
+                    Err(e) => Err(e),
                 };
                 match result {
                     Ok(()) => Response::Done { ok: true },
@@ -91,14 +94,9 @@ pub(super) async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> 
                 }
             }
             Ok(Request::ResolveStandingClient { hello }) => {
-                let resolved = match peer
-                    .as_ref()
-                    .and_then(|p| p.pid().map(|pid| (pid, p.uid())))
-                {
-                    Some((pid, uid)) if pid > 0 && uid == unsafe { libc::geteuid() } => {
-                        hub.resolve_standing_client(hello, pid as u32).await
-                    }
-                    _ => Err(anyhow::anyhow!("Native peer process identity unavailable")),
+                let resolved = match own_user_peer(peer.as_ref()) {
+                    Ok((pid, _)) => hub.resolve_standing_client(hello, pid).await,
+                    Err(e) => Err(e),
                 };
                 match resolved {
                     Ok(run_id) => Response::StandingClient { ok: true, run_id },
