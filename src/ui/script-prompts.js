@@ -94,7 +94,7 @@ async function sendControl(id,action) {
  const request={request_id:crypto.randomUUID(),action,expected:view.identity};
  try{localStorage.setItem('drover.control:'+id,JSON.stringify(request));}catch{banner('Control not attempted: cannot save its confirmation');return;}
  try{const value=await post('/runs/'+encodeURIComponent(id)+'/controls',request);if(!Array.isArray(value.controls?.attempts)||!value.controls.attempts.some(attempt=>attempt.request_id===request.request_id))throw Error('The control receipt is incomplete; check its outcome.');settleMutation(request.request_id,true);controlViews.set(id,{...value.controls,read_ms:Date.now()});localStorage.removeItem('drover.control:'+id);await refresh(true);}
- catch(error){if(!settledRequestIds.has(request.request_id)||error.definitive){if(error.definitive)localStorage.removeItem('drover.control:'+id);banner('Control outcome needs checking: '+error.message);}}
+ catch(error){if(!settledRequestIds.has(request.request_id)||error.definitive){if(error.definitive)localStorage.removeItem('drover.control:'+id);if(error.message!=='not authenticated')banner('Control outcome needs checking: '+error.message);}}
  render();
 }
 const continuationViews=new Map(),continuationReads=new Set();

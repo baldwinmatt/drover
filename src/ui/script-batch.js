@@ -110,15 +110,15 @@ async function runBatch() {
    row.state='checking';persistBatch(rec);render();
    try {fresh=(await post('/source-launches/batch-row',{expected:src.preview,ticket_digest:src.ticket_digest})).source_preview;}
    catch(e) {
-    if(e.definitive){row.state=/^changed since preview/.test(e.message)?'changed since preview':'failed';row.detail=e.message;if(row.state==='changed since preview')await batchMarkHeld(pv.map_id,row);}
-    else if(e.message==='not authenticated'){row.state='not started';row.detail='Authentication was lost; sign in again before starting another batch';stop=true;}
+    if(e.message==='not authenticated'){row.state='not started';row.detail='Authentication was lost; sign in again before starting another batch';stop=true;}
+    else if(e.definitive){row.state=/^changed since preview/.test(e.message)?'changed since preview':'failed';row.detail=e.message;if(row.state==='changed since preview')await batchMarkHeld(pv.map_id,row);}
     else{row.state='not started';row.detail='The hub could not be reached: '+e.message;stop=true;}
     persistBatch(rec);render();continue;}
    // The tab may have closed while the re-derive was in flight; pagehide already recorded this row as not started.
    if(row.state!=='checking')continue;
    row.state='starting';row.detail='';persistBatch(rec);render();
    try {const result=await post('/source-launches',{request_id:row.request_id,expected:fresh});validateLaunchStatus(result);if(!result.run)throw Error('The launch response was incomplete');[row.state,row.detail]=batchRunState(result.run);row.run_id=result.run.id;if(row.state==='unknown outcome')stop=true;}
-   catch(e) {if(e.definitive){row.state='failed';row.detail=e.message;}else if(e.message==='not authenticated'){row.state='failed';row.detail='Authentication was lost; nothing was launched for this row';stop=true;}else{row.state='unknown outcome';row.detail='Check this request before launching the ticket again';stop=true;}}
+   catch(e) {if(e.message==='not authenticated'){row.state='failed';row.detail='Authentication was lost; nothing was launched for this row';stop=true;}else if(e.definitive){row.state='failed';row.detail=e.message;}else{row.state='unknown outcome';row.detail='Check this request before launching the ticket again';stop=true;}}
    persistBatch(rec);render();
   }
  } finally {clearInterval(beat);dispatchRun=null;await refresh(true);render();}

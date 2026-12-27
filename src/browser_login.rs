@@ -40,6 +40,7 @@ impl Session {
 #[derive(Default)]
 pub struct Sessions(Mutex<HashMap<String, Session>>);
 impl Sessions {
+    /// Start a session and return its cookie value.
     pub fn open(&self, now: SystemTime) -> String {
         let mut sessions = self.0.lock().unwrap();
         sessions.retain(|_, session| session.live(now));
@@ -53,6 +54,7 @@ impl Sessions {
         );
         id
     }
+    /// Whether `id` is signed in and within both limits.
     pub fn live(&self, id: &str, now: SystemTime) -> bool {
         self.0
             .lock()
@@ -68,9 +70,11 @@ impl Sessions {
             }
         }
     }
+    /// Sign one session out.
     pub fn end(&self, id: &str) {
         self.0.lock().unwrap().remove(id);
     }
+    /// Sign every session out.
     pub fn end_all(&self) {
         self.0.lock().unwrap().clear();
     }
@@ -87,6 +91,7 @@ impl Tickets {
         tickets.insert(ticket.clone(), now + Duration::from_secs(60));
         ticket
     }
+    /// Cancel every ticket not yet redeemed.
     pub fn revoke_all(&self) {
         self.0.lock().unwrap().clear();
     }

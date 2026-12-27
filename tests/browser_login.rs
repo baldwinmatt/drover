@@ -611,7 +611,11 @@ async fn sign_out_ends_one_session_and_sign_out_everywhere_ends_all() {
     assert!(signed_out.headers()["set-cookie"]
         .to_str()
         .unwrap()
-        .starts_with("drover_session_19792=; Max-Age=0"));
+        .starts_with("drover_session_19792=; "));
+    assert!(signed_out.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .ends_with("; Max-Age=0"));
     for path in ["/api/session/activity", "/api/logout"] {
         assert_eq!(post(path, &first).await.unwrap().status(), 401, "{path}");
     }

@@ -23,7 +23,10 @@ async function api(path, opts = {}) {
   try { body = await res.json(); } catch(error) {bodyError=error;}
   if (res.status === 401 && path !== '/login') {
     if(attempt)settleMutation(attempt.id);
-    showLogin();throw new Error('not authenticated');
+    showLogin();const error=new Error('not authenticated');
+    // The hub refuses before acting, so a write is known not to have happened.
+    if(mutating)error.definitive=true;
+    throw error;
   }
   if(res.status >= 500 || res.status === 408) connectionFailed('hub');
   if(path==='/authentication/confirm' && body?.result)body=body.result;

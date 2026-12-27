@@ -184,12 +184,15 @@ async function login() {
   try { await post('/login', { token: $('token').value }); $('token').value = ''; $('login-err').hidden = true; start(); }
   catch (err) { $('login-err').textContent = err.message; $('login-err').hidden = false; }
 }
+// Signing in from another tab signs this one in too. Resuming here spares the
+// owner a reload, which would discard unsent text.
+window.addEventListener('focus',()=>{if(authenticated||$('login').hidden)return;api('/session').then(s=>{if(s.authenticated&&!authenticated)start();}).catch(()=>{});});
 // The hub counts only this as activity, so polling never keeps a session alive.
 // Not through api(): losing one is harmless and it is not an action to confirm.
-const ACTIVITY_REPORT_MS=60000;
+const ACTIVITY_REPORT_INTERVAL_MS=60000;
 let activityReportedMs=0;
 function reportActivity(event) {
-  if(!event.isTrusted||!authenticated||Date.now()-activityReportedMs<ACTIVITY_REPORT_MS)return;
+  if(!event.isTrusted||!authenticated||Date.now()-activityReportedMs<ACTIVITY_REPORT_INTERVAL_MS)return;
   activityReportedMs=Date.now();
   fetch('/api/session/activity',{method:'POST',credentials:'same-origin'}).then(response=>{if(response.status===401&&authenticated)showLogin();}).catch(()=>{});
 }
