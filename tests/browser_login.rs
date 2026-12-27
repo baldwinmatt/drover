@@ -566,3 +566,74 @@ async fn a_renumbered_device_does_not_strand_our_own_stale_control_socket() {
     std::fs::write(&path, serde_json::to_vec(&locator).unwrap()).unwrap();
     bind_control_settled(&dir, &socket).unwrap();
 }
+
+#[tokio::test]
+async fn sign_out_ends_one_session_and_sign_out_everywhere_ends_all() {
+    let tickets = Arc::new(Tickets::default());
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", tcp.local_addr().unwrap());
+    let router = drover::http::router_with_tickets(
+        "/unused".into(),
+        "manual-token".into(),
+        19792,
+        tickets.clone(),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(tcp, router).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let sign_in = || async {
+        let response = client
+            .post(format!("{base}/api/login"))
+            .json(&serde_json::json!({"token":"manual-token"}))
+            .send()
+            .await
+            .unwrap();
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    };
+    let post = |path: &str, cookie: &str| {
+        client
+            .post(format!("{base}{path}"))
+            .header("cookie", cookie)
+            .send()
+    };
+    let (first, second) = (sign_in().await, sign_in().await);
+    assert_eq!(
+        post("/api/session/activity", &first)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let signed_out = post("/api/logout", &first).await.unwrap();
+    assert_eq!(signed_out.status(), 200);
+    assert!(signed_out.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .starts_with("drover_session_19792=; Max-Age=0"));
+    for path in ["/api/session/activity", "/api/logout"] {
+        assert_eq!(post(path, &first).await.unwrap().status(), 401, "{path}");
+    }
+    assert_eq!(
+        post("/api/session/activity", &second)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let third = sign_in().await;
+    let unused = tickets.mint();
+    assert_eq!(post("/api/logout-all", &third).await.unwrap().status(), 200);
+    for cookie in [&second, &third] {
+        assert_eq!(
+            post("/api/session/activity", cookie)
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    assert!(!tickets.redeem(&unused));
+    server.abort();
+}

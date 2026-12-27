@@ -6,6 +6,7 @@
   <p>Paste the login token printed by <code>drover hub</code> (also in <code>auth-token</code> in the state directory).</p>
   <form id="login-form" class="actions"><input id="token" type="password" placeholder="login token" autocomplete="off" required><button class="b primary">Sign in</button></form>
   <div id="login-err" class="perr" hidden></div>
+  <p id="session-ended" role="status" hidden>You are signed out. Sign in again here to continue; reloading this page would discard unsent text.</p>
 </section>
 
 <header id="top" hidden>
@@ -13,6 +14,7 @@
   <span class="pill build {{BUILD_CLASS}}" id="build-identity" title="Identity of the source used to build this binary">{{BUILD_LABEL}}</span>
   <button class="b" data-sel="settings:hub">Settings</button>
   <span class="pill" id="session"></span>
+  <button class="b" data-sign-out="/logout">Sign out</button>
 
 </header>
 <div id="connection" hidden role="status" aria-live="polite"></div>
