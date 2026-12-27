@@ -423,14 +423,10 @@ impl HerdrClient {
     /// keeps naming a suspended agent in its pane while a shell holds the
     /// foreground, so its snapshot alone does not show who would get input.
     pub async fn cli_in_foreground(&self, pane: &str, cli: &str) -> Result<bool, HerdrError> {
-        let out = self
-            .exec(&["pane", "process-info", "--pane", pane], self.timeout)
-            .await?;
-        let reply: serde_json::Value = serde_json::from_slice(&out)
-            .map_err(|e| HerdrError::new("bad_output", e.to_string()))?;
-        let processes = reply["result"]["process_info"]["foreground_processes"]
+        let info = self.process_info(pane).await?;
+        let processes = info["foreground_processes"]
             .as_array()
-            .ok_or_else(|| HerdrError::new("bad_output", "no foreground processes"))?;
+            .ok_or_else(|| HerdrError::new("bad_reply", "no foreground processes"))?;
         Ok(processes.iter().any(|process| runs_cli(process, cli)))
     }
 

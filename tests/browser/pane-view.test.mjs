@@ -94,9 +94,8 @@ try {
  await page.keyboard.down('Control');await page.keyboard.press('z');await page.keyboard.up('Control');
  await page.keyboard.down('Shift');await page.keyboard.press('Tab');await page.keyboard.up('Shift');
  await page.keyboard.down('Control');await page.keyboard.press('c');await page.keyboard.up('Control');
- const typed=()=>sends().map(l=>l.replace(/^(pane send-text|agent send-keys) w1:p1 /,(_,kind)=>kind==='pane send-text'?'text:':'keys:'));
  for(let i=0;!sends().join().includes('ctrl+c')&&i<100;i++)await pause(100);
- const order=typed().map(l=>l.startsWith('keys:')?l.slice(5).split(' ').map(k=>'<'+k+'>').join(''):l.slice(5)).join('');
+ const order=sends().map(line=>{const [,kind,value]=/^(pane send-text|agent send-keys) w1:p1 (.*)$/s.exec(line);return kind==='pane send-text'?value:value.split(' ').map(key=>'<'+key+'>').join('');}).join('');
  assert.equal(order,'yj/<enter><esc><down>\x1b[H<shift+tab><ctrl+c>');
  assert.equal(await page.evaluate(()=>sel),'run:live');
  assert(await page.evaluate(()=>document.activeElement.matches('#detail .screen')));

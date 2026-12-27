@@ -114,7 +114,7 @@ function drawScreen(view) {
   screen.innerHTML = ansiHtml(view.screen);
 }
 function showScreen(runId) {
-  screenView = { runId, selection: sel, screen: null, identity: null, error: null, fit: false, inputIdentity: null, holdKeys: false, notice: null, queue: [], sending: false };
+  screenView = { runId, selection: sel, screen: null, identity: null, error: null, fit: false, inputIdentity: null, holdKeys: false, notice: null, queue: [], inFlight: null };
   render();
   void pollScreen(screenView);
 }
@@ -129,8 +129,8 @@ function toggleScreenFit() {
 // Input is bound to the identity of the screen as drawn, which a selection can
 // hold behind the latest read.
 function startInput() {
-  const shown = document.querySelector('#detail .screen')?.dataset.identity;
-  Object.assign(screenView, { inputIdentity: shown ?? screenView.identity, holdKeys: false, notice: null });
+  const shown = document.querySelector('#detail .screen').dataset.identity;
+  Object.assign(screenView, { inputIdentity: shown, holdKeys: false, notice: null });
   render();
   document.querySelector('#detail .screen')?.focus({ preventScroll: true });
 }
@@ -155,19 +155,20 @@ function sendInput(text, keys = [], draft = '') {
   // A selection would hold the screen still and hide what the input does.
   if (selection.containsNode(document.querySelector('#detail .screen'), true)) selection.removeAllRanges();
   const last = view.queue.at(-1);
-  if (last && !last.keys.length && !draft) Object.assign(last, { text: last.text + text, keys });
+  // Text never joins an item that already has keys, which are sent after it. A
+  // held key so shares a request, up to the hub's limit of keys in one.
+  const joins = last && !last.draft && !draft && (text ? !last.keys.length : last.keys.length + keys.length <= 64);
+  if (joins) Object.assign(last, { text: last.text + text, keys: [...last.keys, ...keys] });
   else view.queue.push({ text, keys, draft });
   void flushInput(view);
 }
 async function flushInput(view) {
-  if (view.sending) return;
-  view.sending = true;
+  if (view.inFlight) return;
   while (screenView === view && view.inputIdentity && view.queue.length) {
     view.inFlight = view.queue.shift();
     const { text, keys } = view.inFlight;
     try {
       await api(`/runs/${encodeURIComponent(view.runId)}/input`, { method: 'POST', body: JSON.stringify({ identity: view.inputIdentity, text, keys }), unrecorded: true });
-      view.inFlight = null;
       readSoon(view, 100);
     } catch (error) {
       // A refusal can follow part of the input, so only an unsent one is certain.
@@ -177,7 +178,6 @@ async function flushInput(view) {
     }
   }
   view.inFlight = null;
-  view.sending = false;
 }
 // A paste, marked as one so that its newlines do not submit. Control characters
 // are dropped: one could end the paste early and be read as typing.
@@ -197,12 +197,13 @@ function submitScreenText(form, enter) {
 // Herdr names these keys; the rest are sent as the sequences a terminal sends.
 const KEY_NAMES = { Enter: 'enter', Escape: 'esc', Tab: 'tab', Backspace: 'backspace', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
 const KEY_SEQUENCES = { Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~', Delete: '\x1b[3~' };
+// Safari reports the Enter that ends a composition only by its key code.
+const isComposing = e => e.isComposing || e.keyCode === 229;
 // What a key press sends, or null when it stays with the browser: the Command
 // key, Ctrl+Shift chords, copying a selection, pasting and anything a terminal
 // has no code for. Ctrl+Z stays too: it would suspend the CLI out of reach.
 function keyInput(e) {
-  // Safari reports the Enter that ends a composition only by its key code.
-  if (e.metaKey || e.isComposing || e.keyCode === 229) return null;
+  if (e.metaKey || isComposing(e)) return null;
   const printable = [...e.key].length === 1;
   if (printable && e.getModifierState('AltGraph')) return { text: e.key };
   const name = KEY_NAMES[e.key];
@@ -233,7 +234,7 @@ document.addEventListener('keydown', (e) => {
     return e.stopImmediatePropagation();
   }
   const form = screenView?.inputIdentity && e.target.closest?.('[data-screen-form]');
-  if (form && e.target.matches('textarea') && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+  if (form && e.target.matches('textarea') && e.key === 'Enter' && !e.shiftKey && !isComposing(e)) {
     e.preventDefault();
     if (!e.repeat) submitScreenText(form, true);
     return;
@@ -259,11 +260,15 @@ document.addEventListener('submit', (e) => {
   submitScreenText(e.target, e.submitter?.value === 'enter');
 });
 
+// Brings the next read forward, never back: fast typing must not starve it.
 function readSoon(view, ms) {
   // A read already in flight may predate the input, so another follows it.
   if (view.reading) { view.readAgain = true; return; }
+  const due = Date.now() + ms;
+  if (view.timer && view.due <= due) return;
   clearTimeout(view.timer);
-  view.timer = setTimeout(() => pollScreen(view), ms);
+  view.due = due;
+  view.timer = setTimeout(() => { view.timer = null; void pollScreen(view); }, ms);
 }
 // One read at a time; the next is scheduled only after the last has answered.
 async function pollScreen(view) {
@@ -289,7 +294,7 @@ async function pollScreen(view) {
   }
   const readAgain = view.readAgain;
   view.readAgain = false;
-  readSoon(view, readAgain ? 0 : view.error ? 5000 : 1000);
+  readSoon(view, readAgain ? 100 : view.error ? 5000 : 1000);
 }
 // What decides which controls the panel offers.
 const screenControls = view => [Boolean(view.inputIdentity), Boolean(view.identity)].join();
