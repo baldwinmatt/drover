@@ -257,8 +257,7 @@ PYLIMIT
   echo '{"result":{"type":"prompt_submitted"}}'
 ;;
 "pane read")
-  # $FAKE_HERDR_SCREEN, when set to a file, replaces the default screen.
-  if [ -n "$FAKE_HERDR_SCREEN" ]; then cat "$FAKE_HERDR_SCREEN"; else printf '\033[0m\033[32mfixture screen\033[0m\n'; fi
+  cat "$FAKE_HERDR_SCREEN"
 ;;
 "agent focus") echo '{"id":"cli:agent:focus","result":{"type":"agent_info"}}' ;;
 *) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;

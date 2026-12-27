@@ -12,7 +12,7 @@ Exit is disabled while the conversation is working, showing a native approval or
 
 **View pane** on a local run shows what its Herdr pane shows, read-only, with or without a Herdr client attached. The page re-reads the screen once a second while it is open and visible, and stops when you hide it or leave the run. **Fit width** shrinks a wide pane to the window instead of scrolling it sideways. No cursor is shown.
 
-The hub reads only a verified pane: the recorded server, terminal, CLI and conversation must all match. Remote runs cannot be viewed. The view needs a signed-in browser, sends nothing to the pane, and keeps no copy of the screen. A screen can show secrets, so anyone who can sign in to the hub can read them.
+The hub shows only a verified pane, checked before and after each read: the recorded server, terminal and CLI must match, and the conversation too when Drover recorded one. Remote runs cannot be viewed. Neither can a run Drover could not verify, which can happen when a Codex or OpenCode startup dialog leaves its launch outcome unknown; open that pane in Herdr. The view needs a signed-in browser, sends nothing to the pane, and keeps no copy of the screen. A screen can show secrets, so anyone who can sign in to the hub can read them.
 
 ## Measured capability cells
 
