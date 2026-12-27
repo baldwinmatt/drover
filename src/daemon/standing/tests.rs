@@ -136,7 +136,7 @@ async fn an_exit_from_before_a_reopen_no_longer_closes_the_run() {
     run.control_actions.push(
         serde_json::from_value(serde_json::json!({
             "request_id": "r", "action": "exit", "identity": identity,
-            "outcome": "confirmed", "detail": "", "at_ms": 1
+            "outcome": "confirmed", "method": "test", "detail": "", "at_ms": 1
         }))
         .unwrap(),
     );
