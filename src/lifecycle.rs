@@ -42,6 +42,45 @@ pub struct ArchiveWarning {
     pub key: String,
 }
 
+/// One run of a bulk archive, with the warning keys the owner saw for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmedArchive {
+    pub run_id: String,
+    #[serde(default)]
+    pub acknowledged: Vec<String>,
+}
+
+/// What a bulk archive would do to one run.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchivePreview {
+    pub run_id: String,
+    pub run_name: String,
+    pub warnings: Vec<ArchiveWarning>,
+    /// Why this run cannot be archived at all.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchiveResult {
+    pub run_id: String,
+    pub run_name: String,
+    #[serde(flatten)]
+    pub outcome: BulkOutcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum BulkOutcome {
+    Archived,
+    /// Not archived: the warnings differ from the ones confirmed.
+    Changed {
+        warnings: Vec<ArchiveWarning>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
 /// Every code an archive can record.
 pub const WARNING_CODES: &[&str] = &[
     "live_pane",

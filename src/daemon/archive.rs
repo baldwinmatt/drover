@@ -61,6 +61,15 @@ impl std::fmt::Display for Finding {
 }
 impl std::error::Error for Finding {}
 
+/// Bounds how long one bulk request holds its caller.
+fn ensure_bulk_size(runs: usize) -> Result<()> {
+    anyhow::ensure!(
+        runs <= crate::run_list::LARGEST_PAGE,
+        "one bulk archive request holds at most 200 runs"
+    );
+    Ok(())
+}
+
 const SPOKE_NOT_CHECKED: &str = "not checked: spoke unreachable";
 
 /// A verified exit is finished (pane closed, run archived) only while it is this recent.
@@ -411,23 +420,121 @@ impl Hub {
             return Ok(ArchiveOutcome::Archived(Box::new(run)));
         }
         let findings = self.native_findings(&run).await;
+        self.commit_run_archive(&run, findings, |warnings| {
+            warnings.iter().all(|w| acknowledged.contains(&w.key))
+        })
+        .await
+    }
+
+    /// The locked half of a run archive. `read` is the run as it was when its
+    /// host findings were read; `confirmed` judges the warnings as they are now.
+    async fn commit_run_archive(
+        &self,
+        read: &Run,
+        findings: Vec<Finding>,
+        confirmed: impl FnOnce(&[crate::lifecycle::ArchiveWarning]) -> bool,
+    ) -> Result<ArchiveOutcome> {
         let _guard = self.interactions.lock().await;
         let mut store = self.store.lock().unwrap();
         // A change during the asynchronous host read invalidates what it saw.
-        Self::recheck_run_identity(&store, &run)?;
+        Self::recheck_run_identity(&store, read)?;
         let current = store
             .data
             .runs
             .iter()
-            .find(|r| r.id == id)
+            .find(|r| r.id == read.id)
             .context("unknown run")?;
         let (warnings, overrides) = self.collect_warnings(&store.data, current, findings);
-        if warnings.iter().any(|w| !acknowledged.contains(&w.key)) {
+        if !confirmed(&warnings) {
             return Ok(ArchiveOutcome::NeedsAcknowledgement(warnings));
         }
         Ok(ArchiveOutcome::Archived(Box::new(
-            store.set_run_archived(id, true, overrides)?,
+            store.set_run_archived(&read.id, true, overrides)?,
         )))
+    }
+
+    /// [`Self::archive_run`]'s warnings for each run, without archiving any.
+    pub(super) async fn preview_archive_runs(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<crate::lifecycle::ArchivePreview>> {
+        ensure_bulk_size(ids.len())?;
+        let mut snapshots = PaneSnapshots::default();
+        let mut previews = Vec::new();
+        for id in ids {
+            let mut preview = crate::lifecycle::ArchivePreview {
+                run_id: id.clone(),
+                run_name: id.clone(),
+                warnings: Vec::new(),
+                problem: None,
+            };
+            match self.recorded_run(id) {
+                Ok(run) => {
+                    preview.run_name = run.display_name();
+                    if run.archived_ms.is_some() {
+                        preview.problem = Some("Already archived".into());
+                    } else {
+                        let findings = self.native_findings_in(&run, &mut snapshots).await;
+                        match self.commit_run_archive(&run, findings, |_| false).await {
+                            Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
+                                preview.warnings = warnings;
+                            }
+                            Ok(ArchiveOutcome::Archived(_)) => unreachable!("never confirmed"),
+                            Err(e) => preview.problem = Some(format!("{e:#}")),
+                        }
+                    }
+                }
+                Err(e) => preview.problem = Some(format!("{e:#}")),
+            }
+            previews.push(preview);
+        }
+        Ok(previews)
+    }
+
+    /// Archive runs one by one. Unlike a single archive, a run is archived only
+    /// if its warnings are exactly the confirmed ones: one that went away is as
+    /// much a change as a new one. One run's outcome does not affect another's.
+    pub(super) async fn archive_runs(
+        &self,
+        runs: &[crate::lifecycle::ConfirmedArchive],
+    ) -> Result<Vec<crate::lifecycle::ArchiveResult>> {
+        use crate::lifecycle::BulkOutcome;
+        ensure_bulk_size(runs.len())?;
+        let mut snapshots = PaneSnapshots::default();
+        let mut results = Vec::new();
+        for confirmed in runs {
+            let mut run_name = confirmed.run_id.clone();
+            let outcome = match self.recorded_run(&confirmed.run_id) {
+                Ok(run) => {
+                    run_name = run.display_name();
+                    if run.archived_ms.is_some() {
+                        Err(anyhow::anyhow!("Already archived"))
+                    } else {
+                        let findings = self.native_findings_in(&run, &mut snapshots).await;
+                        self.commit_run_archive(&run, findings, |warnings| {
+                            let now: HashSet<&String> = warnings.iter().map(|w| &w.key).collect();
+                            now == confirmed.acknowledged.iter().collect()
+                        })
+                        .await
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            results.push(crate::lifecycle::ArchiveResult {
+                run_id: confirmed.run_id.clone(),
+                run_name,
+                outcome: match outcome {
+                    Ok(ArchiveOutcome::Archived(_)) => BulkOutcome::Archived,
+                    Ok(ArchiveOutcome::NeedsAcknowledgement(warnings)) => {
+                        BulkOutcome::Changed { warnings }
+                    }
+                    Err(e) => BulkOutcome::Failed {
+                        error: format!("{e:#}"),
+                    },
+                },
+            });
+        }
+        Ok(results)
     }
 
     /// Native findings and record warnings for one run, and what to record

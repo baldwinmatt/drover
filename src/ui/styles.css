@@ -211,6 +211,12 @@
   .all-runs-table { width: 100%; min-width: 880px; border-collapse: collapse; table-layout: fixed; text-align: left; }
   .all-runs-table th, .all-runs-table td { border-bottom: 1px solid var(--line); padding: 10px 9px 10px 3px; font-size: 12px; font-weight: 400; vertical-align: middle; }
   .all-runs-table thead th { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+  .all-runs-table input[type="checkbox"] { width: auto; min-width: 0; flex: none; margin: 0; }
+  .all-runs-table .sort-header { font: inherit; color: inherit; text-transform: inherit; letter-spacing: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  .all-runs-table th[aria-sort] .sort-header { color: var(--ink); }
+  .all-runs-table th[aria-sort="ascending"] .sort-header::after { content: " ↑"; }
+  .all-runs-table th[aria-sort="descending"] .sort-header::after { content: " ↓"; }
+  .run-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; }
   .all-runs-table .table-name { font-weight: 650; }
   .all-runs-table .table-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .all-runs-table small { display: block; font-size: 10px; color: var(--muted); margin-top: 3px; }
