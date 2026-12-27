@@ -417,6 +417,10 @@ pub enum Request {
     FocusRun {
         run_id: String,
     },
+    /// Read what a run's pane shows, only while the pane is verified.
+    ReadScreen {
+        run_id: String,
+    },
     /// Agent, via its run-scoped MCP server: report status.
     ReportStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,6 +646,10 @@ pub enum Response {
     RunControls {
         ok: bool,
         controls: crate::run_controls::View,
+    },
+    Screen {
+        ok: bool,
+        screen: String,
     },
     OwnerPrompts {
         ok: bool,

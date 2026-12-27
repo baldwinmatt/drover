@@ -1621,6 +1621,10 @@ impl Hub {
                 Ok(v) => Response::RunView { ok: true, run: v },
                 Err(e) => err(e),
             },
+            Request::ReadScreen { run_id } => match self.read_screen(&run_id).await {
+                Ok(screen) => Response::Screen { ok: true, screen },
+                Err(e) => err(e),
+            },
             Request::ReportStatus {
                 run_id,
                 message,

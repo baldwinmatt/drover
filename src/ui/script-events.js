@@ -94,6 +94,9 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-trust]'))) return act(() => post(`/runs/${encodeURIComponent(t.dataset.trust)}/trust`, { request_id: t.dataset.request, allow: t.dataset.allow === 'true' }), 'Trust decision refused');
   if ((t = c('[data-dismiss-host][data-remote]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.dismissHost)}/dismiss`,{outage:Number(t.dataset.outage)}), 'Dismiss refused');
   if ((t = c('[data-rebind-host]'))) return act(() => post(`/hosts/${encodeURIComponent(t.dataset.rebindHost)}/rebind`,{spoke_id:t.dataset.spoke}), 'Rebind refused','rebind:'+t.dataset.rebindHost);
+  if ((t = c('[data-show-screen]'))) return showScreen(t.dataset.showScreen);
+  if (c('[data-hide-screen]')) return hideScreen();
+  if (c('[data-fit-screen]')) return toggleScreenFit();
   if ((t = c('[data-focus]'))) {e.stopPropagation();return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');}
   if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
     return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane, agent_kind:drafts['adopt-kind:'+w] || null }), 'Adopt refused'); }
@@ -161,7 +164,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus], #detail .primary:not(:disabled)'); if (a) { e.preventDefault(); a.focus(); } }
 });
 
-function showLogin() { authenticated=false;document.title='Drover';connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
+function showLogin() { authenticated=false;screenView=null;$('detail').innerHTML='';document.title='Drover';connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
 async function start() {
   authenticated=true;
   $('login').hidden = true; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = false;

@@ -101,6 +101,12 @@
   #queue-toast:not(:empty) { padding:7px 14px; background:var(--ok-bg); }
   label { display:grid; gap:4px; margin:8px 0; } textarea { font:inherit; width:100%; background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:8px; }
   .actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  /* A terminal's colours assume a dark ground in either theme. */
+  .pane-screen { container-type: inline-size; margin-bottom: 10px; }
+  .screen { --screen-bg: #101218; --screen-ink: #e5e8f1; background: var(--screen-bg); color: var(--screen-ink); font: 12px/1.25 var(--mono); border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 0; overflow-x: auto; }
+  .pane-screen button[aria-pressed="true"] { border-color: var(--accent); background: var(--sel); }
+  /* A monospace cell is about 0.6 of the font size wide. */
+  .screen.fit { font-size: min(12px, calc((100cqw - 20px) / (var(--columns) * .61))); }
   .lead-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel); }
   .lead-cell { --tone: var(--muted); --tone-bg: var(--panel); padding: 10px 12px; border-right: 1px solid var(--line); opacity: .55; overflow-wrap: anywhere; }
   .lead-cell:last-child { border-right: 0; }

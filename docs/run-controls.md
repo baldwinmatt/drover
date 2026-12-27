@@ -8,6 +8,12 @@ If the original conversation is still live, the owner can inspect it and explici
 
 Exit is disabled while the conversation is working, showing a native approval or missing identity. Use the pane to interrupt an unsupported CLI. An unavailable host, changed target, replacement pane/session, untrusted CLI major version or unresolved prior input cannot authorize control.
 
+## Viewing a pane
+
+**View pane** on a local run shows what its Herdr pane shows, read-only, with or without a Herdr client attached. The page re-reads the screen once a second while it is open and visible, and stops when you hide it or leave the run. **Fit width** shrinks a wide pane to the window instead of scrolling it sideways. No cursor is shown.
+
+The hub reads only a verified pane: the recorded server, terminal, CLI and conversation must all match. Remote runs cannot be viewed. The view needs a signed-in browser, sends nothing to the pane, and keeps no copy of the screen. A screen can show secrets, so anyone who can sign in to the hub can read them.
+
 ## Measured capability cells
 
 Measured on macOS, December 3, 2026, with Herdr 0.9.5. A method measured on one version is trusted for the same major version of that CLI (below); it never authorizes a different running process. The hub requires native MCP `initialize.clientInfo` from this Drover bridge, authenticated by the local Unix peer and OS process ancestry. It binds the observed name/version to the pinned run, target, pane, terminal, native conversation, PID, process start identity, executable, and current foreground process group. Executable identity comes from the actual mapped image (macOS VM vnode metadata or Linux `/proc/PID/exe`), including file identity and mapping address; replacing the installed pathname or execing another image cannot borrow old metadata. The reporting bridge image must match the hub image. Hub PATH `--version` output and agent tool reports cannot supply this proof.

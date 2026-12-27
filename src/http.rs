@@ -32,6 +32,7 @@ const INDEX_PARTS: &[&str] = &[
     include_str!("ui/script-detail.js"),
     include_str!("ui/script-lead.js"),
     include_str!("ui/script-prompts.js"),
+    include_str!("ui/script-pane.js"),
     include_str!("ui/script-batch.js"),
     include_str!("ui/script-maps.js"),
     include_str!("ui/script-settings.js"),
@@ -192,6 +193,7 @@ fn build_router(
         .route("/workstreams/:id/runs", post(launch_run))
         .route("/workstreams/:id/adopt", post(adopt_pane))
         .route("/runs/:id/focus", post(focus_run))
+        .route("/runs/:id/screen", get(run_screen))
         .route("/runs/:id/name", post(name_run))
         .route("/deletions/preview", post(preview_deletion))
         .route("/deletions", post(delete_records))
@@ -926,6 +928,12 @@ async fn restore_run(State(app): State<Shared>, Path(id): Path<String>) -> Respo
 
 async fn focus_run(State(app): State<Shared>, Path(id): Path<String>) -> Response {
     forward(&app, Request::FocusRun { run_id: id }).await
+}
+
+/// A screen may show secrets, so no cache keeps a copy.
+async fn run_screen(State(app): State<Shared>, Path(id): Path<String>) -> Response {
+    let response = forward(&app, Request::ReadScreen { run_id: id }).await;
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 #[derive(Deserialize)]
