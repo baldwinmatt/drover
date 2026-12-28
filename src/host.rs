@@ -1097,7 +1097,7 @@ impl Link {
         identity: &RequestIdentity<'_>,
         acks: Vec<String>,
         answers: Vec<crate::remote_mcp::RemoteAnswer>,
-        work_replies: Vec<crate::remote_mcp::RelayReply>,
+        relay_replies: Vec<crate::remote_mcp::RelayReply>,
         after: u64,
     ) -> Result<crate::remote_mcp::RemoteSync, HerdrError> {
         let value = self
@@ -1108,7 +1108,7 @@ impl Link {
                     after,
                     relays_work: true,
                     relays_messages: true,
-                    work_replies,
+                    relay_replies,
                 },
                 identity,
                 CALL_TIMEOUT,

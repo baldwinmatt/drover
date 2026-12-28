@@ -419,11 +419,7 @@ impl Hub {
         for event in page.events {
             // Replies share the acknowledgment's frame; the rest are answered
             // on a later sync.
-            if matches!(
-                event.payload,
-                RemotePayload::Work { .. } | RemotePayload::Message { .. }
-            ) && reply_bytes > crate::remote_mcp::SYNC_BYTES
-            {
+            if event.payload.relay_id().is_some() && reply_bytes > crate::remote_mcp::SYNC_BYTES {
                 continue;
             }
             let mut retired = false;

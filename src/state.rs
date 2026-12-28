@@ -955,6 +955,7 @@ pub struct StateData {
     /// Branches and PRs live runs have said they are working on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_claims: Vec<crate::work::WorkClaim>,
+    /// Accepted agent messages, for rate limits and retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent_messages: Vec<crate::messages::SentMessage>,
     #[serde(default)]
@@ -1098,6 +1099,30 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// A new record waiting for its turn in `run_id`'s queue.
+    pub(crate) fn queued(
+        request_id: &str,
+        run_id: &str,
+        origin: DeliveryOrigin,
+        content: &str,
+    ) -> Self {
+        let now = now_ms();
+        let salt = crate::random_hex(16);
+        Self {
+            request_id: request_id.into(),
+            run_id: run_id.into(),
+            origin,
+            from_run: None,
+            state: DeliveryState::Queued,
+            content: content.into(),
+            content_hash: crate::sha256_hex(format!("{salt}\0{content}").as_bytes()),
+            salt,
+            created_ms: now,
+            updated_ms: now,
+            detail: "Queued until the run is verified idle".into(),
+            dismissed_ms: None,
+        }
+    }
     /// An unknown attempt the owner has not dismissed.
     pub fn unresolved_unknown(&self) -> bool {
         self.state == DeliveryState::Unknown && self.dismissed_ms.is_none()
@@ -1211,7 +1236,7 @@ fn prune_deliveries(data: &mut StateData) {
         return;
     }
     let runs: std::collections::HashSet<&str> = data.runs.iter().map(|r| r.id.as_str()).collect();
-    let mut kept: std::collections::HashMap<String, usize> = Default::default();
+    let mut kept: std::collections::HashMap<(String, bool), usize> = Default::default();
     let mut keep = vec![true; data.deliveries.len()];
     for (i, d) in data.deliveries.iter().enumerate().rev() {
         if !runs.contains(d.run_id.as_str()) {
@@ -1223,7 +1248,8 @@ fn prune_deliveries(data: &mut StateData) {
             DeliveryState::Queued | DeliveryState::Submitting | DeliveryState::Submitted
         ) || d.unresolved_unknown();
         if !live {
-            let n = kept.entry(d.run_id.clone()).or_default();
+            let agent = d.origin == DeliveryOrigin::Agent;
+            let n = kept.entry((d.run_id.clone(), agent)).or_default();
             *n += 1;
             keep[i] = *n <= DELIVERY_TERMINAL_CAP;
         }
@@ -3977,22 +4003,7 @@ impl Store {
             queued < DELIVERY_QUEUE_CAP,
             "Queue full: {DELIVERY_QUEUE_CAP} prompts already wait for this run. Drop one or wait for them to send"
         );
-        let now = now_ms();
-        let salt = crate::random_hex(16);
-        let record = Delivery {
-            request_id: request_id.into(),
-            run_id: run_id.into(),
-            origin: DeliveryOrigin::Owner,
-            from_run: None,
-            state: DeliveryState::Queued,
-            content: content.into(),
-            content_hash: crate::sha256_hex(format!("{salt}\0{content}").as_bytes()),
-            salt,
-            created_ms: now,
-            updated_ms: now,
-            detail: "Queued until the run is verified idle".into(),
-            dismissed_ms: None,
-        };
+        let record = Delivery::queued(request_id, run_id, DeliveryOrigin::Owner, content);
         self.with_deliveries(|all| {
             all.push(record.clone());
             Ok(record)

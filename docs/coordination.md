@@ -28,7 +28,7 @@ A session already open when the hub is upgraded keeps its old server instruction
 
 ## Messages
 
-`drover_send_message` takes the `run_id` from `drover_work`, the text and a `request_id`. The message joins the recipient's [prompt queue](run-controls.md#owner-prompts) with an `agent` origin and is typed once the recipient is verified idle, under a header naming the sender and saying it carries no owner authority, with every line of the text quoted. Retrying a `request_id` returns the first receipt and never queues a second copy.
+`drover_send_message` takes the `run_id` from `drover_work`, the text and a `request_id`. The message joins the recipient's [prompt queue](run-controls.md#owner-prompts) with an `agent` origin and is typed once the recipient is verified idle, under a header naming the sender and saying it carries no owner authority, with every line of the text quoted. Retrying a `request_id` returns the first receipt and never queues a second copy, for a day and for as long as the recipient's record of it is kept.
 
 A send is refused, with the reason, when the recipient has exited or is archived, cannot take an owner prompt, or holds uncertain input; when 3 agent messages already wait for it; after 10 messages an hour between the two runs (an owner prompt to either starts the hour again) or 30 a day from the sender; and above 8 KB. A message whose delivery is uncertain is never resent: it shows as unknown, blocks the queue and raises Needs you until you dismiss it.
 
