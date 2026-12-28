@@ -219,8 +219,19 @@ enum TrackerAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// The composed dispatch future outgrows the 2 MiB a runtime thread gets by
+/// default, above all in debug builds, and the hub aborts on the overflow.
+const RUNTIME_STACK_BYTES: usize = 8 << 20;
+
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(RUNTIME_STACK_BYTES)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::LaunchConfirmation {
             confirmation_id,
