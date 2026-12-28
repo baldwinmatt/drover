@@ -866,10 +866,12 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
         } else {
             "hub"
         };
-        let kind = if d.origin == crate::state::DeliveryOrigin::Agent {
-            "agent_message"
-        } else {
-            "owner_prompt"
+        use crate::state::DeliveryOrigin;
+        let kind = match d.origin {
+            DeliveryOrigin::Owner => "owner_prompt",
+            DeliveryOrigin::Agent => "agent_message",
+            DeliveryOrigin::Event => "event_wake",
+            DeliveryOrigin::Handoff => "handoff",
         };
         let mut e = event(
             new,

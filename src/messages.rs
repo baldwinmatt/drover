@@ -5,6 +5,7 @@
 //! way. It carries no owner authority, and says so in the text the recipient
 //! reads.
 
+use crate::outcomes::DAY_MS;
 use crate::state::{
     check_prompt_text, now_ms, request_identity, Delivery, DeliveryOrigin, DeliveryState,
     StateData, Store,
@@ -12,6 +13,7 @@ use crate::state::{
 use crate::work::is_live;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Messages between two runs, both directions together.
 const PAIR_HOURLY_CAP: usize = 10;
@@ -19,7 +21,6 @@ const SENDER_DAILY_CAP: usize = 30;
 /// Agent messages waiting for one recipient; owner prompts have their own cap.
 const QUEUE_CAP: usize = 3;
 const HOUR_MS: u64 = 3_600_000;
-const DAY_MS: u64 = 24 * HOUR_MS;
 const NAME_CHARS: usize = 80;
 
 /// That a message was accepted. Kept for a day, and longer while its delivery
@@ -69,31 +70,35 @@ fn framed(sender_name: &str, from_run: &str, text: &str) -> String {
     )
 }
 
-/// The receipt of an already accepted message, if this is a retry of one.
-fn receipt(data: &StateData, request_id: &str) -> Option<MessageReceipt> {
-    let sent = data
-        .sent_messages
+fn receipt(data: &StateData, sent: &SentMessage) -> MessageReceipt {
+    let record = data
+        .deliveries
         .iter()
-        .find(|m| m.request_id == request_id)?;
-    let record = data.deliveries.iter().find(|d| d.request_id == request_id);
-    Some(MessageReceipt {
+        .find(|d| d.request_id == sent.request_id);
+    MessageReceipt {
         to_run: sent.to_run.clone(),
         state: record.map(|d| d.state),
         detail: record.map_or_else(
             || "Accepted earlier; its delivery record is no longer kept".into(),
             |d| d.detail.clone(),
         ),
-    })
+    }
 }
 
 /// Forget sends too old to count against any limit and no longer on record.
 pub(crate) fn prune_sent(data: &mut StateData) {
     let now = now_ms();
-    let deliveries = &data.deliveries;
-    data.sent_messages.retain(|m| {
-        now.saturating_sub(m.sent_ms) < DAY_MS
-            || deliveries.iter().any(|d| d.request_id == m.request_id)
-    });
+    let old = |m: &SentMessage| now.saturating_sub(m.sent_ms) >= DAY_MS;
+    if !data.sent_messages.iter().any(old) {
+        return;
+    }
+    let kept: HashSet<&str> = data
+        .deliveries
+        .iter()
+        .map(|d| d.request_id.as_str())
+        .collect();
+    data.sent_messages
+        .retain(|m| !old(m) || kept.contains(m.request_id.as_str()));
 }
 
 impl Store {
@@ -118,7 +123,7 @@ impl Store {
             sent.to_run == to_run && sent.text_hash == crate::sha256_hex(text.as_bytes()),
             "request_id is already bound to a different message"
         );
-        Ok(receipt(&self.data, &request_id))
+        Ok(Some(receipt(&self.data, sent)))
     }
 
     /// Queue `text` from one live run for another. A repeated `message_id`
@@ -173,13 +178,14 @@ impl Store {
             self.data.deliveries.clone(),
             self.data.sent_messages.clone(),
         );
-        self.data.sent_messages.push(SentMessage {
+        let sent = SentMessage {
             request_id: request_id.clone(),
             from_run: from_run.into(),
             to_run: to_run.into(),
             text_hash: crate::sha256_hex(text.as_bytes()),
             sent_ms: now,
-        });
+        };
+        self.data.sent_messages.push(sent.clone());
         self.data.deliveries.push(Delivery {
             from_run: Some(from_run.into()),
             ..Delivery::queued(&request_id, to_run, DeliveryOrigin::Agent, &content)
@@ -188,7 +194,7 @@ impl Store {
             (self.data.deliveries, self.data.sent_messages) = previous;
             return Err(error);
         }
-        receipt(&self.data, &request_id).context("message was not recorded")
+        Ok(receipt(&self.data, &sent))
     }
 
     /// An owner prompt to either run starts the pair's hour again.
