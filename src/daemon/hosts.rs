@@ -500,10 +500,7 @@ impl Hub {
                         *intent,
                     )
                     .await;
-                (
-                    request_id,
-                    report.and_then(|r| Ok(serde_json::to_value(r)?)),
-                )
+                (request_id, to_reply(report))
             }
             RemotePayload::Message {
                 request_id,
@@ -514,16 +511,13 @@ impl Hub {
                 let receipt = self
                     .send_message(&event.run_id, to_run, message_id, text)
                     .await;
-                (
-                    request_id,
-                    receipt.and_then(|r| Ok(serde_json::to_value(r)?)),
-                )
+                (request_id, to_reply(receipt))
             }
             _ => return None,
         };
         Some(RelayReply {
             request_id: request_id.clone(),
-            outcome: outcome.map_err(|error| format!("{error:#}")),
+            outcome,
         })
     }
 
@@ -677,4 +671,11 @@ impl Hub {
             }
         }
     }
+}
+
+/// A hub answer in the form a relay reply carries.
+fn to_reply<T: serde::Serialize>(answer: Result<T>) -> Result<serde_json::Value, String> {
+    answer
+        .and_then(|value| Ok(serde_json::to_value(value)?))
+        .map_err(|error| format!("{error:#}"))
 }

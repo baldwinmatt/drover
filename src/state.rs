@@ -1046,7 +1046,7 @@ pub const DELIVERY_CAP_MS: u64 = 600_000;
 /// Who authored a delivery. `Owner` comes only from the owner endpoints and
 /// `Agent` only from another run's message; the latter, like the unused
 /// `Event` and `Handoff`, carries no owner authority.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryOrigin {
     Owner,
@@ -1139,15 +1139,16 @@ impl Delivery {
 /// What a run's queue is on: an attempt that has not settled, else the oldest
 /// queued owner prompt, else the oldest queued agent message.
 fn queue_head<'a>(deliveries: &'a [Delivery], run_id: &str) -> Option<&'a Delivery> {
-    let held = || {
-        deliveries
-            .iter()
-            .filter(|d| d.run_id == run_id && d.holds_queue())
-    };
-    held()
-        .find(|d| d.state != DeliveryState::Queued)
-        .or_else(|| held().find(|d| d.origin == DeliveryOrigin::Owner))
-        .or_else(|| held().next())
+    // `false` sorts first, and ties keep arrival order.
+    deliveries
+        .iter()
+        .filter(|d| d.run_id == run_id && d.holds_queue())
+        .min_by_key(|d| {
+            (
+                d.state == DeliveryState::Queued,
+                d.origin != DeliveryOrigin::Owner,
+            )
+        })
 }
 
 /// Why input to a run's pane has to wait.
@@ -1236,7 +1237,7 @@ fn prune_deliveries(data: &mut StateData) {
         return;
     }
     let runs: std::collections::HashSet<&str> = data.runs.iter().map(|r| r.id.as_str()).collect();
-    let mut kept: std::collections::HashMap<(String, bool), usize> = Default::default();
+    let mut kept: std::collections::HashMap<(String, DeliveryOrigin), usize> = Default::default();
     let mut keep = vec![true; data.deliveries.len()];
     for (i, d) in data.deliveries.iter().enumerate().rev() {
         if !runs.contains(d.run_id.as_str()) {
@@ -1248,8 +1249,7 @@ fn prune_deliveries(data: &mut StateData) {
             DeliveryState::Queued | DeliveryState::Submitting | DeliveryState::Submitted
         ) || d.unresolved_unknown();
         if !live {
-            let agent = d.origin == DeliveryOrigin::Agent;
-            let n = kept.entry((d.run_id.clone(), agent)).or_default();
+            let n = kept.entry((d.run_id.clone(), d.origin)).or_default();
             *n += 1;
             keep[i] = *n <= DELIVERY_TERMINAL_CAP;
         }
