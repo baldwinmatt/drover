@@ -39,9 +39,6 @@ pub const CAPABILITIES: &[&str] = &[
     "create-directory",
     "pane-view",
 ];
-/// The largest screen, as it travels, that the spoke sends: a longer reply
-/// would exceed the hub's frame limit and drop the link.
-const MAX_SCREEN_REPLY: usize = 768 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -137,9 +134,7 @@ pub enum SpokeRequest {
         pane: String,
         cli: String,
         identity: String,
-        #[serde(default)]
         text: String,
-        #[serde(default)]
         keys: Vec<String>,
     },
     FocusPane {
@@ -695,12 +690,9 @@ impl Spoke {
             SpokeRequest::ReadAgent { pane } => {
                 SpokeReply::from(self.herdr.read_agent(&pane).await)
             }
-            SpokeRequest::ReadScreen { pane } => SpokeReply::from(
-                self.herdr
-                    .read_screen(&pane)
-                    .await
-                    .and_then(sendable_screen),
-            ),
+            SpokeRequest::ReadScreen { pane } => {
+                SpokeReply::from(self.herdr.read_screen(&pane).await)
+            }
             SpokeRequest::PaneInput {
                 pane,
                 cli,
@@ -816,15 +808,18 @@ impl Spoke {
     }
 }
 
-fn sendable_screen(screen: String) -> Result<String, HerdrError> {
-    // Colour escapes grow sixfold in JSON, so measure what will be sent.
-    if serde_json::to_string(&screen).map_or(true, |sent| sent.len() > MAX_SCREEN_REPLY) {
-        return Err(HerdrError {
-            kind: "screen_too_large".into(),
-            message: "this pane's screen is too large to show from a remote host".into(),
-        });
+/// The reply as one line. The hub drops the link on a line over its frame
+/// limit, so a longer reply becomes an error instead.
+fn reply_line(reply: &SpokeReply) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(reply)?;
+    if line.len() as u64 >= crate::host::MAX_FRAME {
+        line = serde_json::to_vec(&SpokeReply::err(HerdrError {
+            kind: "reply_too_large".into(),
+            message: "the reply is too large to send from the remote host".into(),
+        }))?;
     }
-    Ok(screen)
+    line.push(b'\n');
+    Ok(line)
 }
 
 fn bad_markview(why: &str) -> SpokeReply {
@@ -1008,9 +1003,7 @@ async fn serve_conn(spoke: Arc<Spoke>, stream: UnixStream) -> Result<()> {
                 }),
             }
         };
-        let mut out = serde_json::to_vec(&reply)?;
-        out.push(b'\n');
-        w.write_all(&out).await?;
+        w.write_all(&reply_line(&reply)?).await?;
     }
 }
 
@@ -1295,22 +1288,21 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_too_large_for_one_reply_is_refused_instead_of_dropping_the_link() {
-        assert_eq!(sendable_screen("ok".into()).unwrap(), "ok");
-        // Well under the cap as text, over it once each escape is written as JSON.
-        let colored = "\x1b".repeat(MAX_SCREEN_REPLY / 4);
-        assert_eq!(
-            sendable_screen(colored).unwrap_err().kind,
-            "screen_too_large"
-        );
+    fn a_reply_over_the_frame_limit_is_refused_instead_of_dropping_the_link() {
+        let short = reply_line(&SpokeReply::ok(json!("ok"))).unwrap();
+        assert!(short.starts_with(br#"{"ok":true"#));
+        // Under the limit as a screen, over it once each escape is written as JSON.
+        let colored = "\x1b".repeat(crate::host::MAX_FRAME as usize / 4);
+        let line = reply_line(&SpokeReply::ok(json!(colored))).unwrap();
+        let reply: SpokeReply = serde_json::from_slice(&line).unwrap();
+        assert_eq!(reply.error.unwrap().kind, "reply_too_large");
     }
 
     #[tokio::test]
     async fn typed_text_is_never_journaled_or_echoed_by_a_failed_send() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("herdr");
-        std::fs::write(
+        crate::write_script(
             &bin,
             r#"#!/bin/sh
 case "$3 $4" in
@@ -1319,9 +1311,7 @@ case "$3 $4" in
   *) echo "failed: $*" >&2; exit 1 ;;
 esac
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let spoke =
             Spoke::open(dir.path(), HerdrClient::new(bin.to_str().unwrap(), "demo")).unwrap();
         let marker = "typed-secret";

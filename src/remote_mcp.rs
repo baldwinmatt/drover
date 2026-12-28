@@ -464,6 +464,8 @@ fn batch_view(d: &Data, run: &str, id: &str) -> Result<crate::state::QuestionBat
 /// How long the owner's input waits for the spoke's own typing to finish.
 const PANE_INPUT_WAIT: Duration = Duration::from_secs(3);
 
+type Typed = HashMap<String, std::time::Instant>;
+
 pub struct RemoteMcp {
     store: Mutex<Durable>,
     dir: PathBuf,
@@ -472,9 +474,9 @@ pub struct RemoteMcp {
     herdr: HerdrClient,
     answered: tokio::sync::Notify,
     waits: Mutex<BTreeMap<String, usize>>,
-    input: tokio::sync::Mutex<()>,
-    /// When the spoke last typed a prompt or wake into each pane.
-    typed: Mutex<HashMap<String, std::time::Instant>>,
+    /// Held while typing into a pane. It records when a prompt or wake was
+    /// last typed into each one.
+    input: tokio::sync::Mutex<Typed>,
     /// What the hub that last synced relays.
     hub_relays: Mutex<HubRelays>,
     /// Relayed calls still waiting, by request ID.
@@ -529,8 +531,7 @@ impl RemoteMcp {
             hub_relays: Mutex::default(),
             relay_calls: Mutex::default(),
             waits: Mutex::default(),
-            input: tokio::sync::Mutex::new(()),
-            typed: Default::default(),
+            input: Default::default(),
         })
     }
     /// The unconfirmed-durability warning, if the last state save landed but
@@ -1290,7 +1291,7 @@ impl RemoteMcp {
             kind: kind.into(),
             message: message.into(),
         };
-        let _guard = self.input.lock().await;
+        let mut typed = self.input.lock().await;
         let run = self
             .store
             .lock()
@@ -1315,7 +1316,7 @@ impl RemoteMcp {
         }
         // Herdr's own message can echo its argv, which holds the prompt, and the
         // spoke journals this error. Keep the kind and drop the text.
-        self.prompt_and_note(pane, prompt)
+        self.prompt_and_note(&mut typed, pane, prompt)
             .await
             .map_err(|e| HerdrError {
                 message: match e.kind.as_str() {
@@ -1331,17 +1332,15 @@ impl RemoteMcp {
 
     /// Every prompt the spoke types goes through here, so that
     /// [`Self::pane_input`] knows of it.
-    async fn prompt_and_note(&self, pane: &str, prompt: &str) -> Result<(), HerdrError> {
+    async fn prompt_and_note(
+        &self,
+        typed: &mut Typed,
+        pane: &str,
+        prompt: &str,
+    ) -> Result<(), HerdrError> {
         let sent = self.herdr.prompt(pane, prompt).await;
-        self.note_typed(pane);
+        typed.insert(pane.into(), std::time::Instant::now());
         sent
-    }
-
-    fn note_typed(&self, pane: &str) {
-        self.typed
-            .lock()
-            .unwrap()
-            .insert(pane.into(), std::time::Instant::now());
     }
 
     /// The owner's own typing from the pane view. It never lands behind a
@@ -1354,25 +1353,16 @@ impl RemoteMcp {
         text: &str,
         keys: &[String],
     ) -> Result<(), HerdrError> {
-        let refuse = |message: &str| HerdrError {
-            kind: "refused".into(),
-            message: message.into(),
-        };
+        let refuse = |message: &str| HerdrError::new("refused", message);
         let arrived = std::time::Instant::now();
         // The hub stops waiting for this reply, and keys typed after that would
         // land twice when the owner types them again.
-        let Ok(_guard) = tokio::time::timeout(PANE_INPUT_WAIT, self.input.lock()).await else {
+        let Ok(typed) = tokio::time::timeout(PANE_INPUT_WAIT, self.input.lock()).await else {
             return Err(refuse(
                 "refused: Drover is busy typing on this host; nothing was sent",
             ));
         };
-        if self
-            .typed
-            .lock()
-            .unwrap()
-            .get(pane)
-            .is_some_and(|at| *at > arrived)
-        {
+        if typed.get(pane).is_some_and(|at| *at > arrived) {
             return Err(refuse(
                 "refused: Drover was typing into the pane; try again",
             ));
@@ -1381,7 +1371,7 @@ impl RemoteMcp {
     }
 
     async fn wake(&self) {
-        let _guard = self.input.lock().await;
+        let mut typed = self.input.lock().await;
         let pending: Vec<_> = self
             .store
             .lock()
@@ -1456,7 +1446,11 @@ impl RemoteMcp {
                 continue;
             }
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
-            let outcome = if self.prompt_and_note(&live.pane_id, &prompt).await.is_ok() {
+            let outcome = if self
+                .prompt_and_note(&mut typed, &live.pane_id, &prompt)
+                .await
+                .is_ok()
+            {
                 InputOutcome::Submitted
             } else {
                 InputOutcome::DeliveryUnknown
@@ -2073,7 +2067,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let typing = mcp.input.lock().await;
+        let mut typing = mcp.input.lock().await;
         let waiting = tokio::spawn({
             let mcp = mcp.clone();
             async move {
@@ -2082,7 +2076,7 @@ mod tests {
             }
         });
         tokio::task::yield_now().await;
-        mcp.note_typed("w1:p1");
+        typing.insert("w1:p1".into(), std::time::Instant::now());
         drop(typing);
         let error = waiting.await.unwrap().unwrap_err();
         assert_eq!(error.kind, "refused");

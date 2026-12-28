@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import {authTokenPath} from './tiers.mjs';
+import {herdrSends} from './fixture.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const bin = join(root, 'target/debug/drover');
@@ -104,7 +105,7 @@ try {
   await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
 
   // The pane view and typing reach the run's pane through the spoke, which checks it again itself.
-  const sends = () => readFileSync(herdrCalls, 'utf8').split('\ndemo ').filter(l => /^(pane send-text|agent send-keys) /.test(l)).map(l => l.trimEnd());
+  const sends = () => herdrSends(herdrCalls);
   await clickStable(page, `[data-show-screen="${runId}"]`);
   await page.waitForFunction(() => document.querySelector('#detail .screen')?.textContent.includes('remote-screen-marker'), { timeout: 15000 });
   await clickStable(page, '[data-start-input]');

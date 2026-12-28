@@ -502,7 +502,10 @@ impl Hub {
         }
         let pane = run.pane_id.as_deref().unwrap_or_default();
         self.herdr_for(&run.host)?
-            .focus_pane(pane, pane_request(&run, &format!("{}:focus", run.id)))
+            .focus_pane(
+                pane,
+                crate::host::RequestIdentity::for_run(&run, &format!("{}:focus", run.id)),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
         Ok(self.view(run, &Ok(panes)).await)
@@ -518,7 +521,10 @@ impl Hub {
         let pane = run.pane_id.as_deref().unwrap_or_default();
         let screen = self
             .endpoint_for_run(&run)?
-            .read_screen(pane, pane_request(&run, &format!("{}:screen", run.id)))
+            .read_screen(
+                pane,
+                crate::host::RequestIdentity::for_run(&run, &format!("{}:screen", run.id)),
+            )
             .await
             .map_err(|e| pane_error("Herdr could not read the pane", &run, e))?;
         // The read names only a pane, whose occupant can change under it.
@@ -572,7 +578,7 @@ impl Hub {
                 identity,
                 text,
                 keys,
-                pane_request(&run, &format!("{}:pane-input", run.id)),
+                crate::host::RequestIdentity::for_run(&run, &format!("{}:pane-input", run.id)),
             )
             .await
             .map_err(|e| pane_error("Could not type into the pane", &run, e))
@@ -611,15 +617,6 @@ fn ensure_verified(run: &Run, verification: &Verification) -> Result<()> {
         run.id
     );
     Ok(())
-}
-
-fn pane_request<'a>(run: &'a Run, id: &'a str) -> crate::host::RequestIdentity<'a> {
-    crate::host::RequestIdentity {
-        id,
-        spoke: run.spoke_id.as_deref(),
-        session: &run.herdr_session,
-        target: run.herdr_target.as_ref(),
-    }
 }
 
 /// The page shows a refusal and an older spoke's reason as they are; anything
