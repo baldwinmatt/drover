@@ -31,7 +31,8 @@ const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
 /// build-time check in daemon/launch.rs keeps that order.
 pub(crate) const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_FRAME: u64 = 1 << 20;
+/// The longest line either end of the link sends.
+pub(crate) const MAX_FRAME: u64 = 1 << 20;
 /// Covers the spoke's short wait for its own typing, then its checks and sends,
 /// each bounded by the Herdr timeout.
 const PANE_INPUT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -1270,6 +1271,18 @@ pub struct RequestIdentity<'a> {
     pub id: &'a str,
     pub spoke: Option<&'a str>,
     pub session: &'a str,
+}
+
+impl<'a> RequestIdentity<'a> {
+    /// `id` acting on the host, spoke and Herdr target that `run` recorded.
+    pub fn for_run(run: &'a crate::state::Run, id: &'a str) -> Self {
+        Self {
+            id,
+            spoke: run.spoke_id.as_deref(),
+            session: &run.herdr_session,
+            target: run.herdr_target.as_ref(),
+        }
+    }
 }
 
 /// A Herdr session on this host or on a remote one.
@@ -2622,41 +2635,6 @@ done
         );
     }
 
-    #[tokio::test]
-    async fn a_spoke_without_tab_rename_gives_spoke_unsupported_naming_the_operation() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("ssh");
-        write_script(
-            &script,
-            &format!(
-                r#"#!/bin/sh
-while IFS= read -r line; do
- case "$line" in
-  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.0 · abc1234 · clean build","capabilities":["hello-build"]}}}}' ;;
-  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `rename_tab`, expected one of `hello`"}}}}' ;;
- esac
-done
-"#,
-                crate::spoke::PROTOCOL
-            ),
-        );
-        let mut cfg = config();
-        cfg.ssh_bin = script.to_string_lossy().into_owned();
-        let link = Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())));
-        let request = SpokeRequest::RenameTab {
-            tab: "w1:t1".into(),
-            label: "x [run_1]".into(),
-        };
-        let error = link
-            .call(request, false, CALL_TIMEOUT)
-            .await
-            .expect_err("an older spoke cannot rename");
-        assert_eq!(error.kind, "spoke_unsupported");
-        assert!(error.message.contains("`rename_tab`"), "{}", error.message);
-        assert!(error.message.contains("abc1234"), "{}", error.message);
-        assert!(!error.message.contains("herdr-tab-rename"));
-    }
-
     fn link_over(script: &std::path::Path) -> Arc<Link> {
         let mut cfg = config();
         cfg.ssh_bin = script.to_string_lossy().into_owned();
@@ -2709,8 +2687,8 @@ done
         assert_eq!(lines.lines().count(), 1, "{lines}");
     }
 
-    #[tokio::test]
-    async fn a_spoke_without_the_pane_view_gives_spoke_unsupported_naming_the_operation() {
+    /// The error `request` meets on a spoke that predates its operation.
+    async fn refusal_from_a_spoke_without(request: SpokeRequest) -> HerdrError {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("ssh");
         write_script(
@@ -2719,28 +2697,47 @@ done
                 r#"#!/bin/sh
 while IFS= read -r line; do
  case "$line" in
-  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.1 · abc1234 · clean build"}}}}' ;;
-  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `read_screen`, expected one of `hello`"}}}}' ;;
+  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.0 · abc1234 · clean build","capabilities":["hello-build"]}}}}' ;;
+  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `{}`, expected one of `hello`"}}}}' ;;
  esac
 done
 "#,
-                crate::spoke::PROTOCOL
+                crate::spoke::PROTOCOL,
+                request.op()
             ),
         );
+        let op = request.op();
         let error = link_over(&script)
-            .call(
-                SpokeRequest::ReadScreen {
-                    pane: "w1:p1".into(),
-                },
-                false,
-                CALL_TIMEOUT,
-            )
+            .call(request, false, CALL_TIMEOUT)
             .await
-            .expect_err("an older spoke cannot read a screen");
+            .expect_err("an older spoke does not know the operation");
         assert_eq!(error.kind, "spoke_unsupported");
-        assert!(error.message.contains("`read_screen`"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("`{op}`")),
+            "{}",
+            error.message
+        );
         assert!(error.message.contains("abc1234"), "{}", error.message);
         assert!(error.message.contains("upgrade"), "{}", error.message);
+        error
+    }
+
+    #[tokio::test]
+    async fn a_spoke_without_tab_rename_gives_spoke_unsupported_naming_the_operation() {
+        let error = refusal_from_a_spoke_without(SpokeRequest::RenameTab {
+            tab: "w1:t1".into(),
+            label: "x [run_1]".into(),
+        })
+        .await;
+        assert!(!error.message.contains("herdr-tab-rename"));
+    }
+
+    #[tokio::test]
+    async fn a_spoke_without_the_pane_view_gives_spoke_unsupported_naming_the_operation() {
+        refusal_from_a_spoke_without(SpokeRequest::ReadScreen {
+            pane: "w1:p1".into(),
+        })
+        .await;
     }
 
     #[tokio::test]

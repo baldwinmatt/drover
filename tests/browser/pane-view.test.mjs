@@ -10,7 +10,7 @@ import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import {authTokenPath,stateFile} from './tiers.mjs';
-import {freePort,tempDir} from './fixture.mjs';
+import {freePort,herdrSends,tempDir} from './fixture.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls'),panes=join(dir,'panes'),suspended=join(dir,'suspended');
@@ -69,7 +69,7 @@ try {
  assert.deepEqual(errors,[]);
 
  // Input reaches only the verified pane, under the identity the screen was read with.
- const sends=()=>readFileSync(log,'utf8').split('\ndemo ').filter(l=>/^(pane send-text|agent send-keys) /.test(l)).map(l=>l.trimEnd());
+ const sends=()=>herdrSends(log);
  const sent=async expected=>{for(let i=0;sends().length<expected.length&&i<100;i++)await pause(100);assert.deepEqual(sends(),expected);writeFileSync(log,'\n');};
  const input=(id,body)=>page.evaluate(async(id,body)=>{const r=await fetch('/api/runs/'+id+'/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,...await r.json().catch(()=>({}))};},id,body);
  writeFileSync(log,'\n');

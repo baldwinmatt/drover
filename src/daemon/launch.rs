@@ -25,15 +25,6 @@ enum Placement {
     Refused(String),
 }
 
-fn workspace_identity<'a>(run: &'a Run, id: &'a str) -> crate::host::RequestIdentity<'a> {
-    crate::host::RequestIdentity {
-        id,
-        spoke: run.spoke_id.as_deref(),
-        session: &run.herdr_session,
-        target: run.herdr_target.as_ref(),
-    }
-}
-
 /// How long an unknown workspace create is awaited before a new one is allowed.
 /// Outermost bound: herdr.rs's 10 s create < host.rs's 20 s spoke call < this
 /// 30 s, so a create that is still running is never retried while its own
@@ -305,7 +296,7 @@ impl Hub {
         // The same identity binds every remote call to the run's spoke, Herdr
         // session and target; a local Herdr ignores it.
         let probe_id = format!("{}:workspace", run.id);
-        let identity = |id| workspace_identity(run, id);
+        let identity = |id| crate::host::RequestIdentity::for_run(run, id);
         let unavailable = |e: HerdrError| {
             if e.kind == "spoke_unsupported" {
                 // An older spoke: today's placement, with the named reason.
@@ -479,7 +470,10 @@ impl Hub {
                  could not record that in its workspace journal: {e:#}"
             ));
         }
-        if let Ok(list) = herdr.workspaces(&workspace_identity(run, request_id)).await {
+        if let Ok(list) = herdr
+            .workspaces(&crate::host::RequestIdentity::for_run(run, request_id))
+            .await
+        {
             if let Some(found) = list
                 .iter()
                 .find(|w| crate::herdr::label_has_marker(&w.label, token))
