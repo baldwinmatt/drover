@@ -286,6 +286,12 @@ pub struct PullObservation {
     #[serde(default)]
     pub check_baseline: CheckBaseline,
 }
+impl PullObservation {
+    /// Whether this observation says anything about the required checks.
+    pub(crate) fn checks_readable(&self) -> bool {
+        self.required_checks_known && !self.check_access_error
+    }
+}
 /// The branch a pull request merges from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullHead {
