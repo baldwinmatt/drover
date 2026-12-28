@@ -89,12 +89,16 @@ impl Hub {
     pub(super) async fn owner_prompts(&self, run_id: &str) -> Result<Response> {
         let run = self.recorded_run(run_id)?;
         let panes = self.host_panes(&run.host).await;
-        let owner_prompts = self.store.lock().unwrap().deliveries_for(run_id);
+        let (owner_prompts, sent) = {
+            let store = self.store.lock().unwrap();
+            (store.deliveries_for(run_id), store.deliveries_from(run_id))
+        };
         let send = self.prompt_gate(&run, &panes);
         Ok(Response::OwnerPrompts {
             ok: true,
             owner_prompts,
             send,
+            sent,
         })
     }
 

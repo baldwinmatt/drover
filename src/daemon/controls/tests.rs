@@ -132,7 +132,7 @@ async fn exit_waits_for_the_whole_delivery_window_and_interrupt_only_while_typin
     rig.status("idle");
     rig.hub.deliver_owner_prompts().await;
     assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
-    let held = "owner prompt is being delivered";
+    let held = "A prompt is being delivered";
     let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
     assert!(
         controls.exit.reason.contains(held),
@@ -173,7 +173,7 @@ async fn exit_waits_for_the_whole_delivery_window_and_interrupt_only_while_typin
 #[tokio::test]
 async fn exit_stops_waiting_on_a_submitted_prompt_after_the_observation_bound() {
     let _controls = UnprovenControls::enabled();
-    let held = "owner prompt is being delivered";
+    let held = "A prompt is being delivered";
     let rig = PromptRig::new("idle");
     rig.send("req-1", "first").await.unwrap();
     assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
@@ -201,7 +201,7 @@ async fn exit_stops_waiting_on_a_submitted_prompt_after_the_observation_bound() 
 
 #[tokio::test]
 async fn a_delivery_hold_replaces_only_a_control_that_would_otherwise_be_enabled() {
-    let held = "owner prompt is being delivered";
+    let held = "A prompt is being delivered";
     let _controls = UnprovenControls::enabled();
     let rig = PromptRig::new("idle");
     // Nothing in flight: the control is the real (enabled) one.
@@ -370,9 +370,7 @@ async fn the_request_path_refuses_exit_while_input_is_in_flight() {
         .await
         .unwrap_err();
     assert!(
-        refused
-            .to_string()
-            .contains("owner prompt is being delivered"),
+        refused.to_string().contains("A prompt is being delivered"),
         "{refused}"
     );
     let run = rig.hub.recorded_run(&rig.run).unwrap();
@@ -455,9 +453,7 @@ async fn the_request_path_refuses_interrupt_only_while_input_is_being_typed() {
     rig.hub.store.lock().unwrap().data.deliveries[0].state = DeliveryState::Submitting;
     let error = interrupt("int-1").await.unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("owner prompt is being delivered"),
+        error.to_string().contains("A prompt is being delivered"),
         "{error}"
     );
     assert_eq!(intents(), 0, "no intent was recorded");
@@ -467,9 +463,7 @@ async fn the_request_path_refuses_interrupt_only_while_input_is_being_typed() {
         .await
         .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("owner prompt is being delivered"),
+        error.to_string().contains("A prompt is being delivered"),
         "{error}"
     );
     // A wake in Sending is the same.

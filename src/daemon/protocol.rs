@@ -156,6 +156,12 @@ pub enum Request {
         sha: Option<String>,
     },
     /// Check, claim or release a branch or pull request for one run.
+    SendMessage {
+        run_id: String,
+        to_run: String,
+        request_id: String,
+        text: String,
+    },
     Work {
         run_id: String,
         repository: String,
@@ -690,6 +696,9 @@ pub enum Response {
         ok: bool,
         owner_prompts: Vec<crate::state::DeliveryView>,
         send: crate::run_controls::Capability,
+        /// The run's own messages to other runs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sent: Vec<crate::state::DeliveryView>,
     },
     Planning {
         ok: bool,
@@ -723,6 +732,10 @@ pub enum Response {
     PushReport {
         ok: bool,
         push_report: crate::provenance::PushReport,
+    },
+    Message {
+        ok: bool,
+        message: crate::messages::MessageReceipt,
     },
     Work {
         ok: bool,

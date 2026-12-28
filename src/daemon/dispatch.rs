@@ -246,7 +246,8 @@ impl Hub {
             | Request::AckDelivery { run_id, .. }
             | Request::ReportArtifact { run_id, .. }
             | Request::ReportPush { run_id, .. }
-            | Request::Work { run_id, .. } => Some(run_id),
+            | Request::Work { run_id, .. }
+            | Request::SendMessage { run_id, .. } => Some(run_id),
             _ => None,
         };
         if let Some(id) = reporting_run {
@@ -695,6 +696,18 @@ impl Hub {
                     ok: true,
                     push_report,
                 },
+                Err(e) => err(e),
+            },
+            Request::SendMessage {
+                run_id,
+                to_run,
+                request_id,
+                text,
+            } => match self
+                .send_message(&run_id, &to_run, &request_id, &text)
+                .await
+            {
+                Ok(message) => Response::Message { ok: true, message },
                 Err(e) => err(e),
             },
             Request::Work {

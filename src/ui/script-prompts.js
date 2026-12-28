@@ -8,7 +8,7 @@ const promptUnknown=r=>(r.owner_prompt_unknown??[]).length>0||(r.owner_prompts??
 const PROMPT_STATE={queued:['Queued','warn'],submitting:['Sending…','warn'],submitted:['Submitted (receipt not confirmed)',''],delivered:['Delivered',''],failed:['Failed; nothing was sent','bad'],unknown:['Delivery unknown; inspect the pane','bad'],dropped:['Dropped','']};
 async function loadPrompts(id) {
  if(promptReads.has(id))return;promptReads.add(id);
- try{const value=await api('/runs/'+encodeURIComponent(id)+'/owner-prompts');promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});}
+ try{const value=await api('/runs/'+encodeURIComponent(id)+'/owner-prompts');promptViews.set(id,{prompts:value.owner_prompts,sent:value.sent,send:value.send,read_ms:Date.now()});}
  catch(error){promptViews.set(id,{error:error.message,read_ms:Date.now()});}
  finally{promptReads.delete(id);updatePromptPanel(id);}
 }
@@ -29,7 +29,7 @@ function prunePromptEdits(id,view) {
 function promptRow(id,p) {
  const [label,tone]=PROMPT_STATE[p.state]??[p.state,''];
  const unresolved=p.state==='unknown'&&!p.dismissed_ms;
- return `<div class="card" data-owner-prompt="${esc(p.request_id)}" data-owner-prompt-state="${esc(p.state)}"${p.state==='queued'&&promptEditing.has(id+'|'+p.request_id)?' data-owner-prompt-editing':''}><span class="chip ${tone}">${esc(label)}${p.state==='unknown'&&p.dismissed_ms?' · dismissed':''}</span>${p.revision>0?' <span class="chip" data-prompt-edited>edited</span>':''} <span class="muted">${esc(p.origin)} · ${ago(p.updated_ms)} ago</span><pre style="white-space:pre-wrap">${esc(p.content)}</pre><p class="muted">${esc(p.detail)}</p>${promptEditStale.has(id+'|'+p.request_id)&&p.state!=='queued'?`<p class="muted" data-edit-lost>This prompt was already sent; your edit was not applied.</p><label>Your unsent edit<textarea rows="3" readonly aria-label="Unsent edit" data-key="${esc(promptEditKey(id,p.request_id))}" data-default="${esc(p.content)}"></textarea></label><button class="b" data-clear-edit-note="${esc(id)}" data-request="${esc(p.request_id)}">Dismiss note</button> `:''}${p.state==='queued'?(promptEditing.has(id+'|'+p.request_id)?`<label>Edit prompt<textarea rows="3" aria-label="Edit queued prompt" data-key="${esc(promptEditKey(id,p.request_id))}" data-default="${esc(p.content)}"></textarea></label><button class="b primary" data-save-prompt-edit="${esc(id)}" data-request="${esc(p.request_id)}">Save edit</button> <button class="b" data-cancel-prompt-edit="${esc(id)}" data-request="${esc(p.request_id)}">Cancel</button> `:`<button class="b" data-edit-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Edit</button> `)+`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Drop</button>`:''}${p.state==='unknown'?`${unresolved?`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}" data-dismiss="true">Dismiss</button> `:''}<button class="b" data-copy-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Copy to draft</button>`:''}</div>`;
+ return `<div class="card" data-owner-prompt="${esc(p.request_id)}" data-owner-prompt-state="${esc(p.state)}"${p.state==='queued'&&promptEditing.has(id+'|'+p.request_id)?' data-owner-prompt-editing':''}><span class="chip ${tone}">${esc(label)}${p.state==='unknown'&&p.dismissed_ms?' · dismissed':''}</span>${p.revision>0?' <span class="chip" data-prompt-edited>edited</span>':''} <span class="muted">${p.from_run?'message from agent run '+runReferenceLink(p.from_run):esc(p.origin)} · ${ago(p.updated_ms)} ago</span><pre style="white-space:pre-wrap">${esc(p.content)}</pre><p class="muted">${esc(p.detail)}</p>${promptEditStale.has(id+'|'+p.request_id)&&p.state!=='queued'?`<p class="muted" data-edit-lost>This prompt was already sent; your edit was not applied.</p><label>Your unsent edit<textarea rows="3" readonly aria-label="Unsent edit" data-key="${esc(promptEditKey(id,p.request_id))}" data-default="${esc(p.content)}"></textarea></label><button class="b" data-clear-edit-note="${esc(id)}" data-request="${esc(p.request_id)}">Dismiss note</button> `:''}${p.state==='queued'?(promptEditing.has(id+'|'+p.request_id)?`<label>Edit prompt<textarea rows="3" aria-label="Edit queued prompt" data-key="${esc(promptEditKey(id,p.request_id))}" data-default="${esc(p.content)}"></textarea></label><button class="b primary" data-save-prompt-edit="${esc(id)}" data-request="${esc(p.request_id)}">Save edit</button> <button class="b" data-cancel-prompt-edit="${esc(id)}" data-request="${esc(p.request_id)}">Cancel</button> `:(p.from_run?'':`<button class="b" data-edit-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Edit</button> `))+`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Drop</button>`:''}${p.state==='unknown'?`${unresolved?`<button class="b" data-drop-prompt="${esc(id)}" data-request="${esc(p.request_id)}" data-dismiss="true">Dismiss</button> `:''}${p.from_run?'':`<button class="b" data-copy-prompt="${esc(id)}" data-request="${esc(p.request_id)}">Copy to draft</button>`}`:''}</div>`;
 }
 function promptSend(id,view) {
  const send=view?.send,pending=(()=>{try{return localStorage.getItem(promptRequestStore(id));}catch{return null;}})();
@@ -37,10 +37,16 @@ function promptSend(id,view) {
  if(view.error)return `<p class="muted">Prompts unavailable: ${esc(view.error)}</p>`;
  return `<button class="b primary" data-send-prompt="${esc(id)}" ${send.enabled?'':'disabled'}>Send prompt</button><p class="muted" data-send-reason>${esc(send.enabled?send.method??'':send.reason)}</p>${pending&&send.enabled?'<p class="muted">An earlier send is unconfirmed. Sending the same text again reuses its request, so it is queued at most once.</p>':''}`;
 }
+// Read-only here: the owner drops or dismisses a message on its recipient's page.
+function sentMessages(id,view) {
+ const sent=view?.sent??[];
+ if(!sent.length)return '';
+ return `<details data-disclosure="messages-sent:${esc(id)}"><summary>Messages sent to other runs (${sent.length})</summary>${sent.map(p=>`<div class="card" data-sent-message="${esc(p.request_id)}"><span class="chip ${(PROMPT_STATE[p.state]??['',''])[1]}">${esc((PROMPT_STATE[p.state]??[p.state])[0])}</span> <span class="muted">to ${runReferenceLink(p.run_id)} · ${ago(p.updated_ms)} ago</span><pre style="white-space:pre-wrap">${esc(p.content)}</pre></div>`).join('')}</details>`;
+}
 function promptList(id,view) {
  prunePromptEdits(id,view);
  const prompts=view?.prompts??[],active=prompts.filter(p=>['queued','submitting'].includes(p.state)||(p.state==='unknown'&&!p.dismissed_ms)),rest=prompts.filter(p=>!active.includes(p));
- return `${active.length?`<h4>Queue (${prompts.filter(p=>p.state==='queued').length} of 5 waiting)</h4>${active.map(p=>promptRow(id,p)).join('')}`:''}${rest.length?`<details data-disclosure="prompt-history:${esc(id)}"><summary>Sent and closed prompts (${rest.length})</summary>${rest.map(p=>promptRow(id,p)).join('')}</details>`:''}${prompts.length?'':'<p class="muted">No prompts sent to this run.</p>'}`;
+ return `${active.length?`<h4>Queue (${prompts.filter(p=>p.state==='queued'&&!p.from_run).length} of 5 waiting)</h4>${active.map(p=>promptRow(id,p)).join('')}`:''}${rest.length?`<details data-disclosure="prompt-history:${esc(id)}"><summary>Sent and closed prompts (${rest.length})</summary>${rest.map(p=>promptRow(id,p)).join('')}</details>`:''}${prompts.length?'':'<p class="muted">No prompts sent to this run.</p>'}${sentMessages(id,view)}`;
 }
 function updatePromptPanel(id) {
  const view=promptViews.get(id),root=document.querySelector(`[data-owner-prompts="${CSS.escape(id)}"]`);
@@ -84,7 +90,7 @@ async function sendOwnerPrompt(id,text) {
   lsDel(key);
   const current=Object.hasOwn(drafts,promptDraftKey(id))?drafts[promptDraftKey(id)]:promptDraft(id);
   if(current===text){lsDel(promptDraftStore(id));delete drafts[promptDraftKey(id)];}
-  promptViews.set(id,{prompts:value.owner_prompts,send:value.send,read_ms:Date.now()});
+  promptViews.set(id,{prompts:value.owner_prompts,sent:value.sent,send:value.send,read_ms:Date.now()});
  },'Prompt refused; your draft is kept','prompt:'+id);
 }
 async function sendControl(id,action) {

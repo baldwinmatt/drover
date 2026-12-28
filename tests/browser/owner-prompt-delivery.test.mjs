@@ -20,7 +20,7 @@ const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const snapshot=status=>writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term_a',agent:'claude',agent_session:'sess-1',agent_status:status}]}));
 snapshot('working');
-writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Prompts'}],workstreams:[{id:'w',project_id:'p',name:'Prompt demo'}],runs:[{id:'run-a',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:1}]}));
+writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Prompts'}],workstreams:[{id:'w',project_id:'p',name:'Prompt demo'}],runs:[{id:'run-a',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term_a',agent_session:'sess-1',created_ms:1},{id:'run-b',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',created_ms:2}]}));
 // A lost acknowledgment makes the send outcome unknown.
 writeExecutable(wrapper,`#!/bin/sh\nif [ "$3 $4" = "agent prompt" ] && [ -e '${fail}' ]; then echo lost >&2; exit 1; fi\nexec '${join(root,'tests/fixtures/fake-herdr.sh')}' "$@"\n`);
 let hub,browser,page;
@@ -182,12 +182,27 @@ try {
  assert.match(await page.$eval('[data-owner-prompts]',e=>e.textContent),/dismissed/);
  assert.equal(sent().length,attempts,'dismissal sends nothing');
 
+ // Another run's message is labelled as such, cannot be edited, and the owner can drop it.
+ snapshot('working');
+ const message=await rpc({op:'send_message',run_id:'run-b',to_run:'run-a',request_id:'m1',text:'agent body'});
+ assert.equal(message.message?.state,'queued',JSON.stringify(message));
+ const messageCard='[data-owner-prompt^="agent_"]';
+ await page.waitForSelector(messageCard+'[data-owner-prompt-state="queued"]');
+ assert.match(await page.$eval(messageCard,e=>e.textContent),/message from agent run[\s\S]*> agent body/);
+ assert.equal(await page.$(messageCard+' [data-edit-prompt]'),null,'a message is not editable');
+ await activate(page,messageCard+' [data-drop-prompt]');
+ await page.waitForSelector(messageCard+'[data-owner-prompt-state="dropped"]');
+ assert.equal(sent().length,attempts,'a dropped message is never sent');
+ await page.evaluate(()=>go('run:run-b'));
+ await page.waitForSelector('[data-sent-message]');
+ assert.match(await page.$eval('[data-sent-message]',e=>e.textContent),/Dropped[\s\S]*agent body/);
+
  // Bodies appear in run detail only, never in the compact summary list.
  const summary=JSON.stringify(await page.evaluate(()=>fetch('/api/run-summaries/v1').then(r=>r.json())));
- assert(!summary.includes('risky instruction')&&!summary.includes('first instruction'),'summaries never carry prompt bodies');
+ assert(!summary.includes('risky instruction')&&!summary.includes('first instruction')&&!summary.includes('agent body'),'summaries never carry prompt bodies');
  const ledger=readFileSync(ledgerFile(state),'utf8');
  assert(ledger.includes('owner_prompt')&&!ledger.includes('risky instruction')&&!ledger.includes('first instruction'),'ledger records transitions and hashes, never bodies');
 
  assert.deepEqual(errors,[]);assert.deepEqual(pageErrors,[]);
- console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','open edit keeps focus and caret across polls','drop queued prompt','edit queued prompt keeps request ID, shows edited, sends new text once; late edit refused','unknown never retried; copy to draft; dismiss','no bodies in summaries or ledger']}));
+ console.log(JSON.stringify({result:'passed',proof:'synthetic',browser:await browser.version(),checks:['draft survives reload','queue on busy run','draft cleared only on accepted send','native approval disables send with reason and keeps the draft','verified idle sends once','turn start is delivered evidence','open edit keeps focus and caret across polls','drop queued prompt','edit queued prompt keeps request ID, shows edited, sends new text once; late edit refused','unknown never retried; copy to draft; dismiss','agent message labelled, droppable, listed for its sender','no bodies in summaries or ledger']}));
 } finally {await browser?.close();await stop();rmSync(dir,{recursive:true,force:true});}
