@@ -160,7 +160,7 @@ function documentPanel(id) {
  const pending=sourcePendings().find(p=>p.origin===JSON.stringify({kind:'document',attachment_id:id}));if(pending)return sourceForm({kind:'document',attachment_id:id},'',pending.expected.settings.workstream_id,null);
  const a=D.artifact_data?.attachments.find(a=>a.id===id&&a.active),artifact=a&&artifactOf(a.artifact_id);if(!a||!artifact)return '<p>Document attachment is no longer active.</p>';
  const w=a.scope.kind==='workstream'?wsOf(a.scope.id):null,project=w?.project_id??a.scope.id,crumb=`<div class="crumb">${lnk('proj:'+project,proj(project)?.name??'')}</div>`;
- // Only Docs and Links can start a run; any other attachment's page is just its details.
+ // An attachment that cannot start a run has only its details.
  if(!startsRuns(artifact)) return `${crumb}<h2>Artifact</h2>${artifactCard(artifact,a,{onPage:true})}`;
  const ws=w?.id??D.planning.project_workstreams[project]??D.workstreams.find(w=>w.project_id===project)?.id,host=['file','unresolved_file'].includes(artifact.identity.kind)?artifact.identity.host:null;
  return `${crumb}<h2>Read ${esc(artifact.title)}</h2>${artifactCard(artifact,a,{onPage:true})}${sourceForm({kind:'document',attachment_id:id},project,ws??'',host)}`;
@@ -173,7 +173,7 @@ function needPanel(n) {
   if(n.kind==='map') return mapPanel(n.map);
   if(n.kind==='host') return n.host ? hostPanel(n.host) : localHostPanel();
   if(n.kind==='github_watch') return `<h2>GitHub watch</h2><div class="card warn"><strong>${n.repositories.length === 1 ? '1 repository' : `${n.repositories.length} repositories`}</strong><p data-health-code="${esc(n.watch.health_code)}">${esc(watchText(n.watch))}</p>${watchLacksToken(n.watch)?`<p><a href="https://github.com/baldwinmatt/drover/blob/main/docs/artifacts.md#read-only-github-access" target="_blank" rel="noopener noreferrer">Set up a GitHub token</a></p>`:''}<ul>${n.watches.map(w=>`<li><strong>${esc(w.repository)}</strong> · ${lnk('proj:'+w.project_id,proj(w.project_id)?.name ?? w.project_id)} · failing for ${esc(ago(failingSince(w)))}</li>`).join('')}</ul><p class="muted">Open a project's GitHub observation to fix the setup or stop watching.</p></div>`;
-  if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null)}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
+  if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null,{preferredScopes:[n.attention.workstream_id,n.attention.project_id]})}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
   const r = n.run;
   if (['finished','reported','control','trust','native','uncertain'].includes(n.kind)) return runPanel(r);
   return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, runName(r))} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;

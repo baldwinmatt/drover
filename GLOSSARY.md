@@ -105,7 +105,7 @@ The association of an artifact with a project, workstream or run.
 A decision or work item listed on a map. **Dispatch** starts a run for a frontier ticket; a **claim** marks the ticket as taken so no other writer dispatches it.
 
 **Document run**  
-An agent run seeded from an attached document, which reads it and asks the owner for direction.
+An agent run seeded from an attached document, link or pull request, which reads it and asks the owner for direction.
 
 **Archive**  
 One explicit owner action for a run, workstream or project that hides it from the default lists. It changes Drover's records only: it never sends input, exits or closes a pane, or releases or edits a map ticket. Anything it leaves behind (a live pane, an unverifiable process, an unfinished run, open questions, approvals, uncertain input, a held ticket claim) is an **Archive warning**, listed and confirmed in the same action; none is a refusal. **Restore** reverses it and brings the warnings back.

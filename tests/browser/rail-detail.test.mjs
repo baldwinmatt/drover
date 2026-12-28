@@ -49,7 +49,10 @@ try {
  assert.equal(await detachShown(),true,'details are shown with Detach');
  assert.equal(await page.evaluate(()=>document.querySelector('#detail [data-artifact] a').href),'https://github.com/example/repo/pull/1');
  assert.equal(await startButtons(),0);
- assert.equal(await page.evaluate(()=>!!document.querySelector('#detail [data-source-preview]')),false,'a PR cannot start a document run');
+ assert.equal(await page.evaluate(()=>document.querySelector('#detail [data-source-preview] h3')?.textContent),'Start an agent on this','a PR page offers the launch form');
+ await page.evaluate(async dir=>{await post('/projects/'+D.projects[0].id+'/execution',{default_host:'local',checkouts:{local:dir}});},dir);
+ const prompt=await page.evaluate(async id=>(await post('/source-launches/preview',{request:{kind:'document',attachment_id:id},options:{}})).source_preview.settings.final_prompt,ids.pr);
+ assert.match(prompt,/pull request: https:\/\/github\.com\/example\/repo\/pull\/1\..*Then wait for further instructions/s);
 
  // Docs and Links pages keep the collapsed card, which offers Detach but no second start button.
  for(const id of [ids.doc,ids.link]) {
