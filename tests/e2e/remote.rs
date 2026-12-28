@@ -981,6 +981,49 @@ fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answer
 }
 
 #[test]
+fn a_spoke_run_claims_work_through_the_hub_and_offline_is_unknown_not_nobody() {
+    let r = remote(&[]);
+    wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
+    let ws = workstream(&r.hub, &r.cookie);
+    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let id = v["run"]["id"].as_str().unwrap().to_string();
+    wait_until("remote ready", || {
+        run_view(&r.hub, &r.cookie, &id)["status"] == "running"
+    });
+    let config = r._dir.path().join("spoke/mcp").join(format!("{id}.json"));
+    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let claim = serde_json::json!({"repository":"o/r","branch":"fix","intent":"claim"});
+    // The spoke learns that the hub relays work from its first sync.
+    let mut answer = String::new();
+    wait_until("relayed claim", || {
+        let (error, text) = mcp.tool("drover_work", claim.clone());
+        assert!(!error, "{text}");
+        answer = text;
+        !answer.contains("unknown\"")
+    });
+    assert!(json(&answer)["claimed_by_you"] == true, "{answer}");
+
+    let (error, refused) = mcp.tool("drover_work", serde_json::json!({"repository":"o/r"}));
+    assert!(
+        error && refused.contains("branch or a pull_request"),
+        "{refused}"
+    );
+
+    std::fs::write(&r.down, "").unwrap();
+    cut_relays(&r.pids);
+    wait_host(&r.hub, &r.cookie, "offline", |h| {
+        h["state"] == "unreachable"
+    });
+    let (error, offline) = mcp.tool(
+        "drover_work",
+        serde_json::json!({"repository":"o/r","branch":"fix"}),
+    );
+    assert!(!error, "{offline}");
+    assert!(json(&offline)["unknown"].is_string(), "{offline}");
+    assert!(json(&offline)["others"].is_null(), "{offline}");
+}
+
+#[test]
 fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
     let mut r = remote(&[]);
     let mut snapshot = json(launched_snapshot());

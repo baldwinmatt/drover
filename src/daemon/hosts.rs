@@ -1,4 +1,5 @@
 use super::*;
+use crate::remote_mcp::{RemoteEvent, RemotePayload, RemoteWorkReply};
 
 #[cfg(test)]
 mod tests;
@@ -400,7 +401,7 @@ impl Hub {
             )
         };
         let page = match link
-            .sync_agents(&identity, Vec::new(), answers, after)
+            .sync_agents(&identity, Vec::new(), answers, Vec::new(), after)
             .await
         {
             Ok(page) => page,
@@ -413,7 +414,9 @@ impl Hub {
             }
         };
         let mut acks = Vec::new();
+        let mut work_replies = Vec::new();
         for event in page.events {
+            let mut retired = false;
             let result =
                 {
                     let mut store = self.store.lock().unwrap();
@@ -422,6 +425,7 @@ impl Hub {
                             && r.spoke_id.as_deref() == Some(spoke.as_str())
                             && r.target.as_ref() == Some(&target)
                     }) {
+                        retired = true;
                         Ok(()) // Retired capability: acknowledge disposal, without importing payload.
                     } else if store.data.runs.iter().any(|run| {
                         run.id == event.run_id && run.herdr_target.as_ref() == Some(&target)
@@ -432,7 +436,12 @@ impl Hub {
                     }
                 };
             match result {
-                Ok(()) => acks.push(event.id),
+                Ok(()) => {
+                    if !retired {
+                        work_replies.extend(self.answer_remote_work(&event).await);
+                    }
+                    acks.push(event.id);
+                }
                 Err(e) => {
                     eprintln!("remote event retained for {host}: {e:#}");
                     continue;
@@ -449,13 +458,46 @@ impl Hub {
             return;
         }
         if !acks.is_empty() {
-            if let Err(e) = link.sync_agents(&identity, acks, Vec::new(), after).await {
+            // A lost reply leaves the events unacknowledged, so they are
+            // answered again; claiming and releasing twice is harmless.
+            if let Err(e) = link
+                .sync_agents(&identity, acks, Vec::new(), work_replies, after)
+                .await
+            {
                 eprintln!(
                     "remote MCP acknowledgment pending for {host}: {}",
                     e.message
                 );
             }
         }
+    }
+
+    /// The reply to an accepted event, when it is a `drover_work` call.
+    async fn answer_remote_work(&self, event: &RemoteEvent) -> Option<RemoteWorkReply> {
+        let RemotePayload::Work {
+            request_id,
+            repository,
+            branch,
+            pull_request,
+            intent,
+        } = &event.payload
+        else {
+            return None;
+        };
+        let outcome = self
+            .work(
+                &event.run_id,
+                repository,
+                branch.as_deref(),
+                *pull_request,
+                *intent,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"));
+        Some(RemoteWorkReply {
+            request_id: request_id.clone(),
+            outcome,
+        })
     }
 
     /// Settle `unknown` runs of a reconnected host from the spoke's journal and

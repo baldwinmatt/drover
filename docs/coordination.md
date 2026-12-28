@@ -22,6 +22,6 @@ The answer lists the other live runs with their id, name, project, workstream, h
 
 The owner sees the same records: **Working on** on the run page, **Live runs** on a PR artifact, and `drover work`.
 
-Runs on a [managed host](spoke.md) are listed to other runs and to the owner, but are not yet offered `drover_work` themselves.
+A run on a [managed host](spoke.md) asks through its execution host, and the hub answers on its next syncs. When no answer arrives within 15 seconds, the run is told the answer is unknown, never that nobody is there; a claim or release stays queued and is recorded when the hub is reached. A hub from before this relay also answers unknown.
 
 A session already open when the hub is upgraded keeps its old server instructions until it is restarted.
