@@ -8,21 +8,19 @@
 //! target, not that nobody is working on it.
 
 use crate::artifacts::{repository, ArtifactIdentity};
-use crate::state::{now_ms, Run, RunStatus, StateData, Store};
+use crate::provenance::git_reference;
+use crate::state::{now_ms, Run, StateData, Store};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CLAIMS_PER_RUN: usize = 20;
-const MAX_BRANCH_BYTES: usize = 244;
 
-/// A run's statement that it is working on `branch`, `pull_request` or both.
+/// A run's statement that it is working on a branch, a PR or both.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkClaim {
     pub run_id: String,
-    pub repository: String,
-    pub branch: Option<String>,
-    pub pull_request: Option<u64>,
+    pub targets: BTreeSet<Target>,
     pub claimed_ms: u64,
 }
 
@@ -75,20 +73,6 @@ pub struct WorkItem {
     pub runs: Vec<WorkRun>,
 }
 
-impl WorkClaim {
-    fn targets(&self) -> BTreeSet<Target> {
-        let branch = self.branch.as_ref().map(|branch| Target::Branch {
-            repository: self.repository.clone(),
-            branch: branch.clone(),
-        });
-        let pull = self.pull_request.map(|number| Target::PullRequest {
-            repository: self.repository.clone(),
-            number,
-        });
-        branch.into_iter().chain(pull).collect()
-    }
-}
-
 /// The targets one `repository` plus `branch` and/or `pull_request` names.
 pub fn targets(
     raw_repository: &str,
@@ -114,21 +98,15 @@ pub fn targets(
 fn branch_name(raw: &str) -> Result<String> {
     let name = raw.strip_prefix("refs/heads/").unwrap_or(raw);
     anyhow::ensure!(
-        !name.is_empty()
-            && name.len() <= MAX_BRANCH_BYTES
-            && !name.starts_with("refs/")
-            && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
+        !name.starts_with("refs/") && git_reference(&format!("refs/heads/{name}")).is_ok(),
         "provide a branch name"
     );
     Ok(name.into())
 }
 
-/// A run that can still act: not exited, archived or failed to start, in a
-/// workstream and project that are not archived.
+/// A run in an archived workstream or project counts as archived.
 pub(crate) fn is_live(data: &StateData, run: &Run) -> bool {
-    run.status != RunStatus::Failed
-        && run.exited_ms.is_none()
-        && run.archived_ms.is_none()
+    run.unfinished()
         && data
             .workstreams
             .iter()
@@ -180,7 +158,7 @@ fn head_links(data: &StateData, any_state: bool) -> Vec<BTreeSet<Target>> {
 /// with another head: a fork's branch name, or the base passed by mistake,
 /// must not tie an unrelated branch to the PR.
 fn claimed_targets(claim: &WorkClaim, links: &[BTreeSet<Target>]) -> Vec<BTreeSet<Target>> {
-    let targets = claim.targets();
+    let targets = claim.targets.clone();
     let contradicted = links
         .iter()
         .any(|link| !link.is_disjoint(&targets) && !targets.is_subset(link));
@@ -192,62 +170,73 @@ fn claimed_targets(claim: &WorkClaim, links: &[BTreeSet<Target>]) -> Vec<BTreeSe
 }
 
 /// Every piece of evidence from a live run, with the targets it names.
-fn sightings(data: &StateData) -> Vec<(BTreeSet<Target>, &str, Evidence)> {
+fn sightings<'a>(
+    data: &'a StateData,
+    links: &[BTreeSet<Target>],
+) -> Vec<(BTreeSet<Target>, &'a str, Evidence)> {
     let live: BTreeSet<&str> = data
         .runs
         .iter()
         .filter(|run| is_live(data, run))
         .map(|run| run.id.as_str())
         .collect();
-    let links = head_links(data, false);
-    let claims = data.work_claims.iter().flat_map(|claim| {
-        claimed_targets(claim, &links).into_iter().map(|targets| {
-            (
-                targets,
-                claim.run_id.as_str(),
+    let claims = data
+        .work_claims
+        .iter()
+        .filter(|claim| live.contains(claim.run_id.as_str()))
+        .flat_map(|claim| {
+            claimed_targets(claim, links).into_iter().map(|targets| {
+                (
+                    targets,
+                    claim.run_id.as_str(),
+                    Evidence {
+                        kind: EvidenceKind::Claimed,
+                        ms: claim.claimed_ms,
+                    },
+                )
+            })
+        });
+    let pushes = data
+        .push_reports
+        .iter()
+        .filter(|push| live.contains(push.run_id.as_str()))
+        .filter_map(|push| {
+            let branch = push.reference.strip_prefix("refs/heads/")?;
+            Some((
+                BTreeSet::from([Target::Branch {
+                    repository: push.repository.clone(),
+                    branch: branch.into(),
+                }]),
+                push.run_id.as_str(),
                 Evidence {
-                    kind: EvidenceKind::Claimed,
-                    ms: claim.claimed_ms,
+                    kind: EvidenceKind::Pushed,
+                    ms: push.reported_ms,
                 },
-            )
-        })
-    });
-    let pushes = data.push_reports.iter().filter_map(|push| {
-        let branch = push.reference.strip_prefix("refs/heads/")?;
-        Some((
-            BTreeSet::from([Target::Branch {
-                repository: push.repository.clone(),
-                branch: branch.into(),
-            }]),
-            push.run_id.as_str(),
-            Evidence {
-                kind: EvidenceKind::Pushed,
-                ms: push.reported_ms,
-            },
-        ))
-    });
+            ))
+        });
     let pulls: BTreeMap<&str, Target> = data
         .artifact_data
         .artifacts
         .iter()
         .filter_map(|artifact| Some((artifact.id.as_str(), pull_target(&artifact.identity)?)))
         .collect();
-    let reports = data.artifact_data.reports.iter().filter_map(|report| {
-        let pull = pulls.get(report.artifact_id.as_str())?;
-        Some((
-            BTreeSet::from([pull.clone()]),
-            report.run_id.as_str(),
-            Evidence {
-                kind: EvidenceKind::ReportedPullRequest,
-                ms: report.reported_ms,
-            },
-        ))
-    });
-    claims
-        .chain(pushes)
-        .chain(reports)
-        .filter(|(_, run, _)| live.contains(run))
-        .collect()
+    let reports = data
+        .artifact_data
+        .reports
+        .iter()
+        .filter(|report| live.contains(report.run_id.as_str()))
+        .filter_map(|report| {
+            let pull = pulls.get(report.artifact_id.as_str())?;
+            Some((
+                BTreeSet::from([pull.clone()]),
+                report.run_id.as_str(),
+                Evidence {
+                    kind: EvidenceKind::ReportedPullRequest,
+                    ms: report.reported_ms,
+                },
+            ))
+        });
+    claims.chain(pushes).chain(reports).collect()
 }
 
 /// Merge every group that shares a target with `targets` into it.
@@ -292,16 +281,10 @@ fn work_item(
     }
 }
 
-/// The targets that stand for the same work, given every link and sighting.
-fn grouped(
-    data: &StateData,
-    sightings: &[(BTreeSet<Target>, &str, Evidence)],
-) -> Vec<BTreeSet<Target>> {
+/// Merge the sets that share a target.
+fn grouped(sets: impl IntoIterator<Item = BTreeSet<Target>>) -> Vec<BTreeSet<Target>> {
     let mut groups = Vec::new();
-    for targets in head_links(data, false)
-        .into_iter()
-        .chain(sightings.iter().map(|(targets, _, _)| targets.clone()))
-    {
+    for targets in sets {
         absorb(&mut groups, targets);
     }
     groups
@@ -309,8 +292,10 @@ fn grouped(
 
 /// Every target a live run has evidence for.
 pub fn work_items(data: &StateData) -> Vec<WorkItem> {
-    let sightings = sightings(data);
-    let mut items: Vec<WorkItem> = grouped(data, &sightings)
+    let links = head_links(data, false);
+    let sightings = sightings(data, &links);
+    let named = sightings.iter().map(|(targets, _, _)| targets.clone());
+    let mut items: Vec<WorkItem> = grouped(links.iter().cloned().chain(named))
         .into_iter()
         .map(|targets| work_item(targets, &sightings))
         .filter(|item| !item.runs.is_empty())
@@ -320,10 +305,12 @@ pub fn work_items(data: &StateData) -> Vec<WorkItem> {
 }
 
 /// The one item holding `asked`, empty of runs when nobody has reported it.
-fn work_on(data: &StateData, asked: BTreeSet<Target>) -> WorkItem {
-    let sightings = sightings(data);
-    let mut groups = grouped(data, &sightings);
-    absorb(&mut groups, asked);
+fn work_on(data: &StateData, asked: &BTreeSet<Target>) -> WorkItem {
+    let links = head_links(data, false);
+    let sightings = sightings(data, &links);
+    let named = sightings.iter().map(|(targets, _, _)| targets.clone());
+    // `asked` goes last, so its group is the last one.
+    let mut groups = grouped(links.iter().cloned().chain(named).chain([asked.clone()]));
     work_item(groups.pop().unwrap_or_default(), &sightings)
 }
 
@@ -345,13 +332,13 @@ pub(crate) fn prune_claims(data: &mut StateData) {
     if data.work_claims.is_empty() {
         return;
     }
-    let live: BTreeSet<String> = data
-        .runs
-        .iter()
-        .filter(|run| is_live(data, run))
-        .map(|run| run.id.clone())
-        .collect();
-    data.work_claims.retain(|c| live.contains(&c.run_id));
+    let mut claims = std::mem::take(&mut data.work_claims);
+    claims.retain(|claim| {
+        data.runs
+            .iter()
+            .any(|run| run.id == claim.run_id && is_live(data, run))
+    });
+    data.work_claims = claims;
 }
 
 impl Store {
@@ -375,72 +362,51 @@ impl Store {
                 "only a live run can claim or release work"
             );
             let previous = self.data.work_claims.clone();
-            match intent {
-                WorkIntent::Claim => self.add_claim(run_id, asked)?,
-                WorkIntent::Release => self.release_claims(run_id, asked),
-                WorkIntent::Check => {}
+            if intent == WorkIntent::Claim {
+                self.add_claim(run_id, asked)?;
+            } else {
+                self.release_claims(run_id, asked);
             }
             if let Err(error) = self.save() {
                 self.data.work_claims = previous;
                 return Err(error);
             }
         }
-        Ok(work_on(&self.data, asked.clone()))
+        Ok(work_on(&self.data, asked))
     }
 
     fn add_claim(&mut self, run_id: &str, asked: &BTreeSet<Target>) -> Result<()> {
-        let mut claim = WorkClaim {
-            run_id: run_id.into(),
-            repository: String::new(),
-            branch: None,
-            pull_request: None,
-            claimed_ms: now_ms(),
-        };
-        for target in asked {
-            match target {
-                Target::Branch { repository, branch } => {
-                    claim.repository.clone_from(repository);
-                    claim.branch = Some(branch.clone());
-                }
-                Target::PullRequest { repository, number } => {
-                    claim.repository.clone_from(repository);
-                    claim.pull_request = Some(*number);
-                }
-            }
-        }
         let claims = &mut self.data.work_claims;
-        claims.retain(|c| {
-            (&c.run_id, &c.repository, &c.branch, c.pull_request)
-                != (
-                    &claim.run_id,
-                    &claim.repository,
-                    &claim.branch,
-                    claim.pull_request,
-                )
-        });
+        claims.retain(|c| c.run_id != run_id || c.targets != *asked);
         anyhow::ensure!(
             claims.iter().filter(|c| c.run_id == run_id).count() < MAX_CLAIMS_PER_RUN,
             "this run already holds {MAX_CLAIMS_PER_RUN} claims; release one first"
         );
-        claims.push(claim);
+        claims.push(WorkClaim {
+            run_id: run_id.into(),
+            targets: asked.clone(),
+            claimed_ms: now_ms(),
+        });
         Ok(())
     }
 
-    /// Release the run's claims on `asked` or anything ever linked to it: a
-    /// run releases after its PR merged, when the link no longer answers.
+    /// Release the run's claims on `asked` or anything GitHub ever linked to
+    /// it: a run releases after its PR merged, when the link no longer answers.
+    /// Only this run's claims can widen what is released.
     fn release_claims(&mut self, run_id: &str, asked: &BTreeSet<Target>) {
-        let mut groups = Vec::new();
-        for targets in head_links(&self.data, true)
-            .into_iter()
-            .chain(self.data.work_claims.iter().map(WorkClaim::targets))
-        {
-            absorb(&mut groups, targets);
-        }
-        absorb(&mut groups, asked.clone());
-        let released = groups.pop().unwrap_or_default();
+        let links = head_links(&self.data, true);
+        let own = self
+            .data
+            .work_claims
+            .iter()
+            .filter(|c| c.run_id == run_id)
+            .flat_map(|c| claimed_targets(c, &links));
+        let released = grouped(links.iter().cloned().chain(own).chain([asked.clone()]))
+            .pop()
+            .unwrap_or_default();
         self.data
             .work_claims
-            .retain(|c| c.run_id != run_id || c.targets().is_disjoint(&released));
+            .retain(|c| c.run_id != run_id || c.targets.is_disjoint(&released));
     }
 }
 

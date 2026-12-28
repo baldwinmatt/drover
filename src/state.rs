@@ -619,6 +619,11 @@ impl Run {
         self.exited_ms.is_some() && self.pending_native_approval()
     }
 
+    /// Not archived, exited or failed to start: its pane may still be working.
+    pub(crate) fn unfinished(&self) -> bool {
+        self.archived_ms.is_none() && self.exited_ms.is_none() && self.status != RunStatus::Failed
+    }
+
     pub fn controls_unsettled(&self) -> bool {
         self.control_actions.iter().any(|a| a.unsettled())
     }

@@ -19,7 +19,7 @@ pub struct PushReport {
     pub reported_ms: u64,
     pub evidence_artifacts: BTreeSet<String>,
 }
-fn git_reference(reference: &str) -> Result<String> {
+pub(crate) fn git_reference(reference: &str) -> Result<String> {
     anyhow::ensure!(
         (reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
             && reference.len() <= 255
