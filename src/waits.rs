@@ -1,10 +1,12 @@
-//! Waits: a run asks to be woken when another run finishes or a deadline
-//! passes (ADR 0013).
+//! Waits: a run asks to be woken when another run finishes, a pull request's
+//! required checks settle or a deadline passes (ADR 0013).
 //!
 //! A wait fires by closing and queueing its wake in one save, so each wait
 //! wakes its run exactly once, across restarts. The wake is a [`Delivery`]
 //! with an `event` origin and settles like any other queued input.
 
+use crate::artifacts::{repository as normalized_repository, ArtifactIdentity};
+use crate::github::PullObservation;
 use crate::messages::sender_name;
 use crate::outcomes::DAY_MS;
 use crate::state::{now_ms, Delivery, DeliveryOrigin, DeliveryState, StateData, Store};
@@ -25,6 +27,12 @@ pub enum WaitTarget {
     /// The run reports completion, exits or is archived.
     RunFinished {
         run_id: String,
+    },
+    /// The required checks on the current head have failed or all passed, or
+    /// the pull request is merged or closed.
+    PullRequestChecks {
+        repository: String,
+        pull_request: u64,
     },
     Deadline,
 }
@@ -111,6 +119,67 @@ fn wake(wait: &Wait, happened: &str) -> Delivery {
     Delivery::queued(&wait.id, &wait.run_id, DeliveryOrigin::Event, &content)
 }
 
+/// How a merged or closed pull request ended.
+fn ended(pull: &PullObservation) -> Option<&'static str> {
+    match pull.state.as_str() {
+        "merged" => Some("was merged"),
+        "closed" => Some("was closed without merging"),
+        _ => None,
+    }
+}
+
+/// What one observation settles; `None` while the checks can still change the
+/// answer or cannot be read.
+fn settled(pull: &PullObservation) -> Option<String> {
+    if let Some(ended) = ended(pull) {
+        return Some(ended.into());
+    }
+    if !pull.required_checks_known || pull.check_access_error {
+        return None;
+    }
+    let head: String = pull.head_sha.chars().take(12).collect();
+    if !pull.failing_required_checks.is_empty() {
+        return Some(format!("has a failed required check on head {head}"));
+    }
+    let passed =
+        !pull.observable_required_checks.is_empty() && pull.pending_required_checks.is_empty();
+    passed.then(|| format!("passed all its required checks on head {head}"))
+}
+
+/// Refuse a pull request Drover cannot watch; `Some` when there is nothing left
+/// to wait for.
+fn observable(data: &StateData, repository: &str, number: u64) -> Result<Option<String>> {
+    let artifacts = &data.artifact_data;
+    let artifact = artifacts.artifacts.iter().find(|a| {
+        matches!(&a.identity, ArtifactIdentity::PullRequest { repository: r, number: n }
+            if r == repository && *n == number)
+    });
+    // Only an attached pull request is still polled.
+    let polled = artifact.filter(|a| {
+        artifacts
+            .attachments
+            .iter()
+            .any(|x| x.artifact_id == a.id && x.active)
+    });
+    let pull = polled
+        .and_then(|a| a.github.as_ref())
+        .context("Drover does not observe this pull request. Report its URL with drover_report_artifact, then try again in a minute")?;
+    if let Some(ended) = ended(pull) {
+        return Ok(Some(format!("{repository}#{number} {ended}")));
+    }
+    anyhow::ensure!(
+        !polled.is_some_and(|a| a.access.starts_with("GitHub "))
+            && pull.required_checks_known
+            && !pull.check_access_error,
+        "Drover cannot read this pull request's required checks"
+    );
+    anyhow::ensure!(
+        !pull.observable_required_checks.is_empty() || !pull.pending_required_checks.is_empty(),
+        "this repository requires no checks on this pull request, so there is no result to wait for"
+    );
+    Ok(None)
+}
+
 /// What fired an open wait, if anything has.
 fn fired(data: &StateData, wait: &Wait, now: u64) -> Option<String> {
     let expired = now >= wait.deadline_ms;
@@ -119,11 +188,24 @@ fn fired(data: &StateData, wait: &Wait, now: u64) -> Option<String> {
         WaitTarget::RunFinished { run_id } => finished(data, run_id).or_else(|| {
             expired.then(|| format!("the deadline passed before run {run_id} finished"))
         }),
+        // Stored observations may predate the wait: see `settle_pull_waits`.
+        WaitTarget::PullRequestChecks {
+            repository,
+            pull_request,
+        } => expired
+            .then(|| format!("the deadline passed before {repository}#{pull_request} settled")),
     }
 }
 
 fn can_be_woken(data: &StateData, run_id: &str) -> bool {
     data.runs.iter().any(|r| r.id == run_id && is_live(data, r))
+}
+
+fn close(data: &mut StateData, index: usize, wake: Option<Delivery>, now: u64) {
+    let wait = &mut data.waits[index];
+    wait.closed_ms = Some(now);
+    wait.wake_id = wake.as_ref().map(|d| d.request_id.clone());
+    data.deliveries.extend(wake);
 }
 
 impl StateData {
@@ -172,7 +254,7 @@ impl Store {
     pub fn register_wait(
         &mut self,
         run_id: &str,
-        target: WaitTarget,
+        mut target: WaitTarget,
         deadline_seconds: Option<u64>,
         request_key: Option<&str>,
     ) -> Result<WaitReceipt> {
@@ -189,9 +271,17 @@ impl Store {
             .find(|r| r.id == run_id)
             .context("unknown run")?;
         anyhow::ensure!(is_live(&self.data, run), "only a live run can wait");
-        match &target {
+        let already = match &mut target {
             WaitTarget::Deadline => {
                 anyhow::ensure!(deadline_seconds.is_some(), "give deadline_seconds");
+                None
+            }
+            WaitTarget::PullRequestChecks {
+                repository,
+                pull_request,
+            } => {
+                *repository = normalized_repository(repository)?;
+                observable(&self.data, repository, *pull_request)?
             }
             WaitTarget::RunFinished { run_id: other } => {
                 anyhow::ensure!(other != run_id, "a run cannot wait for itself");
@@ -199,15 +289,16 @@ impl Store {
                     self.data.runs.iter().any(|r| r.id == *other),
                     "unknown run to wait for"
                 );
-                if let Some(happened) = finished(&self.data, other) {
-                    return Ok(WaitReceipt {
-                        wait_id: None,
-                        waiting: false,
-                        deadline_ms: None,
-                        detail: format!("Already: {happened}. No wait was registered."),
-                    });
-                }
+                finished(&self.data, other)
             }
+        };
+        if let Some(happened) = already {
+            return Ok(WaitReceipt {
+                wait_id: None,
+                waiting: false,
+                deadline_ms: None,
+                detail: format!("Already: {happened}. No wait was registered."),
+            });
         }
         let seconds = deadline_seconds.unwrap_or(DEFAULT_DEADLINE_SECONDS);
         anyhow::ensure!(
@@ -290,6 +381,50 @@ impl Store {
         })
     }
 
+    /// Fire the pull request waits that a poll settles. Only a poll started
+    /// after the wait counts, so a head pushed just before it is the one judged.
+    pub fn settle_pull_waits(
+        &mut self,
+        pulls: &[(String, u64, PullObservation)],
+        polled_ms: u64,
+    ) -> Result<()> {
+        let now = now_ms();
+        let due: Vec<_> = self
+            .data
+            .waits
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                w.closed_ms.is_none()
+                    && w.created_ms <= polled_ms
+                    && can_be_woken(&self.data, &w.run_id)
+            })
+            .filter_map(|(index, wait)| {
+                let WaitTarget::PullRequestChecks {
+                    repository,
+                    pull_request,
+                } = &wait.target
+                else {
+                    return None;
+                };
+                let (.., pull) = pulls
+                    .iter()
+                    .find(|(r, n, _)| r == repository && n == pull_request)?;
+                let happened = format!("{repository}#{pull_request} {}", settled(pull)?);
+                Some((index, wake(wait, &happened)))
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        self.transaction(|store| {
+            for (index, wake) in due {
+                close(&mut store.data, index, Some(wake), now);
+            }
+            store.save()
+        })
+    }
+
     /// Fire every wait that is due, queue again each notice that was certainly
     /// not typed, and end the waits of runs that can no longer be woken.
     pub fn settle_waits(&mut self) -> Result<()> {
@@ -319,10 +454,7 @@ impl Store {
         self.transaction(|store| {
             let data = &mut store.data;
             for (index, wake) in due {
-                let wait = &mut data.waits[index];
-                wait.closed_ms = Some(now);
-                wait.wake_id = wake.as_ref().map(|d| d.request_id.clone());
-                data.deliveries.extend(wake);
+                close(data, index, wake, now);
             }
             for index in unsent {
                 let wait = &mut data.waits[index];

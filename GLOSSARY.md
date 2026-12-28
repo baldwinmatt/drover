@@ -50,7 +50,7 @@ A follow-up instruction the owner sends to an existing agent run. It waits in th
 A message one agent run sends to another. It waits in the same queue as owner prompts, behind them, and carries no owner authority.
 
 **Wait**  
-An agent run's request to be woken once, when another run finishes or a deadline passes.
+An agent run's request to be woken once, when another run finishes, a pull request's required checks settle or a deadline passes.
 
 **Work claim**  
 A live run's advisory statement that it is working on a branch or pull request. It blocks nothing and ends when the run releases it, exits or is archived.

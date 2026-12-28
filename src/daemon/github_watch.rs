@@ -129,11 +129,24 @@ impl Hub {
         };
         let client = client.with_session(self.github_session.clone());
         let budget = crate::github::SYNC_BUDGET;
+        let polled_ms = crate::state::now_ms();
         let sync = client
             .collect(&data, tokio::time::Instant::now() + budget)
             .await;
         let cut_short = sync.cut_short;
-        self.store.lock().unwrap().apply_github(sync)?;
+        let observed: Vec<_> = sync
+            .pulls
+            .iter()
+            .filter_map(|update| {
+                let pull = update.observation.as_ref().ok()?.clone();
+                Some((update.repository.clone(), update.number, pull))
+            })
+            .collect();
+        {
+            let mut store = self.store.lock().unwrap();
+            store.apply_github(sync)?;
+            store.settle_pull_waits(&observed, polled_ms)?;
+        }
         anyhow::ensure!(
             !cut_short,
             "GitHub sync deadline exceeded ({} seconds); what it did not reach keeps its last-known observations",

@@ -28,9 +28,11 @@ A session already open when the hub is upgraded keeps its old server instruction
 
 ## Waits
 
-`drover_wait` asks Drover to wake the calling run when another run finishes (reports completion, exits, is archived or deleted) or when a deadline passes, so it can end its turn instead of polling. Every wait has a deadline: 24 hours unless given, at most 7 days. Waiting for a run that has already finished answers at once and registers nothing. A run holds at most 5 open waits, and `drover_cancel_wait` ends one. Repeating an identical wait returns the one already open.
+`drover_wait` asks Drover to wake the calling run when another run finishes (reports completion, exits, is archived or deleted), when a pull request's checks settle or when a deadline passes, so it can end its turn instead of polling. Every wait has a deadline: 24 hours unless given, at most 7 days. Waiting for a run that has already finished answers at once and registers nothing. A run holds at most 5 open waits, and `drover_cancel_wait` ends one. Repeating an identical wait returns the one already open.
 
 A run that reported completion but is itself still waiting has not finished. A completion report counts until the run reports again, so a run that reported completion and was then given more work by hand still counts as finished. A cleared target is followed into its new conversation.
+
+A `pull_request_checks` wait fires when a required check on the current head has failed, when all of them have passed, or when the pull request is merged or closed. It is judged only on a GitHub poll made after the wait, so it takes up to about a minute. It is refused, with the reason, for a pull request Drover does not observe (report its URL with `drover_report_artifact` first), whose required checks Drover cannot read, or that requires none. A pull request that is already merged or closed answers at once. Comments, reviews and document changes cannot be waited for.
 
 A wait fires once, also across hub restarts, and types one notice into the run's pane through the [prompt queue](run-controls.md#owner-prompts), behind your own queued prompts. The notice says it comes from Drover and carries no owner authority. A notice that was certainly not typed is queued again a minute later, for up to a day. One whose delivery is uncertain is never resent: it shows as unknown and raises Needs you. You can drop a queued notice; the run is then not woken and is not told. A run that exits, is archived or has its conversation cleared loses its waits.
 
