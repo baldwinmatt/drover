@@ -2867,8 +2867,13 @@ mod tests {
             assert_eq!(before, hub.data);
         }
         for e in &events {
-            hub.apply_remote_event("linux", "spoke", "demo", e).unwrap();
+            // The hub hears of the push long after the run reported it.
+            let mut e = e.clone();
+            e.emitted_ms = 5;
+            hub.apply_remote_event("linux", "spoke", "demo", &e)
+                .unwrap();
         }
+        assert_eq!(hub.data.push_reports[0].reported_ms, 5);
         assert_eq!(hub.data.artifact_data.artifacts.len(), 2);
         assert_eq!(hub.data.artifact_data.reports.len(), 2);
         assert_eq!(hub.data.push_reports.len(), 1);

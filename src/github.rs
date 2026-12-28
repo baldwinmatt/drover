@@ -97,6 +97,25 @@ impl std::fmt::Display for HealthCode {
     }
 }
 impl std::error::Error for HealthCode {}
+/// Milliseconds since the epoch for GitHub's `YYYY-MM-DDTHH:MM:SSZ` form.
+fn utc_ms(time: &str) -> Option<u64> {
+    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let numbers = |text: &str, separator| {
+        let mut parts = text.split(separator).map(|p| p.parse::<u64>().ok());
+        let all = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(all)
+    };
+    let (year, month, day) = numbers(date, '-')?;
+    let (hour, minute, second) = numbers(clock, ':')?;
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since the epoch, counting years from March so leap days fall last.
+    let year = year - u64::from(month <= 2);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + day_of_year - 719_468;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+}
 /// Result of one bounded watch check, applied by watch identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchCheck {
@@ -266,6 +285,9 @@ impl CheckBaseline {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullObservation {
     pub state: String,
+    /// When GitHub says it was merged or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_ms: Option<u64>,
     pub author: String,
     pub head_sha: String,
     /// The head branch, absent once its repository is deleted.
@@ -791,10 +813,12 @@ impl GitHub {
             pr["state"].as_str().context("PR state missing")?
         }
         .to_string();
+        let closed_ms = pr["closed_at"].as_str().and_then(utc_ms);
         Ok((
             provider_title(pr["title"].as_str().unwrap_or("Pull request")),
             PullObservation {
                 state,
+                closed_ms,
                 author,
                 head_sha: sha,
                 head,
@@ -1636,6 +1660,21 @@ mod tests {
     }
 
     #[test]
+    fn github_times_read_as_epoch_milliseconds() {
+        assert_eq!(utc_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(utc_ms("2024-02-29T23:59:59Z"), Some(1_709_251_199_000));
+        assert_eq!(utc_ms("2026-12-28T12:34:56Z"), Some(1_798_461_296_000));
+        for unreadable in [
+            "",
+            "2026-12-28",
+            "2026-13-01T00:00:00Z",
+            "1969-12-31T00:00:00Z",
+        ] {
+            assert_eq!(utc_ms(unreadable), None, "{unreadable}");
+        }
+    }
+
+    #[test]
     fn the_default_token_file_is_optional_private_and_yields_to_a_named_one() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1660,6 +1699,7 @@ mod tests {
     fn snapshot(requested: bool, reviews: &[&str], failures: &[&str]) -> PullObservation {
         PullObservation {
             state: "open".into(),
+            closed_ms: None,
             author: "owner".into(),
             head: None,
             head_sha: "abcd".into(),

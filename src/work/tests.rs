@@ -72,6 +72,7 @@ fn report_pull(store: &mut Store, run: &str, number: u64, head: &str, state: &st
         .unwrap();
     record.github = Some(PullObservation {
         state: state.into(),
+        closed_ms: None,
         author: "owner".into(),
         head_sha: "abc".into(),
         head: Some(PullHead {
@@ -125,7 +126,7 @@ fn a_branch_push_and_its_open_pull_request_are_one_target() {
 }
 
 #[test]
-fn a_merged_pull_request_no_longer_answers_for_its_branch() {
+fn a_pull_request_reported_after_it_merged_answers_for_nothing() {
     let mut f = fixture();
     report_pull(&mut f.store, &f.first, 7, "fix", "merged");
     let item = f
@@ -226,4 +227,98 @@ fn a_claimed_branch_that_is_not_the_pull_request_head_is_not_linked_to_it() {
         found[f.second.as_str()],
         [EvidenceKind::ReportedPullRequest]
     );
+}
+
+/// Drover observes PR `number` as `state`, ended at `closed_ms`.
+fn observe(store: &mut Store, number: u64, state: &str, closed_ms: Option<u64>) {
+    let record = store
+        .data
+        .artifact_data
+        .artifacts
+        .iter_mut()
+        .find(|a| pull_target(&a.identity).is_some_and(|t| pull(number).contains(&t)))
+        .unwrap();
+    let observed = record.github.as_mut().unwrap();
+    observed.state = state.into();
+    observed.closed_ms = closed_ms;
+}
+
+/// The first run claims and pushes `fix`, and the second reports its PR 7.
+fn fixture_with_work_on_a_pull_request() -> Fixture {
+    let mut f = fixture();
+    f.store
+        .work(&f.first, &branch("fix"), WorkIntent::Claim)
+        .unwrap();
+    f.store
+        .report_push(&f.first, "push", "owner/repo", "refs/heads/fix", None)
+        .unwrap();
+    report_pull(&mut f.store, &f.second, 7, "fix", "open");
+    f
+}
+
+#[test]
+fn a_finished_pull_request_takes_every_kind_of_evidence_and_its_branch_with_it() {
+    for state in ["merged", "closed"] {
+        let mut f = fixture_with_work_on_a_pull_request();
+        f.store
+            .work(&f.second, &pull(7), WorkIntent::Claim)
+            .unwrap();
+        observe(&mut f.store, 7, state, Some(now_ms()));
+        assert!(work_items(&f.store.data).is_empty(), "{state}");
+        for asked in [branch("fix"), pull(7)] {
+            let item = f.store.work(&f.first, &asked, WorkIntent::Check).unwrap();
+            assert!(item.runs.is_empty(), "{state}");
+        }
+        assert_eq!(f.store.data.work_claims.len(), 2);
+        assert_eq!(f.store.data.push_reports.len(), 1);
+        assert_eq!(f.store.data.artifact_data.reports.len(), 1);
+        assert_eq!(
+            ended(&f.store.data, &pull(7)),
+            [format!("owner/repo#7 is {state}")]
+        );
+    }
+}
+
+#[test]
+fn work_on_the_branch_after_the_end_shows_but_the_pull_request_stays_detached() {
+    let mut f = fixture_with_work_on_a_pull_request();
+    // As if it had ended a minute ago, before anything said from here on.
+    let closed_ms = now_ms() + 1;
+    observe(&mut f.store, 7, "merged", Some(closed_ms));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let both = targets("owner/repo", Some("fix"), Some(7)).unwrap();
+    f.store.work(&f.second, &both, WorkIntent::Claim).unwrap();
+    let items = work_items(&f.store.data);
+    let [item] = items.as_slice() else {
+        panic!("expected the branch alone: {items:?}");
+    };
+    assert_eq!(item.targets, branch("fix"));
+    assert_eq!(
+        runs_of(item),
+        [(f.second.as_str(), vec![EvidenceKind::Claimed])]
+    );
+}
+
+#[test]
+fn a_reopened_pull_request_brings_its_evidence_back() {
+    let mut f = fixture_with_work_on_a_pull_request();
+    observe(&mut f.store, 7, "closed", Some(now_ms()));
+    observe(&mut f.store, 7, "open", None);
+    let item = f
+        .store
+        .work(&f.first, &branch("fix"), WorkIntent::Check)
+        .unwrap();
+    assert_eq!(item.runs.len(), 2);
+}
+
+#[test]
+fn a_branch_stays_when_drover_does_not_know_when_its_pull_request_ended() {
+    let mut f = fixture_with_work_on_a_pull_request();
+    observe(&mut f.store, 7, "merged", None);
+    let items = work_items(&f.store.data);
+    let [item] = items.as_slice() else {
+        panic!("expected the branch alone: {items:?}");
+    };
+    assert_eq!(item.targets, branch("fix"));
+    assert_eq!(item.runs.len(), 1);
 }
