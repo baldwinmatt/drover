@@ -3767,6 +3767,8 @@ impl Store {
                 anyhow::ensure!(q.answer.is_some(), "wake has no saved answer");
                 q.wake_outcome = Some(*outcome);
             }
+            // Answered by the hub once the event is accepted.
+            RemotePayload::Work { .. } => {}
             RemotePayload::Tool { request } => {
                 let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
                 // The report handler saves this transport receipt in the same state

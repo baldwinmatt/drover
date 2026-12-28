@@ -1097,6 +1097,7 @@ impl Link {
         identity: &RequestIdentity<'_>,
         acks: Vec<String>,
         answers: Vec<crate::remote_mcp::RemoteAnswer>,
+        work_replies: Vec<crate::remote_mcp::RemoteWorkReply>,
         after: u64,
     ) -> Result<crate::remote_mcp::RemoteSync, HerdrError> {
         let value = self
@@ -1105,6 +1106,8 @@ impl Link {
                     acks,
                     answers,
                     after,
+                    relays_work: true,
+                    work_replies,
                 },
                 identity,
                 CALL_TIMEOUT,
@@ -2814,7 +2817,7 @@ done
             target: None,
         };
         // B is authorized by B's handshake even though the display now says A.
-        link.sync_agents(&expected_b, vec![], vec![], 0)
+        link.sync_agents(&expected_b, vec![], vec![], vec![], 0)
             .await
             .unwrap();
         let expected_a = RequestIdentity {
@@ -2836,7 +2839,7 @@ done
         *link.idle.lock().unwrap() = Some(another_b);
         // The concurrent A heartbeat cannot authorize an A batch on socket B.
         assert!(link
-            .sync_agents(&expected_a, vec![], vec![private.clone()], 0)
+            .sync_agents(&expected_a, vec![], vec![private.clone()], vec![], 0)
             .await
             .is_err());
         assert!(!std::fs::read_to_string(&log).unwrap().contains("private"));
@@ -2849,12 +2852,18 @@ done
         );
         link.rebind("replacement").await.unwrap();
         assert!(link
-            .sync_agents(&expected_a, vec![], vec![private], 0)
+            .sync_agents(&expected_a, vec![], vec![private], vec![], 0)
             .await
             .is_err());
         // An acknowledgment selected for the old spoke is equally immutable.
         assert!(link
-            .sync_agents(&expected_a, vec!["old-event-private".into()], vec![], 0)
+            .sync_agents(
+                &expected_a,
+                vec!["old-event-private".into()],
+                vec![],
+                vec![],
+                0
+            )
             .await
             .is_err());
         assert!(link

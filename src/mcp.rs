@@ -74,16 +74,6 @@ struct Bridge {
 
 const WORK_TOOL: &str = "drover_work";
 
-/// A spoke cannot reach the hub synchronously, so its runs are not offered
-/// `drover_work` (ADR 0013).
-fn remote_tools() -> Value {
-    let mut tools = tools();
-    if let Some(list) = tools.as_array_mut() {
-        list.retain(|tool| tool["name"] != WORK_TOOL);
-    }
-    tools
-}
-
 pub(crate) fn tools() -> Value {
     let reference = json!({
         "type":"object","properties":{
@@ -247,7 +237,6 @@ impl Session {
 
     async fn tools(&self) -> Value {
         match self {
-            Session::Run(bridge) if bridge.token.is_some() => remote_tools(),
             Session::Run(_) => tools(),
             Session::Standing(standing) => {
                 let tracked = matches!(standing.run().await, Ok(Some(_)));
@@ -1870,18 +1859,5 @@ mod tests {
         assert_eq!(session.tools().await, tools());
         assert_eq!(session.bridge().await.unwrap().run, "run_2");
         assert!(session.bridge().await.is_err());
-    }
-
-    #[test]
-    fn only_local_runs_are_offered_drover_work() {
-        let listed = |tools: Value| {
-            tools
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == WORK_TOOL)
-        };
-        assert!(listed(tools()));
-        assert!(!listed(remote_tools()));
     }
 }

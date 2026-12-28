@@ -1,13 +1,15 @@
 //! Execution-host MCP state. Capabilities authorize one run; a durable outbox
 //! retains reports and questions until the hub acknowledges their stable IDs.
-use crate::daemon::Request;
+use crate::daemon::{Request, WorkReport};
 use crate::herdr::{HerdrClient, HerdrError};
 use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus, MAX_TEXT};
+use crate::work::WorkIntent;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +58,15 @@ pub enum RemotePayload {
         question_id: String,
         outcome: InputOutcome,
     },
+    /// A `drover_work` call, answered by a [`RemoteWorkReply`]. Queued only for
+    /// a hub that says it relays work; an older hub cannot parse it.
+    Work {
+        request_id: String,
+        repository: String,
+        branch: Option<String>,
+        pull_request: Option<u64>,
+        intent: WorkIntent,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteAnswer {
@@ -69,6 +80,17 @@ pub struct RemoteAnswer {
     #[serde(default)]
     pub shared_note: Option<String>,
 }
+/// The hub's answer to one relayed `drover_work` call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteWorkReply {
+    pub request_id: String,
+    pub outcome: Result<WorkReport, String>,
+}
+/// How long a relayed `drover_work` call waits for the hub's next syncs.
+const WORK_REPLY_WAIT: Duration = Duration::from_secs(15);
+const WORK_UNKNOWN: &str = "The hub has not answered, so who is working on this is unknown. That is not the same as nobody: do not push, rerun checks or merge on the strength of it; ask the owner if you cannot wait.";
+const WORK_QUEUED: &str =
+    "Your claim or release is queued and will be recorded when the hub is reached.";
 /// A page stays comfortably below the spoke's one MiB frame limit, even
 /// with JSON escaping and reply envelopes. No accepted event exceeds half a page.
 pub const SYNC_BYTES: usize = 256 * 1024;
@@ -392,6 +414,10 @@ pub struct RemoteMcp {
     answered: tokio::sync::Notify,
     waits: Mutex<BTreeMap<String, usize>>,
     input: tokio::sync::Mutex<()>,
+    /// Whether the hub that last synced relays `drover_work`.
+    hub_relays_work: AtomicBool,
+    /// Relayed `drover_work` calls still waiting, by request ID.
+    work_calls: Mutex<BTreeMap<String, Option<Result<WorkReport, String>>>>,
 }
 struct Waiting<'a> {
     mcp: &'a RemoteMcp,
@@ -422,6 +448,8 @@ impl RemoteMcp {
             dir,
             herdr,
             answered: tokio::sync::Notify::new(),
+            hub_relays_work: AtomicBool::new(false),
+            work_calls: Mutex::default(),
             waits: Mutex::default(),
             input: tokio::sync::Mutex::new(()),
         })
@@ -662,6 +690,110 @@ impl RemoteMcp {
         self.answered.notify_waiters();
         Ok(events)
     }
+    /// What the syncing hub says about `drover_work`: whether it relays the
+    /// calls, and its answers to earlier ones.
+    pub fn relay_work(&self, relays: bool, replies: Vec<RemoteWorkReply>) -> Result<()> {
+        self.hub_relays_work.store(relays, Ordering::Release);
+        if !relays {
+            self.store.lock().unwrap().edit(|d| {
+                d.outbox
+                    .retain(|e| !matches!(e.payload, RemotePayload::Work { .. }));
+                Ok(())
+            })?;
+        }
+        if replies.is_empty() {
+            return Ok(());
+        }
+        let mut calls = self.work_calls.lock().unwrap();
+        for reply in replies {
+            if let Some(call) = calls.get_mut(&reply.request_id) {
+                *call = Some(reply.outcome);
+            }
+        }
+        drop(calls);
+        self.answered.notify_waiters();
+        Ok(())
+    }
+
+    async fn work(
+        &self,
+        run_id: &str,
+        repository: String,
+        branch: Option<String>,
+        pull_request: Option<u64>,
+        intent: WorkIntent,
+    ) -> Result<Value> {
+        crate::work::targets(&repository, branch.as_deref(), pull_request)?;
+        if !self.hub_relays_work.load(Ordering::Acquire) {
+            return Ok(json!({"ok":true,"work":{"unknown":WORK_UNKNOWN}}));
+        }
+        self.capture(run_id).await;
+        let request_id = format!("work_{}", crate::random_hex(16));
+        self.work_calls
+            .lock()
+            .unwrap()
+            .insert(request_id.clone(), None);
+        let answer = self
+            .work_answer(
+                run_id,
+                &request_id,
+                RemotePayload::Work {
+                    request_id: request_id.clone(),
+                    repository,
+                    branch,
+                    pull_request,
+                    intent,
+                },
+            )
+            .await;
+        self.work_calls.lock().unwrap().remove(&request_id);
+        match answer? {
+            Some(Ok(report)) => Ok(json!({"ok":true,"work":report})),
+            Some(Err(error)) => anyhow::bail!(error),
+            None if intent == WorkIntent::Check => {
+                // Nobody is left to read the answer.
+                self.store.lock().unwrap().edit(|d| {
+                    d.outbox.retain(|e| {
+                        !matches!(&e.payload, RemotePayload::Work { request_id: id, .. } if *id == request_id)
+                    });
+                    Ok(())
+                })?;
+                Ok(json!({"ok":true,"work":{"unknown":WORK_UNKNOWN}}))
+            }
+            None => Ok(json!({"ok":true,"work":{"unknown":WORK_UNKNOWN,"queued":WORK_QUEUED}})),
+        }
+    }
+
+    /// Queue `payload` and wait for the reply to `request_id`, if one comes.
+    async fn work_answer(
+        &self,
+        run_id: &str,
+        request_id: &str,
+        payload: RemotePayload,
+    ) -> Result<Option<Result<WorkReport, String>>> {
+        self.store.lock().unwrap().edit(|d| {
+            event(d, run_id, payload);
+            Ok(())
+        })?;
+        let end = tokio::time::Instant::now() + WORK_REPLY_WAIT;
+        loop {
+            let notified = self.answered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let reply = self
+                .work_calls
+                .lock()
+                .unwrap()
+                .get(request_id)
+                .cloned()
+                .flatten();
+            if reply.is_some() || tokio::time::Instant::now() >= end {
+                return Ok(reply);
+            }
+            tokio::select! {_=notified=>{},_=tokio::time::sleep_until(end)=>{}}
+        }
+    }
+
     pub async fn agent(&self, token: &str, mut request: Request) -> Result<Value> {
         let operation = serde_json::to_value(&request)?;
         let name = operation
@@ -677,7 +809,8 @@ impl RemoteMcp {
                 "wait_answer",
                 "ack_delivery",
                 "report_artifact",
-                "report_push"
+                "report_push",
+                "work"
             ]
             .contains(&name),
             "this capability does not authorize owner operations"
@@ -943,6 +1076,16 @@ impl RemoteMcp {
                     }
                     tokio::select! {_=notified=>{},_=tokio::time::sleep_until(end)=>{}}
                 }
+            }
+            Request::Work {
+                repository,
+                branch,
+                pull_request,
+                intent,
+                ..
+            } => {
+                self.work(&run_id, repository, branch, pull_request, intent)
+                    .await
             }
             Request::AckDelivery { question_id, .. } => {
                 let q = self.store.lock().unwrap().edit(|d| {
