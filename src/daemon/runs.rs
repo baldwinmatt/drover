@@ -125,26 +125,18 @@ impl Hub {
             .get(&run.id)
             .cloned()
             .map(Box::new);
-        let owner_prompt_unknown: Vec<String> = self
-            .store
-            .lock()
-            .unwrap()
-            .data
-            .deliveries
-            .iter()
-            .filter(|d| d.run_id == run.id && d.unresolved_unknown())
-            .map(|d| d.request_id.clone())
-            .collect();
-        let waits = self
-            .store
-            .lock()
-            .unwrap()
-            .data
-            .waits
-            .iter()
-            .filter(|w| w.run_id == run.id && w.closed_ms.is_none())
-            .cloned()
-            .collect();
+        let (owner_prompt_unknown, waits) = {
+            let store = self.store.lock().unwrap();
+            let unknown = store
+                .data
+                .deliveries
+                .iter()
+                .filter(|d| d.run_id == run.id && d.unresolved_unknown())
+                .map(|d| d.request_id.clone())
+                .collect();
+            let waits = store.data.pending_waits(&run.id).cloned().collect();
+            (unknown, waits)
+        };
         RunView {
             observation_ms: (panes.is_ok()
                 && endpoint.is_ok()

@@ -714,11 +714,10 @@ impl Hub {
             },
             Request::Wait {
                 run_id,
-                kind,
-                target_run,
+                target,
                 deadline_seconds,
             } => match self
-                .register_wait(&run_id, kind, target_run.as_deref(), deadline_seconds, None)
+                .register_wait(&run_id, target, deadline_seconds, None)
                 .await
             {
                 Ok(wait) => Response::Wait { ok: true, wait },

@@ -2343,7 +2343,10 @@ impl Store {
 
     /// Run `change`, which mutates the state and saves it. Any error, from the
     /// change itself or from its save, puts the whole state back as it was.
-    fn transaction<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub(crate) fn transaction<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let previous = self.data.clone();
         let result = change(self);
         if result.is_err() {

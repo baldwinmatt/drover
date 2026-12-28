@@ -5,7 +5,7 @@ use crate::daemon::test_support::PromptRig;
 async fn a_passed_deadline_is_typed_into_the_idle_waiter_once() {
     let rig = PromptRig::new("working");
     rig.hub
-        .register_wait(&rig.run, WaitKind::Deadline, None, Some(60), None)
+        .register_wait(&rig.run, WaitTarget::Deadline, Some(60), None)
         .await
         .unwrap();
     rig.hub.store.lock().unwrap().data.waits[0].deadline_ms = 0;

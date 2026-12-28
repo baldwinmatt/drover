@@ -78,9 +78,7 @@ pub enum RemotePayload {
     /// A `drover_wait` call, relayed like [`Self::Work`].
     Wait {
         request_id: String,
-        #[serde(rename = "wait_kind")]
-        wait: crate::waits::WaitKind,
-        target_run: Option<String>,
+        target: crate::waits::WaitTarget,
         deadline_seconds: Option<u64>,
     },
     CancelWait {
@@ -114,10 +112,14 @@ impl RemotePayload {
 }
 
 /// The relayed calls the syncing hub takes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Each is additive (ADR 0002): an older hub sends none of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubRelays {
+    #[serde(default, rename = "relays_work")]
     pub work: bool,
+    #[serde(default, rename = "relays_messages")]
     pub messages: bool,
+    #[serde(default, rename = "relays_waits")]
     pub waits: bool,
 }
 
@@ -135,6 +137,8 @@ const MESSAGE_UNSENT: &str = "The hub cannot take messages from this host yet; n
 const MESSAGE_UNKNOWN: &str = "The hub has not answered, so your message may or may not be queued. Send it again with the same request_id; it is never queued twice.";
 const WAIT_UNSENT: &str = "The hub cannot take waits from this host yet; nothing was registered.";
 const WAIT_UNKNOWN: &str = "The hub has not answered, so the wait may or may not be registered. Call again: an identical wait for a run is not registered twice.";
+const CANCEL_UNKNOWN: &str =
+    "The hub has not answered, so the wait may or may not be cancelled. Call again.";
 const WORK_UNRECORDED: &str =
     "Your claim or release may not be recorded; call again once the hub answers.";
 /// A page stays comfortably below the spoke's one MiB frame limit, even
@@ -864,9 +868,10 @@ impl RemoteMcp {
         }
     }
 
-    async fn waiting(
+    async fn relay_wait(
         &self,
         run_id: &str,
+        unknown: &str,
         payload: impl FnOnce(String) -> RemotePayload,
     ) -> Result<Value> {
         if !self.hub_relays.lock().unwrap().waits {
@@ -875,7 +880,7 @@ impl RemoteMcp {
         match self.relay(run_id, payload).await? {
             Some(Ok(receipt)) => Ok(json!({"ok":true,"wait":receipt})),
             Some(Err(error)) => anyhow::bail!(error),
-            None => Ok(json!({"ok":true,"wait":{"unknown":WAIT_UNKNOWN}})),
+            None => Ok(json!({"ok":true,"wait":{"unknown":unknown}})),
         }
     }
 
@@ -1182,23 +1187,23 @@ impl RemoteMcp {
                 ..
             } => self.message(&run_id, to_run, request_id, text).await,
             Request::Wait {
-                kind,
-                target_run,
+                target,
                 deadline_seconds,
                 ..
             } => {
-                self.waiting(&run_id, |request_id| RemotePayload::Wait {
+                self.relay_wait(&run_id, WAIT_UNKNOWN, |request_id| RemotePayload::Wait {
                     request_id,
-                    wait: kind,
-                    target_run,
+                    target,
                     deadline_seconds,
                 })
                 .await
             }
             Request::CancelWait { wait_id, .. } => {
-                self.waiting(&run_id, |request_id| RemotePayload::CancelWait {
-                    request_id,
-                    wait_id,
+                self.relay_wait(&run_id, CANCEL_UNKNOWN, |request_id| {
+                    RemotePayload::CancelWait {
+                        request_id,
+                        wait_id,
+                    }
                 })
                 .await
             }

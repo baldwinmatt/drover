@@ -515,15 +515,13 @@ impl Hub {
             }
             RemotePayload::Wait {
                 request_id,
-                wait,
-                target_run,
+                target,
                 deadline_seconds,
             } => {
                 let receipt = self
                     .register_wait(
                         &event.run_id,
-                        *wait,
-                        target_run.as_deref(),
+                        target.clone(),
                         *deadline_seconds,
                         Some(request_id),
                     )

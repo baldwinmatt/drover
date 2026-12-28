@@ -123,15 +123,7 @@ pub fn evaluate(
     );
     rule(
         "waits",
-        !data
-            .waits
-            .iter()
-            .any(|w| w.run_id == run.id && w.closed_ms.is_none())
-            && !data.deliveries.iter().any(|d| {
-                d.run_id == run.id
-                    && d.origin == crate::state::DeliveryOrigin::Event
-                    && d.state == crate::state::DeliveryState::Queued
-            }),
+        data.pending_waits(&run.id).next().is_none(),
         "The run is waiting to be woken",
     );
     let result_reason = match run.completion_outcome {
