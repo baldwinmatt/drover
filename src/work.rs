@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CLAIMS_PER_RUN: usize = 20;
 const MAX_BRANCH_BYTES: usize = 244;
 
+/// A run's statement that it is working on `branch`, `pull_request` or both.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkClaim {
     pub run_id: String,
@@ -25,6 +26,7 @@ pub struct WorkClaim {
     pub claimed_ms: u64,
 }
 
+/// What a `drover_work` call does besides answering.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkIntent {
@@ -34,6 +36,7 @@ pub enum WorkIntent {
     Release,
 }
 
+/// Something work happens on. `repository` is lowercase; branch case is kept.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
@@ -41,6 +44,7 @@ pub enum Target {
     PullRequest { repository: String, number: u64 },
 }
 
+/// How a run told Drover about a target.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
@@ -49,6 +53,7 @@ pub enum EvidenceKind {
     ReportedPullRequest,
 }
 
+/// One kind of evidence from one run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Evidence {
     pub kind: EvidenceKind,
@@ -56,6 +61,7 @@ pub struct Evidence {
     pub ms: u64,
 }
 
+/// A live run and why it counts as working on an item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkRun {
     pub run_id: String,
@@ -67,6 +73,20 @@ pub struct WorkRun {
 pub struct WorkItem {
     pub targets: BTreeSet<Target>,
     pub runs: Vec<WorkRun>,
+}
+
+impl WorkClaim {
+    fn targets(&self) -> BTreeSet<Target> {
+        let branch = self.branch.as_ref().map(|branch| Target::Branch {
+            repository: self.repository.clone(),
+            branch: branch.clone(),
+        });
+        let pull = self.pull_request.map(|number| Target::PullRequest {
+            repository: self.repository.clone(),
+            number,
+        });
+        branch.into_iter().chain(pull).collect()
+    }
 }
 
 /// The targets one `repository` plus `branch` and/or `pull_request` names.
@@ -122,22 +142,31 @@ pub(crate) fn is_live(data: &StateData, run: &Run) -> bool {
             })
 }
 
-/// Open pull requests whose head branch Drover has observed.
-fn head_links(data: &StateData) -> Vec<BTreeSet<Target>> {
+fn pull_target(identity: &ArtifactIdentity) -> Option<Target> {
+    match identity {
+        ArtifactIdentity::PullRequest { repository, number } => Some(Target::PullRequest {
+            repository: repository.clone(),
+            number: *number,
+        }),
+        _ => None,
+    }
+}
+
+/// Each pull request whose head branch Drover has observed, paired with it.
+/// A merged or closed one is included only with `any_state`: its branch name
+/// may since have been reused.
+fn head_links(data: &StateData, any_state: bool) -> Vec<BTreeSet<Target>> {
     data.artifact_data
         .artifacts
         .iter()
         .filter_map(|artifact| {
-            let ArtifactIdentity::PullRequest { repository, number } = &artifact.identity else {
-                return None;
-            };
-            let pull = artifact.github.as_ref().filter(|p| p.state == "open")?;
+            let pull = artifact
+                .github
+                .as_ref()
+                .filter(|p| any_state || p.state == "open")?;
             let head = pull.head.as_ref()?;
             Some(BTreeSet::from([
-                Target::PullRequest {
-                    repository: repository.clone(),
-                    number: *number,
-                },
+                pull_target(&artifact.identity)?,
                 Target::Branch {
                     repository: head.repository.clone(),
                     branch: head.branch.clone(),
@@ -145,6 +174,21 @@ fn head_links(data: &StateData) -> Vec<BTreeSet<Target>> {
             ]))
         })
         .collect()
+}
+
+/// A claim naming a branch and a PR links them, unless GitHub shows that PR
+/// with another head: a fork's branch name, or the base passed by mistake,
+/// must not tie an unrelated branch to the PR.
+fn claimed_targets(claim: &WorkClaim, links: &[BTreeSet<Target>]) -> Vec<BTreeSet<Target>> {
+    let targets = claim.targets();
+    let contradicted = links
+        .iter()
+        .any(|link| !link.is_disjoint(&targets) && !targets.is_subset(link));
+    if contradicted {
+        targets.into_iter().map(|t| BTreeSet::from([t])).collect()
+    } else {
+        vec![targets]
+    }
 }
 
 /// Every piece of evidence from a live run, with the targets it names.
@@ -155,23 +199,18 @@ fn sightings(data: &StateData) -> Vec<(BTreeSet<Target>, &str, Evidence)> {
         .filter(|run| is_live(data, run))
         .map(|run| run.id.as_str())
         .collect();
-    let claims = data.work_claims.iter().map(|claim| {
-        let branch = claim.branch.as_ref().map(|branch| Target::Branch {
-            repository: claim.repository.clone(),
-            branch: branch.clone(),
-        });
-        let pull = claim.pull_request.map(|number| Target::PullRequest {
-            repository: claim.repository.clone(),
-            number,
-        });
-        (
-            branch.into_iter().chain(pull).collect(),
-            claim.run_id.as_str(),
-            Evidence {
-                kind: EvidenceKind::Claimed,
-                ms: claim.claimed_ms,
-            },
-        )
+    let links = head_links(data, false);
+    let claims = data.work_claims.iter().flat_map(|claim| {
+        claimed_targets(claim, &links).into_iter().map(|targets| {
+            (
+                targets,
+                claim.run_id.as_str(),
+                Evidence {
+                    kind: EvidenceKind::Claimed,
+                    ms: claim.claimed_ms,
+                },
+            )
+        })
     });
     let pushes = data.push_reports.iter().filter_map(|push| {
         let branch = push.reference.strip_prefix("refs/heads/")?;
@@ -191,16 +230,7 @@ fn sightings(data: &StateData) -> Vec<(BTreeSet<Target>, &str, Evidence)> {
         .artifact_data
         .artifacts
         .iter()
-        .filter_map(|artifact| match &artifact.identity {
-            ArtifactIdentity::PullRequest { repository, number } => Some((
-                artifact.id.as_str(),
-                Target::PullRequest {
-                    repository: repository.clone(),
-                    number: *number,
-                },
-            )),
-            _ => None,
-        })
+        .filter_map(|artifact| Some((artifact.id.as_str(), pull_target(&artifact.identity)?)))
         .collect();
     let reports = data.artifact_data.reports.iter().filter_map(|report| {
         let pull = pulls.get(report.artifact_id.as_str())?;
@@ -232,7 +262,10 @@ fn absorb(groups: &mut Vec<BTreeSet<Target>>, mut targets: BTreeSet<Target>) {
     groups.push(targets);
 }
 
-fn item(targets: BTreeSet<Target>, sightings: &[(BTreeSet<Target>, &str, Evidence)]) -> WorkItem {
+fn work_item(
+    targets: BTreeSet<Target>,
+    sightings: &[(BTreeSet<Target>, &str, Evidence)],
+) -> WorkItem {
     let mut runs: BTreeMap<&str, BTreeMap<EvidenceKind, u64>> = BTreeMap::new();
     for (named, run, evidence) in sightings {
         if !named.is_disjoint(&targets) {
@@ -259,19 +292,27 @@ fn item(targets: BTreeSet<Target>, sightings: &[(BTreeSet<Target>, &str, Evidenc
     }
 }
 
-/// Every target a live run has evidence for.
-pub fn work_items(data: &StateData) -> Vec<WorkItem> {
-    let sightings = sightings(data);
+/// The targets that stand for the same work, given every link and sighting.
+fn grouped(
+    data: &StateData,
+    sightings: &[(BTreeSet<Target>, &str, Evidence)],
+) -> Vec<BTreeSet<Target>> {
     let mut groups = Vec::new();
-    for targets in head_links(data)
+    for targets in head_links(data, false)
         .into_iter()
         .chain(sightings.iter().map(|(targets, _, _)| targets.clone()))
     {
         absorb(&mut groups, targets);
     }
-    let mut items: Vec<WorkItem> = groups
+    groups
+}
+
+/// Every target a live run has evidence for.
+pub fn work_items(data: &StateData) -> Vec<WorkItem> {
+    let sightings = sightings(data);
+    let mut items: Vec<WorkItem> = grouped(data, &sightings)
         .into_iter()
-        .map(|targets| item(targets, &sightings))
+        .map(|targets| work_item(targets, &sightings))
         .filter(|item| !item.runs.is_empty())
         .collect();
     items.sort_by(|a, b| a.targets.cmp(&b.targets));
@@ -279,17 +320,11 @@ pub fn work_items(data: &StateData) -> Vec<WorkItem> {
 }
 
 /// The one item holding `asked`, empty of runs when nobody has reported it.
-fn matching(data: &StateData, asked: BTreeSet<Target>) -> WorkItem {
+fn work_on(data: &StateData, asked: BTreeSet<Target>) -> WorkItem {
     let sightings = sightings(data);
-    let mut groups = Vec::new();
-    for targets in head_links(data)
-        .into_iter()
-        .chain(sightings.iter().map(|(targets, _, _)| targets.clone()))
-    {
-        absorb(&mut groups, targets);
-    }
+    let mut groups = grouped(data, &sightings);
     absorb(&mut groups, asked);
-    item(groups.pop().unwrap_or_default(), &sightings)
+    work_item(groups.pop().unwrap_or_default(), &sightings)
 }
 
 /// A branch or PR named by the asker that Drover cannot connect to the other
@@ -299,7 +334,10 @@ pub(crate) fn unlinked(data: &StateData, asked: &BTreeSet<Target>) -> bool {
         && asked
             .iter()
             .any(|t| matches!(t, Target::PullRequest { .. }));
-    !both && head_links(data).iter().all(|link| link.is_disjoint(asked))
+    !both
+        && head_links(data, false)
+            .iter()
+            .all(|link| link.is_disjoint(asked))
 }
 
 /// Claims end with the run's liveness; a later resume does not bring them back.
@@ -339,14 +377,15 @@ impl Store {
             let previous = self.data.work_claims.clone();
             match intent {
                 WorkIntent::Claim => self.add_claim(run_id, asked)?,
-                _ => self.release_claims(run_id, asked),
+                WorkIntent::Release => self.release_claims(run_id, asked),
+                WorkIntent::Check => {}
             }
             if let Err(error) = self.save() {
                 self.data.work_claims = previous;
                 return Err(error);
             }
         }
-        Ok(matching(&self.data, asked.clone()))
+        Ok(work_on(&self.data, asked.clone()))
     }
 
     fn add_claim(&mut self, run_id: &str, asked: &BTreeSet<Target>) -> Result<()> {
@@ -387,25 +426,21 @@ impl Store {
         Ok(())
     }
 
-    /// Release the run's claims on `asked`, under either name of an open PR.
+    /// Release the run's claims on `asked` or anything ever linked to it: a
+    /// run releases after its PR merged, when the link no longer answers.
     fn release_claims(&mut self, run_id: &str, asked: &BTreeSet<Target>) {
-        let mut released = asked.clone();
-        for link in head_links(&self.data) {
-            if !link.is_disjoint(asked) {
-                released.extend(link);
-            }
+        let mut groups = Vec::new();
+        for targets in head_links(&self.data, true)
+            .into_iter()
+            .chain(self.data.work_claims.iter().map(WorkClaim::targets))
+        {
+            absorb(&mut groups, targets);
         }
-        self.data.work_claims.retain(|c| {
-            c.run_id != run_id
-                || !released.iter().any(|target| match target {
-                    Target::Branch { repository, branch } => {
-                        *repository == c.repository && Some(branch) == c.branch.as_ref()
-                    }
-                    Target::PullRequest { repository, number } => {
-                        *repository == c.repository && Some(*number) == c.pull_request
-                    }
-                })
-        });
+        absorb(&mut groups, asked.clone());
+        let released = groups.pop().unwrap_or_default();
+        self.data
+            .work_claims
+            .retain(|c| c.run_id != run_id || c.targets().is_disjoint(&released));
     }
 }
 

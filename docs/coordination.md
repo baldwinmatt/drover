@@ -15,7 +15,7 @@ An agent calls `drover_work` with a GitHub `repository`, a `branch` and/or `pull
 The answer lists the other live runs with their id, name, project, workstream, host, agent, Herdr state (`unknown` when the pane cannot be verified), evidence with its age, and last status report. It also carries `claimed_by_you` and notes. Give `branch` and `pull_request` together when known: until Drover has observed the PR's head branch, only a call or claim naming both connects them, and the answer says so.
 
 - **Evidence** is a claim, a push report on `refs/heads/...`, or a PR artifact report.
-- **Branch and PR** are one target while the PR is open. Drover learns the head branch from its [GitHub observation](artifacts.md#read-only-github-access), which polls reported PRs every 60 seconds.
+- **Branch and PR** are one target while the PR is open. A claim naming a branch and a PR whose observed head is different does not link them. Drover learns the head branch from its [GitHub observation](artifacts.md#read-only-github-access), which polls reported PRs every 60 seconds.
 - **Live** means not exited, not archived and not failed to start, in an unarchived workstream and project. A claim is deleted when its run stops being live.
 - **Claims** block nothing. A run holds at most 20.
 - **Empty** means no live run has reported the target. Someone may still be on it.

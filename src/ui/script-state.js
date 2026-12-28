@@ -3,7 +3,7 @@ let historyView = { workstream_id: null, history: null };
 let historyGeneration = 0;
 const historyRequests = new Map();
 let historyPage = {workstream_id:null,cursor:null,previous:[],report_day:null,parent:null};
-let D = { projects: [], workstreams: [], workflows: [], staleRuns: {}, unverifiedArchives: {}, runs: [], questions: [], batches: [], panes: null, session: '', hosts: [], planning: {maps:[],project_workstreams:{}} };
+let D = { projects: [], workstreams: [], workflows: [], staleRuns: {}, unverifiedArchives: {}, runs: [], questions: [], batches: [], panes: null, session: '', hosts: [], planning: {maps:[],project_workstreams:{}}, work: [] };
 let runPageCount=1, searchPageCount=1, runFilterTimer=null, runPage=null;
 const runDetails=new Map(), runDetailRequests=new Map(), runDetailErrors=new Map();
 const linkedSummaryRequests=new Map(), missingRunSummaries=new Set();
