@@ -128,12 +128,17 @@ impl Hub {
 
     /// Hold the launch open while Claude Code asks to trust the folder. The
     /// owner answers in the pane (**Open pane**); Drover sees the dialog go.
-    pub(super) async fn await_trust(&self, herdr: &Herdr, run: &Run, pane: &str) {
+    pub(super) async fn await_trust(&self, herdr: &Herdr, run: &Run, pane: &str, screen: &str) {
+        let subject = if is_repository_trust_dialog(screen) {
+            "the repository containing "
+        } else {
+            ""
+        };
         self.set(&run.id, |r| {
             r.awaiting_owner = Some("trust_folder".into());
             r.attention_since_ms = Some(crate::state::now_ms());
             r.detail = format!(
-                "Waiting for owner: Claude Code asks whether to trust {}. Open the pane to answer.",
+                "Waiting for owner: Claude Code asks whether to trust {subject}{}. Open the pane to answer.",
                 r.cwd
             );
         });

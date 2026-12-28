@@ -662,15 +662,109 @@ fn runs_cli(process: &serde_json::Value, cli: &str) -> bool {
         || (program(&process["argv0"]).as_deref() == Some("node") && is_cli(&process["argv"][1]))
 }
 
-/// True when `screen` shows Claude Code's "trust this folder" dialog.
+/// True when `screen` shows one of Claude Code's trust dialogs, including
+/// those only the owner may answer.
 pub fn is_trust_dialog(screen: &str) -> bool {
+    is_quick_safety_check(screen) || TitledTrustDialog::shown_by(screen).is_some()
+}
+
+/// The older dialog, headed "Quick safety check".
+fn is_quick_safety_check(screen: &str) -> bool {
     screen.contains("Quick safety check") && screen.contains("Yes, I trust this folder")
+}
+
+/// True when `screen` asks to trust a whole repository, not the run's directory.
+pub fn is_repository_trust_dialog(screen: &str) -> bool {
+    TitledTrustDialog::shown_by(screen).is_some_and(|dialog| dialog.whole_repository)
 }
 
 /// Only a visible, selected two-option trust menu is addressable. Unknown layouts
 /// fall back to opening the pane. Selection is read before choosing any keys.
 pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'static str>> {
-    if !is_trust_dialog(screen) {
+    if let Some(dialog) = TitledTrustDialog::shown_by(screen) {
+        return dialog.keys(directory, allow);
+    }
+    quick_safety_check_keys(screen, directory, allow)
+}
+
+/// The dialog Claude Code draws from at least 2.1.353: a rule, a "Trust this …?"
+/// title, the path on its own, a notice, two options and a footer.
+struct TitledTrustDialog<'a> {
+    /// The repository form: yes would trust more than the run's directory.
+    whole_repository: bool,
+    /// Everything after the title.
+    body: Vec<&'a str>,
+}
+
+impl<'a> TitledTrustDialog<'a> {
+    /// Whether the dialog is still up, whatever its footer says by now (a first
+    /// Ctrl-C rewrites it). Claude Code's input box draws rules, so a rule
+    /// after the title means this one was answered and left in the scrollback.
+    fn shown_by(screen: &'a str) -> Option<Self> {
+        let is_rule = |line: &str| !line.is_empty() && line.chars().all(|c| c == '─');
+        let mut lines: Vec<_> = screen.trim_end().lines().map(str::trim).collect();
+        let title = lines
+            .iter()
+            .rposition(|line| matches!(*line, "Trust this folder?" | "Trust this repository?"))?;
+        if !is_rule(lines.get(title.checked_sub(1)?)?) {
+            return None;
+        }
+        let body = lines.split_off(title + 1);
+        let open = body.iter().any(|line| line.contains("Yes, I trust this "))
+            && !body.iter().any(|line| is_rule(line));
+        open.then(|| Self {
+            whole_repository: lines[title] == "Trust this repository?",
+            body,
+        })
+    }
+
+    /// Keys only for the folder dialog, exactly as captured, naming `directory`
+    /// on one line. A wrapped path is refused: the wrap can swallow a space, so
+    /// the screen cannot tell two directories apart.
+    fn keys(&self, directory: &str, allow: bool) -> Option<Vec<&'static str>> {
+        if self.whole_repository {
+            return None;
+        }
+        let blocks: Vec<_> = self.body.split(|line| line.is_empty()).collect();
+        let [[], [path], notice, [first, second], ["enter to confirm · esc to cancel"]] =
+            blocks.as_slice()
+        else {
+            return None;
+        };
+        if *path != directory
+            || !notice
+                .join(" ")
+                .starts_with("Files here can run code without asking.")
+        {
+            return None;
+        }
+        // The only screens answered, as (selected row, row that grants trust).
+        let (selected, yes) = match [*first, *second] {
+            ["❯ No, exit", "Yes, I trust this folder"] => (0, 1),
+            ["No, exit", "❯ Yes, I trust this folder"] => (1, 1),
+            ["❯ Yes, I trust this folder", "No, exit"] => (0, 0),
+            ["Yes, I trust this folder", "❯ No, exit"] => (1, 0),
+            _ => return None,
+        };
+        Some(menu_keys(selected, if allow { yes } else { 1 - yes }))
+    }
+}
+
+/// The keys that move a two-option menu from `selected` to `target` and accept it.
+fn menu_keys(selected: usize, target: usize) -> Vec<&'static str> {
+    match target.cmp(&selected) {
+        std::cmp::Ordering::Equal => vec!["enter"],
+        std::cmp::Ordering::Less => vec!["up", "enter"],
+        std::cmp::Ordering::Greater => vec!["down", "enter"],
+    }
+}
+
+fn quick_safety_check_keys(
+    screen: &str,
+    directory: &str,
+    allow: bool,
+) -> Option<Vec<&'static str>> {
+    if !is_quick_safety_check(screen) {
         return None;
     }
     let lines: Vec<_> = screen.lines().map(str::trim).collect();
@@ -763,13 +857,7 @@ pub fn trust_keys(screen: &str, directory: &str, allow: bool) -> Option<Vec<&'st
         return None;
     }
     let target = options.iter().position(|o| o.2 == allow)?;
-    Some(if target == selected[0] {
-        vec!["enter"]
-    } else if target < selected[0] {
-        vec!["up", "enter"]
-    } else {
-        vec!["down", "enter"]
-    })
+    Some(menu_keys(selected[0], target))
 }
 
 /// The error kind for a Herdr that cannot create or list labelled workspaces.
@@ -1216,6 +1304,115 @@ exit 1
         ));
         assert!(!runs_cli(&process("-zsh", "zsh", ""), "claude"));
         assert!(!runs_cli(&process("vim", "vim", "claude"), "claude"));
+    }
+
+    /// The dialog as Claude Code 2.1.353 to 2.1.358 drew it, 119 columns wide,
+    /// with `path` as the lines under the title.
+    fn titled_dialog(title: &str, path: &str, yes: &str) -> String {
+        format!(
+            "me@host /work % claude\n\n{rule}\n {title}\n\n{path}\n\n Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions\n\n ❯ No, exit\n   {yes}\n\n enter to confirm · esc to cancel\n",
+            rule = "─".repeat(119),
+        )
+    }
+
+    fn folder_dialog(path: &str) -> String {
+        titled_dialog("Trust this folder?", path, "Yes, I trust this folder")
+    }
+
+    #[test]
+    fn the_titled_trust_dialog_is_recognised_and_answered() {
+        // The issue's screen, under the rule every capture shows above it.
+        let screen = folder_dialog(" /path/to/checkout");
+        assert!(is_trust_dialog(&screen));
+        assert_eq!(
+            trust_keys(&screen, "/path/to/checkout", true),
+            Some(vec!["down", "enter"])
+        );
+        assert_eq!(
+            trust_keys(&screen, "/path/to/checkout", false),
+            Some(vec!["enter"])
+        );
+        let on_yes = screen
+            .replace("❯ No, exit", "  No, exit")
+            .replace("  Yes, I trust", "❯ Yes, I trust");
+        assert_eq!(
+            trust_keys(&on_yes, "/path/to/checkout", true),
+            Some(vec!["enter"])
+        );
+        assert_eq!(
+            trust_keys(&on_yes, "/path/to/checkout", false),
+            Some(vec!["up", "enter"])
+        );
+    }
+
+    #[test]
+    fn a_wrapped_path_is_recognised_but_never_answered() {
+        let head = format!("/work/{}", "a".repeat(109));
+        let screen = folder_dialog(&format!(" │ {head}\n │ bc/checkout"));
+        assert!(is_trust_dialog(&screen));
+        for cwd in [format!("{head}bc/checkout"), format!("{head} bc/checkout")] {
+            assert_eq!(trust_keys(&screen, &cwd, true), None, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_pane_wraps_the_notice_and_is_still_answered() {
+        let screen = folder_dialog(" /work").replace("without asking. ", "without asking.\n ");
+        assert!(trust_keys(&screen, "/work", true).is_some());
+    }
+
+    #[test]
+    fn an_open_dialog_stays_recognised_when_its_footer_changes() {
+        let pressed_once = folder_dialog(" /work")
+            .replace("enter to confirm · esc to cancel", "ctrl+c again to exit");
+        assert!(is_trust_dialog(&pressed_once));
+        assert_eq!(trust_keys(&pressed_once, "/work", true), None);
+    }
+
+    #[test]
+    fn any_other_titled_layout_gets_no_keys() {
+        let good = folder_dialog(" /work");
+        assert!(trust_keys(&good, "/work", true).is_some());
+        for changed in [
+            good.replace("/work\n\n Files", "/work-old\n\n Files"),
+            good.replace(
+                "Files here can run code without asking.",
+                "Files here are safe.",
+            ),
+            good.replace(
+                "\n ❯ No, exit",
+                "\n This folder configures hooks.\n\n ❯ No, exit",
+            ),
+            good.replace("\n   Yes, I trust", "\n   Ask later\n   Yes, I trust"),
+            good.replace("❯ No, exit", "  No, exit"),
+            good.replace("  Yes, I trust", "❯ Yes, I trust"),
+            good.replace('─', " "),
+            good.replace("Trust this folder?", "Trust this folder and its parents?"),
+        ] {
+            assert_eq!(trust_keys(&changed, "/work", true), None, "{changed}");
+        }
+        // Answered, with the dialog left in the scrollback above the input box.
+        let answered = format!("{good}\n{rule}\n❯ \n{rule}\n", rule = "─".repeat(119));
+        assert!(!is_trust_dialog(&answered));
+        assert_eq!(trust_keys(&answered, "/work", true), None);
+    }
+
+    #[test]
+    fn a_repository_wide_trust_dialog_is_recognised_but_never_answered() {
+        // In a subdirectory, and in a linked worktree.
+        for path in [" /repo", " /repo\n Opened from /repo-linked"] {
+            let screen = titled_dialog(
+                "Trust this repository?",
+                path,
+                "Yes, I trust this repository",
+            );
+            assert!(is_trust_dialog(&screen));
+            assert!(is_repository_trust_dialog(&screen));
+            for directory in ["/repo", "/repo-linked"] {
+                assert_eq!(trust_keys(&screen, directory, true), None);
+                assert_eq!(trust_keys(&screen, directory, false), None);
+            }
+        }
     }
 
     #[test]

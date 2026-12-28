@@ -990,8 +990,11 @@ impl Hub {
                 }
                 // A CLI dialog the owner must answer in the pane is not a failure.
                 let screen = herdr.read_agent(&tab.pane_id).await;
-                if run.cli == "claude" && screen.is_ok_and(|s| is_trust_dialog(&s)) {
-                    return self.await_trust(&herdr, &run, &tab.pane_id).await;
+                if let Some(screen) = screen
+                    .ok()
+                    .filter(|s| run.cli == "claude" && is_trust_dialog(s))
+                {
+                    return self.await_trust(&herdr, &run, &tab.pane_id, &screen).await;
                 }
                 // An unsupported native prompt still belongs to a live CLI, but
                 // only the pane may answer it in this terminal launch mode.

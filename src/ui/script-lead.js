@@ -30,7 +30,8 @@ function leadBlock(r, world) {
  if (verification.state === 'gone') return { lastKnown: true, text: 'Herdr no longer has this pane; the run may have exited without reporting.', next: { who: 'you', text: 'Check the terminal Herdr restored it under, or start a replacement.' } };
  if (verification.state !== 'verified' && !(r.status === 'launching' && !r.awaiting_owner)) return { lastKnown: true, text: `Drover cannot verify this run's pane: ${verification.reason}`, next: { who: 'you', text: 'Re-check the run observation, or inspect the pane.' } };
  if (world.openQuestions) return { text: `Waiting for your answer to ${plural(world.openQuestions, 'question')}.`, next: { who: 'you', text: 'Answer below; the agent resumes by itself.' } };
- if (liveTrustRequest(r)) return { text: `${r.cli} asks whether to trust ${r.cwd}.`, next: { who: 'you', text: r.trust_request_id ? 'Trust the folder or Exit.' : 'Open the pane and answer the dialog.' } };
+ // Where Drover offered no answer, the detail says what yes would trust, which may be more than cwd.
+ if (liveTrustRequest(r)) return { text: r.trust_request_id || r.trust_decision ? `${r.cli} asks whether to trust ${r.cwd}.` : r.detail, next: { who: 'you', text: r.trust_request_id ? 'Trust the folder or Exit.' : 'Open the pane and answer the dialog.' } };
  if (liveNativeRequest(r)) return { text: `${r.cli} is waiting on a native request.`, next: { who: 'you', text: 'Open the pane and answer it.' } };
  if (unacknowledgedInputs(r).length) return { text: 'Input delivery is unknown.', next: { who: 'you', text: 'Inspect the pane, then acknowledge.' } };
  return null;
