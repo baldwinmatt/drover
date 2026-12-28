@@ -112,6 +112,7 @@ mod tests {
                     state: "open".into(),
                     author: "owner".into(),
                     head_sha: sha.into(),
+                    head: None,
                     requested_reviewers: BTreeSet::new(),
                     changes_requested_reviews: BTreeSet::new(),
                     approved_reviews: BTreeSet::new(),

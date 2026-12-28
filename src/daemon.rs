@@ -75,6 +75,9 @@ use sources::ReleaseOutcome;
 mod trust;
 use trust::{local_trust_keys, trust_id};
 
+mod work;
+pub use work::WorkReport;
+
 mod runtime;
 use runtime::configured_link;
 #[cfg(test)]

@@ -947,6 +947,9 @@ pub struct StateData {
 
     #[serde(default)]
     pub push_reports: Vec<crate::provenance::PushReport>,
+    /// Branches and PRs live runs have said they are working on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_claims: Vec<crate::work::WorkClaim>,
     #[serde(default)]
     pub artifact_data: crate::artifacts::ArtifactData,
     #[serde(default)]
@@ -1514,6 +1517,7 @@ impl Store {
     /// State and its event outbox commit atomically. Ledger failure never loses an outcome.
     pub(crate) fn save(&mut self) -> Result<()> {
         prune_deliveries(&mut self.data);
+        crate::work::prune_claims(&mut self.data);
         let old_pending = self.data.ledger_outbox.clone();
         self.data
             .ledger_outbox

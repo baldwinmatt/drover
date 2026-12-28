@@ -19,6 +19,7 @@ use crate::state::{
     Question, QuestionStatus, RunStatus, Workstream, LOCAL_HOST,
 };
 use crate::verify::VerificationState;
+use crate::work::{Evidence, EvidenceKind, Target, WorkItem};
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ struct Hosts {
 #[derive(Deserialize)]
 struct Artifacts {
     artifact_data: ArtifactData,
+    #[serde(default)]
+    work: Vec<WorkItem>,
 }
 
 #[derive(Deserialize)]
@@ -272,6 +275,75 @@ pub async fn runs(socket: &Path, include_archived: bool) -> Result<Runs> {
     Ok(Runs {
         version: SCHEMA_VERSION,
         runs,
+        warnings: warnings(overview.ledger_error, &panes),
+    })
+}
+
+/// The `drover work --json` document; its schema is in `docs/run-api.md`.
+#[derive(Debug, Serialize)]
+pub struct Work {
+    pub version: u8,
+    pub items: Vec<WorkRow>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkRow {
+    pub targets: Vec<Target>,
+    pub runs: Vec<WorkRowRun>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkRowRun {
+    pub id: String,
+    pub name: String,
+    pub project: Option<String>,
+    pub workstream: Option<String>,
+    pub host: String,
+    pub status: &'static str,
+    pub evidence: Vec<Evidence>,
+}
+
+/// Every branch and pull request a live run has reported or claimed.
+pub async fn work(socket: &Path) -> Result<Work> {
+    let (overview, summaries, panes, artifacts) = tokio::try_join!(
+        read::<Overview>(socket, Request::Overview),
+        read_all_runs(socket, RunFilter::default()),
+        read::<Panes>(socket, Request::Panes),
+        read::<Artifacts>(socket, Request::Artifacts),
+    )?;
+    let names = Names::new(&overview);
+    let runs: BTreeMap<&str, &RunSummary> = summaries.iter().map(|r| (r.id.as_str(), r)).collect();
+    let items = artifacts
+        .work
+        .into_iter()
+        .map(|item| WorkRow {
+            targets: item.targets.into_iter().collect(),
+            runs: item
+                .runs
+                .into_iter()
+                .filter_map(|work| {
+                    let run = runs.get(work.run_id.as_str())?;
+                    Some(WorkRowRun {
+                        id: work.run_id,
+                        name: display_name(run),
+                        project: names.project_of(Some(&run.workstream_id), None),
+                        workstream: names.workstream(&run.workstream_id),
+                        host: run.host.clone(),
+                        status: status_label(
+                            run.status,
+                            run.exited_ms,
+                            run.awaiting_owner.is_some(),
+                        ),
+                        evidence: work.evidence,
+                    })
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(Work {
+        version: SCHEMA_VERSION,
+        items,
         warnings: warnings(overview.ledger_error, &panes),
     })
 }
@@ -861,6 +933,57 @@ pub fn runs_table(runs: &Runs) -> String {
                     run.cli.clone(),
                     run.id.clone(),
                 ]
+            })
+            .collect(),
+    )
+}
+
+/// The work list as a terminal table, one row per run and target.
+pub fn work_table(work: &Work) -> String {
+    if work.items.is_empty() {
+        return "No live run has reported a branch or pull request.\n".into();
+    }
+    let now = now_ms();
+    table(
+        ["WORK", "RUN", "EVIDENCE", "STATUS", "HOST", "WHERE", "ID"],
+        work.items
+            .iter()
+            .flat_map(|item| {
+                let targets = item
+                    .targets
+                    .iter()
+                    .map(|target| match target {
+                        Target::Branch { repository, branch } => format!("{repository}:{branch}"),
+                        Target::PullRequest { repository, number } => {
+                            format!("{repository}#{number}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                item.runs.iter().map(move |run| {
+                    let evidence = run
+                        .evidence
+                        .iter()
+                        .map(|e| {
+                            let kind = match e.kind {
+                                EvidenceKind::Claimed => "claimed",
+                                EvidenceKind::Pushed => "pushed",
+                                EvidenceKind::ReportedPullRequest => "reported PR",
+                            };
+                            format!("{kind} {}", age(e.ms, now))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    [
+                        targets.clone(),
+                        run.name.clone(),
+                        evidence,
+                        run.status.into(),
+                        run.host.clone(),
+                        scope(&run.project, &run.workstream),
+                        run.id.clone(),
+                    ]
+                })
             })
             .collect(),
     )

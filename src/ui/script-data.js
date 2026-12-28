@@ -7,7 +7,7 @@ async function refresh(force) {
   try {
     const {overview:o, runs, page, volatile, questions:q, panes:p, hosts:hs, artifacts:a, planning, settings} = await readGlobalState();
     if(generation!==refreshGeneration || epoch!==connectionEpoch || !authenticated || !navigator.onLine) return;
-    const next = {settings:settings.settings, planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, projects: o.projects, queueAcks: o.queue_acks??{}, workstreams: o.workstreams, workflows: o.workflows, staleRuns: o.stale_runs??{}, unverifiedArchives: o.unverified_archives??{}, runs: [...runs].sort((a, b) => a.created_ms - b.created_ms), batches:q.batches??[], questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
+    const next = {settings:settings.settings, planning:planning.planning, artifact_data:a.artifact_data, artifact_map_associations:a.map_associations??{}, work:a.work??[], projects: o.projects, queueAcks: o.queue_acks??{}, workstreams: o.workstreams, workflows: o.workflows, staleRuns: o.stale_runs??{}, unverifiedArchives: o.unverified_archives??{}, runs: [...runs].sort((a, b) => a.created_ms - b.created_ms), batches:q.batches??[], questions: [...q.questions].sort((a, b) => a.asked_ms - b.asked_ms), hosts: hs.hosts, panes: p, session: o.herdr_session };
     const ledgerWarning = $('ledger-warning');
     ledgerWarning.textContent = o.ledger_error || '';
     ledgerWarning.hidden = !o.ledger_error;

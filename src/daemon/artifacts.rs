@@ -24,12 +24,13 @@ fn markview_waiters() -> &'static Mutex<HashSet<String>> {
 
 impl Hub {
     pub(super) fn artifact_response(&self) -> Response {
-        let (artifact_data, contexts, maps) = {
+        let (artifact_data, contexts, maps, work) = {
             let s = self.store.lock().unwrap();
             (
                 s.data.artifact_data.clone(),
                 s.artifact_map_contexts(),
                 s.data.planning.maps.clone(),
+                crate::work::work_items(&s.data),
             )
         };
         let mut map_associations = crate::artifacts::ArtifactMapAssociations::new();
@@ -68,6 +69,7 @@ impl Hub {
         Response::Artifacts {
             ok: true,
             artifact_data,
+            work,
             map_associations,
         }
     }
