@@ -415,12 +415,12 @@ impl Hub {
         };
         let mut acks = Vec::new();
         let mut work_replies = Vec::new();
+        let mut reply_bytes = 0;
         for event in page.events {
             // Replies share the acknowledgment's frame; the rest are answered
             // on a later sync.
             if matches!(event.payload, RemotePayload::Work { .. })
-                && serde_json::to_vec(&work_replies)
-                    .is_ok_and(|r| r.len() > crate::remote_mcp::SYNC_BYTES)
+                && reply_bytes > crate::remote_mcp::SYNC_BYTES
             {
                 continue;
             }
@@ -446,7 +446,10 @@ impl Hub {
             match result {
                 Ok(()) => {
                     if !retired {
-                        work_replies.extend(self.answer_remote_work(&event).await);
+                        if let Some(reply) = self.answer_remote_work(&event).await {
+                            reply_bytes += serde_json::to_vec(&reply).map_or(0, |r| r.len());
+                            work_replies.push(reply);
+                        }
                     }
                     acks.push(event.id);
                 }

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteEvent {
@@ -425,7 +426,7 @@ pub struct RemoteMcp {
     /// Whether the hub that last synced relays `drover_work`.
     hub_relays_work: AtomicBool,
     /// Relayed `drover_work` calls still waiting, by request ID.
-    work_calls: Mutex<BTreeMap<String, Option<Result<WorkReport, String>>>>,
+    work_calls: Mutex<BTreeMap<String, oneshot::Sender<Result<WorkReport, String>>>>,
 }
 /// One relayed `drover_work` call, withdrawn however it ends.
 struct WorkCall<'a> {
@@ -720,21 +721,17 @@ impl RemoteMcp {
     /// What the syncing hub says about `drover_work`: whether it relays the
     /// calls, and its answers to earlier ones.
     pub fn relay_work(&self, relays: bool, replies: Vec<RemoteWorkReply>) -> Result<()> {
-        self.hub_relays_work.store(relays, Ordering::Release);
-        if !relays {
+        // Nothing is queued while the flag is false, so only its fall needs a purge.
+        if self.hub_relays_work.swap(relays, Ordering::AcqRel) && !relays {
             self.store.lock().unwrap().edit(drop_work_events)?;
-        }
-        if replies.is_empty() {
-            return Ok(());
         }
         let mut calls = self.work_calls.lock().unwrap();
         for reply in replies {
-            if let Some(call) = calls.get_mut(&reply.request_id) {
-                *call = Some(reply.outcome);
+            if let Some(call) = calls.remove(&reply.request_id) {
+                // A closed channel is a caller that has already given up.
+                let _ = call.send(reply.outcome);
             }
         }
-        drop(calls);
-        self.answered.notify_waiters();
         Ok(())
     }
 
@@ -759,10 +756,11 @@ impl RemoteMcp {
             mcp: self,
             id: format!("work_{}", crate::random_hex(16)),
         };
+        let (reply, answered) = oneshot::channel();
         self.work_calls
             .lock()
             .unwrap()
-            .insert(call.id.clone(), None);
+            .insert(call.id.clone(), reply);
         self.store.lock().unwrap().edit(|d| {
             event(
                 d,
@@ -777,31 +775,11 @@ impl RemoteMcp {
             );
             Ok(())
         })?;
-        match self.work_reply(&call.id).await {
+        let outcome = tokio::time::timeout(WORK_REPLY_WAIT, answered).await;
+        match outcome.ok().and_then(Result::ok) {
             Some(Ok(report)) => Ok(json!({"ok":true,"work":report})),
             Some(Err(error)) => anyhow::bail!(error),
             None => Ok(json!({"ok":true,"work":unknown})),
-        }
-    }
-
-    /// Wait for the hub's reply to `request_id`, if one comes in time.
-    async fn work_reply(&self, request_id: &str) -> Option<Result<WorkReport, String>> {
-        let end = tokio::time::Instant::now() + WORK_REPLY_WAIT;
-        loop {
-            let notified = self.answered.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let reply = self
-                .work_calls
-                .lock()
-                .unwrap()
-                .get(request_id)
-                .cloned()
-                .flatten();
-            if reply.is_some() || tokio::time::Instant::now() >= end {
-                return reply;
-            }
-            tokio::select! {_=notified=>{},_=tokio::time::sleep_until(end)=>{}}
         }
     }
 
