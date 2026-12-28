@@ -11,7 +11,7 @@
 //! target, not that nobody is working on it.
 
 use crate::artifacts::{repository, ArtifactIdentity};
-use crate::github::PullHead;
+use crate::github::{PullHead, PullObservation};
 use crate::provenance::git_reference;
 use crate::state::{now_ms, Run, StateData, Store};
 use anyhow::{Context, Result};
@@ -177,18 +177,20 @@ fn claimed_targets(claim: &WorkClaim, links: &[BTreeSet<Target>]) -> Vec<BTreeSe
     }
 }
 
+/// Every pull request Drover has observed as merged or closed.
+fn ended_pulls(data: &StateData) -> impl Iterator<Item = (Target, &PullObservation)> {
+    data.artifact_data.artifacts.iter().filter_map(|artifact| {
+        let pull = artifact.github.as_ref().filter(|p| p.state != "open")?;
+        Some((pull_target(&artifact.identity)?, pull))
+    })
+}
+
 /// For each merged or closed pull request and its head branch, the time up to
 /// which evidence about it no longer counts. A branch stays when Drover does not
 /// know when its pull request ended: later work on it could not be told apart.
 fn cutoffs(data: &StateData) -> BTreeMap<Target, u64> {
     let mut cutoffs = BTreeMap::new();
-    for artifact in &data.artifact_data.artifacts {
-        let (Some(target), Some(pull)) = (pull_target(&artifact.identity), &artifact.github) else {
-            continue;
-        };
-        if pull.state == "open" {
-            continue;
-        }
+    for (target, pull) in ended_pulls(data) {
         cutoffs.insert(target, u64::MAX);
         if let (Some(head), Some(closed_ms)) = (&pull.head, pull.closed_ms) {
             let cutoff = cutoffs.entry(head_target(head)).or_default();
@@ -279,22 +281,13 @@ fn sightings<'a>(
 
 /// Each asked pull request that is merged or closed, as "owner/repo#7 is merged".
 pub(crate) fn describe_ended(data: &StateData, asked: &BTreeSet<Target>) -> Vec<String> {
-    data.artifact_data
-        .artifacts
-        .iter()
-        .filter_map(|artifact| {
-            let target = pull_target(&artifact.identity)?;
-            let ArtifactIdentity::PullRequest { repository, number } = &artifact.identity else {
+    ended_pulls(data)
+        .filter_map(|(target, pull)| {
+            let asked_for = asked.contains(&target);
+            let Target::PullRequest { repository, number } = target else {
                 return None;
             };
-            let state = &artifact
-                .github
-                .as_ref()
-                .filter(|p| p.state != "open")?
-                .state;
-            asked
-                .contains(&target)
-                .then(|| format!("{repository}#{number} is {state}"))
+            asked_for.then(|| format!("{repository}#{number} is {}", pull.state))
         })
         .collect()
 }
@@ -381,7 +374,9 @@ pub(crate) fn unlinked(data: &StateData, asked: &BTreeSet<Target>) -> bool {
         && asked
             .iter()
             .any(|t| matches!(t, Target::PullRequest { .. }));
+    // A merged or closed pull request has no head link to offer.
     !both
+        && ended_pulls(data).all(|(pull, _)| !asked.contains(&pull))
         && head_links(data, false)
             .iter()
             .all(|link| link.is_disjoint(asked))

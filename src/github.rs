@@ -290,7 +290,7 @@ pub struct PullObservation {
     pub closed_ms: Option<u64>,
     pub author: String,
     pub head_sha: String,
-    /// The head branch, absent once its repository is deleted.
+    /// The head branch. GitHub drops it with its repository; the last one seen is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<PullHead>,
     pub requested_reviewers: BTreeSet<String>,
