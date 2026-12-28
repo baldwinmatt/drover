@@ -193,7 +193,7 @@ function runPanel(r) {
    ${unacknowledgedInputs(r).length ? `<div class="card warn"><p>Input delivery remains unknown. Inspect the pane before acknowledging this reminder. Acknowledging does not confirm delivery or resend the input.</p>${ackCardButton}</div>` : r.delivery_acknowledgements?.length ? '<p class="muted">Uncertain input reminder acknowledged by the owner. Delivery remains unknown; no input will be resent.</p>' : ''}
    ${r.trust_decision ? `<p class="muted">Trust decision: ${r.trust_decision.allow ? 'Trust folder' : 'Exit'} · ${r.trust_decision.outcome === 'delivery_unknown' ? 'Delivery unknown' : esc(r.trust_decision.outcome)}. An uncertain decision is never retried automatically.</p>` : ''}
    ${r.native_blocked && !r.trust_request_id ? '<p class="muted">This native request cannot be addressed safely in this CLI mode. Open the pane to respond.</p>' : ''}
-   ${qs.length ? `<h3>Questions ${qs.length}</h3><div id="questions">${questionCards(qs)}</div>` : ''}${openArtifactsSection(r)}
+   ${qs.length ? `<h3>Questions ${qs.length}</h3><div id="questions">${questionCards(qs)}</div>` : ''}${workSection(r)}${openArtifactsSection(r)}
    ${controlPanel(r, {buttons: resume.buttons + paneControl, note: resume.note})}${continuationPanel(r)}${ownerPromptPanel(r)}
    ${runFacts(r)}
    <details data-disclosure="run-launch:${esc(r.id)}"><summary>Launch settings and initial prompt</summary><section data-run-details="${esc(r.id)}">${savedRunDetails(r)}</section></details>

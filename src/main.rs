@@ -36,6 +36,11 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Print the branches and pull requests live agent runs are working on.
+    Work {
+        #[command(flatten)]
+        hub: ReadOptions,
+    },
     /// Diagnose dependencies, integrations, checkout and MCP/SSH connections.
     Doctor(drover::doctor::Options),
     /// Dispatch exactly one registered map ticket using effective launch defaults.
@@ -240,6 +245,12 @@ async fn main() -> Result<()> {
             let socket = drover::cli_launch::socket(hub.state_dir, hub.socket);
             let runs = cli_read::runs(&socket, all).await?;
             cli_read::present(&runs, hub.json, cli_read::runs_table, &runs.warnings)
+        }
+        Cmd::Work { hub } => {
+            use drover::cli_read;
+            let socket = drover::cli_launch::socket(hub.state_dir, hub.socket);
+            let work = cli_read::work(&socket).await?;
+            cli_read::present(&work, hub.json, cli_read::work_table, &work.warnings)
         }
         Cmd::Service { action } => {
             use drover::service::Action;

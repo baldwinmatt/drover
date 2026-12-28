@@ -155,6 +155,17 @@ pub enum Request {
         reference: String,
         sha: Option<String>,
     },
+    /// Check, claim or release a branch or pull request for one run.
+    Work {
+        run_id: String,
+        repository: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        pull_request: Option<u64>,
+        #[serde(default)]
+        intent: crate::work::WorkIntent,
+    },
     ReportArtifact {
         #[serde(default, rename = "type")]
         declared_type: Option<crate::artifacts::ArtifactType>,
@@ -713,9 +724,15 @@ pub enum Response {
         ok: bool,
         push_report: crate::provenance::PushReport,
     },
+    Work {
+        ok: bool,
+        work: super::work::WorkReport,
+    },
     Artifacts {
         ok: bool,
         artifact_data: crate::artifacts::ArtifactData,
+        #[serde(default)]
+        work: Vec<crate::work::WorkItem>,
         #[serde(default)]
         map_associations: crate::artifacts::ArtifactMapAssociations,
     },

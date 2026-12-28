@@ -31,11 +31,14 @@ Without `sort`, pages order by creation time descending, breaking ties by perman
 
 `drover queue` prints Needs you in the browser's order; `drover runs` prints every run with status, verification, host, workstream and age (`--all` adds archived ones). Both talk to a running hub over its socket, so neither needs a browser login or a port; pass `--state-dir` or `--socket` for a hub that is not the default. Run them on the hub machine, for example over SSH. With no hub they fail and say so; `drover recover` reads a ledger without one.
 
+`drover work` prints the branches and pull requests live runs have claimed or reported; see [coordination](coordination.md).
+
 **Trust boundary.** The socket is mode 0600: only the hub's user (and root) can connect. The socket also accepts every owner write, so these commands being read-only limits what they do, not what that user can do. They send the reads the browser polls with, so the hub records the same host observations it would for an open tab.
 
 `--json` prints one document with `version: 1`. Fields may be added within a version; a removed or renamed field, or a changed meaning, raises it. Question and answer text, recommendations, notes, agent report text, provider error text and tokens are never printed. Names, map and artifact titles, repository names and checkout-relative map paths are.
 
 - Queue: `{version, items, warnings}`. Each item has `id`, `kind`, `priority` (null for a host warning), `since_ms`, `project`, `workstream`, `run_id`, `run`, `question_id`, `host`, `subject`, `verification` and `stale`.
+- Work: `{version, items, warnings}`. Each item has `targets` (`{kind: "branch", repository, branch}` or `{kind: "pull_request", repository, number}`) and `runs`, each with `id`, `name`, `project`, `workstream`, `host`, `status` and `evidence` (`{kind, ms}`; kind is `claimed`, `pushed` or `reported_pull_request`).
 - Runs: `{version, runs, warnings}`. Each run has `id`, `name`, `cli`, `status`, `host`, `project`, `workstream`, `created_ms`, `verification`, `stale`, `archived` (the run or its workstream or project) and `archive_warnings` (the warning codes the owner overrode to archive it; a process may still be running).
 
 The queue rules are a second copy of the browser's (`src/ui/script-state.js` and `src/cli_read.rs`); change both, and extend `tests/fixtures/needs-you.json`.

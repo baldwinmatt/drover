@@ -268,6 +268,9 @@ pub struct PullObservation {
     pub state: String,
     pub author: String,
     pub head_sha: String,
+    /// The head branch, absent once its repository is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<PullHead>,
     pub requested_reviewers: BTreeSet<String>,
     pub changes_requested_reviews: BTreeSet<String>,
     pub failing_required_checks: BTreeSet<RequiredCheckIdentity>,
@@ -282,6 +285,12 @@ pub struct PullObservation {
     pub observable_required_checks: BTreeSet<RequiredCheckIdentity>,
     #[serde(default)]
     pub check_baseline: CheckBaseline,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullHead {
+    /// Differs from the PR's repository for a PR from a fork.
+    pub repository: String,
+    pub branch: String,
 }
 #[derive(Clone)]
 pub struct ProjectTarget {
@@ -678,6 +687,13 @@ impl GitHub {
             !sha.is_empty() && sha.chars().all(|c| c.is_ascii_alphanumeric()),
             "invalid PR head"
         );
+        let head = pr["head"]["ref"]
+            .as_str()
+            .zip(pr["head"]["repo"]["full_name"].as_str())
+            .map(|(branch, head_repository)| PullHead {
+                repository: head_repository.to_ascii_lowercase(),
+                branch: branch.to_string(),
+            });
         let reviews = self.pages(repository, &format!("{path}/reviews")).await?;
         let requested = pr["requested_reviewers"]
             .as_array()
@@ -774,6 +790,7 @@ impl GitHub {
                 state,
                 author,
                 head_sha: sha,
+                head,
                 requested_reviewers: requested,
                 changes_requested_reviews: changes,
                 approved_reviews: approvals,
@@ -1637,6 +1654,7 @@ mod tests {
         PullObservation {
             state: "open".into(),
             author: "owner".into(),
+            head: None,
             head_sha: "abcd".into(),
             requested_reviewers: if requested {
                 BTreeSet::from(["owner".into()])

@@ -245,7 +245,8 @@ impl Hub {
             | Request::WaitAnswer { run_id, .. }
             | Request::AckDelivery { run_id, .. }
             | Request::ReportArtifact { run_id, .. }
-            | Request::ReportPush { run_id, .. } => Some(run_id),
+            | Request::ReportPush { run_id, .. }
+            | Request::Work { run_id, .. } => Some(run_id),
             _ => None,
         };
         if let Some(id) = reporting_run {
@@ -694,6 +695,25 @@ impl Hub {
                     ok: true,
                     push_report,
                 },
+                Err(e) => err(e),
+            },
+            Request::Work {
+                run_id,
+                repository,
+                branch,
+                pull_request,
+                intent,
+            } => match self
+                .work(
+                    &run_id,
+                    &repository,
+                    branch.as_deref(),
+                    pull_request,
+                    intent,
+                )
+                .await
+            {
+                Ok(work) => Response::Work { ok: true, work },
                 Err(e) => err(e),
             },
             Request::ReportArtifact {
