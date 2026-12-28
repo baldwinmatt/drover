@@ -10,7 +10,7 @@ Keep `main` linear. Land work by rebase and fast-forward merge, or by cherry-pic
 
 ### Issue tracker
 
-Issues and maps live in local Markdown under `.scratch/`. See `docs/agents/issue-tracker.md`.
+Issues live on GitHub; wayfinder maps live in local Markdown under `.scratch/`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
