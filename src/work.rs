@@ -4,6 +4,9 @@
 //! artifact reports. A branch and an open pull request with that head are one
 //! target. Claims are advisory and stop nothing.
 //!
+//! A merged or closed pull request is nobody's work, and neither is what was
+//! said about its head branch before it ended.
+//!
 //! Only live runs count, so an empty answer means no live run has reported the
 //! target, not that nobody is working on it.
 
@@ -169,7 +172,34 @@ fn claimed_targets(claim: &WorkClaim, links: &[BTreeSet<Target>]) -> Vec<BTreeSe
     }
 }
 
-/// Every piece of evidence from a live run, with the targets it names.
+/// For each target that finished work took with it, the time up to which
+/// evidence about it no longer counts. A branch stays when Drover does not know
+/// when its pull request ended: later work on it could not be told apart.
+fn cutoffs(data: &StateData) -> BTreeMap<Target, u64> {
+    let mut cutoffs = BTreeMap::new();
+    for artifact in &data.artifact_data.artifacts {
+        let (Some(target), Some(pull)) = (pull_target(&artifact.identity), &artifact.github) else {
+            continue;
+        };
+        if pull.state == "open" {
+            continue;
+        }
+        cutoffs.insert(target, u64::MAX);
+        if let (Some(head), Some(closed_ms)) = (&pull.head, pull.closed_ms) {
+            let cutoff = cutoffs
+                .entry(Target::Branch {
+                    repository: head.repository.clone(),
+                    branch: head.branch.clone(),
+                })
+                .or_default();
+            *cutoff = closed_ms.max(*cutoff);
+        }
+    }
+    cutoffs
+}
+
+/// Every piece of evidence from a live run that still counts, with the targets
+/// it names.
 fn sightings<'a>(
     data: &'a StateData,
     links: &[BTreeSet<Target>],
@@ -236,7 +266,35 @@ fn sightings<'a>(
                 },
             ))
         });
-    claims.chain(pushes).chain(reports).collect()
+    let cutoffs = cutoffs(data);
+    claims
+        .chain(pushes)
+        .chain(reports)
+        .filter_map(|(mut targets, run, evidence)| {
+            targets.retain(|t| cutoffs.get(t).is_none_or(|&cutoff| evidence.ms > cutoff));
+            (!targets.is_empty()).then_some((targets, run, evidence))
+        })
+        .collect()
+}
+
+/// The asked pull requests that no longer count, each with how it ended.
+pub(crate) fn ended(data: &StateData, asked: &BTreeSet<Target>) -> Vec<String> {
+    data.artifact_data
+        .artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let target = pull_target(&artifact.identity).filter(|t| asked.contains(t))?;
+            let Target::PullRequest { repository, number } = target else {
+                return None;
+            };
+            let state = &artifact
+                .github
+                .as_ref()
+                .filter(|p| p.state != "open")?
+                .state;
+            Some(format!("{repository}#{number} is {state}"))
+        })
+        .collect()
 }
 
 /// Merge every group that shares a target with `targets` into it.

@@ -3876,12 +3876,14 @@ impl Store {
                             run_id == event.run_id,
                             "outbox operation belongs to another run"
                         );
-                        self.report_push(
+                        // A spoke clock ahead of the hub's cannot date it later than now.
+                        self.report_push_at(
                             &run_id,
                             &report_id,
                             &repository,
                             &reference,
                             sha.as_deref(),
+                            event.emitted_ms.min(now_ms()),
                         )
                         .map(|_| ())
                     }

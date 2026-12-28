@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::state::{now_ms, AgentKind};
-use crate::work::{targets, unlinked, Evidence, EvidenceKind, Target, WorkIntent, WorkRun};
+use crate::work::{ended, targets, unlinked, Evidence, EvidenceKind, Target, WorkIntent, WorkRun};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -65,10 +65,11 @@ impl Hub {
         intent: WorkIntent,
     ) -> Result<WorkReport> {
         let asked = targets(repository, branch, pull_request)?;
-        let (item, unlinked) = {
+        let (item, unlinked, ended) = {
             let mut store = self.store.lock().unwrap();
             let item = store.work(run_id, &asked, intent)?;
-            (item, unlinked(&store.data, &asked))
+            let ended = ended(&store.data, &asked);
+            (item, unlinked(&store.data, &asked), ended)
         };
         let claimed_by_you = item.runs.iter().any(|run| {
             run.run_id == run_id && run.evidence.iter().any(|e| e.kind == EvidenceKind::Claimed)
@@ -80,9 +81,13 @@ impl Hub {
         if others.is_empty() {
             notes.push(NOBODY.into());
         }
-        if unlinked {
+        // A finished pull request has no head link to offer.
+        if unlinked && ended.is_empty() {
             notes.push(UNLINKED.into());
         }
+        notes.extend(ended.into_iter().map(|pull| {
+            format!("{pull}, so it counts as nobody's work. Only what is reported on a branch after that shows.")
+        }));
         Ok(WorkReport {
             targets: item.targets.into_iter().collect(),
             claimed_by_you,

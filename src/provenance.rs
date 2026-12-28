@@ -72,6 +72,19 @@ impl Store {
         reference: &str,
         sha: Option<&str>,
     ) -> Result<PushReport> {
+        self.report_push_at(run_id, report_id, raw_repository, reference, sha, now_ms())
+    }
+    /// `reported_ms` is when the run reported, which for a relayed report is
+    /// before the hub hears of it.
+    pub(crate) fn report_push_at(
+        &mut self,
+        run_id: &str,
+        report_id: &str,
+        raw_repository: &str,
+        reference: &str,
+        sha: Option<&str>,
+        reported_ms: u64,
+    ) -> Result<PushReport> {
         let (repository, reference, sha) =
             validate_report(report_id, raw_repository, reference, sha)?;
         self.artifact_transaction(|s| {
@@ -83,7 +96,7 @@ impl Store {
             }
             let workstream=s.data.workstreams.iter().find(|w|w.id==run.workstream_id).context("unknown workstream")?;
             let evidence_artifacts=s.data.artifact_data.artifacts.iter().filter(|a|matches!(&a.identity,ArtifactIdentity::PullRequest {repository:repo,..} if repo==&repository) && a.github.as_ref().is_some_and(|p|sha.as_deref()==Some(p.head_sha.as_str()))).map(|a|a.id.clone()).collect();
-            let report=PushReport {id:format!("push_{}",crate::random_hex(12)),report_id:report_id.into(),run_id:run_id.into(),project_id:workstream.project_id.clone(),workstream_id:workstream.id.clone(),repository,reference,sha,reported_ms:now_ms(),evidence_artifacts};
+            let report=PushReport {id:format!("push_{}",crate::random_hex(12)),report_id:report_id.into(),run_id:run_id.into(),project_id:workstream.project_id.clone(),workstream_id:workstream.id.clone(),repository,reference,sha,reported_ms,evidence_artifacts};
             s.data.push_reports.push(report.clone());Ok(report)
         })
     }
@@ -110,6 +123,7 @@ mod tests {
                 title: "PR".into(),
                 observation: Ok(PullObservation {
                     state: "open".into(),
+                    closed_ms: None,
                     author: "owner".into(),
                     head_sha: sha.into(),
                     head: None,
