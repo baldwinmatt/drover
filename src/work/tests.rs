@@ -257,7 +257,7 @@ fn fixture_with_work_on_a_pull_request() -> Fixture {
 }
 
 #[test]
-fn a_finished_pull_request_takes_every_kind_of_evidence_and_its_branch_with_it() {
+fn an_ended_pull_request_takes_every_kind_of_evidence_and_its_branch_with_it() {
     for state in ["merged", "closed"] {
         let mut f = fixture_with_work_on_a_pull_request();
         f.store
@@ -273,7 +273,7 @@ fn a_finished_pull_request_takes_every_kind_of_evidence_and_its_branch_with_it()
         assert_eq!(f.store.data.push_reports.len(), 1);
         assert_eq!(f.store.data.artifact_data.reports.len(), 1);
         assert_eq!(
-            ended(&f.store.data, &pull(7)),
+            describe_ended(&f.store.data, &pull(7)),
             [format!("owner/repo#7 is {state}")]
         );
     }
@@ -282,7 +282,7 @@ fn a_finished_pull_request_takes_every_kind_of_evidence_and_its_branch_with_it()
 #[test]
 fn work_on_the_branch_after_the_end_shows_but_the_pull_request_stays_detached() {
     let mut f = fixture_with_work_on_a_pull_request();
-    // As if it had ended a minute ago, before anything said from here on.
+    // After the earlier evidence and before anything said from here on.
     let closed_ms = now_ms() + 1;
     observe(&mut f.store, 7, "merged", Some(closed_ms));
     std::thread::sleep(std::time::Duration::from_millis(5));

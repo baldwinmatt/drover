@@ -3876,7 +3876,9 @@ impl Store {
                             run_id == event.run_id,
                             "outbox operation belongs to another run"
                         );
-                        // A spoke clock ahead of the hub's cannot date it later than now.
+                        // Dated by the spoke, so a report delivered after a merge
+                        // is not taken for later work. A slow spoke clock can do
+                        // the opposite; a fast one cannot date it later than now.
                         self.report_push_at(
                             &run_id,
                             &report_id,
