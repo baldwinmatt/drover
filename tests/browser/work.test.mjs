@@ -15,7 +15,7 @@ assert(chrome,'no Chrome found');
 const binary=join(root,'target/debug/drover'),port=await freePort(),pause=ms=>new Promise(r=>setTimeout(r,ms));
 writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Project',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Stream',priority:'now'}],
  runs:[['author',1],['helper',2]].map(([id,created_ms])=>({id,workstream_id:'w',cli:'claude',cwd:'/tmp',status:'running',detail:'',herdr_session:'demo',created_ms,custom_name:id})),questions:[],
- waits:[{id:'wait_seeded',run_id:'helper',target:{kind:'run_finished',run_id:'author'},created_ms:1,deadline_ms:Date.now()+3600000}]}));
+ waits:[{id:'wait_seeded',run_id:'helper',target:{kind:'run_finished',run_id:'author'},created_ms:1,deadline_ms:Date.now()+3600000},{id:'wait_pr',run_id:'helper',target:{kind:'pull_request_checks',repository:'example/repo',pull_request:7},created_ms:1,deadline_ms:Date.now()+3600000}]}));
 let hub,browser;
 try {
  hub=spawn(binary,['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
@@ -55,6 +55,7 @@ try {
  await page.evaluate(()=>go('run:helper'));
  await page.waitForSelector('[data-wait]');
  assert.match(await page.$eval('[data-wait]',e=>e.textContent),/For author to finish/);
+ assert.match(await page.$eval('[data-wait="wait_pr"]',e=>e.textContent),/required checks on example\/repo#7/);
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({checks:['mcp-claim','cli-work','run-page','pr-card','waiting-on']}));
 } finally {

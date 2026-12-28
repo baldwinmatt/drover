@@ -181,7 +181,10 @@ const kindTag = r => `<span class="chip mono" data-agent-kind="${esc(r.agent_kin
 const waitChip = r => r.waits?.length ? ' <span class="chip" data-waiting>Waiting</span>' : '';
 function waitSection(r) {
  if(!r.waits?.length)return '';
- const on=w=>w.target.kind==='run_finished'?`For ${runReferenceLink(w.target.run_id)} to finish <span class="muted">· wakes at ${new Date(w.deadline_ms).toLocaleString()} at the latest</span>`:`Until ${new Date(w.deadline_ms).toLocaleString()}`;
+ const latest=w=>` <span class="muted">· wakes at ${new Date(w.deadline_ms).toLocaleString()} at the latest</span>`;
+ const on=w=>({run_finished:()=>`For ${runReferenceLink(w.target.run_id)} to finish`+latest(w),
+  pull_request_checks:()=>`For required checks on ${esc(w.target.repository)}#${w.target.pull_request}`+latest(w),
+  deadline:()=>`Until ${new Date(w.deadline_ms).toLocaleString()}`})[w.target.kind]();
  return `<h3>Waiting on</h3>${r.waits.map(w=>`<p data-wait="${esc(w.id)}">${on(w)}</p>`).join('')}`;
 }
 function kindSelect(key, value='none', inherit=false) {

@@ -141,3 +141,77 @@ fn a_run_that_reported_completion_while_waiting_has_not_finished() {
         .unwrap();
     assert!(wait_for(&mut store, &waiter, &other).waiting);
 }
+
+fn observed(state: &str, failing: &[&str], pending: &[&str], passed: &[&str]) -> PullObservation {
+    let checks = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| serde_json::json!({"context": name, "app_id": null}))
+            .collect::<Vec<_>>()
+    };
+    serde_json::from_value(serde_json::json!({
+        "state": state, "author": "a", "head_sha": "abc", "requested_reviewers": [],
+        "changes_requested_reviews": [], "required_checks_known": true,
+        "failing_required_checks": checks(failing),
+        "pending_required_checks": checks(pending),
+        "observable_required_checks": checks(&[passed, failing].concat()),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_pull_request_wait_needs_an_observed_pull_request_with_required_checks() {
+    let (_dir, mut store, waiter, _) = runs();
+    let target = WaitTarget::PullRequestChecks {
+        repository: "Example/Repo".into(),
+        pull_request: 7,
+    };
+    let register = |store: &mut Store| store.register_wait(&waiter, target.clone(), None, None);
+    assert!(register(&mut store).is_err());
+
+    let id = store
+        .ensure_artifact(
+            crate::artifacts::ArtifactReference::Url {
+                url: "https://github.com/example/repo/pull/7".into(),
+            },
+            None,
+            "PR",
+        )
+        .unwrap();
+    let project = store.data.projects[0].id.clone();
+    store
+        .attach_record(
+            &id,
+            crate::artifacts::AttachmentScope::Project(project),
+            "test",
+        )
+        .unwrap();
+    let artifact = &mut store.data.artifact_data.artifacts[0];
+    artifact.github = Some(observed("open", &[], &[], &[]));
+    assert!(register(&mut store).is_err(), "no required checks");
+    store.data.artifact_data.artifacts[0].github = Some(observed("open", &[], &["ci"], &[]));
+    assert!(register(&mut store).unwrap().waiting);
+
+    let polled = now_ms();
+    let poll = |pull| [("example/repo".to_string(), 7, pull)];
+    store
+        .settle_pull_waits(&poll(observed("open", &[], &[], &["ci"])), 0)
+        .unwrap();
+    store
+        .settle_pull_waits(&poll(observed("open", &[], &["ci"], &[])), polled)
+        .unwrap();
+    assert!(store.data.deliveries.is_empty());
+    for _ in 0..2 {
+        store
+            .settle_pull_waits(&poll(observed("open", &["ci"], &[], &[])), polled)
+            .unwrap();
+    }
+    assert_eq!(store.data.deliveries.len(), 1);
+    assert!(store.data.deliveries[0]
+        .content
+        .contains("example/repo#7 has a failed required check"));
+
+    store.data.artifact_data.artifacts[0].github = Some(observed("merged", &[], &[], &[]));
+    let merged = register(&mut store).unwrap();
+    assert!(!merged.waiting && merged.detail.contains("was merged"));
+}
