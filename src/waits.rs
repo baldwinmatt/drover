@@ -150,20 +150,18 @@ fn settled(pull: &PullObservation) -> Option<String> {
 /// to wait for.
 fn check_waitable(data: &StateData, repository: &str, number: u64) -> Result<Option<String>> {
     let artifacts = &data.artifact_data;
+    // A poll can also include a detached pull request, but not for any length
+    // of time a wait could rely on.
     let artifact = artifacts.artifacts.iter().find(|a| {
         matches!(&a.identity, ArtifactIdentity::PullRequest { repository: r, number: n }
             if r == repository && *n == number)
+            && artifacts
+                .attachments
+                .iter()
+                .any(|x| x.artifact_id == a.id && x.active)
     });
-    // A poll can also include a detached pull request, but not for any length
-    // of time a wait could rely on.
-    let attached = artifact.filter(|a| {
-        artifacts
-            .attachments
-            .iter()
-            .any(|x| x.artifact_id == a.id && x.active)
-    });
-    let pull = attached
-        .and_then(|a| a.github.as_ref())
+    let (artifact, pull) = artifact
+        .and_then(|a| Some((a, a.github.as_ref()?)))
         .context("Drover does not observe this pull request. Report its URL with drover_report_artifact, then try again in a minute")?;
     if let Some(ended) = ended(pull) {
         return Ok(Some(format!("{repository}#{number} {ended}")));
@@ -173,9 +171,7 @@ fn check_waitable(data: &StateData, repository: &str, number: u64) -> Result<Opt
         .iter()
         .any(|w| w.repository == repository && w.needs_owner(now_ms()));
     anyhow::ensure!(
-        !attached.is_some_and(|a| a.access.starts_with("GitHub "))
-            && !watch_broken
-            && pull.checks_readable(),
+        !artifact.access.starts_with("GitHub ") && !watch_broken && pull.checks_readable(),
         "Drover cannot read this pull request's required checks"
     );
     anyhow::ensure!(
