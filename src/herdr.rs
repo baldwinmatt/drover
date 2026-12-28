@@ -430,6 +430,54 @@ impl HerdrClient {
         Ok(processes.iter().any(|process| runs_cli(process, cli)))
     }
 
+    /// Type what the owner typed, only while `pane` still holds what
+    /// [`crate::verify::pane_identity`] named when its screen was shown, and
+    /// `cli` reads its terminal. It runs on the pane's own host because Herdr
+    /// cannot send on a condition, so the check and the send stay adjacent.
+    /// A `refused` or `uninspected` error means nothing was sent.
+    pub async fn type_into(
+        &self,
+        pane: &str,
+        cli: &str,
+        identity: &str,
+        text: &str,
+        keys: &[String],
+    ) -> Result<(), HerdrError> {
+        let uninspected = |e: HerdrError| HerdrError::new("uninspected", e.message);
+        let (panes, in_foreground) = tokio::join!(self.panes(), self.cli_in_foreground(pane, cli));
+        let panes = panes.map_err(uninspected)?;
+        let runs_cli = panes
+            .iter()
+            .any(|p| p.pane_id == pane && p.agent.as_deref() == Some(cli));
+        if !runs_cli || crate::verify::pane_identity(Some(pane), &panes) != identity {
+            return Err(HerdrError::new(
+                "refused",
+                "refused: the pane or conversation changed",
+            ));
+        }
+        if !in_foreground.map_err(uninspected)? {
+            return Err(HerdrError::new(
+                "refused",
+                "refused: the agent CLI is not in the pane's foreground",
+            ));
+        }
+        // Herdr's own message can echo its argv, which holds what was typed.
+        let unconfirmed = |e: HerdrError| {
+            HerdrError::new(
+                &e.kind,
+                "Herdr did not confirm the input; it may have been typed",
+            )
+        };
+        if !text.is_empty() {
+            self.send_text(pane, text).await.map_err(unconfirmed)?;
+        }
+        if !keys.is_empty() {
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            self.send_keys(pane, &keys).await.map_err(unconfirmed)?;
+        }
+        Ok(())
+    }
+
     /// Focus the agent in `pane` in the Herdr UI.
     pub async fn focus_pane(&self, pane: &str) -> Result<(), HerdrError> {
         self.exec(&["agent", "focus", pane], self.timeout)

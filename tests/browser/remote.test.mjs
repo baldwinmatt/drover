@@ -7,7 +7,7 @@ import {clickStable,setValue} from './actions.mjs';
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
 import { spawn } from 'node:child_process';
-import { existsSync, rmSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -41,10 +41,13 @@ const dir = mkdtempSync(join(tmpdir(), 'drover-remote-'));
 const spokeDir = join(dir, 'spoke'), hubDir = join(dir, 'hub');
 mkdirSync(spokeDir); mkdirSync(hubDir);
 const panes = join(dir, 'panes.json'), down = join(dir, 'ssh-down'), pids = join(dir, 'ssh-pids');
-writeFileSync(panes, JSON.stringify({ result: { panes: [{ pane_id: 'w1:p9', terminal_id: 'term_new', workspace_id: 'w1', tab_id: 'w1:t9', agent_status: 'idle', agent: 'claude', agent_session:'remote-chrome', cwd: '/work' }] } }));
+const snapshot = session => writeFileSync(panes, JSON.stringify({ result: { panes: [{ pane_id: 'w1:p9', terminal_id: 'term_new', workspace_id: 'w1', tab_id: 'w1:t9', agent_status: 'idle', agent: 'claude', agent_session: session, cwd: '/work' }] } }));
+snapshot('remote-chrome');
+const screen = join(dir, 'screen'), herdrCalls = join(dir, 'spoke-calls'), suspended = join(dir, 'suspended');
+writeFileSync(screen, '\x1b[31mremote-screen-marker\x1b[0m\n');
 const fakeHerdr = join(root, 'tests/fixtures/fake-herdr.sh');
 const spoke = spawn(bin, ['spoke', '--state-dir', spokeDir, '--herdr-session', 'demo', '--herdr-bin', fakeHerdr],
-  { stdio: 'ignore', env: { ...process.env, FAKE_HERDR_PANES: panes } });
+  { stdio: 'ignore', env: { ...process.env, FAKE_HERDR_PANES: panes, FAKE_HERDR_SCREEN: screen, FAKE_HERDR_LOG: herdrCalls, FAKE_HERDR_SUSPENDED: suspended } });
 const port = await freePort();
 const hub = spawn(bin, ['hub', '--state-dir', hubDir, '--herdr-session', 'demo', '--herdr-bin', fakeHerdr, '--listen', `127.0.0.1:${port}`,
   '--host', 'linux=fakehost', '--ssh-bin', join(root, 'tests/fixtures/fake-ssh.sh'), '--remote-drover', bin, '--spoke-socket', join(spokeDir, 'spoke.sock')],
@@ -98,6 +101,34 @@ try {
   const runId = await page.evaluate(() => sel.slice(4));
   await page.waitForSelector('#detail strong[data-status="running"]', { timeout: 15000 });
   await eventually(async () => assert.match(await page.$eval('#detail', e => e.innerText), /host linux/));
+  await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
+
+  // The pane view and typing reach the run's pane through the spoke, which checks it again itself.
+  const sends = () => readFileSync(herdrCalls, 'utf8').split('\ndemo ').filter(l => /^(pane send-text|agent send-keys) /.test(l)).map(l => l.trimEnd());
+  await clickStable(page, `[data-show-screen="${runId}"]`);
+  await page.waitForFunction(() => document.querySelector('#detail .screen')?.textContent.includes('remote-screen-marker'), { timeout: 15000 });
+  await clickStable(page, '[data-start-input]');
+  await page.waitForSelector('[data-screen-form]');
+  await page.type('[data-screen-form] textarea', 'typed-marker');
+  await clickStable(page, '[data-screen-form] [value="enter"]');
+  await eventually(async () => assert.deepEqual(sends(), ['pane send-text w1:p9 \x1b[200~typed-marker\x1b[201~', 'agent send-keys w1:p9 enter']));
+  writeFileSync(suspended, '');
+  await clickStable(page, '[data-screen-key="up"]');
+  await page.waitForFunction(() => /not in the pane's foreground/.test(document.querySelector('#detail .pane-screen')?.textContent), { timeout: 15000 });
+  unlinkSync(suspended);
+  await clickStable(page, '[data-start-input]');
+  await page.waitForSelector('[data-screen-form]');
+  snapshot('another-conversation');
+  await page.waitForFunction(() => /Input is off/.test(document.querySelector('#detail .pane-screen')?.textContent), { timeout: 15000 });
+  assert.equal(await page.$('[data-screen-form]'), null);
+  assert.equal(sends().length, 2, 'a refused or stopped input reaches no pane');
+  snapshot('remote-chrome');
+  await clickStable(page, '[data-hide-screen]');
+  for (const state of [hubDir, spokeDir]) {
+    for (const file of readdirSync(state, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())) {
+      assert.doesNotMatch(readFileSync(join(file.parentPath, file.name), 'utf8'), /typed-marker|remote-screen-marker/, `${file.name} holds screen or typed text`);
+    }
+  }
   await page.waitForSelector('#detail [data-verification="verified"]', { timeout: 15000 });
 
   // Cut the link: one warning with the number of affected runs; the run keeps its state, controls off.

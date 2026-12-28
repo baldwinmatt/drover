@@ -2,7 +2,7 @@
 // The one open screen. It and what is typed into it can hold secrets, so both
 // live only in memory.
 let screenView = null;
-const canViewScreen = r => (r.host || 'local') === 'local' && r.verification.state === 'verified';
+const canViewScreen = r => r.verification.state === 'verified';
 
 const ANSI_PALETTE = ['#1d1f27', '#e06c75', '#98c379', '#e5c07b', '#61afef', '#c678dd', '#56b6c2', '#c8ccd4', '#6b7280', '#ff8b92', '#b6e3a0', '#ffd68a', '#8cc8ff', '#e0a0f0', '#7fd8e0', '#ffffff'];
 function xtermColor(n) {

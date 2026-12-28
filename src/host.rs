@@ -32,6 +32,8 @@ const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
+/// Covers the spoke's checks and its sends, each bounded by the Herdr timeout.
+const PANE_INPUT_TIMEOUT: Duration = Duration::from_secs(25);
 /// Outlasts the spoke's own bounds on mkdir (5 s) and `git init` (10 s).
 const CREATE_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Opening a session waits for Markview to answer on the source host.
@@ -1674,6 +1676,59 @@ impl Herdr {
         }
     }
 
+    /// What `pane` shows now. A spoke that predates the pane view answers
+    /// `spoke_unsupported`, naming `read_screen`.
+    pub async fn read_screen(
+        &self,
+        pane: &str,
+        identity: RequestIdentity<'_>,
+    ) -> Result<String, HerdrError> {
+        match self {
+            Herdr::Local(c) => c.read_screen(pane).await,
+            Herdr::Remote(l) => {
+                let v = l
+                    .bound_call_as(
+                        SpokeRequest::ReadScreen { pane: pane.into() },
+                        &identity,
+                        CALL_TIMEOUT,
+                        false,
+                    )
+                    .await?;
+                serde_json::from_value(v).map_err(|e| bad("screen", e))
+            }
+        }
+    }
+
+    /// [`HerdrClient::type_into`] on the pane's host. Sent to a spoke at most
+    /// once: a lost reply leaves delivery uncertain.
+    pub async fn type_into(
+        &self,
+        pane: &str,
+        cli: &str,
+        screen_identity: &str,
+        text: &str,
+        keys: &[String],
+        identity: RequestIdentity<'_>,
+    ) -> Result<(), HerdrError> {
+        match self {
+            Herdr::Local(c) => c.type_into(pane, cli, screen_identity, text, keys).await,
+            Herdr::Remote(l) => l
+                .bound_call(
+                    SpokeRequest::PaneInput {
+                        pane: pane.into(),
+                        cli: cli.into(),
+                        identity: screen_identity.into(),
+                        text: text.into(),
+                        keys: keys.to_vec(),
+                    },
+                    &identity,
+                    PANE_INPUT_TIMEOUT,
+                )
+                .await
+                .map(|_| ()),
+        }
+    }
+
     pub async fn focus_pane(
         &self,
         pane: &str,
@@ -2599,6 +2654,92 @@ done
         assert!(error.message.contains("`rename_tab`"), "{}", error.message);
         assert!(error.message.contains("abc1234"), "{}", error.message);
         assert!(!error.message.contains("herdr-tab-rename"));
+    }
+
+    fn link_over(script: &std::path::Path) -> Arc<Link> {
+        let mut cfg = config();
+        cfg.ssh_bin = script.to_string_lossy().into_owned();
+        Link::new(cfg, None, None, Box::new(|_| Ok(())), Box::new(|_| Ok(())))
+    }
+
+    #[tokio::test]
+    async fn pane_input_whose_reply_is_lost_is_sent_once_and_reads_as_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        let received = dir.path().join("received");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+ case "$line" in
+  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo"}}}}' ;;
+  *) echo "$line" >> '{}'; exit 1 ;;
+ esac
+done
+"#,
+                crate::spoke::PROTOCOL,
+                received.display()
+            ),
+        );
+        let link = link_over(&script);
+        // Leaves a cached connection, which a mutating call must not retry on.
+        link.call(SpokeRequest::Hello, false, CALL_TIMEOUT)
+            .await
+            .unwrap();
+        let error = Herdr::Remote(link)
+            .type_into(
+                "w1:p1",
+                "claude",
+                "identity",
+                "y",
+                &[],
+                RequestIdentity {
+                    id: "run_1:pane-input",
+                    spoke: Some("s"),
+                    session: "demo",
+                    target: None,
+                },
+            )
+            .await
+            .expect_err("the reply never came");
+        assert_eq!(error.kind, "link_lost");
+        let lines = std::fs::read_to_string(&received).unwrap();
+        assert_eq!(lines.lines().count(), 1, "{lines}");
+    }
+
+    #[tokio::test]
+    async fn a_spoke_without_the_pane_view_gives_spoke_unsupported_naming_the_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        write_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+ case "$line" in
+  *'"op":"hello"'*) printf '%s\n' '{{"ok":true,"data":{{"protocol":{},"spoke_id":"s","herdr_session":"demo","build":"v0.1.1 · abc1234 · clean build"}}}}' ;;
+  *) printf '%s\n' '{{"ok":false,"error":{{"kind":"bad_request","message":"bad request: unknown variant `read_screen`, expected one of `hello`"}}}}' ;;
+ esac
+done
+"#,
+                crate::spoke::PROTOCOL
+            ),
+        );
+        let error = link_over(&script)
+            .call(
+                SpokeRequest::ReadScreen {
+                    pane: "w1:p1".into(),
+                },
+                false,
+                CALL_TIMEOUT,
+            )
+            .await
+            .expect_err("an older spoke cannot read a screen");
+        assert_eq!(error.kind, "spoke_unsupported");
+        assert!(error.message.contains("`read_screen`"), "{}", error.message);
+        assert!(error.message.contains("abc1234"), "{}", error.message);
+        assert!(error.message.contains("upgrade"), "{}", error.message);
     }
 
     #[tokio::test]
