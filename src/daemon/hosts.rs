@@ -416,6 +416,14 @@ impl Hub {
         let mut acks = Vec::new();
         let mut work_replies = Vec::new();
         for event in page.events {
+            // Replies share the acknowledgment's frame; the rest are answered
+            // on a later sync.
+            if matches!(event.payload, RemotePayload::Work { .. })
+                && serde_json::to_vec(&work_replies)
+                    .is_ok_and(|r| r.len() > crate::remote_mcp::SYNC_BYTES)
+            {
+                continue;
+            }
             let mut retired = false;
             let result =
                 {

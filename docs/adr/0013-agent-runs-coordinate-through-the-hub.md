@@ -33,7 +33,7 @@ Two runs acted on one pull request and the owner relayed between them by hand. T
 **Surface and hosts**
 
 - MCP tools `drover_work`, `drover_send_message`, `drover_wait` and `drover_cancel_wait`. No general discovery or search.
-- The hub alone owns claims, messages and waits. Spoke runs will send requests through the durable outbox and read the reply on a later sync; no reply means "unknown, hub unreachable", never "nobody". This is additive (ADR 0002).
+- The hub alone owns claims, messages and waits. Spoke runs send requests through the outbox and read the reply on a later sync; no reply means "unknown, hub unreachable", never "nobody". An unanswered `drover_work` request is withdrawn rather than applied late, when its evidence would be stale and its caller could not hear a refusal. This is additive (ADR 0002).
 
 ## Slices
 

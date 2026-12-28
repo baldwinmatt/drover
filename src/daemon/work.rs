@@ -4,6 +4,7 @@ use super::*;
 use crate::state::{now_ms, AgentKind};
 use crate::work::{targets, unlinked, Evidence, EvidenceKind, Target, WorkIntent, WorkRun};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,10 @@ pub struct EvidenceAge {
     pub age_seconds: u64,
 }
 
+/// Bounds how long a slow host delays the answer, which a spoke's sync carries.
+const PANES_WAIT: Duration = Duration::from_secs(3);
+/// A report is another run's prose, carried into this run's context.
+const STATUS_CHARS: usize = 500;
 const NOBODY: &str =
     "No other live run has reported this. That does not prove nobody is working on it.";
 const UNLINKED: &str = "Drover has not linked this to a pull request head branch, so work reported only under the other name is missing. Give both branch and pull_request.";
@@ -90,17 +95,22 @@ impl Hub {
         let found: Vec<(Run, Vec<Evidence>)> = found
             .filter_map(|work| Some((self.recorded_run(&work.run_id).ok()?, work.evidence)))
             .collect();
+        let deadline = tokio::time::Instant::now() + PANES_WAIT;
         let mut panes = BTreeMap::new();
         for (run, _) in &found {
             if !panes.contains_key(&run.host) {
-                panes.insert(run.host.clone(), self.host_panes(&run.host).await);
+                let listed = tokio::time::timeout_at(deadline, self.host_panes(&run.host))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                panes.insert(run.host.clone(), listed);
             }
         }
         let now = now_ms();
         found
             .into_iter()
             .map(|(run, evidence)| {
-                let state = self.agent_state(&run, &panes[&run.host]);
+                let state = self.agent_state(&run, panes[&run.host].as_deref());
                 let store = self.store.lock().unwrap();
                 let workstream = store
                     .data
@@ -122,7 +132,9 @@ impl Hub {
                         })
                         .collect(),
                     status_age_seconds: run.reported_ms.map(|ms| age_seconds(now, ms)),
-                    status: run.reported_status,
+                    status: run
+                        .reported_status
+                        .map(|status| status.chars().take(STATUS_CHARS).collect()),
                     run_id: run.id,
                     host: run.host,
                     cli: run.cli,
@@ -132,10 +144,10 @@ impl Hub {
             .collect()
     }
 
-    fn agent_state(&self, run: &Run, panes: &Result<Vec<Pane>, HerdrError>) -> String {
+    fn agent_state(&self, run: &Run, panes: Option<&[Pane]>) -> String {
         self.endpoint_for_run(run)
             .ok()
-            .zip(panes.as_ref().ok())
+            .zip(panes)
             .and_then(|(endpoint, panes)| {
                 matching_instance(run, panes, &endpoint.session())
                     .ok()?
