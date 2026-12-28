@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod lifecycle;
 pub mod log;
 pub mod mcp;
+pub mod messages;
 pub mod migrate;
 pub mod outcomes;
 pub mod paths;

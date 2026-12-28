@@ -955,6 +955,8 @@ pub struct StateData {
     /// Branches and PRs live runs have said they are working on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_claims: Vec<crate::work::WorkClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_messages: Vec<crate::messages::SentMessage>,
     #[serde(default)]
     pub artifact_data: crate::artifacts::ArtifactData,
     #[serde(default)]
@@ -1040,8 +1042,9 @@ pub const DELIVERY_OBSERVE_MS: u64 = 60_000;
 /// A submission never stays open longer than this, observed or not.
 pub const DELIVERY_CAP_MS: u64 = 600_000;
 
-/// Who authored a delivery. The set is closed: only `Owner` is ever created,
-/// and no owner endpoint can mint the others, which carry no owner authority.
+/// Who authored a delivery. `Owner` comes only from the owner endpoints and
+/// `Agent` only from another run's message; the latter, like the unused
+/// `Event` and `Handoff`, carries no owner authority.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryOrigin {
@@ -1074,6 +1077,9 @@ pub struct Delivery {
     pub request_id: String,
     pub run_id: String,
     pub origin: DeliveryOrigin,
+    /// The sending run of an `agent` message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_run: Option<String>,
     pub state: DeliveryState,
     pub content: String,
     /// SHA-256 of `salt` and the content. The salt stays in state, so a short
@@ -1105,6 +1111,20 @@ impl Delivery {
     }
 }
 
+/// What a run's queue is on: an attempt that has not settled, else the oldest
+/// queued owner prompt, else the oldest queued agent message.
+fn queue_head<'a>(deliveries: &'a [Delivery], run_id: &str) -> Option<&'a Delivery> {
+    let held = || {
+        deliveries
+            .iter()
+            .filter(|d| d.run_id == run_id && d.holds_queue())
+    };
+    held()
+        .find(|d| d.state != DeliveryState::Queued)
+        .or_else(|| held().find(|d| d.origin == DeliveryOrigin::Owner))
+        .or_else(|| held().next())
+}
+
 /// Why input to a run's pane has to wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputHold {
@@ -1114,7 +1134,7 @@ pub enum InputHold {
 impl InputHold {
     pub fn reason(self) -> &'static str {
         match self {
-            Self::OwnerPrompt => "An owner prompt is being delivered",
+            Self::OwnerPrompt => "A prompt is being delivered",
             Self::SavedAnswer => "A saved answer is being delivered",
         }
     }
@@ -1220,7 +1240,7 @@ fn prune_deliveries(data: &mut StateData) {
 }
 
 /// The size and character rules every owner prompt body obeys, new or edited.
-fn check_prompt_text(content: &str) -> Result<()> {
+pub(crate) fn check_prompt_text(content: &str) -> Result<()> {
     anyhow::ensure!(!content.trim().is_empty(), "The prompt is empty");
     anyhow::ensure!(
         content.len() <= DELIVERY_MAX_BYTES,
@@ -1523,6 +1543,7 @@ impl Store {
     pub(crate) fn save(&mut self) -> Result<()> {
         prune_deliveries(&mut self.data);
         crate::work::prune_claims(&mut self.data);
+        crate::messages::prune_sent(&mut self.data);
         let old_pending = self.data.ledger_outbox.clone();
         self.data
             .ledger_outbox
@@ -3768,7 +3789,7 @@ impl Store {
                 q.wake_outcome = Some(*outcome);
             }
             // Answered by the hub once the event is accepted.
-            RemotePayload::Work { .. } => {}
+            RemotePayload::Work { .. } | RemotePayload::Message { .. } => {}
             RemotePayload::Tool { request } => {
                 let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
                 // The report handler saves this transport receipt in the same state
@@ -3843,10 +3864,19 @@ impl Store {
 /// a crash leaves a record that says what may have happened.
 impl Store {
     pub fn deliveries_for(&self, run_id: &str) -> Vec<DeliveryView> {
+        self.delivery_views(|d| d.run_id == run_id)
+    }
+
+    /// The messages `run_id` sent, in their recipients' queues.
+    pub fn deliveries_from(&self, run_id: &str) -> Vec<DeliveryView> {
+        self.delivery_views(|d| d.from_run.as_deref() == Some(run_id))
+    }
+
+    fn delivery_views(&self, wanted: impl Fn(&Delivery) -> bool) -> Vec<DeliveryView> {
         self.data
             .deliveries
             .iter()
-            .filter(|d| d.run_id == run_id)
+            .filter(|d| wanted(d))
             .map(|d| {
                 let edit = self.data.delivery_edits.get(&d.request_id);
                 DeliveryView {
@@ -3937,7 +3967,11 @@ impl Store {
             .data
             .deliveries
             .iter()
-            .filter(|d| d.run_id == run_id && d.state == DeliveryState::Queued)
+            .filter(|d| {
+                d.run_id == run_id
+                    && d.origin == DeliveryOrigin::Owner
+                    && d.state == DeliveryState::Queued
+            })
             .count();
         anyhow::ensure!(
             queued < DELIVERY_QUEUE_CAP,
@@ -3949,6 +3983,7 @@ impl Store {
             request_id: request_id.into(),
             run_id: run_id.into(),
             origin: DeliveryOrigin::Owner,
+            from_run: None,
             state: DeliveryState::Queued,
             content: content.into(),
             content_hash: crate::sha256_hex(format!("{salt}\0{content}").as_bytes()),
@@ -4005,14 +4040,10 @@ impl Store {
                 .is_some_and(|typed| now.saturating_sub(*typed) < DELIVERY_SETTLE_MS)
     }
 
-    /// The first record that holds the run's queue, only while it is still
+    /// The record at the head of the run's queue, only while it is still
     /// `queued`: the prompt that is waiting its turn, whatever it waits for.
     pub fn waiting_head(&self, run_id: &str) -> Option<Delivery> {
-        self.data
-            .deliveries
-            .iter()
-            .filter(|d| d.run_id == run_id)
-            .find(|d| d.holds_queue())
+        queue_head(&self.data.deliveries, run_id)
             .filter(|head| head.state == DeliveryState::Queued)
             .cloned()
     }
@@ -4061,15 +4092,18 @@ impl Store {
             .get(request_id)
             .map_or(0, |e| e.hold_until_ms);
         self.with_deliveries(|all| {
-            let head = all
-                .iter_mut()
-                .filter(|d| d.run_id == run_id)
-                .find(|d| d.holds_queue())
-                .context("no queued prompt")?;
+            let first = queue_head(all, run_id)
+                .context("no queued prompt")?
+                .request_id
+                .clone();
             anyhow::ensure!(
-                head.request_id == request_id,
+                first == request_id,
                 "an earlier prompt is still ahead of this one"
             );
+            let head = all
+                .iter_mut()
+                .find(|d| d.request_id == first)
+                .context("no queued prompt")?;
             anyhow::ensure!(
                 head.state == DeliveryState::Queued,
                 "this prompt is already sending or needs review"
@@ -4404,8 +4438,8 @@ impl Store {
                 .find(|d| d.run_id == run_id && d.request_id == request_id)
                 .context("unknown prompt")?;
             anyhow::ensure!(
-                record.origin == DeliveryOrigin::Owner,
-                "Only owner prompts can be dropped here"
+                matches!(record.origin, DeliveryOrigin::Owner | DeliveryOrigin::Agent),
+                "Only owner prompts and agent messages can be dropped here"
             );
             match record.state {
                 DeliveryState::Queued => {
@@ -4830,6 +4864,7 @@ mod tests {
             request_id: id.into(),
             run_id: run.into(),
             origin: DeliveryOrigin::Owner,
+            from_run: None,
             state,
             content: "body".into(),
             content_hash: "h".into(),

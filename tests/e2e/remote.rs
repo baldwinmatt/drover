@@ -1009,6 +1009,13 @@ fn a_spoke_run_claims_work_through_the_hub_and_offline_is_unknown_not_nobody() {
         "{refused}"
     );
 
+    // The hub's refusal comes back to the sender.
+    let (error, refused) = mcp.tool(
+        "drover_send_message",
+        serde_json::json!({"run_id":"run_missing","text":"hi","request_id":"m1"}),
+    );
+    assert!(error && refused.contains("unknown recipient"), "{refused}");
+
     std::fs::write(&r.down, "").unwrap();
     cut_relays(&r.pids);
     wait_host(&r.hub, &r.cookie, "offline", |h| {

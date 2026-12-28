@@ -46,6 +46,9 @@ A structured request for owner input associated with an agent run. The run can r
 **Owner prompt**  
 A follow-up instruction the owner sends to an existing agent run. It waits in that run's queue until the run is idle, and only the owner can originate one.
 
+**Agent message**  
+A message one agent run sends to another. It waits in the same queue as owner prompts, behind them, and carries no owner authority.
+
 **Work claim**  
 A live run's advisory statement that it is working on a branch or pull request. It blocks nothing and ends when the run releases it, exits or is archived.
 

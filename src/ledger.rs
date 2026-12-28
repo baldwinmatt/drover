@@ -857,13 +857,23 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
         } else {
             ""
         };
-        // The owner is the actor only for what the owner did (queue, drop,
-        // dismiss); every other transition is the hub's.
-        let by_owner = matches!(state.as_str(), "queued" | "dropped") || d.dismissed_ms.is_some();
-        let actor = if by_owner { origin.as_str() } else { "hub" };
+        // Queueing is the author's act, dropping and dismissing the owner's;
+        // every other transition is the hub's.
+        let actor = if state == "dropped" || d.dismissed_ms.is_some() {
+            "owner"
+        } else if state == "queued" {
+            origin.as_str()
+        } else {
+            "hub"
+        };
+        let kind = if d.origin == crate::state::DeliveryOrigin::Agent {
+            "agent_message"
+        } else {
+            "owner_prompt"
+        };
         let mut e = event(
             new,
-            "owner_prompt",
+            kind,
             actor,
             EventContext {
                 ws: Some(&r.workstream_id),

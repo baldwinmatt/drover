@@ -71,8 +71,12 @@ pub enum SpokeRequest {
         /// The hub relays `drover_work`; additive, ADR 0002.
         #[serde(default)]
         relays_work: bool,
+        /// The hub relays `drover_send_message`; additive, ADR 0002.
         #[serde(default)]
-        work_replies: Vec<crate::remote_mcp::RemoteWorkReply>,
+        relays_messages: bool,
+        /// Answers to relayed calls of either kind.
+        #[serde(default)]
+        work_replies: Vec<crate::remote_mcp::RelayReply>,
     },
     PromptRun {
         request_id: String,
@@ -554,10 +558,11 @@ impl Spoke {
                 answers,
                 after,
                 relays_work,
+                relays_messages,
                 work_replies,
             } => SpokeReply::from(
                 self.remote_mcp
-                    .relay_work(relays_work, work_replies)
+                    .hub_relay(relays_work, relays_messages, work_replies)
                     .and_then(|()| self.remote_mcp.sync(&acks, &answers, after))
                     .map_err(Into::into),
             ),

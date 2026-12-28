@@ -624,6 +624,7 @@ mod tests {
             request_id: "unknown-1".into(),
             run_id: old.id.clone(),
             origin: crate::state::DeliveryOrigin::Owner,
+            from_run: None,
             state: crate::state::DeliveryState::Unknown,
             content: "body".into(),
             content_hash: "h".into(),

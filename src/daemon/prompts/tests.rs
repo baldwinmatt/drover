@@ -225,12 +225,11 @@ async fn a_failed_save_after_a_send_never_leaves_submitting_in_memory() {
 }
 
 #[tokio::test]
-async fn the_owner_endpoint_never_edits_or_drops_another_origins_record() {
+async fn the_owner_edits_no_other_origins_record_and_drops_only_an_agent_message() {
     let rig = PromptRig::new("working");
     rig.send("req-1", "x").await.unwrap();
     let mut store = rig.hub.store.lock().unwrap();
     for origin in [
-        crate::state::DeliveryOrigin::Agent,
         crate::state::DeliveryOrigin::Event,
         crate::state::DeliveryOrigin::Handoff,
     ] {
@@ -240,6 +239,10 @@ async fn the_owner_endpoint_never_edits_or_drops_another_origins_record() {
         assert_eq!(store.data.deliveries[0].content, "x");
         assert_eq!(store.data.deliveries[0].state, DeliveryState::Queued);
     }
+    store.data.deliveries[0].origin = crate::state::DeliveryOrigin::Agent;
+    assert!(store.edit_delivery(&rig.run, "req-1", "y").is_err());
+    let dropped = store.drop_delivery(&rig.run, "req-1").unwrap();
+    assert_eq!(dropped.state, DeliveryState::Dropped);
 }
 
 #[tokio::test]

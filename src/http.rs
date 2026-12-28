@@ -2085,7 +2085,7 @@ mod tests {
         );
         assert!(
             include_str!("../docs/run-controls.md").contains(&format!(
-                "At most {} prompts may be `queued` for a run",
+                "At most {} owner prompts may be `queued` for a run",
                 crate::state::DELIVERY_QUEUE_CAP
             )),
             "docs/run-controls.md queue limit vs DELIVERY_QUEUE_CAP"

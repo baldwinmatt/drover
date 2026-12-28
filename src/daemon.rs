@@ -55,6 +55,7 @@ mod launch;
 use launch::LaunchSelection;
 
 mod maps;
+mod messages;
 use maps::{run_map_archived, MapObservationLocks, SourceSweep};
 
 mod prompts;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::remote_mcp::{RemoteEvent, RemotePayload, RemoteWorkReply};
+use crate::remote_mcp::{RelayReply, RemoteEvent, RemotePayload};
 
 #[cfg(test)]
 mod tests;
@@ -414,13 +414,15 @@ impl Hub {
             }
         };
         let mut acks = Vec::new();
-        let mut work_replies = Vec::new();
+        let mut replies = Vec::new();
         let mut reply_bytes = 0;
         for event in page.events {
             // Replies share the acknowledgment's frame; the rest are answered
             // on a later sync.
-            if matches!(event.payload, RemotePayload::Work { .. })
-                && reply_bytes > crate::remote_mcp::SYNC_BYTES
+            if matches!(
+                event.payload,
+                RemotePayload::Work { .. } | RemotePayload::Message { .. }
+            ) && reply_bytes > crate::remote_mcp::SYNC_BYTES
             {
                 continue;
             }
@@ -446,9 +448,9 @@ impl Hub {
             match result {
                 Ok(()) => {
                     if !retired {
-                        if let Some(reply) = self.answer_remote_work(&event).await {
+                        if let Some(reply) = self.answer_relayed(&event).await {
                             reply_bytes += serde_json::to_vec(&reply).map_or(0, |r| r.len());
-                            work_replies.push(reply);
+                            replies.push(reply);
                         }
                     }
                     acks.push(event.id);
@@ -470,9 +472,9 @@ impl Hub {
         }
         if !acks.is_empty() {
             // A lost reply leaves the events unacknowledged, so they are
-            // answered again; claiming and releasing twice is harmless.
+            // answered again; claims, releases and message IDs are idempotent.
             if let Err(e) = link
-                .sync_agents(&identity, acks, Vec::new(), work_replies, after)
+                .sync_agents(&identity, acks, Vec::new(), replies, after)
                 .await
             {
                 eprintln!(
@@ -483,31 +485,49 @@ impl Hub {
         }
     }
 
-    /// The reply to an accepted event, when it is a `drover_work` call.
-    async fn answer_remote_work(&self, event: &RemoteEvent) -> Option<RemoteWorkReply> {
-        let RemotePayload::Work {
-            request_id,
-            repository,
-            branch,
-            pull_request,
-            intent,
-        } = &event.payload
-        else {
-            return None;
-        };
-        let outcome = self
-            .work(
-                &event.run_id,
+    /// The reply to an accepted event, when it is a relayed call.
+    async fn answer_relayed(&self, event: &RemoteEvent) -> Option<RelayReply> {
+        let (request_id, outcome) = match &event.payload {
+            RemotePayload::Work {
+                request_id,
                 repository,
-                branch.as_deref(),
-                *pull_request,
-                *intent,
-            )
-            .await
-            .map_err(|error| format!("{error:#}"));
-        Some(RemoteWorkReply {
+                branch,
+                pull_request,
+                intent,
+            } => {
+                let report = self
+                    .work(
+                        &event.run_id,
+                        repository,
+                        branch.as_deref(),
+                        *pull_request,
+                        *intent,
+                    )
+                    .await;
+                (
+                    request_id,
+                    report.and_then(|r| Ok(serde_json::to_value(r)?)),
+                )
+            }
+            RemotePayload::Message {
+                request_id,
+                to_run,
+                message_id,
+                text,
+            } => {
+                let receipt = self
+                    .send_message(&event.run_id, to_run, message_id, text)
+                    .await;
+                (
+                    request_id,
+                    receipt.and_then(|r| Ok(serde_json::to_value(r)?)),
+                )
+            }
+            _ => return None,
+        };
+        Some(RelayReply {
             request_id: request_id.clone(),
-            outcome,
+            outcome: outcome.map_err(|error| format!("{error:#}")),
         })
     }
 
