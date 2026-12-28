@@ -89,6 +89,16 @@ pub struct RemoteAnswer {
     #[serde(default)]
     pub shared_note: Option<String>,
 }
+impl RemotePayload {
+    /// The ID a relayed call waits on; `None` for what the hub only records.
+    pub(crate) fn relay_id(&self) -> Option<&str> {
+        match self {
+            Self::Work { request_id, .. } | Self::Message { request_id, .. } => Some(request_id),
+            _ => None,
+        }
+    }
+}
+
 /// The hub's answer to one relayed call: a `drover_work` report or a message
 /// receipt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,12 +382,7 @@ fn record_answer_conflict(dir: &Path, record: AnswerConflict) {
     }
 }
 fn drop_relayed_events(d: &mut Data) -> Result<()> {
-    d.outbox.retain(|e| {
-        !matches!(
-            e.payload,
-            RemotePayload::Work { .. } | RemotePayload::Message { .. }
-        )
-    });
+    d.outbox.retain(|e| e.payload.relay_id().is_none());
     Ok(())
 }
 fn event(d: &mut Data, run: &str, payload: RemotePayload) {
@@ -453,11 +458,7 @@ impl Drop for RelayCall<'_> {
     fn drop(&mut self) {
         self.mcp.relay_calls.lock().unwrap().remove(&self.id);
         let withdrawn = self.mcp.store.lock().unwrap().edit(|d| {
-            d.outbox.retain(|e| {
-                !matches!(&e.payload,
-                    RemotePayload::Work { request_id, .. }
-                    | RemotePayload::Message { request_id, .. } if *request_id == self.id)
-            });
+            d.outbox.retain(|e| e.payload.relay_id() != Some(&self.id));
             Ok(())
         });
         if let Err(error) = withdrawn {

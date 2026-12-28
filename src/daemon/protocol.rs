@@ -155,13 +155,14 @@ pub enum Request {
         reference: String,
         sha: Option<String>,
     },
-    /// Check, claim or release a branch or pull request for one run.
+    /// Queue a message from `run_id` for the run `to_run`.
     SendMessage {
         run_id: String,
         to_run: String,
         request_id: String,
         text: String,
     },
+    /// Check, claim or release a branch or pull request for one run.
     Work {
         run_id: String,
         repository: String,
