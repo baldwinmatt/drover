@@ -134,7 +134,7 @@ fn settled(pull: &PullObservation) -> Option<String> {
     if let Some(ended) = ended(pull) {
         return Some(ended.into());
     }
-    if !pull.required_checks_known || pull.check_access_error {
+    if !pull.checks_readable() {
         return None;
     }
     let head: String = pull.head_sha.chars().take(12).collect();
@@ -148,29 +148,34 @@ fn settled(pull: &PullObservation) -> Option<String> {
 
 /// Refuse a pull request Drover cannot watch; `Some` when there is nothing left
 /// to wait for.
-fn observable(data: &StateData, repository: &str, number: u64) -> Result<Option<String>> {
+fn check_waitable(data: &StateData, repository: &str, number: u64) -> Result<Option<String>> {
     let artifacts = &data.artifact_data;
     let artifact = artifacts.artifacts.iter().find(|a| {
         matches!(&a.identity, ArtifactIdentity::PullRequest { repository: r, number: n }
             if r == repository && *n == number)
     });
-    // Only an attached pull request is still polled.
-    let polled = artifact.filter(|a| {
+    // A poll can also include a detached pull request, but not for any length
+    // of time a wait could rely on.
+    let attached = artifact.filter(|a| {
         artifacts
             .attachments
             .iter()
             .any(|x| x.artifact_id == a.id && x.active)
     });
-    let pull = polled
+    let pull = attached
         .and_then(|a| a.github.as_ref())
         .context("Drover does not observe this pull request. Report its URL with drover_report_artifact, then try again in a minute")?;
     if let Some(ended) = ended(pull) {
         return Ok(Some(format!("{repository}#{number} {ended}")));
     }
+    let watch_broken = artifacts
+        .watches
+        .iter()
+        .any(|w| w.repository == repository && w.needs_owner(now_ms()));
     anyhow::ensure!(
-        !polled.is_some_and(|a| a.access.starts_with("GitHub "))
-            && pull.required_checks_known
-            && !pull.check_access_error,
+        !attached.is_some_and(|a| a.access.starts_with("GitHub "))
+            && !watch_broken
+            && pull.checks_readable(),
         "Drover cannot read this pull request's required checks"
     );
     anyhow::ensure!(
@@ -281,7 +286,7 @@ impl Store {
                 pull_request,
             } => {
                 *repository = normalized_repository(repository)?;
-                observable(&self.data, repository, *pull_request)?
+                check_waitable(&self.data, repository, *pull_request)?
             }
             WaitTarget::RunFinished { run_id: other } => {
                 anyhow::ensure!(other != run_id, "a run cannot wait for itself");
