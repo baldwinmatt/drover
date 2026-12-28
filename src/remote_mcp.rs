@@ -7,7 +7,7 @@ use crate::work::WorkIntent;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -470,6 +470,8 @@ pub struct RemoteMcp {
     answered: tokio::sync::Notify,
     waits: Mutex<BTreeMap<String, usize>>,
     input: tokio::sync::Mutex<()>,
+    /// When the spoke last typed a prompt or wake into each pane.
+    typed: Mutex<HashMap<String, std::time::Instant>>,
     /// What the hub that last synced relays.
     hub_relays: Mutex<HubRelays>,
     /// Relayed calls still waiting, by request ID.
@@ -525,6 +527,7 @@ impl RemoteMcp {
             relay_calls: Mutex::default(),
             waits: Mutex::default(),
             input: tokio::sync::Mutex::new(()),
+            typed: Default::default(),
         })
     }
     /// The unconfirmed-durability warning, if the last state save landed but
@@ -1309,19 +1312,52 @@ impl RemoteMcp {
         }
         // Herdr's own message can echo its argv, which holds the prompt, and the
         // spoke journals this error. Keep the kind and drop the text.
-        self.herdr
-            .prompt(pane, prompt)
-            .await
-            .map_err(|e| HerdrError {
-                message: match e.kind.as_str() {
-                    "not_installed" => "Herdr is not installed on the host",
-                    "timeout" => "Herdr did not answer in time; the prompt may have been typed",
-                    "signal" => "Herdr was killed; the prompt may have been typed",
-                    _ => "Herdr did not confirm the prompt; it may have been typed",
-                }
-                .into(),
-                kind: e.kind,
-            })
+        let sent = self.herdr.prompt(pane, prompt).await;
+        self.note_typed(pane);
+        sent.map_err(|e| HerdrError {
+            message: match e.kind.as_str() {
+                "not_installed" => "Herdr is not installed on the host",
+                "timeout" => "Herdr did not answer in time; the prompt may have been typed",
+                "signal" => "Herdr was killed; the prompt may have been typed",
+                _ => "Herdr did not confirm the prompt; it may have been typed",
+            }
+            .into(),
+            kind: e.kind,
+        })
+    }
+
+    fn note_typed(&self, pane: &str) {
+        self.typed
+            .lock()
+            .unwrap()
+            .insert(pane.into(), std::time::Instant::now());
+    }
+
+    /// The owner's own typing from the pane view. It never lands behind a
+    /// prompt or wake that was being typed into the same pane when it arrived.
+    pub async fn pane_input(
+        &self,
+        pane: &str,
+        cli: &str,
+        identity: &str,
+        text: &str,
+        keys: &[String],
+    ) -> Result<(), HerdrError> {
+        let arrived = std::time::Instant::now();
+        let _guard = self.input.lock().await;
+        if self
+            .typed
+            .lock()
+            .unwrap()
+            .get(pane)
+            .is_some_and(|at| *at > arrived)
+        {
+            return Err(HerdrError {
+                kind: "refused".into(),
+                message: "refused: Drover was typing into the pane; try again".into(),
+            });
+        }
+        self.herdr.type_into(pane, cli, identity, text, keys).await
     }
 
     async fn wake(&self) {
@@ -1400,7 +1436,9 @@ impl RemoteMcp {
                 continue;
             }
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
-            let outcome = if self.herdr.prompt(&live.pane_id, &prompt).await.is_ok() {
+            let sent = self.herdr.prompt(&live.pane_id, &prompt).await;
+            self.note_typed(&live.pane_id);
+            let outcome = if sent.is_ok() {
                 InputOutcome::Submitted
             } else {
                 InputOutcome::DeliveryUnknown
@@ -2004,6 +2042,33 @@ mod tests {
         assert_eq!(in_memory, Some(InputOutcome::Submitted));
         let on_disk = Durable::open(dir.path().join("agent-state.json")).unwrap();
         assert_eq!(on_disk.data.questions[0].wake_outcome, in_memory);
+    }
+
+    #[tokio::test]
+    async fn input_waiting_behind_typing_into_the_same_pane_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = Arc::new(
+            RemoteMcp::open(
+                dir.path(),
+                &dir.path().join("s.sock"),
+                HerdrClient::new("herdr-unused", "none"),
+            )
+            .unwrap(),
+        );
+        let typing = mcp.input.lock().await;
+        let waiting = tokio::spawn({
+            let mcp = mcp.clone();
+            async move {
+                mcp.pane_input("w1:p1", "claude", "identity", "y", &[])
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        mcp.note_typed("w1:p1");
+        drop(typing);
+        let error = waiting.await.unwrap().unwrap_err();
+        assert_eq!(error.kind, "refused");
+        assert!(error.message.contains("typing"), "{error:?}");
     }
 
     #[tokio::test]

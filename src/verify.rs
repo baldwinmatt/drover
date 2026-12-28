@@ -84,6 +84,18 @@ pub fn verify(run: &Run, panes: &[Pane], server_session: &str) -> Verification {
     }
 }
 
+/// What a pane holds now: pane, terminal and conversation. The live conversation
+/// counts even when the run recorded none, or has since adopted it.
+pub fn pane_identity(pane_id: Option<&str>, panes: &[Pane]) -> String {
+    let live = panes.iter().find(|p| Some(p.pane_id.as_str()) == pane_id);
+    serde_json::json!([
+        pane_id,
+        live.and_then(|p| p.terminal_id.as_deref()),
+        live.and_then(|p| p.agent_session.as_deref()),
+    ])
+    .to_string()
+}
+
 /// A shell observation is bound to the recorded execution endpoint and terminal,
 /// and never substitutes for missing or replaced conversation identity.
 pub fn cli_absent_in_recorded_terminal(run: &Run, panes: &[Pane], session: &str) -> bool {

@@ -521,15 +521,13 @@ impl Hub {
     /// conversation, is never shown.
     pub(super) async fn read_screen(&self, run_id: &str) -> Result<(String, String)> {
         let run = self.recorded_run(run_id)?;
-        if run.host != LOCAL_HOST {
-            anyhow::bail!("viewing a remote pane is not supported yet");
-        }
         let identity = self.verified_identity(&run).await?;
+        let pane = run.pane_id.as_deref().unwrap_or_default();
         let screen = self
-            .herdr
-            .read_screen(run.pane_id.as_deref().unwrap_or_default())
+            .endpoint_for_run(&run)?
+            .read_screen(pane, pane_request(&run, &format!("{}:screen", run.id)))
             .await
-            .map_err(|e| anyhow::anyhow!("Herdr could not read the pane: {}", e.message))?;
+            .map_err(|e| pane_error("Herdr could not read the pane", &run, e))?;
         // The read names only a pane, whose occupant can change under it.
         anyhow::ensure!(
             self.verified_identity(&run).await? == identity,
@@ -539,8 +537,9 @@ impl Hub {
         Ok((screen, identity))
     }
 
-    /// Type what the owner typed in the pane view. Herdr cannot send on a
-    /// condition, so the pane is verified immediately before the send.
+    /// Type what the owner typed in the pane view. The pane is verified against
+    /// the run's record here, and again on its own host immediately before the
+    /// send ([`crate::herdr::HerdrClient::type_into`]).
     pub(super) async fn send_pane_input(
         &self,
         run_id: &str,
@@ -557,9 +556,6 @@ impl Hub {
         self.require_no_delivery(run_id)?;
         let _guard = self.interactions.lock().await;
         let run = self.recorded_run(run_id)?;
-        if run.host != LOCAL_HOST {
-            anyhow::bail!("typing into a remote pane is not supported yet");
-        }
         anyhow::ensure!(
             run.archived_ms.is_none() && run.exited_ms.is_none(),
             "refused: the run is archived or its agent exited ({})",
@@ -569,40 +565,24 @@ impl Hub {
         // Not `verify_now`: it may restore an agent Herdr no longer reports,
         // which is enough to show a pane but not to type into one.
         let pane = run.pane_id.as_deref().unwrap_or_default();
-        let (panes, in_foreground) = tokio::join!(
-            self.host_panes(&run.host),
-            self.herdr.cli_in_foreground(pane, &run.cli)
-        );
-        let panes = panes.map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
+        let panes = self
+            .host_panes(&run.host)
+            .await
+            .map_err(|e| anyhow::anyhow!("Herdr unavailable: {}", e.message))?;
         let endpoint = self.endpoint_for_run(&run)?;
         ensure_verified(&run, &verify(&run, &panes, &endpoint.session()))?;
-        anyhow::ensure!(
-            pane_identity(&run, &panes) == identity,
-            "refused: the pane or conversation changed ({})",
-            run.id
-        );
-        let in_foreground = in_foreground
-            .map_err(|e| anyhow::anyhow!("Herdr could not inspect the pane: {}", e.message))?;
-        anyhow::ensure!(
-            in_foreground,
-            "refused: the agent CLI is not in the pane's foreground ({})",
-            run.id
-        );
         self.validate_recorded_endpoint(&self.store.lock().unwrap().data, &run)?;
-        if !text.is_empty() {
-            self.herdr
-                .send_text(pane, text)
-                .await
-                .map_err(|e| anyhow::anyhow!("Herdr could not send the text: {}", e.message))?;
-        }
-        if !keys.is_empty() {
-            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            self.herdr
-                .send_keys(pane, &keys)
-                .await
-                .map_err(|e| anyhow::anyhow!("Herdr could not send the keys: {}", e.message))?;
-        }
-        Ok(())
+        endpoint
+            .type_into(
+                pane,
+                &run.cli,
+                identity,
+                text,
+                keys,
+                pane_request(&run, &format!("{}:pane-input", run.id)),
+            )
+            .await
+            .map_err(|e| pane_error("Could not type into the pane", &run, e))
     }
 
     fn require_no_delivery(&self, run_id: &str) -> Result<()> {
@@ -615,7 +595,7 @@ impl Hub {
     async fn verified_identity(&self, run: &Run) -> Result<String> {
         let (verification, panes) = self.verify_now(run).await?;
         ensure_verified(run, &verification)?;
-        Ok(pane_identity(run, &panes))
+        Ok(crate::verify::pane_identity(run.pane_id.as_deref(), &panes))
     }
 
     /// The run checked against a fresh snapshot of its host.
@@ -640,16 +620,21 @@ fn ensure_verified(run: &Run, verification: &Verification) -> Result<()> {
     Ok(())
 }
 
-/// What the run's pane holds now: pane, terminal and conversation. The live
-/// conversation counts even when the run recorded none, or has since adopted it.
-fn pane_identity(run: &Run, panes: &[Pane]) -> String {
-    let live = panes
-        .iter()
-        .find(|p| Some(&p.pane_id) == run.pane_id.as_ref());
-    serde_json::json!([
-        run.pane_id,
-        live.and_then(|p| p.terminal_id.as_deref()),
-        live.and_then(|p| p.agent_session.as_deref()),
-    ])
-    .to_string()
+fn pane_request<'a>(run: &'a Run, id: &'a str) -> crate::host::RequestIdentity<'a> {
+    crate::host::RequestIdentity {
+        id,
+        spoke: run.spoke_id.as_deref(),
+        session: &run.herdr_session,
+        target: run.herdr_target.as_ref(),
+    }
+}
+
+/// The page shows a refusal and an older spoke's reason as they are; anything
+/// else says what failed.
+fn pane_error(what: &str, run: &Run, error: HerdrError) -> anyhow::Error {
+    match error.kind.as_str() {
+        "refused" => anyhow::anyhow!("{} ({})", error.message, run.id),
+        "spoke_unsupported" => anyhow::anyhow!("{}", error.message),
+        _ => anyhow::anyhow!("{what}: {}", error.message),
+    }
 }

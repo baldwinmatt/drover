@@ -37,7 +37,11 @@ pub const CAPABILITIES: &[&str] = &[
     "herdr-workspaces",
     "herdr-tab-rename",
     "create-directory",
+    "pane-view",
 ];
+/// The largest screen, as it travels, that the spoke sends: a longer reply
+/// would exceed the hub's frame limit and drop the link.
+const MAX_SCREEN_REPLY: usize = 768 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -122,6 +126,21 @@ pub enum SpokeRequest {
     },
     ReadAgent {
         pane: String,
+    },
+    /// What a pane shows, with its colours (capability `pane-view`; additive,
+    /// ADR 0002). Neither the screen nor [`Self::PaneInput`] is journaled.
+    ReadScreen {
+        pane: String,
+    },
+    /// Type into a pane that still matches what the owner saw.
+    PaneInput {
+        pane: String,
+        cli: String,
+        identity: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        keys: Vec<String>,
     },
     FocusPane {
         pane: String,
@@ -676,6 +695,23 @@ impl Spoke {
             SpokeRequest::ReadAgent { pane } => {
                 SpokeReply::from(self.herdr.read_agent(&pane).await)
             }
+            SpokeRequest::ReadScreen { pane } => SpokeReply::from(
+                self.herdr
+                    .read_screen(&pane)
+                    .await
+                    .and_then(sendable_screen),
+            ),
+            SpokeRequest::PaneInput {
+                pane,
+                cli,
+                identity,
+                text,
+                keys,
+            } => SpokeReply::from(
+                self.remote_mcp
+                    .pane_input(&pane, &cli, &identity, &text, &keys)
+                    .await,
+            ),
             SpokeRequest::FocusPane { pane } => {
                 SpokeReply::from(self.herdr.focus_pane(&pane).await)
             }
@@ -780,6 +816,17 @@ impl Spoke {
     }
 }
 
+fn sendable_screen(screen: String) -> Result<String, HerdrError> {
+    // Colour escapes grow sixfold in JSON, so measure what will be sent.
+    if serde_json::to_string(&screen).map_or(true, |sent| sent.len() > MAX_SCREEN_REPLY) {
+        return Err(HerdrError {
+            kind: "screen_too_large".into(),
+            message: "this pane's screen is too large to show from a remote host".into(),
+        });
+    }
+    Ok(screen)
+}
+
 fn bad_markview(why: &str) -> SpokeReply {
     SpokeReply::err(HerdrError {
         kind: "bad_request".into(),
@@ -844,6 +891,8 @@ impl SpokeRequest {
             Self::CreateWorkspace { .. } => "create_workspace",
             Self::StartAgent { .. } => "start_agent",
             Self::ReadAgent { .. } => "read_agent",
+            Self::ReadScreen { .. } => "read_screen",
+            Self::PaneInput { .. } => "pane_input",
             Self::FocusPane { .. } => "focus_pane",
             Self::RenameTab { .. } => "rename_tab",
             Self::Outcome { .. } => "outcome",
@@ -1079,7 +1128,8 @@ mod tests {
                 "markview-sessions",
                 "herdr-workspaces",
                 "herdr-tab-rename",
-                "create-directory"
+                "create-directory",
+                "pane-view"
             ])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);
@@ -1242,6 +1292,52 @@ mod tests {
             Outcome::Done(Err(e)) => assert_eq!(e.kind, "unknown_run"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_screen_too_large_for_one_reply_is_refused_instead_of_dropping_the_link() {
+        assert_eq!(sendable_screen("ok".into()).unwrap(), "ok");
+        // Well under the cap as text, over it once each escape is written as JSON.
+        let colored = "\x1b".repeat(MAX_SCREEN_REPLY / 4);
+        assert_eq!(
+            sendable_screen(colored).unwrap_err().kind,
+            "screen_too_large"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_text_is_never_journaled_or_echoed_by_a_failed_send() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("herdr");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$3 $4" in
+  "api snapshot") echo '{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_a","agent":"claude"}]}}' ;;
+  "pane process-info") echo '{"result":{"process_info":{"foreground_processes":[{"name":"claude"}]}}}' ;;
+  *) echo "failed: $*" >&2; exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spoke =
+            Spoke::open(dir.path(), HerdrClient::new(bin.to_str().unwrap(), "demo")).unwrap();
+        let marker = "typed-secret";
+        let reply = spoke
+            .handle(SpokeRequest::PaneInput {
+                pane: "w1:p1".into(),
+                cli: "claude".into(),
+                identity: r#"["w1:p1","term_a",null]"#.into(),
+                text: marker.into(),
+                keys: vec![],
+            })
+            .await;
+        let error = reply.error.unwrap();
+        assert!(error.message.contains("may have been typed"), "{error:?}");
+        assert!(!error.message.contains(marker), "{error:?}");
+        assert!(!dir.path().join("journal.json").exists());
     }
 
     #[tokio::test]

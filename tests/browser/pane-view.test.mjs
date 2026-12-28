@@ -34,7 +34,7 @@ try {
  await page.goto(base);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());await page.waitForSelector('#project-name');
  const read=id=>page.evaluate(async id=>{const r=await fetch('/api/runs/'+id+'/screen');return {status:r.status,cache:r.headers.get('cache-control'),...await r.json()};},id);
  const live=await read('live');assert.equal(live.status,200);assert.equal(live.cache,'no-store');assert(live.screen.includes('picked'));
- for(const [id,reason] of [['replaced','no longer runs this agent CLI'],['remote','remote pane']]) {const refused=await read(id);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);assert.equal(refused.screen,undefined);}
+ for(const [id,reason] of [['replaced','no longer runs this agent CLI'],['remote','unknown host']]) {const refused=await read(id);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);assert.equal(refused.screen,undefined);}
  const reads=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(l=>l.includes('pane read')).length:0;
  assert.equal(reads(),1,'only the verified run reaches Herdr');
 
@@ -77,7 +77,7 @@ try {
  assert.equal((await fetch(base+'/api/runs/live/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({identity,text:'x'})})).status,401,'typing needs a session');
  assert.equal((await input('live',{identity,text:'--help',keys:['enter']})).status,200);
  await sent(['pane send-text w1:p1 -','pane send-text w1:p1 -help','agent send-keys w1:p1 enter']);
- for(const [id,body,reason] of [['live',{identity:'stale',text:'x'},'pane or conversation changed'],['replaced',{identity,text:'x'},'agent exited'],['remote',{identity,text:'x'},'remote pane'],['live',{identity,text:'x'.repeat(20000)},'too much input']]) {const refused=await input(id,body);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);}
+ for(const [id,body,reason] of [['live',{identity:'stale',text:'x'},'pane or conversation changed'],['replaced',{identity,text:'x'},'agent exited'],['remote',{identity,text:'x'},'unknown host'],['live',{identity,text:'x'.repeat(20000)},'too much input']]) {const refused=await input(id,body);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);}
  await sent([]);
  writeFileSync(suspended,'');
  const backgrounded=await input('live',{identity,text:'rm -r .',keys:['enter']});assert(backgrounded.error.includes('not in the pane\'s foreground'),backgrounded.error);await sent([]);rmSync(suspended);
