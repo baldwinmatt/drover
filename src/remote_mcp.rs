@@ -59,7 +59,8 @@ pub enum RemotePayload {
         outcome: InputOutcome,
     },
     /// A `drover_work` call, answered by a [`RemoteWorkReply`]. Queued only for
-    /// a hub that says it relays work; an older hub cannot parse it.
+    /// a hub that says it relays work (an older one cannot parse it), and
+    /// withdrawn when the call ends, so nothing is recorded late.
     Work {
         request_id: String,
         repository: String,
@@ -89,8 +90,8 @@ pub struct RemoteWorkReply {
 /// How long a relayed `drover_work` call waits for the hub's next syncs.
 const WORK_REPLY_WAIT: Duration = Duration::from_secs(15);
 const WORK_UNKNOWN: &str = "The hub has not answered, so who is working on this is unknown. That is not the same as nobody: do not push, rerun checks or merge on the strength of it; ask the owner if you cannot wait.";
-const WORK_QUEUED: &str =
-    "Your claim or release is queued and will be recorded when the hub is reached.";
+const WORK_UNRECORDED: &str =
+    "Your claim or release may not be recorded; call again once the hub answers.";
 /// A page stays comfortably below the spoke's one MiB frame limit, even
 /// with JSON escaping and reply envelopes. No accepted event exceeds half a page.
 pub const SYNC_BYTES: usize = 256 * 1024;
@@ -175,6 +176,8 @@ impl Durable {
                 Ok(())
             })?;
         }
+        // Their callers went with the last process.
+        s.edit(drop_work_events)?;
         let interrupted: Vec<_> = s
             .data
             .questions
@@ -357,6 +360,11 @@ fn record_answer_conflict(dir: &Path, record: AnswerConflict) {
         );
     }
 }
+fn drop_work_events(d: &mut Data) -> Result<()> {
+    d.outbox
+        .retain(|e| !matches!(e.payload, RemotePayload::Work { .. }));
+    Ok(())
+}
 fn event(d: &mut Data, run: &str, payload: RemotePayload) {
     d.next_sequence += 1;
     d.outbox.push(RemoteEvent {
@@ -418,6 +426,25 @@ pub struct RemoteMcp {
     hub_relays_work: AtomicBool,
     /// Relayed `drover_work` calls still waiting, by request ID.
     work_calls: Mutex<BTreeMap<String, Option<Result<WorkReport, String>>>>,
+}
+/// One relayed `drover_work` call, withdrawn however it ends.
+struct WorkCall<'a> {
+    mcp: &'a RemoteMcp,
+    id: String,
+}
+impl Drop for WorkCall<'_> {
+    fn drop(&mut self) {
+        self.mcp.work_calls.lock().unwrap().remove(&self.id);
+        let withdrawn = self.mcp.store.lock().unwrap().edit(|d| {
+            d.outbox.retain(|e| {
+                !matches!(&e.payload, RemotePayload::Work { request_id, .. } if *request_id == self.id)
+            });
+            Ok(())
+        });
+        if let Err(error) = withdrawn {
+            eprintln!("could not withdraw an unanswered drover_work call: {error:#}");
+        }
+    }
 }
 struct Waiting<'a> {
     mcp: &'a RemoteMcp,
@@ -695,11 +722,7 @@ impl RemoteMcp {
     pub fn relay_work(&self, relays: bool, replies: Vec<RemoteWorkReply>) -> Result<()> {
         self.hub_relays_work.store(relays, Ordering::Release);
         if !relays {
-            self.store.lock().unwrap().edit(|d| {
-                d.outbox
-                    .retain(|e| !matches!(e.payload, RemotePayload::Work { .. }));
-                Ok(())
-            })?;
+            self.store.lock().unwrap().edit(drop_work_events)?;
         }
         if replies.is_empty() {
             return Ok(());
@@ -724,57 +747,45 @@ impl RemoteMcp {
         intent: WorkIntent,
     ) -> Result<Value> {
         crate::work::targets(&repository, branch.as_deref(), pull_request)?;
+        let mut unknown = json!({"unknown":WORK_UNKNOWN});
+        if intent != WorkIntent::Check {
+            unknown["unrecorded"] = json!(WORK_UNRECORDED);
+        }
         if !self.hub_relays_work.load(Ordering::Acquire) {
-            return Ok(json!({"ok":true,"work":{"unknown":WORK_UNKNOWN}}));
+            return Ok(json!({"ok":true,"work":unknown}));
         }
         self.capture(run_id).await;
-        let request_id = format!("work_{}", crate::random_hex(16));
+        let call = WorkCall {
+            mcp: self,
+            id: format!("work_{}", crate::random_hex(16)),
+        };
         self.work_calls
             .lock()
             .unwrap()
-            .insert(request_id.clone(), None);
-        let answer = self
-            .work_answer(
+            .insert(call.id.clone(), None);
+        self.store.lock().unwrap().edit(|d| {
+            event(
+                d,
                 run_id,
-                &request_id,
                 RemotePayload::Work {
-                    request_id: request_id.clone(),
+                    request_id: call.id.clone(),
                     repository,
                     branch,
                     pull_request,
                     intent,
                 },
-            )
-            .await;
-        self.work_calls.lock().unwrap().remove(&request_id);
-        match answer? {
+            );
+            Ok(())
+        })?;
+        match self.work_reply(&call.id).await {
             Some(Ok(report)) => Ok(json!({"ok":true,"work":report})),
             Some(Err(error)) => anyhow::bail!(error),
-            None if intent == WorkIntent::Check => {
-                // Nobody is left to read the answer.
-                self.store.lock().unwrap().edit(|d| {
-                    d.outbox.retain(|e| {
-                        !matches!(&e.payload, RemotePayload::Work { request_id: id, .. } if *id == request_id)
-                    });
-                    Ok(())
-                })?;
-                Ok(json!({"ok":true,"work":{"unknown":WORK_UNKNOWN}}))
-            }
-            None => Ok(json!({"ok":true,"work":{"unknown":WORK_UNKNOWN,"queued":WORK_QUEUED}})),
+            None => Ok(json!({"ok":true,"work":unknown})),
         }
     }
 
-    /// Queue `payload` and wait for the reply to `request_id`, if one comes.
-    async fn work_answer(
-        &self,
-        run_id: &str,
-        request_id: &str,
-        payload: RemotePayload,
-    ) -> Result<Option<Result<WorkReport, String>>> {
-        self.store.lock().unwrap().edit(|d| {
-            event(d, run_id, payload);
-            Ok(())
-        })?;
+    /// Wait for the hub's reply to `request_id`, if one comes in time.
+    async fn work_reply(&self, request_id: &str) -> Option<Result<WorkReport, String>> {
         let end = tokio::time::Instant::now() + WORK_REPLY_WAIT;
         loop {
             let notified = self.answered.notified();
@@ -788,7 +799,7 @@ impl RemoteMcp {
                 .cloned()
                 .flatten();
             if reply.is_some() || tokio::time::Instant::now() >= end {
-                return Ok(reply);
+                return reply;
             }
             tokio::select! {_=notified=>{},_=tokio::time::sleep_until(end)=>{}}
         }

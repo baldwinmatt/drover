@@ -1016,9 +1016,15 @@ fn a_spoke_run_claims_work_through_the_hub_and_offline_is_unknown_not_nobody() {
     });
     let (error, offline) = mcp.tool(
         "drover_work",
-        serde_json::json!({"repository":"o/r","branch":"fix"}),
+        serde_json::json!({"repository":"o/r","branch":"other","intent":"claim"}),
     );
     assert!(!error, "{offline}");
+    assert!(json(&offline)["unrecorded"].is_string(), "{offline}");
+    let state = std::fs::read_to_string(r._dir.path().join("spoke/agent-state.json")).unwrap();
+    assert!(
+        !state.contains("\"other\""),
+        "the request is withdrawn: {state}"
+    );
     assert!(json(&offline)["unknown"].is_string(), "{offline}");
     assert!(json(&offline)["others"].is_null(), "{offline}");
 }
