@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -76,6 +75,18 @@ pub enum RemotePayload {
         message_id: String,
         text: String,
     },
+    /// A `drover_wait` call, relayed like [`Self::Work`].
+    Wait {
+        request_id: String,
+        #[serde(rename = "wait_kind")]
+        wait: crate::waits::WaitKind,
+        target_run: Option<String>,
+        deadline_seconds: Option<u64>,
+    },
+    CancelWait {
+        request_id: String,
+        wait_id: String,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteAnswer {
@@ -93,10 +104,21 @@ impl RemotePayload {
     /// The ID a relayed call waits on; `None` for what the hub only records.
     pub(crate) fn relay_id(&self) -> Option<&str> {
         match self {
-            Self::Work { request_id, .. } | Self::Message { request_id, .. } => Some(request_id),
+            Self::Work { request_id, .. }
+            | Self::Message { request_id, .. }
+            | Self::Wait { request_id, .. }
+            | Self::CancelWait { request_id, .. } => Some(request_id),
             _ => None,
         }
     }
+}
+
+/// The relayed calls the syncing hub takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HubRelays {
+    pub work: bool,
+    pub messages: bool,
+    pub waits: bool,
 }
 
 /// The hub's answer to one relayed call: a `drover_work` report or a message
@@ -111,6 +133,8 @@ const RELAY_WAIT: Duration = Duration::from_secs(15);
 const WORK_UNKNOWN: &str = "The hub has not answered, so who is working on this is unknown. That is not the same as nobody: do not push, rerun checks or merge on the strength of it; ask the owner if you cannot wait.";
 const MESSAGE_UNSENT: &str = "The hub cannot take messages from this host yet; nothing was sent.";
 const MESSAGE_UNKNOWN: &str = "The hub has not answered, so your message may or may not be queued. Send it again with the same request_id; it is never queued twice.";
+const WAIT_UNSENT: &str = "The hub cannot take waits from this host yet; nothing was registered.";
+const WAIT_UNKNOWN: &str = "The hub has not answered, so the wait may or may not be registered. Call again: an identical wait for a run is not registered twice.";
 const WORK_UNRECORDED: &str =
     "Your claim or release may not be recorded; call again once the hub answers.";
 /// A page stays comfortably below the spoke's one MiB frame limit, even
@@ -442,10 +466,8 @@ pub struct RemoteMcp {
     answered: tokio::sync::Notify,
     waits: Mutex<BTreeMap<String, usize>>,
     input: tokio::sync::Mutex<()>,
-    /// Whether the hub that last synced relays `drover_work`.
-    hub_relays_work: AtomicBool,
-    /// The same for `drover_send_message`.
-    hub_relays_messages: AtomicBool,
+    /// What the hub that last synced relays.
+    hub_relays: Mutex<HubRelays>,
     /// Relayed calls still waiting, by request ID.
     relay_calls: Mutex<BTreeMap<String, oneshot::Sender<Result<Value, String>>>>,
 }
@@ -495,8 +517,7 @@ impl RemoteMcp {
             dir,
             herdr,
             answered: tokio::sync::Notify::new(),
-            hub_relays_work: AtomicBool::new(false),
-            hub_relays_messages: AtomicBool::new(false),
+            hub_relays: Mutex::default(),
             relay_calls: Mutex::default(),
             waits: Mutex::default(),
             input: tokio::sync::Mutex::new(()),
@@ -740,11 +761,13 @@ impl RemoteMcp {
     }
     /// What the syncing hub says about relayed calls: which kinds it takes,
     /// and its answers to earlier ones.
-    pub fn hub_relay(&self, work: bool, messages: bool, replies: Vec<RelayReply>) -> Result<()> {
-        // Nothing is queued while a flag is false, so only a fall needs a purge.
-        let work_fell = self.hub_relays_work.swap(work, Ordering::AcqRel) && !work;
-        let messages_fell = self.hub_relays_messages.swap(messages, Ordering::AcqRel) && !messages;
-        if work_fell || messages_fell {
+    pub fn hub_relay(&self, relays: HubRelays, replies: Vec<RelayReply>) -> Result<()> {
+        let before = std::mem::replace(&mut *self.hub_relays.lock().unwrap(), relays);
+        // Nothing is queued for a kind that is off, so only a fall needs a purge.
+        if before.work && !relays.work
+            || before.messages && !relays.messages
+            || before.waits && !relays.waits
+        {
             self.store.lock().unwrap().edit(drop_relayed_events)?;
         }
         let mut calls = self.relay_calls.lock().unwrap();
@@ -795,7 +818,7 @@ impl RemoteMcp {
         if intent != WorkIntent::Check {
             unknown["unrecorded"] = json!(WORK_UNRECORDED);
         }
-        if !self.hub_relays_work.load(Ordering::Acquire) {
+        if !self.hub_relays.lock().unwrap().work {
             return Ok(json!({"ok":true,"work":unknown}));
         }
         let answer = self
@@ -823,7 +846,7 @@ impl RemoteMcp {
     ) -> Result<Value> {
         crate::state::request_identity(&message_id)?;
         crate::state::check_prompt_text(&text)?;
-        if !self.hub_relays_messages.load(Ordering::Acquire) {
+        if !self.hub_relays.lock().unwrap().messages {
             return Ok(json!({"ok":true,"message":{"unsent":MESSAGE_UNSENT}}));
         }
         let answer = self
@@ -838,6 +861,21 @@ impl RemoteMcp {
             Some(Ok(receipt)) => Ok(json!({"ok":true,"message":receipt})),
             Some(Err(error)) => anyhow::bail!(error),
             None => Ok(json!({"ok":true,"message":{"unknown":MESSAGE_UNKNOWN}})),
+        }
+    }
+
+    async fn waiting(
+        &self,
+        run_id: &str,
+        payload: impl FnOnce(String) -> RemotePayload,
+    ) -> Result<Value> {
+        if !self.hub_relays.lock().unwrap().waits {
+            return Ok(json!({"ok":true,"wait":{"unsent":WAIT_UNSENT}}));
+        }
+        match self.relay(run_id, payload).await? {
+            Some(Ok(receipt)) => Ok(json!({"ok":true,"wait":receipt})),
+            Some(Err(error)) => anyhow::bail!(error),
+            None => Ok(json!({"ok":true,"wait":{"unknown":WAIT_UNKNOWN}})),
         }
     }
 
@@ -858,7 +896,9 @@ impl RemoteMcp {
                 "report_artifact",
                 "report_push",
                 "work",
-                "send_message"
+                "send_message",
+                "wait",
+                "cancel_wait"
             ]
             .contains(&name),
             "this capability does not authorize owner operations"
@@ -1141,6 +1181,27 @@ impl RemoteMcp {
                 text,
                 ..
             } => self.message(&run_id, to_run, request_id, text).await,
+            Request::Wait {
+                kind,
+                target_run,
+                deadline_seconds,
+                ..
+            } => {
+                self.waiting(&run_id, |request_id| RemotePayload::Wait {
+                    request_id,
+                    wait: kind,
+                    target_run,
+                    deadline_seconds,
+                })
+                .await
+            }
+            Request::CancelWait { wait_id, .. } => {
+                self.waiting(&run_id, |request_id| RemotePayload::CancelWait {
+                    request_id,
+                    wait_id,
+                })
+                .await
+            }
             Request::AckDelivery { question_id, .. } => {
                 let q = self.store.lock().unwrap().edit(|d| {
                     let q = question(d, &run_id, &question_id)?;

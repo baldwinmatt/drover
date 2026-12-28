@@ -14,7 +14,8 @@ const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/
 assert(chrome,'no Chrome found');
 const binary=join(root,'target/debug/drover'),port=await freePort(),pause=ms=>new Promise(r=>setTimeout(r,ms));
 writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Project',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Stream',priority:'now'}],
- runs:[['author',1],['helper',2]].map(([id,created_ms])=>({id,workstream_id:'w',cli:'claude',cwd:'/tmp',status:'running',detail:'',herdr_session:'demo',created_ms,custom_name:id})),questions:[]}));
+ runs:[['author',1],['helper',2]].map(([id,created_ms])=>({id,workstream_id:'w',cli:'claude',cwd:'/tmp',status:'running',detail:'',herdr_session:'demo',created_ms,custom_name:id})),questions:[],
+ waits:[{id:'wait_seeded',run_id:'helper',target:{kind:'run_finished',run_id:'author'},created_ms:1,deadline_ms:Date.now()+3600000}]}));
 let hub,browser;
 try {
  hub=spawn(binary,['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore'});
@@ -50,8 +51,12 @@ try {
  assert.match(section,/o\/r#7/);assert.match(section,/Also on it: helper claimed/);
  await page.waitForSelector('[data-pull-work]');
  assert.match(await page.$eval('[data-pull-work]',e=>e.textContent),/Live runs: author .*helper claimed/);
+ // A waiting run says what it waits on.
+ await page.evaluate(()=>go('run:helper'));
+ await page.waitForSelector('[data-wait]');
+ assert.match(await page.$eval('[data-wait]',e=>e.textContent),/For author to finish/);
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({checks:['mcp-claim','cli-work','run-page','pr-card']}));
+ console.log(JSON.stringify({checks:['mcp-claim','cli-work','run-page','pr-card','waiting-on']}));
 } finally {
  await browser?.close();
  if(hub&&hub.exitCode===null){hub.kill();await new Promise(r=>hub.once('exit',r));}

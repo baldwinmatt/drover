@@ -129,6 +129,9 @@ impl Hub {
 
     /// Attempt each run's head once. Called on a timer and after every enqueue.
     pub(super) async fn deliver_owner_prompts(&self) {
+        if let Err(error) = self.store.lock().unwrap().settle_waits() {
+            eprintln!("could not save fired waits; they fire on a later tick: {error:#}");
+        }
         let runs: Vec<String> = {
             let store = self.store.lock().unwrap();
             let mut ids: Vec<String> = Vec::new();

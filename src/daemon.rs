@@ -76,6 +76,7 @@ use sources::ReleaseOutcome;
 mod trust;
 use trust::{local_trust_keys, trust_id};
 
+mod waits;
 mod work;
 pub use work::WorkReport;
 

@@ -197,6 +197,8 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
     assert_eq!(
         names,
         [
+            "drover_wait",
+            "drover_cancel_wait",
             "drover_send_message",
             "drover_work",
             "drover_report_push",

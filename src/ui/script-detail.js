@@ -178,6 +178,12 @@ function githubPanel(p,heading=true) {
 const kindLabels = {review:'Review',research:'Research',implementation:'Implementation',grilling:'Grilling',design:'Design',none:'Agent'};
 const runName = r => r ? (r.custom_name || `${kindLabels[r.agent_kind] ?? 'Agent'} ${r.kind_number ?? '?'}`) : 'Unavailable run';
 const kindTag = r => `<span class="chip mono" data-agent-kind="${esc(r.agent_kind ?? 'none')}">${esc(r.agent_kind ?? 'none')}</span>`;
+const waitChip = r => r.waits?.length ? ' <span class="chip" data-waiting>Waiting</span>' : '';
+function waitSection(r) {
+ if(!r.waits?.length)return '';
+ const on=w=>w.target.kind==='run_finished'?`For ${runReferenceLink(w.target.run_id)} to finish <span class="muted">· wakes at ${new Date(w.deadline_ms).toLocaleString()} at the latest</span>`:`Until ${new Date(w.deadline_ms).toLocaleString()}`;
+ return `<h3>Waiting on</h3>${r.waits.map(w=>`<p data-wait="${esc(w.id)}">${on(w)}</p>`).join('')}`;
+}
 function kindSelect(key, value='none', inherit=false) {
   return `<label>Agent kind<select data-key="${esc(key)}" data-default="${esc(value ?? '')}" aria-label="Agent kind">${inherit ? '<option value="">Workflow / default kind</option>' : ''}${Object.keys(kindLabels).map(k=>`<option value="${k}">${k==='none'?'None (Agent)':kindLabels[k]}</option>`).join('')}</select></label>`;
 }

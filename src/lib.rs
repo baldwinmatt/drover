@@ -28,6 +28,7 @@ pub mod spoke;
 pub mod state;
 pub mod ticket_gates;
 pub mod verify;
+pub mod waits;
 pub mod work;
 pub mod workflow;
 
