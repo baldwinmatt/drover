@@ -1,5 +1,5 @@
 // Project page and rail (real hub + Chrome): workstreams first, setup sections collapsed,
-// docs and links open their detail page, and links offer "Start an agent on this".
+// docs and links open their detail page, and their cards offer "Start an agent on this".
 // Attachments are synthetic in-page data (D) over a real hub page.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
@@ -48,9 +48,20 @@ try {
  assert.deepEqual(rows,[['document:atd','Design doc'],['document:atl','Useful link']]);
  await page.click('#rail [data-sel="document:atd"]');await page.waitForFunction(()=>sel==='document:atd'&&document.querySelector('#detail h2')?.textContent==='Read Design doc');
  await page.click('#rail [data-sel="document:atl"]');await page.waitForFunction(()=>sel==='document:atl'&&document.querySelector('#detail h2')?.textContent==='Read Useful link');
- // A link's card offers "Start an agent on this"; a doc keeps "Start from document".
- const labels=await page.evaluate(()=>({link:artifactCard(artifactOf('al'),D.artifact_data.attachments[1]).match(/data-read-document="atl">([^<]*)</)?.[1],doc:artifactCard(artifactOf('ad'),D.artifact_data.attachments[0]).match(/data-read-document="atd">([^<]*)</)?.[1]}));
- assert.deepEqual(labels,{link:'Start an agent on this',doc:'Start from document'});
+ // Cards offer the same action, including the artifact page, which has no attachment of its own.
+ const labels=await page.evaluate(()=>({link:artifactCard(artifactOf('al'),D.artifact_data.attachments[1]).match(/data-read-document="atl">([^<]*)</)?.[1],doc:artifactCard(artifactOf('ad'),null).match(/data-read-document="atd">([^<]*)</)?.[1]}));
+ assert.deepEqual(labels,{link:'Start an agent on this',doc:'Start an agent on this'});
+ // Without an attachment of its own a card prefers the viewer's scope and skips archived ones.
+ const chosen=await page.evaluate(()=>{
+  D.artifact_data.attachments.push({id:'atp',artifact_id:'ad',active:true,revision:1,scope:{kind:'project',id:'p'}});
+  const from=options=>artifactCard(artifactOf('ad'),null,options).match(/data-read-document="(\w+)"/)?.[1];
+  const preferred=from({preferredScopes:[null,'p']});
+  wsOf('w').archive={at_ms:1};
+  const unarchived=from();
+  delete wsOf('w').archive;D.artifact_data.attachments.pop();
+  return {preferred,unarchived};
+ });
+ assert.deepEqual(chosen,{preferred:'atp',unarchived:'atp'});
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({result:'passed'}));
 } finally {

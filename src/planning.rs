@@ -2637,16 +2637,6 @@ pub(crate) fn preview_settings(
                 .iter()
                 .find(|x| x.id == a.artifact_id)
                 .context("unknown document artifact")?;
-            let link = artifact.group == crate::artifacts::ArtifactGroup::Link;
-            ensure!(
-                artifact.group == crate::artifacts::ArtifactGroup::Doc
-                    || (link
-                        && matches!(
-                            artifact.identity,
-                            crate::artifacts::ArtifactIdentity::Url { .. }
-                        )),
-                "select an artifact in Docs, or a URL in Links, to start a run"
-            );
             let reference = match &artifact.identity {
                 crate::artifacts::ArtifactIdentity::File { host, path }
                 | crate::artifacts::ArtifactIdentity::UnresolvedFile { host, path } => {
@@ -2655,10 +2645,9 @@ pub(crate) fn preview_settings(
                         path: path.clone(),
                     }
                 }
-                crate::artifacts::ArtifactIdentity::Url { url } => {
-                    DocumentReference::Url { url: url.clone() }
-                }
-                _ => bail!("pull requests are not document launch sources"),
+                identity => DocumentReference::Url {
+                    url: identity.link().context("artifact has no URL")?,
+                },
             };
             let host = match &reference {
                 DocumentReference::File { host, .. } => Some(host.clone()),
@@ -2672,11 +2661,20 @@ pub(crate) fn preview_settings(
                 DocumentReference::File { path, .. } => path.clone(),
                 DocumentReference::Url { url } => url.clone(),
             };
-            // Both kinds share the status protocol; only the lead-in and the last clause differ.
-            let (lead, noun) = if link {
-                (format!("The owner attached this link: {display}. Open it and read what it covers, using whatever access you have. Give the owner a short TL;DR and flag anything you could not read."), "page")
-            } else {
-                (format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation."), "document or comment")
+            // Every kind shares the status protocol; only the lead-in and the last clause differ.
+            let (lead, noun) = match artifact.group {
+                crate::artifacts::ArtifactGroup::Pr => (format!("The owner attached this pull request: {display}. Read its description, diff, review comments and checks using whatever access you have. Give the owner a short TL;DR and flag anything you could not read."), "pull request or comment"),
+                crate::artifacts::ArtifactGroup::Link => {
+                    ensure!(
+                        matches!(
+                            artifact.identity,
+                            crate::artifacts::ArtifactIdentity::Url { .. }
+                        ),
+                        "select a document, pull request, or URL link to start a run"
+                    );
+                    (format!("The owner attached this link: {display}. Open it and read what it covers, using whatever access you have. Give the owner a short TL;DR and flag anything you could not read."), "page")
+                }
+                crate::artifacts::ArtifactGroup::Doc => (format!("Read the document at {display}. If it supports comment threads, read the open threads you can access and weigh their feedback against the prose. Give the owner a short TL;DR of the document and flag unresolved comments that materially affect its interpretation."), "document or comment"),
             };
             let prompt = format!("{lead} Then wait for further instructions. This is a Drover document session: use drover_report_status with the exact prefix Ready for instructions: followed by your TL;DR, then call drover_ask_question to ask the owner what to do next. If reading fails, report with the prefix Couldn't read document: followed by the reason and ask for help. Do not copy full {noun} contents into status reports.");
             (
