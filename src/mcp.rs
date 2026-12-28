@@ -53,6 +53,13 @@ const STANDING_GUIDANCE: &str = concat!(
     tool_guidance!()
 );
 
+/// The hub's refusal of a bridge it can no longer identify, which a tracked
+/// session must be offered tools to hear.
+pub(crate) const RECONNECT_REQUIRED: &str =
+    "Drover can no longer verify this session's connection, \
+usually because the drover binary was replaced. Reconnect the drover MCP server \
+(/mcp reconnect drover in Claude Code); ask the owner if you cannot.";
+
 /// The hub's reply, or its refusal as an error.
 fn accepted(reply: Value) -> Result<Value> {
     anyhow::ensure!(
@@ -222,6 +229,14 @@ impl Standing {
         Ok(accepted(reply)?["run_id"].as_str().map(str::to_string))
     }
 
+    /// Whether to offer the tools; `None` when the hub did not say.
+    async fn offers_tools(&self) -> Option<bool> {
+        match self.run().await {
+            Ok(run) => Some(run.is_some()),
+            Err(refused) => (refused.to_string() == RECONNECT_REQUIRED).then_some(true),
+        }
+    }
+
     /// Tell the client to list again whenever the pane becomes tracked or stops
     /// being tracked. An unreachable hub changes nothing.
     async fn announce_changes(&self, out: &Out) {
@@ -232,10 +247,9 @@ impl Standing {
                 UNTRACKED_POLL
             };
             tokio::time::sleep(pause).await;
-            let Ok(run) = self.run().await else {
+            let Some(tracked) = self.offers_tools().await else {
                 continue;
             };
-            let tracked = run.is_some();
             if self.listed.swap(tracked, Ordering::AcqRel) != tracked {
                 let changed =
                     json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
@@ -267,7 +281,7 @@ impl Session {
         match self {
             Session::Run(_) => tools(),
             Session::Standing(standing) => {
-                let tracked = matches!(standing.run().await, Ok(Some(_)));
+                let tracked = standing.offers_tools().await == Some(true);
                 standing.listed.store(tracked, Ordering::Release);
                 if tracked {
                     tools()
@@ -1882,6 +1896,35 @@ mod tests {
         assert_eq!(session.tools().await, json!([]));
         let error = session.bridge().await.err().unwrap();
         assert_eq!(error.to_string(), "Drover does not track this session");
+    }
+
+    #[tokio::test]
+    async fn a_standing_session_told_to_reconnect_offers_tools_that_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let reply = format!("{}\n", json!({"ok": false, "error": RECONNECT_REQUIRED}));
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let identity = ProcessIdentity::current().unwrap();
+        let session = standing(
+            socket,
+            Some(StandingHello {
+                bridge: identity.clone(),
+                native: identity,
+                pane_id: "w1:p1".into(),
+            }),
+        );
+        assert_eq!(session.tools().await, tools());
+        let error = session.bridge().await.err().unwrap();
+        assert_eq!(error.to_string(), RECONNECT_REQUIRED);
     }
 
     #[tokio::test]
