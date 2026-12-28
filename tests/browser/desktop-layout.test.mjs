@@ -36,8 +36,8 @@ if(evidence)mkdirSync(evidence,{recursive:true});
 let lifecycle,browser,page,complete=false;
 const api=(path,body)=>page.evaluate(async(path,body)=>{const response=await fetch('/api'+path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(value.error);return value;},path,body);
 const settled=()=>page.waitForFunction(()=>refreshing===0);
-// Set a details element's state and wait for the toggle event the page remembers it by, so a render cannot run first.
-const toggled=(selector,open)=>page.$eval(selector,(e,open)=>new Promise(resolve=>{if(e.open===open){resolve();return;}e.addEventListener('toggle',resolve,{once:true});e.open=open;}),open);
+// Set a details element's state and wait for the toggle event the page remembers it by, so a render cannot run first. The element is found in the same task that changes it: page.$eval takes two round trips, and a render between them leaves the change on a detached node.
+const toggled=(selector,open)=>page.evaluate((selector,open)=>new Promise(resolve=>{const e=document.querySelector(selector);if(e.open===open){resolve();return;}e.addEventListener('toggle',resolve,{once:true});e.open=open;}),selector,open);
 const capture=async name=>{if(evidence)await page.screenshot({path:join(evidence,name+'.png')});};
 try {
  lifecycle=await startSyntheticHub({binary:join(root,'target/debug/drover'),stateDir:state,fixtureRoot:dir,listen:`127.0.0.1:${port}`});
@@ -88,7 +88,7 @@ try {
   await page.evaluate(map=>{const entry=mapOf(map),numbers=Array.from({length:120},(_,i)=>1000+i),ticket=entry.snapshot.tickets.find(t=>t.number===1);entry.snapshot.title='Synthetic long-blocker layout fixture';ticket.blockers=numbers;ticket.reason='blocked by unresolved tickets';entry.snapshot.tickets.push(...numbers.map(number=>({number,title:'Synthetic blocker '+number,kind:'build',status:'claimed',claim:null,blockers:[],reason:'claimed'})));render();document.querySelector('[data-map-group="blocked"]').open=true;},map);await page.setViewport({width:1050,height:900,deviceScaleFactor:1});const blockerLayout=await page.$eval('[data-map-ticket="1"]',e=>{const meta=e.querySelector('.map-ticket-meta');return {pageWidth:document.documentElement.scrollWidth,viewport:innerWidth,metaWidth:meta.clientWidth,metaExtent:meta.scrollWidth,text:meta.textContent};});assert.match(blockerLayout.text,/1000.*1119/);assert(blockerLayout.pageWidth<=blockerLayout.viewport+1&&blockerLayout.metaExtent<=blockerLayout.metaWidth+1,'long blockers wrap within the dense row');await capture(theme+'-map-long-blockers-fixture');await page.setViewport({width:1512,height:1050,deviceScaleFactor:1});await page.evaluate(async()=>{await refresh(true);timer=setInterval(()=>refresh(false),2000);});
   const launchGroup=`[data-panel-group="ticket-launch:${map}:1"]`;assert.equal(await page.$eval(launchGroup,e=>e.open),false,'frontier launch settings start collapsed');
   const beforeRuns=(await api('/run-summaries/v1')).total;await activate(page,launchGroup+' > summary');assert.equal(await page.$eval(launchGroup,e=>e.open),true);assert.equal((await api('/run-summaries/v1')).total,beforeRuns,'opening launch settings never dispatches');
-  await page.$eval(launchGroup,e=>{e.open=false;});
+  await toggled(launchGroup,false);
   await page.evaluate(()=>go('q:desktop-q1'));await page.waitForSelector('[data-batch="desktop-batch"]');
   const note='[data-key="batch-note:desktop-q1"]';await setValue(page,note,'Keep this owner note');
   const held=await page.evaluate(selector=>{const e=document.querySelector(selector);e.focus();e.setSelectionRange(4,9);const queue=document.querySelector('#workspace-attention');queue.scrollTop=18;return {top:queue.scrollTop};},note);
