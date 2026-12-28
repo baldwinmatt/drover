@@ -195,6 +195,7 @@ fn targets_need_a_repository_and_a_branch_or_pull_request() {
     assert!(targets("repo", Some("fix"), None).is_err());
     assert!(targets("owner/repo", Some("refs/tags/v1"), None).is_err());
     assert!(targets("owner/repo", None, Some(0)).is_err());
+    assert!(targets("owner/repo", Some("a..b"), None).is_err());
 }
 
 #[test]

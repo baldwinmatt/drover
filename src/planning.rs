@@ -1923,12 +1923,6 @@ fn run_map_id(run: &crate::state::Run) -> Option<&str> {
         _ => None,
     }
 }
-/// A run that has not finished: its pane may still be working on the ticket.
-fn map_run_live(run: &crate::state::Run) -> bool {
-    run.archived_ms.is_none()
-        && run.exited_ms.is_none()
-        && run.status != crate::state::RunStatus::Failed
-}
 /// Claim tokens of this map's linked runs that are not confirmed released. A run
 /// whose claim was abandoned still counts: the claim line is Drover's own.
 pub fn held_run_tokens(runs: &[crate::state::Run], map_id: &str) -> BTreeSet<String> {
@@ -2006,7 +2000,7 @@ impl StateData {
             .collect();
         let mut blockers = Vec::new();
         if action != MapAction::Restore {
-            for run in runs.iter().filter(|r| map_run_live(r)) {
+            for run in runs.iter().filter(|r| r.unfinished()) {
                 blockers.push(MapBlocker {
                     run_id: run.id.clone(),
                     reason: "Linked run is still live; wait for it to finish or archive it first"
