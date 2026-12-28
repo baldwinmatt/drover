@@ -1236,7 +1236,7 @@ failing_since_ms: None,
                     update
                         .observation
                         .as_ref()
-                        .is_ok_and(|o| !o.required_checks_known || o.check_access_error)
+                        .is_ok_and(|o| !o.checks_readable())
                         && update
                             .projects
                             .iter()
