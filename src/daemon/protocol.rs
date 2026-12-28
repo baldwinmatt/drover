@@ -165,8 +165,7 @@ pub enum Request {
     /// Ask to wake `run_id` when a run finishes or a deadline passes.
     Wait {
         run_id: String,
-        kind: crate::waits::WaitKind,
-        target_run: Option<String>,
+        target: crate::waits::WaitTarget,
         deadline_seconds: Option<u64>,
     },
     CancelWait {

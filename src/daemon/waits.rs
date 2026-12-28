@@ -1,7 +1,7 @@
 //! A run's `drover_wait` call (ADR 0013).
 
 use super::*;
-use crate::waits::{WaitKind, WaitReceipt};
+use crate::waits::{WaitReceipt, WaitTarget};
 
 impl Hub {
     /// Register a wait for a run that can be woken: the same gate as an owner
@@ -9,8 +9,7 @@ impl Hub {
     pub(super) async fn register_wait(
         &self,
         run_id: &str,
-        kind: WaitKind,
-        target_run: Option<&str>,
+        target: WaitTarget,
         deadline_seconds: Option<u64>,
         request_key: Option<&str>,
     ) -> Result<WaitReceipt> {
@@ -22,13 +21,10 @@ impl Hub {
             "Drover could not wake this run: {}",
             gate.reason
         );
-        self.store.lock().unwrap().register_wait(
-            run_id,
-            kind,
-            target_run,
-            deadline_seconds,
-            request_key,
-        )
+        self.store
+            .lock()
+            .unwrap()
+            .register_wait(run_id, target, deadline_seconds, request_key)
     }
 }
 

@@ -17,7 +17,14 @@ fn runs() -> (tempfile::TempDir, Store, String, String) {
 
 fn wait_for(store: &mut Store, waiter: &str, other: &str) -> WaitReceipt {
     store
-        .register_wait(waiter, WaitKind::RunFinished, Some(other), None, None)
+        .register_wait(
+            waiter,
+            WaitTarget::RunFinished {
+                run_id: other.into(),
+            },
+            None,
+            None,
+        )
         .unwrap()
 }
 
@@ -52,11 +59,15 @@ fn a_deadline_wakes_and_a_cancelled_or_orphaned_wait_does_not() {
     let (_dir, mut store, waiter, other) = runs();
     let mut deadline = |key| {
         store
-            .register_wait(&waiter, WaitKind::Deadline, None, Some(60), Some(key))
+            .register_wait(&waiter, WaitTarget::Deadline, Some(60), Some(key))
             .unwrap()
     };
-    let (due, cancelled) = (deadline("a"), deadline("b"));
+    let due = deadline("a");
     assert_eq!(deadline("a"), due);
+    assert_eq!(deadline("retried"), due);
+    let cancelled = store
+        .register_wait(&waiter, WaitTarget::Deadline, Some(90), None)
+        .unwrap();
     store
         .cancel_wait(&waiter, cancelled.wait_id.as_deref().unwrap())
         .unwrap();
@@ -80,15 +91,53 @@ fn a_deadline_wakes_and_a_cancelled_or_orphaned_wait_does_not() {
 #[test]
 fn a_run_holds_at_most_five_open_waits() {
     let (_dir, mut store, waiter, _) = runs();
-    for _ in 0..MAX_OPEN_WAITS {
+    for seconds in 0..MAX_OPEN_WAITS as u64 {
         store
-            .register_wait(&waiter, WaitKind::Deadline, None, Some(60), None)
+            .register_wait(&waiter, WaitTarget::Deadline, Some(60 + seconds), None)
             .unwrap();
     }
     assert!(store
-        .register_wait(&waiter, WaitKind::Deadline, None, Some(60), None)
+        .register_wait(&waiter, WaitTarget::Deadline, Some(600), None)
         .is_err());
     assert!(store
-        .register_wait(&waiter, WaitKind::Deadline, None, None, None)
+        .register_wait(&waiter, WaitTarget::Deadline, None, None)
         .is_err());
+}
+
+#[test]
+fn a_notice_that_was_certainly_not_typed_is_queued_again_under_a_new_id() {
+    let (_dir, mut store, waiter, _) = runs();
+    store
+        .register_wait(&waiter, WaitTarget::Deadline, Some(60), None)
+        .unwrap();
+    store.data.waits[0].deadline_ms = 0;
+    store.settle_waits().unwrap();
+    let first = store.data.deliveries[0].request_id.clone();
+    store.claim_delivery(&waiter, &first).unwrap();
+    store
+        .settle_delivery(&waiter, &first, DeliveryState::Failed, "Nothing was sent")
+        .unwrap();
+    store.settle_waits().unwrap();
+    assert_eq!(store.data.deliveries[0].state, DeliveryState::Failed);
+    assert_eq!(store.data.pending_waits(&waiter).count(), 1);
+
+    store.data.deliveries[0].updated_ms = 0;
+    store.settle_waits().unwrap();
+    let [notice] = store.data.deliveries.as_slice() else {
+        panic!("one notice: {:?}", store.data.deliveries);
+    };
+    assert_eq!(notice.state, DeliveryState::Queued);
+    assert_ne!(notice.request_id, first);
+}
+
+#[test]
+fn a_run_that_reported_completion_while_waiting_has_not_finished() {
+    let (_dir, mut store, waiter, other) = runs();
+    store
+        .register_wait(&other, WaitTarget::Deadline, Some(60), None)
+        .unwrap();
+    store
+        .update_run(&other, |r| r.completed_ms = Some(1))
+        .unwrap();
+    assert!(wait_for(&mut store, &waiter, &other).waiting);
 }

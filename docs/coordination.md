@@ -28,9 +28,11 @@ A session already open when the hub is upgraded keeps its old server instruction
 
 ## Waits
 
-`drover_wait` asks Drover to wake the calling run when another run finishes (reports completion, exits, is archived or deleted) or when a deadline passes, so it can end its turn instead of polling. Every wait has a deadline: 24 hours unless given, at most 7 days. Waiting for a run that has already finished answers at once and registers nothing. A run holds at most 5 open waits, and `drover_cancel_wait` ends one.
+`drover_wait` asks Drover to wake the calling run when another run finishes (reports completion, exits, is archived or deleted) or when a deadline passes, so it can end its turn instead of polling. Every wait has a deadline: 24 hours unless given, at most 7 days. Waiting for a run that has already finished answers at once and registers nothing. A run holds at most 5 open waits, and `drover_cancel_wait` ends one. Repeating an identical wait returns the one already open.
 
-A wait fires once, also across hub restarts, and types one notice into the run's pane through the [prompt queue](run-controls.md#owner-prompts), behind your own queued prompts. The notice says it comes from Drover and carries no owner authority. A notice whose delivery is uncertain is never resent: it shows as unknown and raises Needs you. A run that exits or is archived loses its waits.
+A run that reported completion but is itself still waiting has not finished. A completion report counts until the run reports again, so a run that reported completion and was then given more work by hand still counts as finished. A cleared target is followed into its new conversation.
+
+A wait fires once, also across hub restarts, and types one notice into the run's pane through the [prompt queue](run-controls.md#owner-prompts), behind your own queued prompts. The notice says it comes from Drover and carries no owner authority. A notice that was certainly not typed is queued again a minute later, for up to a day. One whose delivery is uncertain is never resent: it shows as unknown and raises Needs you. You can drop a queued notice; the run is then not woken and is not told. A run that exits, is archived or has its conversation cleared loses its waits.
 
 A waiting run raises no "Finished" item, is not auto-closed, and shows a **Waiting** chip; its run page lists what it waits on. Runs on a managed host wait through the same relay as messages.
 

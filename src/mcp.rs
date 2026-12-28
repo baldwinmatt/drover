@@ -406,8 +406,8 @@ impl Bridge {
                 let result = self
                     .daemon(Request::Wait {
                         run_id: self.run.clone(),
-                        kind: optional_argument(args, "kind")?.context("give a kind")?,
-                        target_run: optional_argument(args, "run_id")?,
+                        target: serde_json::from_value(args.clone())
+                            .context("give a kind, and a run_id for run_finished")?,
                         deadline_seconds: optional_argument(args, "deadline_seconds")?,
                     })
                     .await?;
