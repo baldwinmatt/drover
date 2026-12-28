@@ -1,9 +1,16 @@
 use super::*;
 use crate::daemon::test_support::hub;
-use std::os::unix::fs::PermissionsExt;
+use crate::process_identity::ProcessIdentity;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::process::{Command, Stdio};
+use std::time::Instant;
 
 const PANE: &str = "w1:p1";
 const GROUP: u32 = 4242;
+
+/// Set on a copy of this test binary to make it play a process: it starts the
+/// binary named here as its child, or, given an empty value, just stays alive.
+const STAND_IN: &str = "DROVER_TEST_STAND_IN";
 
 /// A hub whose Herdr reports one Claude Code pane holding `conversation`, with
 /// process group `GROUP` in its foreground.
@@ -15,6 +22,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_foreground(GROUP)
+    }
+
+    fn with_foreground(group: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("herdr");
         std::fs::write(
@@ -25,7 +36,7 @@ echo "$3 $4" >> '{calls}'
 if [ "$3 $4" = 'api snapshot' ]; then
  printf '{{"panes":[{{"pane_id":"{PANE}","terminal_id":"term","agent":"claude","agent_session":"%s","agent_status":"idle"}}]}}\n' "$(cat '{conversation}')"
 else
- echo '{{"result":{{"process_info":{{"foreground_process_group_id":{GROUP}}}}}}}'
+ echo '{{"result":{{"process_info":{{"foreground_process_group_id":{group}}}}}}}'
 fi
 "#,
                 calls = dir.path().join("calls").display(),
@@ -144,4 +155,119 @@ async fn an_exit_from_before_a_reopen_no_longer_closes_the_run() {
     assert!(run.closed_by_exit());
     run.reopen_exited();
     assert!(!run.closed_by_exit());
+}
+
+#[test]
+fn stand_in_process() {
+    let Ok(child) = std::env::var(STAND_IN) else {
+        return;
+    };
+    if child.is_empty() {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let mut child = stand_in(Path::new(&child), "").spawn().unwrap();
+    let pid_file = std::env::current_exe().unwrap().with_file_name("child");
+    std::fs::write(pid_file.with_extension("tmp"), child.id().to_string()).unwrap();
+    std::fs::rename(pid_file.with_extension("tmp"), pid_file).unwrap();
+    child.wait().unwrap();
+}
+
+fn stand_in(binary: &Path, child: &str) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .args(["daemon::standing::tests::stand_in_process", "--exact"])
+        .env(STAND_IN, child)
+        .stdout(Stdio::null());
+    command
+}
+
+/// A real `claude` process leading its own group, and the `drover` it started.
+struct Session {
+    native: std::process::Child,
+    hello: StandingHello,
+    dir: tempfile::TempDir,
+}
+
+impl Session {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let [claude, drover] = ["claude", "drover"].map(|name| dir.path().join(name));
+        for copy in [&claude, &drover] {
+            std::fs::copy(std::env::current_exe().unwrap(), copy).unwrap();
+        }
+        let native = stand_in(&claude, drover.to_str().unwrap())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid_file = dir.path().join("child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the stand-in never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bridge = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let hello = StandingHello {
+            bridge: ProcessIdentity::read(bridge).unwrap(),
+            native: ProcessIdentity::read(native.id()).unwrap(),
+            pane_id: PANE.into(),
+        };
+        Self { native, hello, dir }
+    }
+
+    /// Replace a binary the way an upgrade does, by renaming over it.
+    fn replace(&self, name: &str) {
+        let next = self.dir.path().join("next");
+        std::fs::copy(std::env::current_exe().unwrap(), &next).unwrap();
+        std::fs::rename(next, self.dir.path().join(name)).unwrap();
+    }
+
+    async fn resolve(&self, rig: &Rig, hello: StandingHello) -> Result<Option<String>> {
+        rig.hub
+            .resolve_standing_client(hello, self.hello.bridge.pid)
+            .await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the group is the unreaped child's own.
+        unsafe { libc::killpg(self.native.id() as i32, libc::SIGKILL) };
+        let _ = self.native.wait();
+    }
+}
+
+#[tokio::test]
+async fn a_bridge_whose_binary_was_replaced_is_told_to_reconnect() {
+    let session = Session::start();
+    let rig = Rig::with_foreground(session.native.id());
+    let hello = session.hello.clone();
+    assert_eq!(
+        session.resolve(&rig, hello.clone()).await.unwrap(),
+        Some(rig.run.clone())
+    );
+    session.replace("drover");
+    let refused = session.resolve(&rig, hello.clone()).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
+    // With no run there is nothing to reconnect for.
+    let elsewhere = StandingHello {
+        pane_id: "w1:p2".into(),
+        ..hello
+    };
+    assert_eq!(session.resolve(&rig, elsewhere).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_changed_cli_or_a_reused_pid_is_still_refused() {
+    let session = Session::start();
+    let rig = Rig::with_foreground(session.native.id());
+    let mut reused = session.hello.clone();
+    reused.native.started[1] += 1;
+    assert!(session.resolve(&rig, reused).await.is_err());
+    session.replace("claude");
+    let refused = session
+        .resolve(&rig, session.hello.clone())
+        .await
+        .unwrap_err();
+    assert_ne!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
 }

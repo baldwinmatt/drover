@@ -42,6 +42,7 @@ The state directory (`--state-dir`, default `./drover-data` for the hub, `~/.dro
 - **State directory.** It must be user-owned and not group- or other-writable (`chmod go-w`).
 - **Sockets.** A hub or spoke refuses a socket without a lease (`Unleased socket at ...`). Stop the old daemon, remove that socket and retry.
 - **Spoke protocol.** The protocol is 6 (5 in 0.1.0, 4 before that). A hub accepts a spoke on protocol 5 through 6; a spoke outside that range is refused with "the spoke speaks protocol N (build) but this hub needs protocol M through P (build)"; upgrade Drover on the older side. A protocol 5 spoke keeps working but cannot group runs into Herdr workspaces (see [spoke](spoke.md#herdr-workspaces-on-a-managed-host)).
+- **Open agent sessions.** A session's `drover` MCP server keeps running the binary it started from. After an upgrade, a Claude Code session using the [standing entry](launch-and-adopt.md#adopted-cleared-and-resumed-sessions) has its Drover calls refused with a message to reconnect: run `/mcp reconnect drover` in it. A session Drover launched keeps its tools, on this machine and on a spoke, but on this machine its native Exit and Interrupt stay disabled until the same reconnect.
 - **API.** `GET /api/runs` is retired; use the versioned summary routes in [run-api](run-api.md).
 
 ## Hub socket connections
