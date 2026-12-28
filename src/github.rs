@@ -1328,6 +1328,11 @@ failing_since_ms: None,
                         continue;
                     }
                 };
+                // GitHub drops the head with its repository; the branch stays
+                // tied to the pull request so that it detaches with it.
+                if current.head.is_none() {
+                    current.head = old.as_ref().and_then(|o| o.head.clone());
+                }
                 let mut shared_baseline = old
                     .as_ref()
                     .map(|o| o.check_baseline.clone())
@@ -1750,6 +1755,25 @@ mod tests {
         })
         .unwrap();
     }
+    #[test]
+    fn a_deleted_fork_does_not_lose_the_pull_request_its_head_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let project = s.create_project("P").unwrap().id;
+        let mut seen = snapshot(false, &[], &[]);
+        seen.head = Some(PullHead {
+            repository: "fork/repo".into(),
+            branch: "fix".into(),
+        });
+        apply(&mut s, &project, Ok(seen.clone()));
+        let mut gone = seen.clone();
+        gone.state = "merged".into();
+        gone.head = None;
+        apply(&mut s, &project, Ok(gone));
+        let stored = s.data.artifact_data.artifacts[0].github.as_ref().unwrap();
+        assert_eq!(stored.head, seen.head);
+    }
+
     #[test]
     fn displayed_owner_keys_select_tokens_and_case_collisions_are_refused() {
         let tokens = tokens_from_bytes(br#"{"My-Org":"private-value"}"#).unwrap();

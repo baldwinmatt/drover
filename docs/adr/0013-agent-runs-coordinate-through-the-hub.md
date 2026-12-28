@@ -8,7 +8,7 @@ Two runs acted on one pull request and the owner relayed between them by hand. T
 
 **Who is working on what**
 
-- Evidence is what runs told Drover: an explicit claim, a push report, or a PR artifact report. A PR's observed head branch makes the PR and the branch one target while it is open. Working directories and panes are not used: runs sit in home folders or work in worktrees.
+- Evidence is what runs told Drover: an explicit claim, a push report, or a PR artifact report. A PR's observed head branch makes the PR and the branch one target while it is open. A merged or closed PR counts as nobody's work, as does what was said about its head branch before it ended (issue #54). Working directories and panes are not used: runs sit in home folders or work in worktrees.
 - The server instructions tell a run to claim when it starts on a branch or PR and before it pushes, reruns checks, merges or changes auto-merge, and to ask the owner before acting on one another run is on.
 - Claims are advisory and block nothing; a run holds at most 20. Claiming records and returns the other live runs in one step, so two runs cannot both see nobody. A claim ends when the run releases it, exits or is archived.
 - Any tracked run may look up any target across projects and hosts. It learns who the other runs are, their state, evidence and last status report, never prompts, questions or pane contents.

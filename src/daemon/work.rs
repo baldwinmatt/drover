@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::state::{now_ms, AgentKind};
-use crate::work::{ended, targets, unlinked, Evidence, EvidenceKind, Target, WorkIntent, WorkRun};
+use crate::work::{
+    describe_ended, targets, unlinked, Evidence, EvidenceKind, Target, WorkIntent, WorkRun,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ mod tests;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkReport {
     pub targets: Vec<Target>,
-    /// The asking run holds a claim on one of `targets`.
+    /// The asking run holds a claim on one of `targets` that still counts.
     pub claimed_by_you: bool,
     /// Other live runs with evidence on `targets`.
     pub others: Vec<WorkingRun>,
@@ -68,7 +70,7 @@ impl Hub {
         let (item, unlinked, ended) = {
             let mut store = self.store.lock().unwrap();
             let item = store.work(run_id, &asked, intent)?;
-            let ended = ended(&store.data, &asked);
+            let ended = describe_ended(&store.data, &asked);
             (item, unlinked(&store.data, &asked), ended)
         };
         let claimed_by_you = item.runs.iter().any(|run| {
@@ -81,13 +83,15 @@ impl Hub {
         if others.is_empty() {
             notes.push(NOBODY.into());
         }
-        // A finished pull request has no head link to offer.
+        // A merged or closed pull request has no head link to offer.
         if unlinked && ended.is_empty() {
             notes.push(UNLINKED.into());
         }
-        notes.extend(ended.into_iter().map(|pull| {
-            format!("{pull}, so it counts as nobody's work. Only what is reported on a branch after that shows.")
-        }));
+        notes.extend(
+            ended
+                .into_iter()
+                .map(|pull| format!("{pull}, so nothing reported on it counts.")),
+        );
         Ok(WorkReport {
             targets: item.targets.into_iter().collect(),
             claimed_by_you,

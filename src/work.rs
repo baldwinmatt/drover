@@ -11,6 +11,7 @@
 //! target, not that nobody is working on it.
 
 use crate::artifacts::{repository, ArtifactIdentity};
+use crate::github::PullHead;
 use crate::provenance::git_reference;
 use crate::state::{now_ms, Run, StateData, Store};
 use anyhow::{Context, Result};
@@ -133,6 +134,13 @@ fn pull_target(identity: &ArtifactIdentity) -> Option<Target> {
     }
 }
 
+fn head_target(head: &PullHead) -> Target {
+    Target::Branch {
+        repository: head.repository.clone(),
+        branch: head.branch.clone(),
+    }
+}
+
 /// Each pull request whose head branch Drover has observed, paired with it.
 /// A merged or closed one is included only with `any_state`: its branch name
 /// may since have been reused.
@@ -148,10 +156,7 @@ fn head_links(data: &StateData, any_state: bool) -> Vec<BTreeSet<Target>> {
             let head = pull.head.as_ref()?;
             Some(BTreeSet::from([
                 pull_target(&artifact.identity)?,
-                Target::Branch {
-                    repository: head.repository.clone(),
-                    branch: head.branch.clone(),
-                },
+                head_target(head),
             ]))
         })
         .collect()
@@ -172,9 +177,9 @@ fn claimed_targets(claim: &WorkClaim, links: &[BTreeSet<Target>]) -> Vec<BTreeSe
     }
 }
 
-/// For each target that finished work took with it, the time up to which
-/// evidence about it no longer counts. A branch stays when Drover does not know
-/// when its pull request ended: later work on it could not be told apart.
+/// For each merged or closed pull request and its head branch, the time up to
+/// which evidence about it no longer counts. A branch stays when Drover does not
+/// know when its pull request ended: later work on it could not be told apart.
 fn cutoffs(data: &StateData) -> BTreeMap<Target, u64> {
     let mut cutoffs = BTreeMap::new();
     for artifact in &data.artifact_data.artifacts {
@@ -186,12 +191,7 @@ fn cutoffs(data: &StateData) -> BTreeMap<Target, u64> {
         }
         cutoffs.insert(target, u64::MAX);
         if let (Some(head), Some(closed_ms)) = (&pull.head, pull.closed_ms) {
-            let cutoff = cutoffs
-                .entry(Target::Branch {
-                    repository: head.repository.clone(),
-                    branch: head.branch.clone(),
-                })
-                .or_default();
+            let cutoff = cutoffs.entry(head_target(head)).or_default();
             *cutoff = closed_ms.max(*cutoff);
         }
     }
@@ -277,14 +277,14 @@ fn sightings<'a>(
         .collect()
 }
 
-/// The asked pull requests that no longer count, each with how it ended.
-pub(crate) fn ended(data: &StateData, asked: &BTreeSet<Target>) -> Vec<String> {
+/// Each asked pull request that is merged or closed, as "owner/repo#7 is merged".
+pub(crate) fn describe_ended(data: &StateData, asked: &BTreeSet<Target>) -> Vec<String> {
     data.artifact_data
         .artifacts
         .iter()
         .filter_map(|artifact| {
-            let target = pull_target(&artifact.identity).filter(|t| asked.contains(t))?;
-            let Target::PullRequest { repository, number } = target else {
+            let target = pull_target(&artifact.identity)?;
+            let ArtifactIdentity::PullRequest { repository, number } = &artifact.identity else {
                 return None;
             };
             let state = &artifact
@@ -292,7 +292,9 @@ pub(crate) fn ended(data: &StateData, asked: &BTreeSet<Target>) -> Vec<String> {
                 .as_ref()
                 .filter(|p| p.state != "open")?
                 .state;
-            Some(format!("{repository}#{number} is {state}"))
+            asked
+                .contains(&target)
+                .then(|| format!("{repository}#{number} is {state}"))
         })
         .collect()
 }
