@@ -83,8 +83,7 @@ impl Hub {
         if others.is_empty() {
             notes.push(NOBODY.into());
         }
-        // A merged or closed pull request has no head link to offer.
-        if unlinked && ended.is_empty() {
+        if unlinked {
             notes.push(UNLINKED.into());
         }
         notes.extend(
