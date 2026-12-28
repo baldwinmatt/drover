@@ -461,6 +461,9 @@ fn batch_view(d: &Data, run: &str, id: &str) -> Result<crate::state::QuestionBat
     Ok(crate::state::QuestionBatchView { batch, questions })
 }
 
+/// How long the owner's input waits for the spoke's own typing to finish.
+const PANE_INPUT_WAIT: Duration = Duration::from_secs(3);
+
 pub struct RemoteMcp {
     store: Mutex<Durable>,
     dir: PathBuf,
@@ -1312,18 +1315,26 @@ impl RemoteMcp {
         }
         // Herdr's own message can echo its argv, which holds the prompt, and the
         // spoke journals this error. Keep the kind and drop the text.
+        self.prompt_and_note(pane, prompt)
+            .await
+            .map_err(|e| HerdrError {
+                message: match e.kind.as_str() {
+                    "not_installed" => "Herdr is not installed on the host",
+                    "timeout" => "Herdr did not answer in time; the prompt may have been typed",
+                    "signal" => "Herdr was killed; the prompt may have been typed",
+                    _ => "Herdr did not confirm the prompt; it may have been typed",
+                }
+                .into(),
+                kind: e.kind,
+            })
+    }
+
+    /// Every prompt the spoke types goes through here, so that
+    /// [`Self::pane_input`] knows of it.
+    async fn prompt_and_note(&self, pane: &str, prompt: &str) -> Result<(), HerdrError> {
         let sent = self.herdr.prompt(pane, prompt).await;
         self.note_typed(pane);
-        sent.map_err(|e| HerdrError {
-            message: match e.kind.as_str() {
-                "not_installed" => "Herdr is not installed on the host",
-                "timeout" => "Herdr did not answer in time; the prompt may have been typed",
-                "signal" => "Herdr was killed; the prompt may have been typed",
-                _ => "Herdr did not confirm the prompt; it may have been typed",
-            }
-            .into(),
-            kind: e.kind,
-        })
+        sent
     }
 
     fn note_typed(&self, pane: &str) {
@@ -1343,8 +1354,18 @@ impl RemoteMcp {
         text: &str,
         keys: &[String],
     ) -> Result<(), HerdrError> {
+        let refuse = |message: &str| HerdrError {
+            kind: "refused".into(),
+            message: message.into(),
+        };
         let arrived = std::time::Instant::now();
-        let _guard = self.input.lock().await;
+        // The hub stops waiting for this reply, and keys typed after that would
+        // land twice when the owner types them again.
+        let Ok(_guard) = tokio::time::timeout(PANE_INPUT_WAIT, self.input.lock()).await else {
+            return Err(refuse(
+                "refused: Drover is busy typing on this host; nothing was sent",
+            ));
+        };
         if self
             .typed
             .lock()
@@ -1352,10 +1373,9 @@ impl RemoteMcp {
             .get(pane)
             .is_some_and(|at| *at > arrived)
         {
-            return Err(HerdrError {
-                kind: "refused".into(),
-                message: "refused: Drover was typing into the pane; try again".into(),
-            });
+            return Err(refuse(
+                "refused: Drover was typing into the pane; try again",
+            ));
         }
         self.herdr.type_into(pane, cli, identity, text, keys).await
     }
@@ -1436,9 +1456,7 @@ impl RemoteMcp {
                 continue;
             }
             let prompt=format!("Drover saved the owner's answer to question {}. Call drover_get_answer with question_id \"{}\" to retrieve it; do not ask a new question.",q.id,q.id);
-            let sent = self.herdr.prompt(&live.pane_id, &prompt).await;
-            self.note_typed(&live.pane_id);
-            let outcome = if sent.is_ok() {
+            let outcome = if self.prompt_and_note(&live.pane_id, &prompt).await.is_ok() {
                 InputOutcome::Submitted
             } else {
                 InputOutcome::DeliveryUnknown
@@ -2069,6 +2087,13 @@ mod tests {
         let error = waiting.await.unwrap().unwrap_err();
         assert_eq!(error.kind, "refused");
         assert!(error.message.contains("typing"), "{error:?}");
+
+        let _typing = mcp.input.lock().await;
+        let error = mcp
+            .pane_input("w1:p1", "claude", "identity", "y", &[])
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("nothing was sent"), "{error:?}");
     }
 
     #[tokio::test]

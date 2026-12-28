@@ -502,21 +502,14 @@ impl Hub {
         }
         let pane = run.pane_id.as_deref().unwrap_or_default();
         self.herdr_for(&run.host)?
-            .focus_pane(
-                pane,
-                crate::host::RequestIdentity {
-                    id: &format!("{}:focus", run.id),
-                    spoke: run.spoke_id.as_deref(),
-                    session: &run.herdr_session,
-                    target: run.herdr_target.as_ref(),
-                },
-            )
+            .focus_pane(pane, pane_request(&run, &format!("{}:focus", run.id)))
             .await
             .map_err(|e| anyhow::anyhow!("Herdr could not focus the pane: {}", e.message))?;
         Ok(self.view(run, &Ok(panes)).await)
     }
 
-    /// The screen of a run's verified pane, with the [`pane_identity`] it was
+    /// The screen of a run's verified pane, with the
+    /// [`crate::verify::pane_identity`] it was
     /// read under. A pane that is not the run's own, or that now holds another
     /// conversation, is never shown.
     pub(super) async fn read_screen(&self, run_id: &str) -> Result<(String, String)> {

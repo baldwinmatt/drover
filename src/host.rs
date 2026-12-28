@@ -32,7 +32,8 @@ const CREATE_TAB_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const WORKSPACE_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FRAME: u64 = 1 << 20;
-/// Covers the spoke's checks and its sends, each bounded by the Herdr timeout.
+/// Covers the spoke's short wait for its own typing, then its checks and sends,
+/// each bounded by the Herdr timeout.
 const PANE_INPUT_TIMEOUT: Duration = Duration::from_secs(25);
 /// Outlasts the spoke's own bounds on mkdir (5 s) and `git init` (10 s).
 const CREATE_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(20);
