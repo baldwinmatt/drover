@@ -8,6 +8,7 @@
 
 use crate::herdr::{HerdrClient, HerdrError, HerdrTarget, NewTab, Pane};
 use crate::spoke::{parse_outcome, tab_from, Outcome, SpokeReply, SpokeRequest};
+use crate::state::TurnMark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
@@ -46,6 +47,11 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The turn mark in a spoke's `prompt_run` reply.
+pub fn turn_mark_of(reply: serde_json::Value) -> Option<TurnMark> {
+    serde_json::from_value(reply).unwrap_or_default()
 }
 
 /// How to reach one remote host.
@@ -1486,14 +1492,15 @@ impl Herdr {
     }
 
     /// Send one owner prompt to a remote run's pane. The spoke journals the
-    /// key before typing, so a repeat can never type it twice. A local run is
-    /// sent by the hub itself, never through here.
+    /// key before typing, so a repeat can never type it twice. The reply is the
+    /// pane's turn mark as the spoke typed, absent from an older spoke. A local
+    /// run is sent by the hub itself, never through here.
     pub async fn owner_prompt(
         &self,
         run: &crate::state::Run,
         request_id: &str,
         prompt: &str,
-    ) -> Result<(), HerdrError> {
+    ) -> Result<Option<TurnMark>, HerdrError> {
         let pane = run
             .pane_id
             .as_deref()
@@ -1520,7 +1527,7 @@ impl Herdr {
                     Duration::from_secs(15),
                 )
                 .await
-                .map(|_| ())
+                .map(turn_mark_of)
             }
         }
     }

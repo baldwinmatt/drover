@@ -24,6 +24,14 @@ pub struct Pane {
     /// Identity of the agent's conversation, when Herdr reports one.
     pub agent_session: Option<String>,
     pub cwd: Option<String>,
+    /// Herdr's counter value at this agent's latest state change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_change_seq: Option<u64>,
+    /// The state change that completed the agent's latest turn, present while
+    /// that idle transition is current. Herdr records it whether or not anyone
+    /// saw the turn run; startup and session changes do not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_seq: Option<u64>,
 }
 
 /// `HerdrError::kind` of a snapshot that Herdr answered with `server_not_running`.
@@ -961,24 +969,25 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Vec<Pane>, HerdrError> {
         let Some(pane_id) = s(p, "pane_id") else {
             continue;
         };
-        let agent = p.get("agent").and_then(agent_name).or_else(|| {
-            agents?
+        let listed = agents.and_then(|agents| {
+            agents
                 .iter()
                 .find(|a| s(a, "pane_id").as_deref() == Some(&pane_id))
-                .and_then(|a| ["agent", "kind"].iter().find_map(|k| s(a, k)))
         });
+        let agent = p
+            .get("agent")
+            .and_then(agent_name)
+            .or_else(|| listed.and_then(|a| ["agent", "kind"].iter().find_map(|k| s(a, k))));
         let session_of = |v: &Value| {
             v.get("agent_session")
                 .and_then(|a| s(a, "value"))
                 .or_else(|| s(v, "agent_session"))
         };
-        let agent_session = session_of(p).or_else(|| {
-            agents?
-                .iter()
-                .find(|a| s(a, "pane_id").as_deref() == Some(&pane_id))
-                .and_then(session_of)
-        });
+        let agent_session = session_of(p).or_else(|| listed.and_then(session_of));
+        let seq = |key| listed.and_then(|a| a.get(key)).and_then(Value::as_u64);
         out.push(Pane {
+            state_change_seq: seq("state_change_seq"),
+            completion_seq: seq("completion_seq"),
             agent_session,
             cwd: s(p, "cwd"),
             workspace_id: s(p, "workspace_id"),

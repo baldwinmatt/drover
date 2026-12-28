@@ -1,5 +1,6 @@
 //! Durable hub state, persisted as `state.json`.
 
+use crate::herdr::Pane;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1099,6 +1100,32 @@ pub struct Delivery {
     /// The owner dismissed an `unknown` record; it stays unknown but no longer blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_ms: Option<u64>,
+    /// Where the pane's turn counter stood just before the text was typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_mark: Option<TurnMark>,
+}
+
+/// A pane's state-change counter just before input. It is read by whoever
+/// types: the hub for a local run, the spoke for a remote one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnMark {
+    pub terminal_id: String,
+    pub state_change_seq: u64,
+}
+impl TurnMark {
+    pub fn of(pane: &Pane) -> Option<Self> {
+        Some(Self {
+            terminal_id: pane.terminal_id.clone()?,
+            state_change_seq: pane.state_change_seq?,
+        })
+    }
+    /// Herdr completed a turn in the same terminal after this mark.
+    fn completed_since(&self, pane: &Pane) -> bool {
+        pane.terminal_id.as_ref() == Some(&self.terminal_id)
+            && pane
+                .completion_seq
+                .is_some_and(|seq| seq > self.state_change_seq)
+    }
 }
 
 impl Delivery {
@@ -1124,6 +1151,7 @@ impl Delivery {
             updated_ms: now,
             detail: "Queued until the run is verified idle".into(),
             dismissed_ms: None,
+            turn_mark: None,
         }
     }
     /// An unknown attempt the owner has not dismissed.
@@ -4206,6 +4234,18 @@ impl Store {
         }
     }
 
+    /// Keep the mark taken as the text was typed; the send's settlement saves it.
+    pub fn note_turn_mark(&mut self, run_id: &str, request_id: &str, mark: TurnMark) {
+        if let Some(record) = self
+            .data
+            .deliveries
+            .iter_mut()
+            .find(|d| d.run_id == run_id && d.request_id == request_id)
+        {
+            record.turn_mark = Some(mark);
+        }
+    }
+
     /// A submission whose turn was never observed is uncertain: it blocks the
     /// queue until the owner dismisses it and is never sent again.
     pub fn expire_submitted(&mut self, run_id: &str, now: u64) -> usize {
@@ -4334,30 +4374,33 @@ impl Store {
         Ok(count)
     }
 
-    /// A turn observed after submission is the only evidence of delivery.
-    pub fn mark_delivered(&mut self, run_id: &str, observed_ms: u64) -> Result<usize> {
-        let count = self
-            .data
-            .deliveries
-            .iter()
-            .filter(|d| {
-                d.run_id == run_id
-                    && d.state == DeliveryState::Submitted
-                    && d.updated_ms < observed_ms
-            })
-            .count();
+    /// Settle the run's submitted prompt as delivered only on evidence that a
+    /// turn ran after it: the pane is working now, or Herdr completed a turn
+    /// since the send that no observation caught running.
+    pub fn mark_delivered(&mut self, run_id: &str, observed_ms: u64, pane: &Pane) -> Result<usize> {
+        let working = pane.agent_status.as_deref() == Some("working");
+        let proven = |d: &Delivery| {
+            d.run_id == run_id
+                && d.state == DeliveryState::Submitted
+                && d.updated_ms < observed_ms
+                && (working
+                    || d.turn_mark
+                        .as_ref()
+                        .is_some_and(|mark| mark.completed_since(pane)))
+        };
+        let count = self.data.deliveries.iter().filter(|d| proven(d)).count();
         if count == 0 {
             return Ok(0);
         }
         self.with_deliveries(|all| {
-            for d in all.iter_mut().filter(|d| {
-                d.run_id == run_id
-                    && d.state == DeliveryState::Submitted
-                    && d.updated_ms < observed_ms
-            }) {
+            for d in all.iter_mut().filter(|d| proven(d)) {
                 d.state = DeliveryState::Delivered;
                 d.updated_ms = observed_ms;
-                d.detail = "A turn started after the prompt was submitted".into();
+                d.detail = if working {
+                    "A turn started after the prompt was submitted".into()
+                } else {
+                    "A turn completed after the prompt was submitted".into()
+                };
             }
             Ok(())
         })?;
@@ -4898,6 +4941,7 @@ mod tests {
             updated_ms: 1,
             detail: String::new(),
             dismissed_ms: None,
+            turn_mark: None,
         }
     }
     fn edit_fixture() -> DeliveryEdit {

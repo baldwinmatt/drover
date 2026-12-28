@@ -376,6 +376,8 @@ mod tests {
             agent: Some("claude".into()),
             agent_session: Some("sess".into()),
             cwd: None,
+            state_change_seq: None,
+            completion_seq: None,
         }
     }
 

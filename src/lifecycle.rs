@@ -449,6 +449,7 @@ mod tests {
             updated_ms: now,
             detail: String::new(),
             dismissed_ms: None,
+            turn_mark: None,
         });
         let scope = Scope::Workstream(w.id.clone());
         let runs = s.data.scope_runs(&scope).unwrap();

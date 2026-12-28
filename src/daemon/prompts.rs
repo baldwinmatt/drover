@@ -1,4 +1,6 @@
 use super::*;
+use crate::host::turn_mark_of;
+use crate::state::TurnMark;
 
 #[cfg(test)]
 mod tests;
@@ -259,16 +261,17 @@ impl Hub {
             request_id: &claimed.request_id,
             armed: true,
         };
-        let (state, detail) = match &endpoint {
+        let (state, detail, turn_mark) = match &endpoint {
             Herdr::Local(_) => match self.herdr.prompt(&pane.pane_id, &claimed.content).await {
                 Ok(()) => (
                     DeliveryState::Submitted,
                     "Sent to the terminal; receipt is not confirmed".to_string(),
+                    TurnMark::of(&pane),
                 ),
                 // Fixed text per kind: Herdr's own message could echo the argv.
                 Err(e) => match nothing_sent(&e.kind) {
-                    Some(detail) => (DeliveryState::Failed, detail),
-                    None => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string()),
+                    Some(detail) => (DeliveryState::Failed, detail, None),
+                    None => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string(), None),
                 },
             },
             Herdr::Remote(link) => {
@@ -277,12 +280,11 @@ impl Hub {
             }
         };
         guard.armed = false;
-        self.store.lock().unwrap().settle_delivery_forced(
-            run_id,
-            &claimed.request_id,
-            state,
-            &detail,
-        );
+        let mut store = self.store.lock().unwrap();
+        if let Some(mark) = turn_mark {
+            store.note_turn_mark(run_id, &claimed.request_id, mark);
+        }
+        store.settle_delivery_forced(run_id, &claimed.request_id, state, &detail);
     }
 
     /// Why the head cannot be sent right now; `None` when the run is verified idle.
@@ -346,40 +348,42 @@ impl Hub {
         link: &Arc<Link>,
         request_id: &str,
         content: &str,
-    ) -> (DeliveryState, String) {
+    ) -> (DeliveryState, String, Option<TurnMark>) {
         let endpoint = Herdr::Remote(link.clone());
         let error = match endpoint.owner_prompt(run, request_id, content).await {
-            Ok(()) => {
+            Ok(mark) => {
                 return (
                     DeliveryState::Submitted,
                     "Sent to the terminal; receipt is not confirmed".to_string(),
+                    mark,
                 )
             }
             Err(error) => error,
         };
         if let Some(detail) = nothing_sent(&error.kind) {
-            return (DeliveryState::Failed, detail);
+            return (DeliveryState::Failed, detail, None);
         }
         // The reply is lost or ambiguous. The journal on the spoke is the only
         // evidence; an absent entry is not proof, as the request may still arrive.
         match link.outcome(&Herdr::owner_prompt_key(request_id)).await {
-            Ok(Outcome::Done(Ok(_))) => (
+            Ok(Outcome::Done(Ok(reply))) => (
                 DeliveryState::Submitted,
                 "Sent to the terminal; the reply was lost but the spoke recorded the send"
                     .to_string(),
+                turn_mark_of(reply),
             ),
             Ok(Outcome::Done(Err(recorded))) => match nothing_sent(&recorded.kind) {
-                Some(detail) => (DeliveryState::Failed, detail),
-                None => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string()),
+                Some(detail) => (DeliveryState::Failed, detail, None),
+                None => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string(), None),
             },
-            _ => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string()),
+            _ => (DeliveryState::Unknown, PROMPT_UNKNOWN.to_string(), None),
         }
     }
 
-    /// A working turn seen after submission is the only delivery evidence.
-    /// Observed means a verified matching instance of the recorded local
-    /// conversation. Wake suppression (an unsettled control, an unresolved
-    /// prompt) does not stop observation. `IdentityLost` means the recorded
+    /// Settle a submitted prompt from the pane's turn evidence
+    /// ([`Store::mark_delivered`]). Observed means a verified matching instance
+    /// of the recorded local conversation. Wake suppression (an unsettled
+    /// control, an unresolved prompt) does not stop observation. `IdentityLost` means the recorded
     /// pane is gone, reused or reported under another pane ID, so a turn can
     /// never be proven.
     fn observe_prompt_delivery(
@@ -415,15 +419,13 @@ impl Hub {
                 };
             }
         };
-        if pane.agent_status.as_deref() == Some("working") {
-            if let Err(error) = self
-                .store
-                .lock()
-                .unwrap()
-                .mark_delivered(&run.id, snapshot_ms)
-            {
-                eprintln!("could not save prompt delivery: {error:#}");
-            }
+        if let Err(error) = self
+            .store
+            .lock()
+            .unwrap()
+            .mark_delivered(&run.id, snapshot_ms, pane)
+        {
+            eprintln!("could not save prompt delivery: {error:#}");
         }
         PaneObservation::Observed
     }

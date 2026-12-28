@@ -1206,6 +1206,8 @@ mod tests {
                 agent: Some(v.cli.into()),
                 agent_session: Some("native".into()),
                 cwd: None,
+                state_change_seq: None,
+                completion_seq: None,
             };
             let proof = policy_proof(&run, v.measured_cli_version);
             assert!(
@@ -1318,6 +1320,8 @@ mod tests {
             agent: Some("claude".into()),
             agent_session: Some("native".into()),
             cwd: None,
+            state_change_seq: None,
+            completion_seq: None,
         };
         let seen = ClientInfo {
             name: "claude-code".into(),
@@ -1490,6 +1494,8 @@ mod tests {
                 agent: Some(cli.into()),
                 agent_session: Some("native".into()),
                 cwd: None,
+                state_change_seq: None,
+                completion_seq: None,
             };
             let witness = policy_proof(&run, proof);
             let exit =
@@ -1572,6 +1578,8 @@ mod tests {
             agent: Some("codex".into()),
             agent_session: Some("native".into()),
             cwd: None,
+            state_change_seq: None,
+            completion_seq: None,
         };
         assert!(
             !capability_on_platform(&run, Some(&pane), None, Action::Exit, "macos").enabled,
@@ -1623,6 +1631,8 @@ mod tests {
             agent: Some("codex".into()),
             agent_session: Some("native".into()),
             cwd: None,
+            state_change_seq: None,
+            completion_seq: None,
         };
         let proof = policy_proof(&run, "codex-cli 0.173.0");
         run.archived_ms = Some(5);

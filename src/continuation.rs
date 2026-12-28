@@ -633,6 +633,7 @@ mod tests {
             updated_ms: now,
             detail: String::new(),
             dismissed_ms: None,
+            turn_mark: None,
         });
         let error = preview(&s.data, &old, Action::LaunchAgain)
             .unwrap_err()
