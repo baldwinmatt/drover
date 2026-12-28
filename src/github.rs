@@ -286,6 +286,7 @@ pub struct PullObservation {
     #[serde(default)]
     pub check_baseline: CheckBaseline,
 }
+/// The branch a pull request merges from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullHead {
     /// Differs from the PR's repository for a PR from a fork.

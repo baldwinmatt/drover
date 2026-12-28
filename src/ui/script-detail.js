@@ -138,7 +138,6 @@ function markviewControls(a) {
   return `<div data-markview="${esc(a.id)}"><button class="b" data-markview-open="${esc(a.id)}">Open in Markview</button><button class="b" data-markview-review="${esc(a.id)}">Review in Markview</button>${live.map(s=>`<p data-markview-session="${esc(s.id)}" data-markview-kind="${esc(s.kind)}">${s.kind==='review'?'Review':'Session'} at ${s.forward&&s.forward.state!=='running'?`<span class="mono">127.0.0.1:${s.port}</span> on host ${esc(s.host)} (reachable after the forward)`:`<a href="${esc(s.url??'http://127.0.0.1:'+s.port+'/')}" target="_blank" rel="noreferrer">127.0.0.1:${s.port}</a> ${s.host&&s.host!=='local'?'on host '+esc(s.host)+' through the forward':'on the hub host'}`} · root <span class="mono">${esc(s.root)}</span> · ${s.read_only?'read-only':'annotate on'} · ${s.kind==='review'?'stays until a verdict or you stop it':'stops after 30 minutes idle'} <button class="b" data-stop-markview="${esc(s.id)}">Stop session</button></p>${markviewForward(s)}${s.notice?`<p class="muted" data-markview-notice>${esc(s.notice)}</p>`:''}`).join('')}${done.map(s=>`<p data-markview-verdict="${esc(s.verdict.outcome)}">Review verdict: ${esc(outcome[s.verdict.outcome]??s.verdict.outcome)} · from ${esc(s.verdict.source.replaceAll('_',' '))}${s.verdict.detail?` · <span class="mono">${esc(s.verdict.detail.split('\n')[0])}</span>`:''}</p>`).join('')}</div>`;
 }
 const startsRuns = a => a.group==='doc'||a.group==='link';
-// onPage: the card is the body of the attachment's own page, so it offers no button that leads there.
 const EVIDENCE={claimed:'claimed',pushed:'pushed',reported_pull_request:'reported the PR'};
 function workTarget(t) {return t.kind==='pull_request'?`${esc(t.repository)}#${t.number}`:`${esc(t.repository)} <span class="mono">${esc(t.branch)}</span>`;}
 function workRuns(runs) {return runs.map(w=>`${runReferenceLink(w.run_id)} <span class="muted">${w.evidence.map(e=>`${EVIDENCE[e.kind]??esc(e.kind)} ${ago(e.ms)} ago`).join(', ')}</span>`).join('; ');}
@@ -152,6 +151,7 @@ function pullWorkNote(a) {
  const item=D.work.find(item=>item.targets.some(t=>t.kind==='pull_request'&&t.repository===a.identity.repository&&t.number===a.identity.number));
  return item?`<p data-pull-work>Live runs: ${workRuns(item.runs)}</p>`:'';
 }
+// onPage: the card is the body of the attachment's own page, so it offers no button that leads there.
 function artifactCard(a, attachment, {onPage=false}={}) {
   if(!a) return '';
   const ref=a.identity, url=ref.kind==='pull_request' ? `https://github.com/${ref.repository}/pull/${ref.number}` : ref.kind==='url' ? ref.url : null;

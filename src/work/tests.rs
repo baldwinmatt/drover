@@ -196,3 +196,33 @@ fn targets_need_a_repository_and_a_branch_or_pull_request() {
     assert!(targets("owner/repo", Some("refs/tags/v1"), None).is_err());
     assert!(targets("owner/repo", None, Some(0)).is_err());
 }
+
+#[test]
+fn releasing_a_merged_pull_request_still_drops_the_branch_claim() {
+    let mut f = fixture();
+    report_pull(&mut f.store, &f.second, 7, "fix", "merged");
+    f.store
+        .work(&f.first, &branch("fix"), WorkIntent::Claim)
+        .unwrap();
+    f.store
+        .work(&f.first, &pull(7), WorkIntent::Release)
+        .unwrap();
+    assert!(f.store.data.work_claims.is_empty());
+}
+
+#[test]
+fn a_claimed_branch_that_is_not_the_pull_request_head_is_not_linked_to_it() {
+    let mut f = fixture();
+    report_pull(&mut f.store, &f.second, 7, "fix", "open");
+    let wrong = targets("owner/repo", Some("main"), Some(7)).unwrap();
+    f.store.work(&f.first, &wrong, WorkIntent::Claim).unwrap();
+    f.store
+        .report_push(&f.second, "push", "owner/repo", "refs/heads/main", None)
+        .unwrap();
+    let item = f.store.work(&f.first, &pull(7), WorkIntent::Check).unwrap();
+    let found: BTreeMap<_, _> = runs_of(&item).into_iter().collect();
+    assert_eq!(
+        found[f.second.as_str()],
+        [EvidenceKind::ReportedPullRequest]
+    );
+}

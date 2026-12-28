@@ -71,8 +71,8 @@ struct Hosts {
 #[derive(Deserialize)]
 struct Artifacts {
     artifact_data: ArtifactData,
-    #[serde(default)]
-    work: Vec<WorkItem>,
+    /// Absent from a hub older than `drover work`.
+    work: Option<Vec<WorkItem>>,
 }
 
 #[derive(Deserialize)]
@@ -287,12 +287,14 @@ pub struct Work {
     pub warnings: Vec<String>,
 }
 
+/// Targets standing for the same work, and the live runs on them.
 #[derive(Debug, Serialize)]
 pub struct WorkRow {
     pub targets: Vec<Target>,
     pub runs: Vec<WorkRowRun>,
 }
 
+/// One run in a [`WorkRow`].
 #[derive(Debug, Serialize)]
 pub struct WorkRowRun {
     pub id: String,
@@ -316,6 +318,7 @@ pub async fn work(socket: &Path) -> Result<Work> {
     let runs: BTreeMap<&str, &RunSummary> = summaries.iter().map(|r| (r.id.as_str(), r)).collect();
     let items = artifacts
         .work
+        .context("the running hub is older than `drover work`; restart it on this build")?
         .into_iter()
         .map(|item| WorkRow {
             targets: item.targets.into_iter().collect(),
