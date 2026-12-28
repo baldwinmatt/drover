@@ -958,6 +958,9 @@ pub struct StateData {
     /// Accepted agent messages, for rate limits and retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent_messages: Vec<crate::messages::SentMessage>,
+    /// Open waits, and closed ones for a day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<crate::waits::Wait>,
     #[serde(default)]
     pub artifact_data: crate::artifacts::ArtifactData,
     #[serde(default)]
@@ -1570,6 +1573,7 @@ impl Store {
         prune_deliveries(&mut self.data);
         crate::work::prune_claims(&mut self.data);
         crate::messages::prune_sent(&mut self.data);
+        crate::waits::prune_waits(&mut self.data);
         let old_pending = self.data.ledger_outbox.clone();
         self.data
             .ledger_outbox
@@ -3815,7 +3819,10 @@ impl Store {
                 q.wake_outcome = Some(*outcome);
             }
             // Answered by the hub once the event is accepted.
-            RemotePayload::Work { .. } | RemotePayload::Message { .. } => {}
+            RemotePayload::Work { .. }
+            | RemotePayload::Message { .. }
+            | RemotePayload::Wait { .. }
+            | RemotePayload::CancelWait { .. } => {}
             RemotePayload::Tool { request } => {
                 let request: crate::daemon::Request = serde_json::from_value(request.clone())?;
                 // The report handler saves this transport receipt in the same state
@@ -4449,8 +4456,8 @@ impl Store {
                 .find(|d| d.run_id == run_id && d.request_id == request_id)
                 .context("unknown prompt")?;
             anyhow::ensure!(
-                matches!(record.origin, DeliveryOrigin::Owner | DeliveryOrigin::Agent),
-                "Only owner prompts and agent messages can be dropped here"
+                record.origin != DeliveryOrigin::Handoff,
+                "Only queued input and wait notices can be dropped here"
             );
             match record.state {
                 DeliveryState::Queued => {

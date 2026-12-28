@@ -247,7 +247,9 @@ impl Hub {
             | Request::ReportArtifact { run_id, .. }
             | Request::ReportPush { run_id, .. }
             | Request::Work { run_id, .. }
-            | Request::SendMessage { run_id, .. } => Some(run_id),
+            | Request::SendMessage { run_id, .. }
+            | Request::Wait { run_id, .. }
+            | Request::CancelWait { run_id, .. } => Some(run_id),
             _ => None,
         };
         if let Some(id) = reporting_run {
@@ -710,6 +712,25 @@ impl Hub {
                 Ok(message) => Response::Message { ok: true, message },
                 Err(e) => err(e),
             },
+            Request::Wait {
+                run_id,
+                kind,
+                target_run,
+                deadline_seconds,
+            } => match self
+                .register_wait(&run_id, kind, target_run.as_deref(), deadline_seconds, None)
+                .await
+            {
+                Ok(wait) => Response::Wait { ok: true, wait },
+                Err(e) => err(e),
+            },
+            Request::CancelWait { run_id, wait_id } => {
+                let cancelled = self.store.lock().unwrap().cancel_wait(&run_id, &wait_id);
+                match cancelled {
+                    Ok(wait) => Response::Wait { ok: true, wait },
+                    Err(e) => err(e),
+                }
+            }
             Request::Work {
                 run_id,
                 repository,

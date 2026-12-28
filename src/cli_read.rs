@@ -520,6 +520,7 @@ fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
             && !run.closed_by_exit
             && !run.completion_problem
             && run.archived_ms.is_none()
+            && run.waits.is_empty()
             && !uncertain
         {
             found.push(Candidate::for_run(

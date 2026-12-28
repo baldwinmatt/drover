@@ -121,6 +121,19 @@ pub fn evaluate(
         !run.controls_unsettled() && run.uncertain_input_ids().is_empty() && !input_settling,
         "An input or control outcome is unresolved, or input is still being delivered",
     );
+    rule(
+        "waits",
+        !data
+            .waits
+            .iter()
+            .any(|w| w.run_id == run.id && w.closed_ms.is_none())
+            && !data.deliveries.iter().any(|d| {
+                d.run_id == run.id
+                    && d.origin == crate::state::DeliveryOrigin::Event
+                    && d.state == crate::state::DeliveryState::Queued
+            }),
+        "The run is waiting to be woken",
+    );
     let result_reason = match run.completion_outcome {
         Some(crate::state::CompletionOutcome::Blocked) => "The agent explicitly reports a blocker",
         Some(crate::state::CompletionOutcome::Failed) => "The agent explicitly reports a failure",

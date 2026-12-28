@@ -1108,6 +1108,7 @@ impl Link {
                     after,
                     relays_work: true,
                     relays_messages: true,
+                    relays_waits: true,
                     relay_replies,
                 },
                 identity,

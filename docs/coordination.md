@@ -26,6 +26,14 @@ A run on a [managed host](spoke.md) asks through its execution host, and the hub
 
 A session already open when the hub is upgraded keeps its old server instructions until it is restarted.
 
+## Waits
+
+`drover_wait` asks Drover to wake the calling run when another run finishes (reports completion, exits, is archived or deleted) or when a deadline passes, so it can end its turn instead of polling. Every wait has a deadline: 24 hours unless given, at most 7 days. Waiting for a run that has already finished answers at once and registers nothing. A run holds at most 5 open waits, and `drover_cancel_wait` ends one.
+
+A wait fires once, also across hub restarts, and types one notice into the run's pane through the [prompt queue](run-controls.md#owner-prompts), behind your own queued prompts. The notice says it comes from Drover and carries no owner authority. A notice whose delivery is uncertain is never resent: it shows as unknown and raises Needs you. A run that exits or is archived loses its waits.
+
+A waiting run raises no "Finished" item, is not auto-closed, and shows a **Waiting** chip; its run page lists what it waits on. Runs on a managed host wait through the same relay as messages.
+
 ## Messages
 
 `drover_send_message` takes the `run_id` from `drover_work`, the text and a `request_id`. The message joins the recipient's [prompt queue](run-controls.md#owner-prompts) with an `agent` origin and is typed once the recipient is verified idle, under a header naming the sender and saying it carries no owner authority, with every line of the text quoted. Retrying a `request_id` returns the first receipt and never queues a second copy, for a day and for as long as the recipient's record of it is kept.

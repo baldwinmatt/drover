@@ -135,6 +135,16 @@ impl Hub {
             .filter(|d| d.run_id == run.id && d.unresolved_unknown())
             .map(|d| d.request_id.clone())
             .collect();
+        let waits = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .waits
+            .iter()
+            .filter(|w| w.run_id == run.id && w.closed_ms.is_none())
+            .cloned()
+            .collect();
         RunView {
             observation_ms: (panes.is_ok()
                 && endpoint.is_ok()
@@ -155,6 +165,7 @@ impl Hub {
             stale,
             unverified_archive,
             owner_prompt_unknown,
+            waits,
             owner_prompts: Vec::new(),
             send_control: None,
         }

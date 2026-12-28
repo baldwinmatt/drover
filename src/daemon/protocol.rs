@@ -162,6 +162,17 @@ pub enum Request {
         request_id: String,
         text: String,
     },
+    /// Ask to wake `run_id` when a run finishes or a deadline passes.
+    Wait {
+        run_id: String,
+        kind: crate::waits::WaitKind,
+        target_run: Option<String>,
+        deadline_seconds: Option<u64>,
+    },
+    CancelWait {
+        run_id: String,
+        wait_id: String,
+    },
     /// Check, claim or release a branch or pull request for one run.
     Work {
         run_id: String,
@@ -584,6 +595,9 @@ pub struct RunView {
     /// Request IDs of owner prompts with unknown, undismissed delivery. No bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_prompt_unknown: Vec<String>,
+    /// What the run is waiting on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<crate::waits::Wait>,
     /// Single-run detail only: frozen owner prompts, bodies included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_prompts: Vec<crate::state::DeliveryView>,
@@ -733,6 +747,10 @@ pub enum Response {
     PushReport {
         ok: bool,
         push_report: crate::provenance::PushReport,
+    },
+    Wait {
+        ok: bool,
+        wait: crate::waits::WaitReceipt,
     },
     Message {
         ok: bool,

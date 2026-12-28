@@ -45,6 +45,8 @@ pub struct RunSummary {
     /// Request IDs of owner prompts whose delivery is unknown and not dismissed. No bodies.
     #[serde(default)]
     pub owner_prompt_unknown: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<crate::waits::Wait>,
     pub attention_since_ms: Option<u64>,
     pub id: String,
     pub workstream_id: String,
@@ -132,6 +134,7 @@ impl From<crate::daemon::RunView> for RunSummary {
             launch_prompt_outcome: r.launch_prompt_outcome,
             delivery_acknowledgements: r.delivery_acknowledgements,
             owner_prompt_unknown: view.owner_prompt_unknown,
+            waits: view.waits,
             attention_since_ms: r.attention_since_ms,
             id: r.id,
             workstream_id: r.workstream_id,

@@ -225,24 +225,25 @@ async fn a_failed_save_after_a_send_never_leaves_submitting_in_memory() {
 }
 
 #[tokio::test]
-async fn the_owner_edits_no_other_origins_record_and_drops_only_an_agent_message() {
+async fn the_owner_edits_no_other_origins_record_but_may_drop_queued_input() {
     let rig = PromptRig::new("working");
     rig.send("req-1", "x").await.unwrap();
     let mut store = rig.hub.store.lock().unwrap();
+    store.data.deliveries[0].origin = crate::state::DeliveryOrigin::Handoff;
+    assert!(store.edit_delivery(&rig.run, "req-1", "y").is_err());
+    assert!(store.drop_delivery(&rig.run, "req-1").is_err());
+    assert_eq!(store.data.deliveries[0].content, "x");
+    assert_eq!(store.data.deliveries[0].state, DeliveryState::Queued);
     for origin in [
+        crate::state::DeliveryOrigin::Agent,
         crate::state::DeliveryOrigin::Event,
-        crate::state::DeliveryOrigin::Handoff,
     ] {
         store.data.deliveries[0].origin = origin;
+        store.data.deliveries[0].state = DeliveryState::Queued;
         assert!(store.edit_delivery(&rig.run, "req-1", "y").is_err());
-        assert!(store.drop_delivery(&rig.run, "req-1").is_err());
-        assert_eq!(store.data.deliveries[0].content, "x");
-        assert_eq!(store.data.deliveries[0].state, DeliveryState::Queued);
+        let dropped = store.drop_delivery(&rig.run, "req-1").unwrap();
+        assert_eq!(dropped.state, DeliveryState::Dropped);
     }
-    store.data.deliveries[0].origin = crate::state::DeliveryOrigin::Agent;
-    assert!(store.edit_delivery(&rig.run, "req-1", "y").is_err());
-    let dropped = store.drop_delivery(&rig.run, "req-1").unwrap();
-    assert_eq!(dropped.state, DeliveryState::Dropped);
 }
 
 #[tokio::test]

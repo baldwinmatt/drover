@@ -51,14 +51,18 @@ fn delivery_id(from_run: &str, message_id: &str) -> String {
     format!("agent_{}", &hash[..32])
 }
 
+/// A run's name as quoted in a delivery: one line that cannot close its quotes.
+pub(crate) fn sender_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !['"', '\u{2028}', '\u{2029}'].contains(c))
+        .take(NAME_CHARS)
+        .collect()
+}
+
 /// What the recipient reads. Every line of the sender's text is quoted, so it
 /// cannot pose as anything outside the quote.
-fn framed(sender_name: &str, from_run: &str, text: &str) -> String {
-    let name: String = sender_name
-        .chars()
-        .filter(|c| !c.is_control() && *c != '"')
-        .take(NAME_CHARS)
-        .collect();
+fn framed(name: &str, from_run: &str, text: &str) -> String {
+    let name = sender_name(name);
     // The Unicode separators pass the control-character check but break lines.
     let quoted: Vec<String> = text
         .split(['\n', '\u{2028}', '\u{2029}'])
