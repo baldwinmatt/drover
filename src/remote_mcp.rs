@@ -2,6 +2,7 @@
 //! retains reports and questions until the hub acknowledges their stable IDs.
 use crate::daemon::Request;
 use crate::herdr::{HerdrClient, HerdrError};
+use crate::state::TurnMark;
 use crate::state::{InputOutcome, Question, QuestionStatus, Run, RunStatus, MAX_TEXT};
 use crate::work::WorkIntent;
 use anyhow::{ensure, Context, Result};
@@ -1286,7 +1287,7 @@ impl RemoteMcp {
         run_id: &str,
         pane: &str,
         prompt: &str,
-    ) -> Result<(), HerdrError> {
+    ) -> Result<Option<TurnMark>, HerdrError> {
         let refuse = |kind: &str, message: &str| HerdrError {
             kind: kind.into(),
             message: message.into(),
@@ -1314,6 +1315,7 @@ impl RemoteMcp {
         if !matches!(live.agent_status.as_deref(), Some("idle" | "done")) {
             return Err(refuse("not_idle", "run is not verified idle"));
         }
+        let turn_mark = TurnMark::of(live);
         // Herdr's own message can echo its argv, which holds the prompt, and the
         // spoke journals this error. Keep the kind and drop the text.
         self.prompt_and_note(&mut typed, pane, prompt)
@@ -1327,7 +1329,8 @@ impl RemoteMcp {
                 }
                 .into(),
                 kind: e.kind,
-            })
+            })?;
+        Ok(turn_mark)
     }
 
     /// Every prompt the spoke types goes through here, so that

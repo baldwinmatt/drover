@@ -2060,6 +2060,8 @@ mod tests {
             agent: Some("claude".into()),
             agent_session: Some("conversation".into()),
             cwd: Some("/tmp".into()),
+            state_change_seq: None,
+            completion_seq: None,
         };
         let run = s.adopt_run(&w.id, "claude", "demo", &pane).unwrap();
         let events: Vec<_> = s

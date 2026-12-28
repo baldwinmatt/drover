@@ -1672,12 +1672,21 @@ mod remote_owner_prompts {
                 ("FAKE_SSH_PROMPT_HOLD", self.hold.to_str().unwrap().into()),
             ]
         }
+        fn snapshot(terminal: &str, pane: &str, status: &str) -> serde_json::Value {
+            serde_json::json!({"result":{"panes":[{"pane_id":pane,"terminal_id":terminal,"workspace_id":"w1","tab_id":"w1:t9","agent_status":status,"agent":"claude","agent_session":"sess-r","cwd":"/work"}]}})
+        }
         fn panes(&self, terminal: &str, pane: &str, status: &str) {
             write_pane_snapshot(
                 &self.r.panes,
-                serde_json::json!({"result":{"panes":[{"pane_id":pane,"terminal_id":terminal,"workspace_id":"w1","tab_id":"w1:t9","agent_status":status,"agent":"claude","agent_session":"sess-r","cwd":"/work"}]}}).to_string(),
+                Self::snapshot(terminal, pane, status).to_string(),
             )
             .unwrap();
+        }
+        /// The idle recorded pane with Herdr's turn counters.
+        fn idle_after_turns(&self, state_change_seq: u64, completion_seq: u64) {
+            let mut snapshot = Self::snapshot("term_new", "w1:p9", "idle");
+            snapshot["result"]["agents"] = serde_json::json!([{"pane_id":"w1:p9","state_change_seq":state_change_seq,"completion_seq":completion_seq}]);
+            write_pane_snapshot(&self.r.panes, snapshot.to_string()).unwrap();
         }
         /// Restart the hub with `prompts` (request ID, text) queued for the run.
         fn restart_with_queue(&mut self, prompts: &[(&str, &str)]) {
@@ -1833,6 +1842,18 @@ mod remote_owner_prompts {
         assert!(!journal.contains("first remote prompt"));
         let ledger = std::fs::read_to_string(ledger_file(&rig.hub_dir())).unwrap_or_default();
         assert!(!ledger.contains("first remote prompt"));
+    }
+
+    #[test]
+    fn a_remote_turn_too_short_to_be_seen_working_delivers_from_the_completion_counter() {
+        let mut rig = rig();
+        rig.restart_with_queue(&[("req-1", "short")]);
+        rig.idle_after_turns(5, 5);
+        rig.wait_states(&["req-1:submitted"]);
+        rig.stays(&["req-1:submitted"], 1);
+        rig.idle_after_turns(7, 7);
+        rig.wait_states(&["req-1:delivered"]);
+        assert_eq!(rig.sends(), 1);
     }
 
     #[test]

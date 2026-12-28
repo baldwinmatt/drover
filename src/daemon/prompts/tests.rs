@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::test_support::{authentication_hub, PromptRig};
+use crate::state::DeliveryOrigin;
 
 #[test]
 fn a_failed_wake_claim_is_logged_once_per_question() {
@@ -94,6 +95,67 @@ async fn a_busy_run_queues_and_a_turn_start_is_the_only_delivery_evidence() {
     rig.settle();
     rig.hub.deliver_owner_prompts().await;
     assert_eq!(rig.states()[0].1, DeliveryState::Delivered);
+}
+
+/// Send one prompt to a pane whose last turn completed at state change 5, then
+/// show it idle again with these counters and let the observation window pass.
+async fn sent_then_idle_with(
+    origin: DeliveryOrigin,
+    state_change_seq: u64,
+    completion_seq: u64,
+) -> DeliveryState {
+    let rig = PromptRig::new("idle");
+    rig.turns(5, 5);
+    rig.send("req-1", "x").await.unwrap();
+    rig.turns(state_change_seq, completion_seq);
+    {
+        let mut store = rig.hub.store.lock().unwrap();
+        store.data.deliveries[0].origin = origin;
+        store.data.deliveries[0].updated_ms = crate::state::now_ms() - 61_000;
+    }
+    rig.hub.deliver_owner_prompts().await;
+    rig.states()[0].1
+}
+
+#[tokio::test]
+async fn a_turn_that_started_and_ended_between_observations_is_delivered() {
+    assert_eq!(
+        sent_then_idle_with(DeliveryOrigin::Owner, 7, 7).await,
+        DeliveryState::Delivered
+    );
+}
+
+#[tokio::test]
+async fn messages_and_wait_notices_settle_from_a_completed_turn_too() {
+    for origin in [DeliveryOrigin::Agent, DeliveryOrigin::Event] {
+        assert_eq!(
+            sent_then_idle_with(origin, 7, 7).await,
+            DeliveryState::Delivered
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_state_change_that_completed_no_turn_proves_nothing() {
+    // Blocked and back, say: the state moved but no new turn completed.
+    assert_eq!(
+        sent_then_idle_with(DeliveryOrigin::Owner, 7, 5).await,
+        DeliveryState::Unknown
+    );
+    assert_eq!(
+        sent_then_idle_with(DeliveryOrigin::Owner, 5, 5).await,
+        DeliveryState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn a_completion_is_no_evidence_when_the_send_recorded_no_counter() {
+    // An older Herdr or spoke reports no counters at the time of the send.
+    let rig = PromptRig::new("idle");
+    rig.send("req-1", "x").await.unwrap();
+    rig.turns(7, 7);
+    rig.hub.deliver_owner_prompts().await;
+    assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
 }
 
 #[tokio::test]
