@@ -14,14 +14,14 @@ import {freePort,herdrSends,tempDir} from './fixture.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const chrome=[process.env.CHROME_PATH,'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium'].find(p=>p&&existsSync(p));
 const dir=tempDir('d26-screen-'),screen=join(dir,'screen'),log=join(dir,'calls'),panes=join(dir,'panes'),suspended=join(dir,'suspended');
-const snapshot=session=>writeFileSync(panes,JSON.stringify({result:{snapshot:{panes:[{pane_id:'w1:p1',terminal_id:'term_a',workspace_id:'w1',tab_id:'w1:t1',focused:true,agent_status:'blocked'},{pane_id:'w1:p2',terminal_id:'term_b',workspace_id:'w1',tab_id:'w1:t1',focused:false,agent_status:'idle'}],agents:[{pane_id:'w1:p1',agent:'claude',agent_session:{kind:'id',value:session}}]}}}));
+const snapshot=session=>writeFileSync(panes,JSON.stringify({result:{snapshot:{panes:[{pane_id:'w1:p1',terminal_id:'term_a',workspace_id:'w1',tab_id:'w1:t1',focused:true,agent_status:'blocked'},{pane_id:'w1:p2',terminal_id:'term_b',workspace_id:'w1',tab_id:'w1:t1',focused:false,agent_status:'idle'},{pane_id:'w1:p3',terminal_id:'term_c',workspace_id:'w1',tab_id:'w1:t1',focused:false,agent_status:'idle'}],agents:[{pane_id:'w1:p1',agent:'claude',agent_session:{kind:'id',value:session}},{pane_id:'w1:p2',agent:'codex'}]}}}));
 snapshot('sess-1');
 const port=await freePort();
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const E='\x1b[',wide='w'.repeat(160);
 writeFileSync(screen,`${E}0m${E}31mred${E}0m ${E}1m${E}38;2;1;2;3mrgb${E}0m ${E}7mpicked${E}0m <img src=x onerror=alert(1)> \x1b]8;;http://x\x1b\\link\n\n${wide}\n`);
 const run=(id,pane,terminal,extra={})=>({id,workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Fixture',herdr_session:'demo',pane_id:pane,terminal_id:terminal,agent_session:'sess-1',created_ms:1,...extra});
-writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Panes'}],workstreams:[{id:'w',project_id:'p',name:'View'}],runs:[run('live','w1:p1','term_a'),run('replaced','w1:p2','term_b'),run('remote','w1:p1','term_a',{host:'elsewhere'}),run('unpinned','w1:p1','term_a',{agent_session:undefined})]}));
+writeFileSync(stateFile(dir),JSON.stringify({projects:[{id:'p',name:'Panes'}],workstreams:[{id:'w',project_id:'p',name:'View'}],runs:[run('live','w1:p1','term_a'),run('replaced','w1:p2','term_b'),run('exited','w1:p3','term_c'),run('remote','w1:p1','term_a',{host:'elsewhere'}),run('unpinned','w1:p1','term_a',{agent_session:undefined})]}));
 let hub,browser;
 try {
  hub=spawn(join(root,'target/debug/drover'),['hub','--state-dir',dir,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_SCREEN:screen,FAKE_HERDR_LOG:log,FAKE_HERDR_PANES:panes,FAKE_HERDR_SUSPENDED:suspended}});
@@ -35,6 +35,8 @@ try {
  const read=id=>page.evaluate(async id=>{const r=await fetch('/api/runs/'+id+'/screen');return {status:r.status,cache:r.headers.get('cache-control'),...await r.json()};},id);
  const live=await read('live');assert.equal(live.status,200);assert.equal(live.cache,'no-store');assert(live.screen.includes('picked'));
  for(const [id,reason] of [['replaced','no longer runs this agent CLI'],['remote','unknown host']]) {const refused=await read(id);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);assert.equal(refused.screen,undefined);}
+ // The hub records an exit only after two spaced snapshots lack the CLI. Until then the refusal reads like 'replaced'.
+ await page.waitForFunction(async()=>(await (await fetch('/api/runs/exited/screen')).json()).error?.includes('the recorded CLI exited'),{polling:250});
  const reads=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(l=>l.includes('pane read')).length:0;
  assert.equal(reads(),1,'only the verified run reaches Herdr');
 
@@ -77,7 +79,7 @@ try {
  assert.equal((await fetch(base+'/api/runs/live/input',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({identity,text:'x'})})).status,401,'typing needs a session');
  assert.equal((await input('live',{identity,text:'--help',keys:['enter']})).status,200);
  await sent(['pane send-text w1:p1 -','pane send-text w1:p1 -help','agent send-keys w1:p1 enter']);
- for(const [id,body,reason] of [['live',{identity:'stale',text:'x'},'pane or conversation changed'],['replaced',{identity,text:'x'},'agent exited'],['remote',{identity,text:'x'},'unknown host'],['live',{identity,text:'x'.repeat(20000)},'too much input']]) {const refused=await input(id,body);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);}
+ for(const [id,body,reason] of [['live',{identity:'stale',text:'x'},'pane or conversation changed'],['replaced',{identity,text:'x'},'no longer runs this agent CLI'],['exited',{identity,text:'x'},'agent exited'],['remote',{identity,text:'x'},'unknown host'],['live',{identity,text:'x'.repeat(20000)},'too much input']]) {const refused=await input(id,body);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);}
  await sent([]);
  writeFileSync(suspended,'');
  const backgrounded=await input('live',{identity,text:'rm -r .',keys:['enter']});assert(backgrounded.error.includes('not in the pane\'s foreground'),backgrounded.error);await sent([]);rmSync(suspended);
