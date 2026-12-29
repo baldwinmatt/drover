@@ -254,6 +254,7 @@ fn workflow_preview_rechecks_revision_and_freezes_effective_settings() {
         &[
             ("FAKE_HERDR_LOG", log.to_str().unwrap()),
             ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+            ("FAKE_HERDR_CLI", "codex"),
         ],
     );
     let cookie = login(&h);

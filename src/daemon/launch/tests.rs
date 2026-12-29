@@ -165,6 +165,71 @@ async fn first_prompt_recovery_coalesces_tasks_and_releases_admission() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_codex_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls_idle() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("herdr");
+    let screen = dir.path().join("screen");
+    let calls = dir.path().join("calls");
+    std::fs::write(&script, format!(r#"#!/bin/sh
+case "$3 $4" in
+'api snapshot') printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"codex","agent_status":"idle"}}]}}' ;;
+'agent read') echo read >> '{calls}'; cat '{screen}' ;;
+*) echo "$4" >> '{calls}'; echo '{{"result":{{}}}}' ;;
+esac
+"#, calls = calls.display(), screen = screen.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        &screen,
+        "Welcome to Codex\n> 1. Sign in with ChatGPT\n  Press enter to continue\n",
+    )
+    .unwrap();
+    let mut h = hub(dir.path());
+    Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::fixture_script(&script, "none");
+    let id = unsent_workflow(&h);
+    h.set(&id, |r| {
+        r.cli = "codex".into();
+        r.pane_id = Some("w1:p9".into());
+        r.terminal_id = Some("term".into());
+    });
+
+    h.submit_workflow_prompt_before(&id, tokio::time::Instant::now())
+        .await;
+    let run = h.recorded_run(&id).unwrap();
+    assert!(run.launch_prompt_outcome.is_none());
+    assert!(run.detail.starts_with("Workflow prompt was not sent:"));
+    assert!(run.detail.ends_with(NO_CODEX_COMPOSER), "{}", run.detail);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "read\n");
+
+    let worker = h.clone();
+    let worker_id = id.clone();
+    let task = tokio::spawn(async move {
+        worker
+            .submit_workflow_prompt_before(
+                &worker_id,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while std::fs::read_to_string(&calls).unwrap().lines().count() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none());
+    std::fs::write(&screen, "› Ask Codex to do anything\n  ? for shortcuts\n").unwrap();
+    task.await.unwrap();
+    assert_eq!(
+        h.recorded_run(&id).unwrap().launch_prompt_outcome,
+        Some(InputOutcome::Submitted)
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(calls.lines().filter(|line| *line != "read").count(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn first_prompt_deadline_withholds_late_readiness_then_guarded_restart_sends_once() {
     use std::os::unix::fs::PermissionsExt;
     for gate in ["interaction", "probe"] {

@@ -14,6 +14,10 @@ pub(super) struct LaunchSelection<'a> {
 /// How long Herdr gets to report the started agent as ready.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Added to the first-prompt timeout when the screen is what withheld it.
+const NO_CODEX_COMPOSER: &str =
+    " Codex did not show its input line; open the pane to check for a sign-in screen.";
+
 /// The result of choosing where a launch's tab goes.
 enum Placement {
     /// The workstream's owned, marker-verified workspace.
@@ -589,6 +593,7 @@ impl Hub {
     }
 
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
+        let mut no_composer = false;
         loop {
             let local = self
                 .recorded_run(id)
@@ -642,7 +647,15 @@ impl Hub {
                         .iter()
                         .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
                     {
-                        if matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
+                        let idle = matches!(pane.agent_status.as_deref(), Some("idle" | "done"));
+                        // Codex's sign-in screens are `idle` too.
+                        no_composer = idle
+                            && run.cli == "codex"
+                            && !endpoint
+                                .read_agent(&pane.pane_id)
+                                .await
+                                .is_ok_and(|screen| shows_codex_composer(&screen));
+                        if idle && !no_composer {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
                             let intent = {
                                 let mut store = self.store.lock().unwrap();
@@ -685,7 +698,10 @@ impl Hub {
             }
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
-                let detail = self.first_prompt_timeout_detail(&run);
+                let mut detail = self.first_prompt_timeout_detail(&run);
+                if no_composer {
+                    detail.push_str(NO_CODEX_COMPOSER);
+                }
                 self.set(id, |r| {
                     if r.launch_prompt_outcome.is_none() {
                         r.detail = detail;

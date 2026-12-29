@@ -194,6 +194,7 @@ PYCLOSE
   if [ -n "$FAKE_HERDR_TRUST" ] && [ -f "$FAKE_HERDR_TRUST" ]; then
     cat "$FAKE_HERDR_TRUST"
     printf 'Quick safety check: Is this a project you created?\n\n ❯ No, exit\n   Yes, I trust this folder\n'
+  elif [ "$FAKE_HERDR_CLI" = codex ]; then printf '› Ask Codex to do anything\n  ? for shortcuts\n'
   else printf '✳ Claude Code\n❯ \n'; fi
 ;;
 "agent start")
