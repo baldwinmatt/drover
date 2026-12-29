@@ -17,6 +17,8 @@ const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1'
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Connection fixture',priority:'now'}],workstreams:[{id:'w',project_id:'p',name:'Recovery fixture',priority:'now'}],runs:[{id:'r',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Synthetic live agent',herdr_session:'demo',pane_id:'w1:p1',terminal_id:'term-a',agent_session:'session-a',created_ms:1},{id:'stopped',workstream_id:'w',cli:'claude',cwd:dir,status:'running',detail:'Synthetic exited agent',herdr_session:'demo',pane_id:'w1:p2',terminal_id:'term-b',agent_session:'session-b',created_ms:1,exited_ms:2}]}));
 writeFileSync(panes,JSON.stringify({panes:[{pane_id:'w1:p1',terminal_id:'term-a',agent:'claude',agent_session:'session-a',agent_status:'idle'}]}));
+// Runs in the page: snapshot reads wait for releaseSnapshot(), which fails them when given a status.
+const holdSnapshots=()=>{window.holdSnapshot=()=>{window.heldSnapshot=new Promise(resolve=>window.releaseSnapshot=resolve);};window.holdSnapshot();const hubFetch=window.fetch;window.fetch=async(url,options)=>{if(String(url).startsWith('/api/snapshot')){window.snapshotRequested=true;const failure=await window.heldSnapshot;if(failure)return new Response(JSON.stringify({error:'Synthetic hub unavailable'}),{status:failure,headers:{'Content-Type':'application/json'}});}return hubFetch(url,options);};};
 let hub,browser,page;
 try {
  hub=spawn(process.env.DROVER_BINARY??join(root,'target/debug/drover'),['hub','--state-dir',state,'--herdr-session','demo','--herdr-bin',join(root,'tests/fixtures/fake-herdr.sh'),'--listen',`127.0.0.1:${port}`],{stdio:'ignore',env:{...process.env,FAKE_HERDR_PANES:panes,FAKE_HERDR_OUTAGE:outage}});
@@ -47,11 +49,11 @@ try {
  assert.equal(await page.evaluate(()=>window.preventedMutationOutcome),'not_sent','the pre-I/O gate classifies an action that was never sent separately');
  assert.equal(posts.length,before,'synthetic submission, keyboard action and direct API helper send no writes');assert.deepEqual(await page.evaluate(()=>needs().map(n=>n.id)),needsBefore,'outer failure adds no attention');
  assert.equal(await page.evaluate(()=>drafts['project-name']),'Retained connection draft');
- // Coming back online is not a failed read: hold the snapshot and see what is claimed meanwhile.
- await page.evaluate(()=>{const hubFetch=window.fetch,held=new Promise(resolve=>window.releaseReconnect=resolve);window.fetch=async(url,options)=>{if(String(url).startsWith('/api/snapshot')){window.reconnectReadHeld=true;await held;window.fetch=hubFetch;}return hubFetch(url,options);};});
- await page.setOfflineMode(false);await page.waitForFunction(()=>window.reconnectReadHeld);
+ // Coming back online is not a failed read.
+ await page.evaluate(holdSnapshots);
+ await page.setOfflineMode(false);await page.waitForFunction(()=>window.snapshotRequested);
  assert.deepEqual(await page.evaluate(()=>({scope:document.querySelector('#connection').dataset.scope,writes:mutationsAvailable()})),{scope:'browser',writes:false},'no hub failure is reported before the reconnect read settles');
- await page.evaluate(()=>window.releaseReconnect());await page.waitForFunction(()=>mutationsAvailable());await page.waitForFunction(()=>document.querySelector('#reconnect-notice').innerText.includes('nothing was resent'));
+ await page.evaluate(()=>window.releaseSnapshot());await page.waitForFunction(()=>mutationsAvailable());await page.waitForFunction(()=>document.querySelector('#reconnect-notice').innerText.includes('nothing was resent'));
  await page.waitForFunction(previous=>runObservations.get('r')>previous,{},nativeObservation);
  assert.doesNotMatch(await page.$eval('#banner',e=>e.innerText),/Changes disabled:/,'a recovered connection must clear its obsolete blocking error');
  assert.match(await page.$eval('#reconnect-notice',e=>e.innerText),/1 action unconfirmed/);assert.equal(posts.length,before);assert(await page.evaluate(()=>!!localStorage.getItem('drover.control:r')),'uncertain control survives read reconciliation');
@@ -66,7 +68,7 @@ try {
  if(process.env.DROVER_EVIDENCE_DIR){mkdirSync(process.env.DROVER_EVIDENCE_DIR,{recursive:true});await page.screenshot({path:join(process.env.DROVER_EVIDENCE_DIR,'connection-phone.png'),fullPage:true});}
  await page.evaluate(()=>{window.connectionFault='401';void refresh(true);});await page.waitForFunction(()=>!document.querySelector('#login').hidden);assert.equal(await page.$eval('#shell',e=>e.hidden),true,'expired auth returns to login');assert.equal(await page.$eval('#connection',e=>e.hidden),true);
  // Until a read settles, nothing has failed: hold the snapshot on a fresh load and on a second sign-in.
- await page.evaluateOnNewDocument(()=>{window.holdSnapshot=()=>{window.heldSnapshot=new Promise(resolve=>window.releaseSnapshot=resolve);};window.holdSnapshot();const hubFetch=window.fetch;window.fetch=async(url,options)=>{if(String(url).startsWith('/api/snapshot')){const failure=await window.heldSnapshot;if(failure)return new Response(JSON.stringify({error:'Synthetic hub unavailable'}),{status:failure,headers:{'Content-Type':'application/json'}});}return hubFetch(url,options);};});
+ await page.evaluateOnNewDocument(holdSnapshots);
  const unreadView=()=>page.evaluate(()=>{go('proj:p');return {strip:!document.querySelector('#connection').hidden,stale:!document.querySelector('#stale-since').hidden,writes:mutationsAvailable()};});
  const nothingReported={strip:false,stale:false,writes:false};
  await page.reload();await page.waitForFunction(()=>authenticated);assert.deepEqual(await unreadView(),nothingReported,'first load');
