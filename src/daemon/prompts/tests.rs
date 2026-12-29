@@ -239,12 +239,16 @@ async fn dropping_the_request_mid_send_leaves_unknown_never_submitting() {
     rig.send("req-1", "slow one").await.unwrap();
     rig.status("idle");
     std::fs::write(rig.dir.path().join("slow"), "").unwrap();
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(700),
-        rig.hub.deliver_owner_prompt(&rig.run),
-    )
-    .await;
-    assert!(cancelled.is_err(), "the send was still in flight");
+    // Drop the delivery once Herdr has the text, however long reaching it takes.
+    let text_reached_herdr = async {
+        while rig.sends().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        () = rig.hub.deliver_owner_prompt(&rig.run) => panic!("the send was still in flight"),
+        () = text_reached_herdr => {}
+    }
     let record = rig.hub.store.lock().unwrap().delivery("req-1").unwrap();
     assert_eq!(record.state, DeliveryState::Unknown, "{}", record.detail);
     assert!(rig
