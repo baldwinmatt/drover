@@ -28,6 +28,13 @@ export const activate = (page, selector) => page.evaluate(s => {
   element.click();
 }, selector);
 
+// page.focus looks the element up and focuses it in two round trips; a rerender between them leaves focus nowhere.
+export const focus = (page, selector) => page.evaluate(s => {
+  const element = document.querySelector(s);
+  if (!element) throw Error('missing ' + s);
+  element.focus();
+}, selector);
+
 export const setValue = (page, selector, value) => page.evaluate((s, v) => {
   const element = document.querySelector(s);
   if (!element) throw Error('missing ' + s);
