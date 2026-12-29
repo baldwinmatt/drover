@@ -165,7 +165,8 @@ async fn queued_tab_renames_leave_no_lock_entry_behind() {
             .collect();
         tokio::task::yield_now().await;
         drop(in_flight);
-        drop(lock);
+        // The renames may all finish first, so the test's clone leaves the way theirs do.
+        h.release_tab_rename_lock(&id, lock);
         for rename in renames {
             rename.await.unwrap();
         }
