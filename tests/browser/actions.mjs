@@ -35,6 +35,9 @@ export const focus = (page, selector) => page.evaluate(s => {
   element.focus();
 }, selector);
 
+// page.$eval in one round trip, so a rerender cannot swap the element between finding it and running on it.
+export const evalNow = (page, selector, run) => page.evaluate(`(${run})(document.querySelector(${JSON.stringify(selector)}))`);
+
 export const setValue = (page, selector, value) => page.evaluate((s, v) => {
   const element = document.querySelector(s);
   if (!element) throw Error('missing ' + s);
