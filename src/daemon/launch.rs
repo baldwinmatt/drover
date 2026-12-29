@@ -14,21 +14,56 @@ pub(super) struct LaunchSelection<'a> {
 /// How long Herdr gets to report the started agent as ready.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Added to the first-prompt timeout when the screen is what withheld it.
-fn input_line_hint(cli: &str) -> String {
-    format!(
-        " Drover did not see {}'s input line; open the pane to check for a sign-in or first-run screen.",
-        cli_label(cli)
-    )
+/// Why a launch's task prompt is being withheld because of what the pane shows.
+/// Held only while its task waits, and rendered into the run's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenHold {
+    NoInputLine,
+    Reconnecting,
 }
 
-/// The run's detail while the screen withholds the task.
-fn waiting_for_input_line(cli: &str) -> String {
-    format!(
-        "{PROMPT_UNSENT} waiting at what may be a sign-in or first-run screen. Open the pane to check; Drover sends the task if {}'s input line shows within {} seconds.",
-        cli_label(cli),
-        READY_TIMEOUT.as_secs()
-    )
+impl ScreenHold {
+    /// What `screen` says about typing into `cli`; `None` when nothing is in
+    /// the way. A screen that could not be read is not a ready one.
+    fn of(cli: &str, screen: Option<&str>) -> Option<Self> {
+        let shows_input_line = input_line_check(cli)?;
+        let Some(screen) = screen.filter(|screen| shows_input_line(screen)) else {
+            return Some(Self::NoInputLine);
+        };
+        reconnecting_check(cli)
+            .is_some_and(|reconnecting| reconnecting(screen))
+            .then_some(Self::Reconnecting)
+    }
+
+    /// The run's detail while the wait lasts.
+    pub(super) fn waiting_detail(self, cli: &str) -> String {
+        let cli = cli_label(cli);
+        let seconds = READY_TIMEOUT.as_secs();
+        match self {
+            Self::NoInputLine => format!("{PROMPT_UNSENT} waiting at what may be a sign-in, first-run or startup screen. Open the pane to check; Drover sends the task if {cli}'s input line shows within {seconds} seconds."),
+            Self::Reconnecting => format!("{PROMPT_UNSENT} {cli} is reconnecting to its server. Drover sends the task if it reconnects within {seconds} seconds."),
+        }
+    }
+
+    /// Added to the first-prompt timeout when the screen is what withheld it.
+    fn timeout_hint(self, cli: &str) -> String {
+        let cli = cli_label(cli);
+        match self {
+            Self::NoInputLine => format!(" Drover did not see {cli}'s input line; open the pane to check for a sign-in, first-run or startup screen."),
+            Self::Reconnecting => format!(" {cli} was still reconnecting to its server."),
+        }
+    }
+}
+
+// The wait is shown only while the task that would end it is alive.
+struct ScreenWait<'a> {
+    hub: &'a Hub,
+    id: &'a str,
+}
+impl Drop for ScreenWait<'_> {
+    fn drop(&mut self) {
+        self.hub.screen_holds.lock().unwrap().remove(self.id);
+    }
 }
 
 /// The result of choosing where a launch's tab goes.
@@ -606,9 +641,10 @@ impl Hub {
     }
 
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
+        let _wait = ScreenWait { hub: self, id };
         loop {
-            // Whether this pass's screen check is what withheld the task.
-            let mut input_line_missing = false;
+            // What this pass's screen check found in the way of the task.
+            let mut hold = None;
             let local = self
                 .recorded_run(id)
                 .is_ok_and(|run| run.host == LOCAL_HOST);
@@ -632,12 +668,6 @@ impl Hub {
                 || run.status != RunStatus::Running
                 || run.launch_prompt_outcome.is_some()
             {
-                // Nothing waits for the screen any more.
-                if run.detail == waiting_for_input_line(&run.cli) {
-                    self.set(id, |r| {
-                        r.detail = "Workflow prompt was not sent: the run ended while waiting for the input line.".into()
-                    });
-                }
                 return;
             }
             if let Err(error) =
@@ -668,18 +698,16 @@ impl Hub {
                         .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
                     {
                         let idle = matches!(pane.agent_status.as_deref(), Some("idle" | "done"));
-                        if let Some(shows_input_line) = input_line_check(&run.cli).filter(|_| idle)
-                        {
-                            input_line_missing = !endpoint
-                                .read_agent(&pane.pane_id)
-                                .await
-                                .is_ok_and(|screen| shows_input_line(&screen));
-                            let waiting = waiting_for_input_line(&run.cli);
-                            if input_line_missing && run.detail != waiting {
-                                self.set(id, |r| r.detail = waiting);
-                            }
+                        if idle && input_line_check(&run.cli).is_some() {
+                            let screen = endpoint.read_agent(&pane.pane_id).await.ok();
+                            hold = ScreenHold::of(&run.cli, screen.as_deref());
+                            let mut holds = self.screen_holds.lock().unwrap();
+                            match hold {
+                                Some(hold) => holds.insert(id.to_string(), hold),
+                                None => holds.remove(id),
+                            };
                         }
-                        if idle && !input_line_missing {
+                        if idle && hold.is_none() {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
                             let intent = {
                                 let mut store = self.store.lock().unwrap();
@@ -723,8 +751,8 @@ impl Hub {
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
                 let mut detail = self.first_prompt_timeout_detail(&run);
-                if input_line_missing {
-                    detail.push_str(&input_line_hint(&run.cli));
+                if let Some(hold) = hold {
+                    detail.push_str(&hold.timeout_hint(&run.cli));
                 }
                 self.set(id, |r| {
                     if r.launch_prompt_outcome.is_none() {
@@ -733,8 +761,8 @@ impl Hub {
                 });
                 return;
             }
-            // A missing input line usually waits on the owner, so look less often.
-            let pause_ms = if input_line_missing { 1000 } else { 250 };
+            // A screen hold usually outlasts a few looks, so look less often.
+            let pause_ms = if hold.is_some() { 1000 } else { 250 };
             tokio::time::sleep(Duration::from_millis(pause_ms)).await;
         }
     }

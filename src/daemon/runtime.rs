@@ -210,6 +210,7 @@ pub async fn run_configured(
         local_map_reads: Arc::default(),
         active_waits: Mutex::new(HashMap::new()),
         resuming_prompts: Mutex::new(HashSet::new()),
+        screen_holds: Default::default(),
         wake_claim_failures_logged: Mutex::default(),
         history_reader: Arc::new(tokio::sync::Mutex::new(crate::history::Reader::default())),
     });

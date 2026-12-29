@@ -137,6 +137,11 @@ impl Hub {
             let waits = store.data.pending_waits(&run.id).cloned().collect();
             (unknown, waits)
         };
+        if run.launch_prompt_outcome.is_none() {
+            if let Some(hold) = self.screen_holds.lock().unwrap().get(&run.id) {
+                run.detail = hold.waiting_detail(&run.cli);
+            }
+        }
         RunView {
             observation_ms: (panes.is_ok()
                 && endpoint.is_ok()

@@ -9,6 +9,10 @@ const PROMPT_UNKNOWN: &str = "The send did not report a result; the prompt may h
 
 /// A remote refusal that proves nothing was typed, as fixed text. Anything
 /// else (a lost reply, a timeout, an ambiguous journal entry) is uncertain.
+/// Why a queued prompt waits on a CLI that may have lost its server.
+const RECONNECTING_WAIT: &str =
+    "Waiting for the agent to reconnect to its server, or for its screen to be readable";
+
 fn nothing_sent(kind: &str) -> Option<String> {
     let reason = match kind {
         "host_unreachable" => "the host was unreachable",
@@ -239,6 +243,10 @@ impl Hub {
         let Ok(endpoint) = self.endpoint_for_run(&run) else {
             return;
         };
+        if input_would_stall(&run.cli, endpoint.read_agent(&pane.pane_id)).await {
+            self.hold_owner_prompt(run_id, RECONNECTING_WAIT);
+            return;
+        }
         let claimed = {
             let mut store = self.store.lock().unwrap();
             if self.validate_recorded_endpoint(&store.data, &run).is_err()
@@ -540,6 +548,9 @@ impl Hub {
             let Some(pane) = self.wake_pane(&run, &panes) else {
                 continue;
             };
+            if input_would_stall(&run.cli, self.herdr.read_agent(&pane.pane_id)).await {
+                continue;
+            }
             {
                 let mut store = self.store.lock().unwrap();
                 if !store.question(&q.id).is_some_and(|current| {
