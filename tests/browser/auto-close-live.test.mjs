@@ -27,7 +27,7 @@ writeFileSync(ticket,'# Disposable auto-close ticket\nType: build\nStatus: open\
 writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Native controls',default_host:'local',checkouts:{local:checkout}}],workstreams:[{id:'w',project_id:'p',name:'Owned native demo'}],runs:[]}));
 // The hub runs from its own copy so that the test can replace it, as an upgrade does.
 const drover=join(dir,'drover');
-const installDrover=()=>{copyFileSync(join(root,'target/debug/drover'),drover+'.new');chmodSync(drover+'.new',0o755);renameSync(drover+'.new',drover);};
+const installDrover=()=>{copyFileSync(join(root,'target/debug/drover'),drover+'.new');renameSync(drover+'.new',drover);};
 installDrover();
 // The owner may configure unrelated MCP subprocesses. Keep them out of this
 // proof demo rather than weakening the production foreground uniqueness rule.
