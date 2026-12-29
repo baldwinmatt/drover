@@ -166,7 +166,7 @@ fn stand_in_process() {
         std::thread::sleep(Duration::from_secs(60));
         return;
     }
-    let mut child = stand_in(Path::new(&child), "").spawn().unwrap();
+    let mut child = spawn(stand_in(Path::new(&child), ""));
     let pid_file = std::env::current_exe().unwrap().with_file_name("child");
     std::fs::write(pid_file.with_extension("tmp"), child.id().to_string()).unwrap();
     std::fs::rename(pid_file.with_extension("tmp"), pid_file).unwrap();
@@ -180,6 +180,19 @@ fn stand_in(binary: &Path, child: &str) -> Command {
         .env(STAND_IN, child)
         .stdout(Stdio::null());
     command
+}
+
+/// Linux refuses to execute a just-copied binary while a process another test
+/// is forking still holds the copy open for writing.
+fn spawn(mut command: Command) -> std::process::Child {
+    loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child => return child.unwrap(),
+        }
+    }
 }
 
 /// A real `claude` process leading its own group, and the `drover` it started.
@@ -196,10 +209,9 @@ impl Session {
         for copy in [&claude, &drover] {
             std::fs::copy(std::env::current_exe().unwrap(), copy).unwrap();
         }
-        let native = stand_in(&claude, drover.to_str().unwrap())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut claude = stand_in(&claude, drover.to_str().unwrap());
+        claude.process_group(0);
+        let native = spawn(claude);
         let pid_file = dir.path().join("child");
         let deadline = Instant::now() + Duration::from_secs(30);
         while !pid_file.exists() {
@@ -246,15 +258,21 @@ async fn a_bridge_whose_binary_was_replaced_is_told_to_reconnect() {
         session.resolve(&rig, hello.clone()).await.unwrap(),
         Some(rig.run.clone())
     );
+    std::fs::remove_file(rig.dir.path().join("calls")).unwrap();
     session.replace("drover");
     let refused = session.resolve(&rig, hello.clone()).await.unwrap_err();
     assert_eq!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
+    assert!(
+        !rig.dir.path().join("calls").exists(),
+        "refused before Herdr"
+    );
     // With no run there is nothing to reconnect for.
     let elsewhere = StandingHello {
         pane_id: "w1:p2".into(),
         ..hello
     };
-    assert_eq!(session.resolve(&rig, elsewhere).await.unwrap(), None);
+    let refused = session.resolve(&rig, elsewhere).await.unwrap_err();
+    assert_ne!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
 }
 
 #[tokio::test]
@@ -263,6 +281,9 @@ async fn a_changed_cli_or_a_reused_pid_is_still_refused() {
     let rig = Rig::with_foreground(session.native.id());
     let mut reused = session.hello.clone();
     reused.native.started[1] += 1;
+    assert!(session.resolve(&rig, reused).await.is_err());
+    let mut reused = session.hello.clone();
+    reused.bridge.started[1] += 1;
     assert!(session.resolve(&rig, reused).await.is_err());
     session.replace("claude");
     let refused = session
