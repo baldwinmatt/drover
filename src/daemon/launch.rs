@@ -22,11 +22,10 @@ fn input_line_hint(cli: &str) -> String {
     )
 }
 
-/// The run's detail while the screen withholds the task. It keeps the unsent
-/// prefix so that recording the send replaces it.
+/// The run's detail while the screen withholds the task.
 fn waiting_for_input_line(cli: &str) -> String {
     format!(
-        "Workflow prompt was not sent: waiting at what may be a sign-in or first-run screen. Open the pane to check; Drover sends the task if {}'s input line shows within {} seconds.",
+        "{PROMPT_UNSENT} waiting at what may be a sign-in or first-run screen. Open the pane to check; Drover sends the task if {}'s input line shows within {} seconds.",
         cli_label(cli),
         READY_TIMEOUT.as_secs()
     )

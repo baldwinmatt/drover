@@ -665,6 +665,19 @@ fn runs_cli(process: &serde_json::Value, cli: &str) -> bool {
         || (program(&process["argv0"]).as_deref() == Some("node") && is_cli(&process["argv"][1]))
 }
 
+/// The last `count` non-blank lines of `screen`, top first. An input line above
+/// them has scrolled away, so it is not the current screen.
+fn bottom_lines(screen: &str, count: usize) -> Vec<&str> {
+    let mut lines: Vec<_> = screen
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(count)
+        .collect();
+    lines.reverse();
+    lines
+}
+
 /// The check that `cli`'s input line is on screen, for the CLIs whose first-run
 /// and sign-in screens Herdr reports as ready. `None` leaves readiness to Herdr.
 pub fn input_line_check(cli: &str) -> Option<fn(&str) -> bool> {
@@ -681,12 +694,8 @@ pub fn input_line_check(cli: &str) -> Option<fn(&str) -> bool> {
 ///
 /// The input line is `❯` and a no-break space (trimmed away when empty) between
 /// two rules; menus and earlier messages follow `❯` with an ordinary space.
-pub fn shows_claude_composer(screen: &str) -> bool {
-    let lines: Vec<_> = screen
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let tail = &lines[lines.len().saturating_sub(CLAUDE_COMPOSER_TAIL)..];
+fn shows_claude_composer(screen: &str) -> bool {
+    let tail = bottom_lines(screen, CLAUDE_COMPOSER_TAIL);
     let is_rule = |line: &&str| line.starts_with("──");
     tail.windows(2).enumerate().any(|(above, pair)| {
         is_rule(&pair[0])
@@ -705,12 +714,9 @@ const CLAUDE_COMPOSER_TAIL: usize = 12;
 ///
 /// `screen` may start with scrollback, so only its last lines count. A numbered
 /// `›` line is a menu's selection, not the input line.
-pub fn shows_codex_composer(screen: &str) -> bool {
-    screen
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .take(CODEX_COMPOSER_TAIL)
+fn shows_codex_composer(screen: &str) -> bool {
+    bottom_lines(screen, CODEX_COMPOSER_TAIL)
+        .into_iter()
         .filter_map(|line| line.strip_prefix("› "))
         .any(|text| {
             !text

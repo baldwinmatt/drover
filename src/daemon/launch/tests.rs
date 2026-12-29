@@ -199,7 +199,7 @@ case "$3 $4" in
 'agent read') echo read >> '{calls}'; cat '{screen}' ;;
 *) echo "$4" >> '{calls}'; echo '{{"result":{{}}}}' ;;
 esac
-"#, calls = calls.display(), screen = screen.display(), cli = cli)).unwrap();
+"#, calls = calls.display(), screen = screen.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(&screen, sign_in).unwrap();
     let mut h = hub(dir.path());

@@ -16,6 +16,9 @@ pub(crate) const MAX_BATCH_QUESTIONS: usize = 20;
 pub(crate) const MAX_REQUEST_ID_BYTES: usize = 120;
 
 /// Owned diagnostic retired atomically when the first task intent is saved.
+/// How a run's detail opens while its task is unsent. Recording the send replaces
+/// such a detail.
+pub(crate) const PROMPT_UNSENT: &str = "Workflow prompt was not sent:";
 pub(crate) const FIRST_PROMPT_TIMEOUT: &str = "Workflow prompt was not sent: readiness deadline elapsed. Make the verified pane ready and restart the hub for guarded submission; do not enter the task manually.";
 
 /// Owner-set rank, highest first. Older state defaults to `next`.
@@ -3232,7 +3235,7 @@ impl Store {
         // This namespace owns current/legacy readiness failures and errors
         // from failed intent saves. None still means unsent; once Sending is
         // durable, none of those diagnostics may claim the task was not sent.
-        if run.detail.starts_with("Workflow prompt was not sent:") {
+        if run.detail.starts_with(PROMPT_UNSENT) {
             run.detail = "Initial task submission recorded; see its delivery status.".into();
         }
         if let Err(e) = self.save() {
