@@ -147,7 +147,7 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
         ensure!(
             run.host == crate::state::LOCAL_HOST
                 && std::env::consts::OS == "macos"
-                && run.cli == "claude",
+                && matches!(run.cli.as_str(), "claude" | "codex"),
             "Native resume is unverified for this CLI/host"
         );
         let native = run
@@ -174,10 +174,7 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
             "Native session ID is not a verified UUID"
         );
         ensure!(
-            run.host == crate::state::LOCAL_HOST
-                && std::env::consts::OS == "macos"
-                && run.cli == "claude"
-                && crate::run_controls::trusted_proof_version("claude", &id.cli_version),
+            crate::run_controls::trusted_proof_version(&run.cli, &id.cli_version),
             "Native resume is unverified for this CLI/major version/host"
         );
         executable(&native)?;
@@ -194,10 +191,10 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
         spoke_id: run.spoke_id.clone(),
         exited_ms: run.exited_ms,
         native_session,
-        method: if action == Action::Resume {
-            "Run the exact recorded native executable with --resume <session UUID> and Drover MCP only; no task is resent".into()
-        } else {
-            "Start a new native conversation with the recorded initial task and settings; ticket claims remain with the predecessor".into()
+        method: match action {
+            Action::Resume if run.cli == "codex" => "Run the exact recorded native executable with resume <session UUID> and a new Drover MCP bridge; no task is resent. Then send a first message in the pane: Codex reports its conversation only then".into(),
+            Action::Resume => "Run the exact recorded native executable with --resume <session UUID> and Drover MCP only; no task is resent".into(),
+            Action::LaunchAgain => "Start a new native conversation with the recorded initial task and settings; ticket claims remain with the predecessor".into(),
         },
     })
 }
@@ -250,7 +247,7 @@ fn executable(native: &NativeSession) -> Result<&str> {
         "Native execution user or executable path changed"
     );
     ensure!(
-        process.native_kind() == Some("claude"),
+        process.native_kind() == Some(native.identity.cli.as_str()),
         "Native executable is not the measured CLI"
     );
     let meta = std::fs::metadata(&process.executable)
@@ -277,14 +274,18 @@ pub fn resume_command(native: &NativeSession, session: &str, args: &[String]) ->
     native_not_running(native)?;
     let executable = executable(native)?;
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    let mut command = vec![quote(executable)];
-    command.extend(args.iter().map(|value| quote(value)));
-    command.extend(
-        ["--resume", session, "--strict-mcp-config"]
+    let args = args.iter().map(String::as_str);
+    let command: Vec<&str> = match native.identity.cli.as_str() {
+        "codex" => [executable, "resume", session]
             .into_iter()
-            .map(quote),
-    );
-    Ok(command.join(" "))
+            .chain(args)
+            .collect(),
+        _ => std::iter::once(executable)
+            .chain(args)
+            .chain(["--resume", session, "--strict-mcp-config"])
+            .collect(),
+    };
+    Ok(command.into_iter().map(quote).collect::<Vec<_>>().join(" "))
 }
 /// A process witness can prevent a false exit; it never supplies idle or approval state.
 pub fn witness_matches(run: &Run) -> bool {
@@ -612,6 +613,52 @@ mod tests {
             })
             .unwrap();
         (s, run)
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codex_resume_runs_the_recorded_executable_with_the_original_conversation() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, run) = fixture(&dir.path().join("state.json"));
+        let executable = dir.path().join("codex");
+        std::fs::write(&executable, "").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = std::fs::metadata(&executable).unwrap();
+        let mut process = crate::process_identity::ProcessIdentity::current().unwrap();
+        // Above the macOS PID range, so the original process is verifiably gone.
+        process.pid = i32::MAX as u32;
+        process.executable = executable.to_str().unwrap().into();
+        process.image = crate::process_identity::ImageIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+            address: 0,
+            modified: [meta.mtime(), meta.mtime_nsec()],
+            changed: [meta.ctime(), meta.ctime_nsec()],
+            size: meta.len(),
+        };
+        let run = s
+            .update_run(&run.id, |r| {
+                r.cli = "codex".into();
+                r.launch.as_mut().unwrap().cli = "codex".into();
+                r.launch.as_mut().unwrap().model = None;
+                r.herdr_target = Some(crate::herdr::HerdrTarget::tui("fixture"));
+                let identity = crate::run_controls::Identity::of(r, "codex-cli 0.180.0".into())
+                    .with_process(Some(process.clone()));
+                r.native_session = Some(NativeSession { identity });
+            })
+            .unwrap();
+        let native = preview(&s.data, &run, Action::Resume)
+            .unwrap()
+            .native_session
+            .unwrap();
+        let session = run.agent_session.as_deref().unwrap();
+        assert_eq!(
+            resume_command(&native, session, &["-c".into(), "k=\"v\"".into()]).unwrap(),
+            format!(
+                "'{}' 'resume' '{session}' '-c' 'k=\"v\"'",
+                process.executable
+            )
+        );
     }
     #[test]
     fn an_unknown_owner_prompt_blocks_continuation_preview_and_confirmation() {

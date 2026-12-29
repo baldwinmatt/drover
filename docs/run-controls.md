@@ -27,9 +27,11 @@ Only the measured macOS host cell is admissible. Linux and other operating syste
 | CLI / measured version (trusted major) | Measured native method | Current admission |
 | --- | --- | --- |
 | Claude `2.1.336 (Claude Code)` (any `2.x`) | Idle/done `/exit`; working interrupt unverified under usage limit | Exit only with the current process proof described above |
-| Codex `codex-cli 0.173.0` (any `0.x`) | Working Escape; idle/done `/exit` | Normal installed MCP sandbox omitted pane context: disabled without a verified run association |
+| Codex `codex-cli 0.173.0` (any `0.x`) | Working Escape; idle/done `/exit` | Exit and Interrupt with the current process proof described above |
 | OpenCode `opencode v2.4.2` (any `2.x`) | Standalone idle/done `/exit`; working interrupt unverified | Observed MCP backend has no controlling TTY: disabled |
 | Remote Claude | No current candidate remote method/process proof | Disabled; local evidence does not authorize remote input |
+
+Codex starts MCP servers with a minimal environment, so its launch settings forward `HERDR_PANE_ID` to the Drover bridge (`mcp_servers.drover.env_vars`). Measured December 29, 2026 with `codex-cli 0.180.0`: a launched run passed the foreground check (Codex puts its MCP servers and code-mode host in their own process groups), and Interrupt and Exit were confirmed. A run launched before this setting has no pane context and keeps both disabled.
 
 Native MCP metadata observed without model work prompts: Claude `claude-code` / `2.1.336`, Codex `codex-mcp-client` / `0.173.0`, OpenCode `opencode` / `2.4.2`. An unknown client name or a different major version stays disabled.
 

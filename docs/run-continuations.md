@@ -10,9 +10,19 @@ Resume keeps the original run ID, creation time, history, attachments, questions
 
 ## Measured capability
 
-Resume admission is enabled only for the measured local macOS Claude Code cell, trusted by major version (any 2.x; [ADR 0011](adr/0011-trust-the-cli-major-version.md)), measured on 2.1.336. Codex, OpenCode, remote and other OS/version cells remain disabled with reasons. The run must already have a durable actual process-bound MCP witness and native UUID. Admission checks fresh old-instance absence, original-process termination, the unchanged attested executable file identity, and the fresh terminal's actual foreground `/bin/zsh` process before invoking the shell-quoted absolute executable. Shell PATH cannot select a different native binary. A live original process refuses admission; missing or changed evidence remains unavailable or unknown.
+Resume admission is enabled only for local macOS Claude Code and Codex runs, trusted by major version (Claude Code any 2.x, Codex any 0.x; [ADR 0011](adr/0011-trust-the-cli-major-version.md)), measured on Claude Code 2.1.336 and Codex 0.180.0. OpenCode, remote and other OS/version cells remain disabled with reasons. The run must already have a durable actual process-bound MCP witness and native UUID. Admission checks fresh old-instance absence, original-process termination, the unchanged attested executable file identity, and the fresh terminal's actual foreground `/bin/zsh` process before invoking the shell-quoted absolute executable. Shell PATH cannot select a different native binary. A live original process refuses admission; missing or changed evidence remains unavailable or unknown.
 
 A successful start becomes Running only after fresh current target/terminal, native MCP Unix-peer/foreground/image proof and the original native UUID agree. Raw session metadata cannot establish this binding. Unknown readiness remains unknown, including when Herdr reports agent=null. No idle state, native approval clearing, answer wake or Exit capability is inferred from the scoped presence projection. No other CLI/host cell inherits support from this measurement.
+
+### Codex
+
+Resume runs the recorded executable as `codex resume <session UUID>` with a new run-scoped Drover MCP bridge. It is how a Codex conversation gets native controls back after a hub upgrade: Codex has no MCP reconnect command and does not restart a bridge that exits. Use `/exit` in the pane, then **Resume** on the same run.
+
+Codex reports its conversation to Herdr only on its first turn, so the run cannot be bound when it starts. **Send a first message in the pane** (in Herdr; Drover's pane view and owner prompts need a bound run). Until then the run shows the launch as unconfirmed; the hub binds it from the bridge's next proof once Herdr reports the original UUID. Starting a different conversation there (`/new`) never binds.
+
+Resume needs the process proof recorded before the exit. A Codex run launched by a Drover without the [pane-context setting](run-controls.md) never had one, so it cannot be resumed from Drover; its MCP tools keep working, and `/exit` and Escape work in its pane.
+
+Measured December 29, 2026 on macOS with Herdr 0.9.5 and `codex-cli 0.180.0`, on a throwaway hub: launch, binary replaced and hub restarted (old bridge refused), `/exit`, Resume, first message, same conversation bound with a new bridge, then Interrupt and Exit confirmed.
 
 ## Verification scope
 
