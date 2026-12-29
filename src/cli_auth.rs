@@ -57,85 +57,56 @@ pub struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
-/// Whether the installed CLI can run Drover's adapter for it. Separate from
-/// authentication: a signed-in CLI may still be incompatible.
-enum Compatibility {
-    Supported,
-    Newer,
-    TooOld,
-    Unknown,
-}
 impl Observation {
-    fn opencode_compatibility(&self) -> Compatibility {
-        let major = self
-            .version
-            .as_deref()
-            .and_then(|v| v.split('.').next()?.parse::<u64>().ok());
-        match major {
-            Some(major) if major < crate::mcp::OPENCODE_ADAPTER_MAJOR => Compatibility::TooOld,
-            Some(major) if major > crate::mcp::OPENCODE_ADAPTER_MAJOR => Compatibility::Newer,
-            Some(_) => Compatibility::Supported,
-            None => Compatibility::Unknown,
-        }
-    }
-    fn requirement(&self) -> String {
-        format!(
-            "Drover's v2 TUI adapter requires OpenCode {}.x as the `opencode` executable; an `opencode2` command is not used",
-            crate::mcp::OPENCODE_ADAPTER_MAJOR
-        )
-    }
-    fn installed(&self) -> String {
-        format!(
-            "OpenCode {} at {}",
-            self.version.as_deref().unwrap_or("(unknown version)"),
-            self.executable.as_deref().unwrap_or("an unresolved path")
-        )
-    }
-    /// Why launch must be refused. An executable found outside the selected PATH
-    /// is not refused: the native pane may resolve a different `opencode`.
+    /// Why launch must be refused: exactly the failing compatibility row.
     pub fn launch_incompatibility(&self) -> Option<String> {
-        (self.cli == "opencode"
-            && !self.alternative
-            && matches!(self.opencode_compatibility(), Compatibility::TooOld))
-        .then(|| {
-            format!(
-                "{} cannot run here. {}. Nothing launched",
-                self.installed(),
-                self.requirement()
-            )
-        })
+        self.compatibility_check()
+            .filter(|check| check.outcome == crate::doctor::Outcome::Fail)
+            .map(|check| format!("{}. Nothing launched", check.detail))
     }
+    /// Whether the installed CLI can run Drover's adapter for it, reported
+    /// separately from authentication. `None` for CLIs without a version
+    /// requirement. An executable found outside the selected PATH never fails:
+    /// the native pane may resolve a different `opencode`.
     pub fn compatibility_check(&self) -> Option<crate::doctor::Check> {
         use crate::doctor::Outcome;
+        use std::cmp::Ordering;
         // A missing CLI is already reported by its version and authentication rows.
         if self.cli != "opencode" || self.status == Status::Missing {
             return None;
         }
-        let (outcome, finding) = match self.opencode_compatibility() {
-            Compatibility::Supported => (Outcome::Pass, "is supported"),
-            Compatibility::TooOld if self.alternative => (
+        let required = crate::mcp::OPENCODE_ADAPTER_MAJOR;
+        let major = self
+            .version
+            .as_deref()
+            .and_then(crate::run_controls::version_major);
+        let (outcome, finding) = match major.map(|major| major.cmp(&required)) {
+            Some(Ordering::Equal) => (Outcome::Pass, "is supported"),
+            Some(Ordering::Less) if self.alternative => (
                 Outcome::Warn,
                 "is incompatible, but was found outside the selected PATH",
             ),
-            Compatibility::TooOld => (Outcome::Fail, "is incompatible; launch is refused"),
-            Compatibility::Newer => (Outcome::Warn, "is a newer major that is not verified"),
-            Compatibility::Unknown => (Outcome::UnableToDetermine, "has no readable version"),
+            Some(Ordering::Less) => (Outcome::Fail, "is incompatible; launch is refused"),
+            Some(Ordering::Greater) => (Outcome::Warn, "is a newer major that is not verified"),
+            None => (Outcome::UnableToDetermine, "has no readable version"),
         };
-        Some(crate::doctor::Check {
-            check: "opencode compatibility".into(),
+        let mut check = crate::doctor::result(
+            "opencode compatibility",
             outcome,
-            ok: outcome == Outcome::Pass,
-            detail: format!("{} {finding}. {}", self.installed(), self.requirement()),
-            remedy: None,
-            guidance: None,
-            host: self.host.clone(),
-            target: Some(self.target.clone()),
-            context: self.context.clone(),
-            method: "CLI --version against the adapter's required major".into(),
-            observed_ms: self.observed_ms,
-        })
+            format!(
+                "OpenCode {} at {} {finding}. Drover's v2 TUI adapter requires OpenCode {required}.x as the `opencode` executable; an `opencode2` command is not used",
+                self.version.as_deref().unwrap_or("(unknown version)"),
+                self.executable.as_deref().unwrap_or("an unresolved path"),
+            ),
+            "CLI --version against the adapter's required major",
+            None,
+        );
+        check.host = self.host.clone();
+        check.target = Some(self.target.clone());
+        check.context = self.context.clone();
+        check.observed_ms = self.observed_ms;
+        Some(check)
     }
-
     pub fn blocks(&self) -> bool {
         matches!(
             self.status,

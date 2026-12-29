@@ -22,7 +22,7 @@ const env={...process.env};delete env.HERDR_SESSION;delete env.HERDR_SOCKET_PATH
 // Default fixtures own their version-only dependencies; no caller PATH wrapper.
 if(!live){
  const tools=join(state,'version-only-tools');mkdirSync(tools,{mode:0o700});
- for(const [name,version] of [['claude','2.1.336'],['codex','0.1.0'],['opencode','1.0.0']]){
+ for(const [name,version] of [['claude','2.1.336'],['codex','0.1.0'],['opencode','2.4.2']]){
   const path=join(tools,name);writeFileSync(path,`#!/bin/sh\nif [ '${name}' = claude ] && [ -f '${missingClaude}' ]; then exit 127; fi\nif [ "$#" = 1 ] && [ "$1" = --version ]; then printf '%s\\n' '${version}'; exit 0; fi\nexit 93\n`,{mode:0o700});chmodSync(path,0o700);
  }
  env.PATH=tools+':'+(env.PATH??'');

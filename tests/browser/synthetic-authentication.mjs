@@ -12,7 +12,7 @@ export function installSyntheticAuthentication({inconclusiveClaude=false}={}){
  if(process.argv.some(v=>/^--(?:live|native)(?:-|$)/.test(v))||process.env.DROVER_NATIVE_SERVICE_TEST==='1'||process.env.HERDR_BIN)return;
  installed=true;
  const owned=mkdtempSync(join(realpathSync(tmpdir()),'drover-synthetic-auth-'));
- for(const [name,version] of [['claude','2.1.336'],['codex','0.173.0'],['opencode','1.0.204']])writeFileSync(join(owned,name),`#!/bin/sh
+ for(const [name,version] of [['claude','2.1.336'],['codex','0.173.0'],['opencode','2.4.2']])writeFileSync(join(owned,name),`#!/bin/sh
 if [ "$#" = 1 ] && [ "$1" = --version ]; then printf '%s\\n' '${version}'; exit 0; fi
 if [ "$#" = 1 ] && [ "$1" = --help ]; then printf 'Commands:\\n  ${name==='opencode'?'opencode auth':name==='codex'?'login':'auth'}  Owned interface\\n'; exit 0; fi
 if [ "$#" = 2 ] && [ "$1 $2" = '${name==='codex'?'login':'auth'} --help' ]; then printf 'Commands:\\n  ${name==='opencode'?'opencode auth list':'status'}  Owned read-only status\\n'; exit 0; fi
