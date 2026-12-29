@@ -131,7 +131,7 @@ impl PromptRig {
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ] && [ -e '{d}/closed' ]; then\n echo '{{\"panes\":[]}}'\nelif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}],\"agents\":[%s]}}\\n' \"$(cat '{d}/status')\" \"$(cat '{d}/turns' 2>/dev/null)\"\nelse\n echo \"$*\" >> '{d}/calls'\n [ \"$3 $4\" = 'pane close' ] && [ ! -e '{d}/fail' ] && touch '{d}/closed'\n echo \"ARGC=$# TEXT=$6\" >> '{d}/argv'\n [ -e '{d}/jam' ] && mkdir '{d}/state.json.tmp'\n [ -e '{d}/slow' ] && sleep 5\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
+                "#!/bin/sh\nif [ \"$3 $4\" = 'api snapshot' ] && [ -e '{d}/closed' ]; then\n echo '{{\"panes\":[]}}'\nelif [ \"$3 $4\" = 'api snapshot' ]; then\n printf '{{\"panes\":[{{\"pane_id\":\"p0\",\"terminal_id\":\"t0\",\"agent\":\"claude\",\"agent_session\":\"s0\",\"agent_status\":\"%s\"}}],\"agents\":[%s]}}\\n' \"$(cat '{d}/status')\" \"$(cat '{d}/turns' 2>/dev/null)\"\nelse\n echo \"$*\" >> '{d}/calls'\n [ \"$3 $4\" = 'pane close' ] && [ ! -e '{d}/fail' ] && touch '{d}/closed'\n echo \"ARGC=$# TEXT=$6\" >> '{d}/argv'\n [ -e '{d}/jam' ] && mkdir '{d}/state.json.tmp'\n [ -e '{d}/slow' ] && exec sleep 30\n [ -e '{d}/fail' ] && exit 3\n echo '{{}}'\nfi\n",
                 d = dir.path().display()
             ),
         )
