@@ -324,6 +324,28 @@ pub fn is_claude_build_name(name: &str) -> bool {
     version_major(name).is_some()
 }
 
+/// Text from another process, fit to show in a reason, else `placeholder`.
+fn sanitized_text(text: &str, placeholder: &str) -> String {
+    if !text.trim().is_empty()
+        && text.chars().count() <= MAX_CLIENT_TEXT
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-+_ ".contains(c))
+    {
+        text.to_owned()
+    } else {
+        placeholder.to_owned()
+    }
+}
+
+/// The name the owner knows `cli` by.
+fn cli_label(cli: &str) -> &str {
+    VERIFIED_CLIENTS
+        .iter()
+        .find(|v| v.cli == cli)
+        .map_or(cli, |v| v.label)
+}
+
 impl ClientInfo {
     /// The process-proof text for this client when it is a trusted version of
     /// `cli` (same client name, trusted major), recording the version it reported.
@@ -340,21 +362,9 @@ impl ClientInfo {
     /// and `.-+_ `, is replaced by `UNRECOGNISED`. Applied when it is first
     /// recorded and again before it is worded into a reason.
     pub fn sanitized(&self) -> Self {
-        let clean = |text: &str| {
-            if !text.trim().is_empty()
-                && text.chars().count() <= MAX_CLIENT_TEXT
-                && text
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".-+_ ".contains(c))
-            {
-                text.to_owned()
-            } else {
-                UNRECOGNISED.to_owned()
-            }
-        };
         Self {
-            name: clean(&self.name),
-            version: clean(&self.version),
+            name: sanitized_text(&self.name, UNRECOGNISED),
+            version: sanitized_text(&self.version, UNRECOGNISED),
         }
     }
 
@@ -364,7 +374,7 @@ impl ClientInfo {
     pub fn unverified_reason(&self, cli: &str, action: Action) -> String {
         let seen = self.sanitized();
         let entry = VERIFIED_CLIENTS.iter().find(|v| v.cli == cli);
-        let label = entry.map_or(cli, |v| v.label);
+        let label = cli_label(cli);
         let (off, verb) = match action {
             Action::Exit => ("Exit", "exit it"),
             Action::Interrupt => ("Interrupt", "interrupt it"),
@@ -508,6 +518,9 @@ pub struct VersionRegistry {
     /// The version a run's CLI reported when it is not in [`VERIFIED_CLIENTS`].
     /// It grants nothing; it only lets the disabled reason name that version.
     unverified: std::collections::HashMap<String, SeenClient>,
+    /// The CLI process a run's bridge last reported from. It grants nothing; it
+    /// only lets the disabled reason name what else shares its terminal.
+    natives: std::collections::HashMap<String, crate::process_identity::ProcessIdentity>,
     conflicts: std::collections::HashSet<crate::process_identity::ProcessIdentity>,
 }
 impl VersionRegistry {
@@ -547,6 +560,18 @@ impl VersionRegistry {
             None
         }
     }
+    /// Remember the CLI process a run's bridge reported from.
+    pub fn observe_native(
+        &mut self,
+        run_id: &str,
+        native: crate::process_identity::ProcessIdentity,
+    ) {
+        self.natives.insert(run_id.into(), native);
+    }
+    /// The process last given to [`Self::observe_native`] for this run.
+    pub fn native(&self, run_id: &str) -> Option<crate::process_identity::ProcessIdentity> {
+        self.natives.get(run_id).cloned()
+    }
     pub fn observe(&mut self, proof: VersionProof) {
         self.unverified.remove(&proof.run_id);
         let id = proof.identity.process.as_ref().expect("bound process");
@@ -575,6 +600,7 @@ impl VersionRegistry {
     pub fn retain_runs(&mut self, ids: &std::collections::HashSet<String>) {
         self.proofs.retain(|id, _| ids.contains(id));
         self.unverified.retain(|id, _| ids.contains(id));
+        self.natives.retain(|id, _| ids.contains(id));
         self.conflicts.retain(|process| {
             crate::process_identity::ProcessIdentity::read(process.pid)
                 .is_ok_and(|live| live == *process)
@@ -636,6 +662,29 @@ pub struct View {
     pub exit_unconfirmed: bool,
 }
 
+/// Why a control is off while other processes share the CLI's foreground
+/// terminal. Reconnecting the MCP server cannot help, so it is not suggested.
+fn extras_reason(cli: &str, action: Action, extras: &[String]) -> String {
+    const NAMED: usize = 3;
+    let label = cli_label(cli);
+    let mut names = extras
+        .iter()
+        .take(NAMED)
+        .map(|name| sanitized_text(name, "an unrecognised program"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if extras.len() > NAMED {
+        names.push_str(" and others");
+    }
+    let (off, remedy) = match action {
+        Action::Exit => ("Exit", "use /exit"),
+        Action::Interrupt => ("Interrupt", "press Escape"),
+    };
+    format!(
+        "{off} is off: {label}'s terminal is also running {names}, so Drover cannot verify the CLI while they run. Open the pane and {remedy} there"
+    )
+}
+
 /// How long a sent Exit may wait for a verified exit before it is called unconfirmed.
 pub const EXIT_WAIT_MS: u64 = 30_000;
 
@@ -657,12 +706,13 @@ pub(crate) fn capability_on_platform(
     action: Action,
     os: &str,
 ) -> Capability {
-    capability_seen(run, pane, proof, action, os, None)
+    capability_seen(run, pane, proof, action, os, None, &[])
 }
 
-/// [`capability_on_platform`] that also knows the version an unverified client
-/// reported, so a run with no proof says which version it is. `seen` only
-/// words the reason; it never enables anything.
+/// [`capability_on_platform`] that also knows why a run has no proof: the
+/// version an unverified client reported (`seen`) and the processes sharing the
+/// CLI's foreground terminal (`extras`). Both only word the reason; they never
+/// enable anything.
 pub(crate) fn capability_seen(
     run: &Run,
     pane: Option<&Pane>,
@@ -670,6 +720,7 @@ pub(crate) fn capability_seen(
     action: Action,
     os: &str,
     seen: Option<&ClientInfo>,
+    extras: &[String],
 ) -> Capability {
     if !measured_platform(os) {
         return Capability::disabled(
@@ -704,6 +755,10 @@ pub(crate) fn capability_seen(
     let Some(proof) = proof else {
         if let Some(seen) = seen {
             return Capability::disabled(seen.unverified_reason(&run.cli, action));
+        }
+        // Interrupt is measured for Codex only, so no terminal state enables it elsewhere.
+        if !extras.is_empty() && (action == Action::Exit || run.cli == "codex") {
+            return Capability::disabled(extras_reason(&run.cli, action, extras));
         }
         if run.native_session.is_some() {
             let remedy = match (run.cli.as_str(), action) {
@@ -1346,12 +1401,25 @@ mod tests {
             version: "3.0.1".into(),
         };
         for action in [Action::Exit, Action::Interrupt] {
-            let cap = capability_seen(&run, Some(&pane), None, action, "macos", Some(&seen));
+            let cap = capability_seen(&run, Some(&pane), None, action, "macos", Some(&seen), &[]);
             assert!(!cap.enabled && cap.method.is_none());
             assert!(cap.reason.contains("3.0.1") && cap.reason.contains("2.x"));
             assert_eq!(cap.reason.contains("Exit is off"), action == Action::Exit);
         }
-        let no_seen = capability_seen(&run, Some(&pane), None, Action::Exit, "macos", None);
+        let extras = ["caffeinate".to_string(), "no;de".into()];
+        let held = capability_seen(
+            &run,
+            Some(&pane),
+            None,
+            Action::Exit,
+            "macos",
+            None,
+            &extras,
+        );
+        assert!(!held.enabled && held.method.is_none());
+        assert!(held.reason.contains("caffeinate, an unrecognised program"));
+        assert!(!held.reason.contains("reconnect"));
+        let no_seen = capability_seen(&run, Some(&pane), None, Action::Exit, "macos", None, &[]);
         assert!(no_seen.reason.contains("could not be verified"));
 
         // A previous witness can explain a lost connection without granting
@@ -1366,7 +1434,7 @@ mod tests {
             ("codex", Action::Interrupt, "Escape"),
         ] {
             run.cli = cli.into();
-            let cap = capability_seen(&run, Some(&pane), None, action, "macos", None);
+            let cap = capability_seen(&run, Some(&pane), None, action, "macos", None, &[]);
             assert!(!cap.enabled && cap.method.is_none());
             assert!(cap.reason.contains(instruction), "{}", cap.reason);
         }

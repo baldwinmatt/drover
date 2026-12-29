@@ -115,6 +115,50 @@ impl ProcessIdentity {
         validate_foreground_group(self, &current, &members, bridge_executable)?;
         Ok(())
     }
+
+    /// Executable names of the processes that make [`Self::ensure_foreground`]
+    /// refuse this still-current foreground CLI, to word why a control is off.
+    /// Empty when there are none or that cannot be told; it admits nothing.
+    pub fn foreground_extras(&self, bridge_executable: &str) -> Vec<String> {
+        let leads_foreground = self.pid == self.group
+            && snapshot(self.pid).is_ok_and(|current| {
+                current.identity == *self && current.foreground_group == self.group
+            });
+        if !leads_foreground {
+            return Vec::new();
+        }
+        let members = group_pids(self.group)
+            .unwrap_or_default()
+            .into_iter()
+            // A member that exited since it was listed is not holding anything.
+            .filter_map(|pid| Self::read(pid).ok());
+        extra_names(self, members, bridge_executable)
+    }
+
+    fn admits(&self, member: &Self, bridge_executable: &str) -> bool {
+        member == self
+            || (member.parent == self.pid
+                && member.executable == bridge_executable
+                && member.uid == self.uid)
+    }
+}
+
+fn extra_names(
+    native: &ProcessIdentity,
+    members: impl IntoIterator<Item = ProcessIdentity>,
+    bridge_executable: &str,
+) -> Vec<String> {
+    let mut names: Vec<String> = members
+        .into_iter()
+        .filter(|member| !native.admits(member, bridge_executable))
+        .filter_map(|member| {
+            let name = Path::new(&member.executable).file_name()?.to_str()?;
+            Some(name.to_owned())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Conservatively admit only the foreground CLI group leader and its direct
@@ -142,10 +186,7 @@ fn validate_foreground_group(
     );
     for member in members {
         ensure!(
-            member == expected
-                || (member.parent == expected.pid
-                    && member.executable == bridge_executable
-                    && member.uid == expected.uid),
+            expected.admits(member, bridge_executable),
             "Foreground terminal contains additional processes; current native CLI is unverifiable"
         );
     }
@@ -490,6 +531,10 @@ mod tests {
         replacement.started = [9, 125];
         replacement.executable = "/test/another-native-binary".into();
         members.push(replacement);
+        assert_eq!(
+            extra_names(&parent, members.clone(), "/test/drover"),
+            ["another-native-binary"]
+        );
         assert!(
             validate_foreground_group(&parent, &current, &members, "/test/drover").is_err(),
             "Even same-group replacements/proxies make the active process unverifiable"

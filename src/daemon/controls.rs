@@ -61,6 +61,7 @@ impl Hub {
                 "Unverified native MCP peer"
             );
             hello.bridge.ensure_current()?;
+            self.note_native(&run.id, &hello.native);
             hello.native.ensure_foreground(executable)?;
             self.note_unverified_client(&run, &hello.client);
             anyhow::bail!("Native MCP client version has not been live-verified");
@@ -77,6 +78,7 @@ impl Hub {
             "Unverified native MCP peer"
         );
         hello.bridge.ensure_current()?;
+        self.note_native(&run.id, &hello.native);
         hello.native.ensure_foreground(executable)?;
         if run.agent_session.is_none() {
             self.capture_reporting_session(&run.id).await;
@@ -115,6 +117,28 @@ impl Hub {
         Ok(())
     }
 
+    fn note_native(&self, run_id: &str, native: &crate::process_identity::ProcessIdentity) {
+        // A CLI nested in the run's own group must not displace its leader.
+        if native.pid != native.group {
+            return;
+        }
+        self.client_versions
+            .lock()
+            .unwrap()
+            .observe_native(run_id, native.clone());
+    }
+
+    /// What keeps a run's CLI from being verified in its terminal: the process its
+    /// bridge last reported from, or the one last proved before a hub restart.
+    fn foreground_extras(&self, run: &Run) -> Vec<String> {
+        let reported = self.client_versions.lock().unwrap().native(&run.id);
+        let native = reported.or_else(|| run.native_session.as_ref()?.identity.process.clone());
+        let (Some(native), Some(executable)) = (native, self.mcp.exe.to_str()) else {
+            return Vec::new();
+        };
+        native.foreground_extras(executable)
+    }
+
     /// Remember the version an unverified client reported, only to word the
     /// disabled reason. It proves nothing and enables nothing.
     pub(super) fn note_unverified_client(
@@ -144,6 +168,7 @@ impl Hub {
         pane: Option<&Pane>,
         proof: Option<&crate::run_controls::VersionProof>,
         seen: Option<&crate::run_controls::ClientInfo>,
+        extras: &[String],
         action: crate::run_controls::Action,
     ) -> crate::run_controls::Capability {
         // Native proof needs a live foreground CLI process, which no test has,
@@ -152,8 +177,9 @@ impl Hub {
         // for want of that proof; every other real reason stays.
         #[cfg(test)]
         if ENABLE_UNPROVEN_CONTROLS.get() {
-            let capability =
-                crate::run_controls::capability_seen(run, pane, proof, action, "macos", seen);
+            let capability = crate::run_controls::capability_seen(
+                run, pane, proof, action, "macos", seen, extras,
+            );
             if !capability.enabled
                 && pane.is_some()
                 && capability.reason.contains("could not be verified")
@@ -166,7 +192,15 @@ impl Hub {
             }
             return capability;
         }
-        crate::run_controls::capability_seen(run, pane, proof, action, std::env::consts::OS, seen)
+        crate::run_controls::capability_seen(
+            run,
+            pane,
+            proof,
+            action,
+            std::env::consts::OS,
+            seen,
+            extras,
+        )
     }
     pub(super) async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
         use crate::run_controls::{Action, Identity, View};
@@ -199,6 +233,12 @@ impl Hub {
             )
         };
         let seen = self.client_versions.lock().unwrap().unverified(&run);
+        // Read processes only when the reason can use them.
+        let extras = if proof.is_none() && seen.is_none() && pane.is_some() {
+            self.foreground_extras(&run)
+        } else {
+            Vec::new()
+        };
         let gated = |action, hold: Option<crate::state::InputHold>| {
             if uncertain_prompt {
                 return crate::run_controls::Capability {
@@ -207,8 +247,14 @@ impl Hub {
                     reason: "Reconcile uncertain input before another control action".into(),
                 };
             }
-            let capability =
-                Self::control_capability(&run, pane, proof.as_ref(), seen.as_ref(), action);
+            let capability = Self::control_capability(
+                &run,
+                pane,
+                proof.as_ref(),
+                seen.as_ref(),
+                &extras,
+                action,
+            );
             match hold {
                 // No other input may be typed behind input that is still being
                 // delivered or settling. Only a control that would otherwise be
