@@ -48,35 +48,6 @@ fn spoke_readiness_waits_for_identity_commit_and_hello() {
     });
 }
 
-#[test]
-fn relay_exits_on_a_socket_error_when_stderr_has_no_reader() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("spoke.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let mut relay = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_drover"))
-            .args(["relay", "--socket"])
-            .arg(&socket)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let (mut spoke, _) = listener.accept().unwrap();
-    // With stdout unread too, forwarding this line is the error the relay
-    // reports. Stdin stays open, so its blocking read is still outstanding.
-    drop(relay.stdout.take());
-    drop(relay.stderr.take());
-    spoke.write_all(b"{}\n").unwrap();
-    let mut status = None;
-    wait_until("relay exit", || {
-        status = relay.try_wait().unwrap();
-        status.is_some()
-    });
-    assert_eq!(status.unwrap().code(), Some(1));
-}
-
 /// A hub with one remote host `linux`, reached through the fake ssh.
 pub(crate) fn start_remote_hub(dir: &std::path::Path, spoke: &Spoke, env: &[(&str, &str)]) -> Hub {
     std::fs::create_dir_all(dir).unwrap();
@@ -1538,8 +1509,8 @@ fn spoke_agent_state_syncs_its_parent_before_acknowledging() {
     spoke_sync_fixture(true);
 }
 
-#[test]
-fn relay_exits_when_spoke_closes_with_stdin_still_open() {
+/// `drover relay` with stdin held open, and the spoke's end of its connection.
+fn connected_relay(stdout: Stdio, stderr: Stdio) -> (ChildGuard, std::os::unix::net::UnixStream) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("relay.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1549,8 +1520,8 @@ fn relay_exits_when_spoke_closes_with_stdin_still_open() {
             .args(["relay", "--socket"])
             .arg(&socket)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .unwrap(),
     );
@@ -1570,16 +1541,38 @@ fn relay_exits_when_spoke_closes_with_stdin_still_open() {
             Err(error) => panic!("relay accept failed: {error}"),
         },
     );
-    // Let tokio start its blocking stdin read, then close only the spoke end.
-    std::thread::sleep(Duration::from_millis(200));
-    drop(peer);
-    let status = poll_until_every(
-        "the relay to exit after the spoke's EOF",
+    // BSDs hand down the listener's non-blocking flag to the accepted socket.
+    peer.set_nonblocking(false).unwrap();
+    (relay, peer)
+}
+
+fn relay_status(relay: &mut ChildGuard) -> std::process::ExitStatus {
+    poll_until_every(
+        "the relay to exit",
         Duration::from_secs(30),
         Duration::from_millis(10),
         || relay.try_wait().unwrap().ok_or("still running"),
-    );
-    assert!(status.success());
+    )
+}
+
+#[test]
+fn relay_exits_when_spoke_closes_with_stdin_still_open() {
+    let (mut relay, peer) = connected_relay(Stdio::null(), Stdio::piped());
+    // Let tokio start its blocking stdin read, then close only the spoke end.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(peer);
+    assert!(relay_status(&mut relay).success());
+}
+
+#[test]
+fn relay_exits_on_a_socket_error_when_stderr_has_no_reader() {
+    let (mut relay, mut peer) = connected_relay(Stdio::piped(), Stdio::piped());
+    // With stdout unread too, forwarding this line is the error the relay
+    // reports. Stdin stays open, so its blocking read is still outstanding.
+    drop(relay.stdout.take());
+    drop(relay.stderr.take());
+    peer.write_all(b"{}\n").unwrap();
+    assert_eq!(relay_status(&mut relay).code(), Some(1));
 }
 
 #[test]
