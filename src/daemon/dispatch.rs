@@ -125,6 +125,9 @@ impl Hub {
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
+            if let Some(refusal) = observation.launch_incompatibility() {
+                return error(anyhow::anyhow!(refusal));
+            }
             if self.settings.lock().unwrap().document.revision != configuration_revision {
                 return error(anyhow::anyhow!("Execution configuration changed while checking authentication; preview again. Nothing launched"));
             }

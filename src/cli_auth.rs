@@ -52,8 +52,90 @@ pub struct Observation {
     pub reason: String,
     pub login_command: String,
     pub alternative: bool,
+    /// The installed CLI's numeric version; `None` when it was not read or the
+    /// spoke predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+/// Whether the installed CLI can run Drover's adapter for it. Separate from
+/// authentication: a signed-in CLI may still be incompatible.
+enum Compatibility {
+    Supported,
+    Newer,
+    TooOld,
+    Unknown,
 }
 impl Observation {
+    fn opencode_compatibility(&self) -> Compatibility {
+        let major = self
+            .version
+            .as_deref()
+            .and_then(|v| v.split('.').next()?.parse::<u64>().ok());
+        match major {
+            Some(major) if major < crate::mcp::OPENCODE_ADAPTER_MAJOR => Compatibility::TooOld,
+            Some(major) if major > crate::mcp::OPENCODE_ADAPTER_MAJOR => Compatibility::Newer,
+            Some(_) => Compatibility::Supported,
+            None => Compatibility::Unknown,
+        }
+    }
+    fn requirement(&self) -> String {
+        format!(
+            "Drover's v2 TUI adapter requires OpenCode {}.x as the `opencode` executable; an `opencode2` command is not used",
+            crate::mcp::OPENCODE_ADAPTER_MAJOR
+        )
+    }
+    fn installed(&self) -> String {
+        format!(
+            "OpenCode {} at {}",
+            self.version.as_deref().unwrap_or("(unknown version)"),
+            self.executable.as_deref().unwrap_or("an unresolved path")
+        )
+    }
+    /// Why launch must be refused. An executable found outside the selected PATH
+    /// is not refused: the native pane may resolve a different `opencode`.
+    pub fn launch_incompatibility(&self) -> Option<String> {
+        (self.cli == "opencode"
+            && !self.alternative
+            && matches!(self.opencode_compatibility(), Compatibility::TooOld))
+        .then(|| {
+            format!(
+                "{} cannot run here. {}. Nothing launched",
+                self.installed(),
+                self.requirement()
+            )
+        })
+    }
+    pub fn compatibility_check(&self) -> Option<crate::doctor::Check> {
+        use crate::doctor::Outcome;
+        // A missing CLI is already reported by its version and authentication rows.
+        if self.cli != "opencode" || self.status == Status::Missing {
+            return None;
+        }
+        let (outcome, finding) = match self.opencode_compatibility() {
+            Compatibility::Supported => (Outcome::Pass, "is supported"),
+            Compatibility::TooOld if self.alternative => (
+                Outcome::Warn,
+                "is incompatible, but was found outside the selected PATH",
+            ),
+            Compatibility::TooOld => (Outcome::Fail, "is incompatible; launch is refused"),
+            Compatibility::Newer => (Outcome::Warn, "is a newer major that is not verified"),
+            Compatibility::Unknown => (Outcome::UnableToDetermine, "has no readable version"),
+        };
+        Some(crate::doctor::Check {
+            check: "opencode compatibility".into(),
+            outcome,
+            ok: outcome == Outcome::Pass,
+            detail: format!("{} {finding}. {}", self.installed(), self.requirement()),
+            remedy: None,
+            guidance: None,
+            host: self.host.clone(),
+            target: Some(self.target.clone()),
+            context: self.context.clone(),
+            method: "CLI --version against the adapter's required major".into(),
+            observed_ms: self.observed_ms,
+        })
+    }
+
     pub fn blocks(&self) -> bool {
         matches!(
             self.status,
@@ -337,13 +419,14 @@ impl Cache {
                 reason: String::new(),
                 login_command: login(&selection.cli, None),
                 alternative,
+                version: None,
             };
             *attempt.resolved.lock().unwrap() = Some((key, result.clone()));
             if !crate::workflow::is_supported_cli(&selection.cli) {
                 result.status = Status::Unsupported;
                 result.reason = "Not supported on this host".into();
             } else if let Some(executable) = &executable {
-                match probe(executable, selection, &path).await {
+                match probe(executable, selection, &path, &mut result.version).await {
                     Ok((code, stdout, stderr)) => {
                         let (mut status, mut reason) =
                             classify(&selection.cli, code, &stdout, &stderr);
@@ -504,6 +587,7 @@ fn unavailable(
         reason: reason.into(),
         login_command: login(&selection.cli, None),
         alternative: false,
+        version: None,
     }
 }
 fn resolve_context(
@@ -877,26 +961,11 @@ fn advertised(cli: &str, output: &[u8], group: Option<&str>, wanted: &str) -> bo
     }
     false
 }
-fn numeric_version(output: &[u8]) -> bool {
-    std::str::from_utf8(output).ok().is_some_and(|text| {
-        text.split_whitespace().any(|word| {
-            let word = word
-                .trim_start_matches('v')
-                .split(['-', '+'])
-                .next()
-                .unwrap_or_default();
-            let parts = word.split('.').collect::<Vec<_>>();
-            parts.len() == 3
-                && parts
-                    .iter()
-                    .all(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
-        })
-    })
-}
 async fn probe(
     executable: &Path,
     selection: &Selection,
     path: &str,
+    installed_version: &mut Option<String>,
 ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), (Status, &'static str)> {
     let (group, status) = match selection.cli.as_str() {
         "claude" => ("auth", "status"),
@@ -906,7 +975,11 @@ async fn probe(
     };
     let work = async {
         let version = command_output(executable, selection, path, &["--version"]).await?;
-        if version.0 != Some(0) || !numeric_version(&version.1) {
+        *installed_version = std::str::from_utf8(&version.1)
+            .ok()
+            .filter(|_| version.0 == Some(0))
+            .and_then(crate::doctor::version_number);
+        if installed_version.is_none() {
             return Err((Status::UnableToDetermine,"Installed CLI version/interface could not be verified; no positional authentication command was attempted"));
         }
         let root = command_output(executable, selection, path, &["--help"]).await?;
@@ -1146,6 +1219,7 @@ mod tests {
             reason: "missing".into(),
             login_command: "claude auth login".into(),
             alternative: false,
+            version: None,
         };
         for (cli, command) in [
             ("claude", "curl -fsSL https://claude.ai/install.sh | bash"),
@@ -1194,6 +1268,7 @@ mod tests {
             reason: "test".into(),
             login_command: "claude auth login".into(),
             alternative: false,
+            version: None,
         };
         assert!(o.fresh(10 + FRESH_MS - 1));
         assert!(!o.fresh(10 + FRESH_MS));
@@ -1231,6 +1306,38 @@ mod tests {
         assert_eq!(login("claude", None), "claude auth login");
         assert_eq!(login("codex", None), "codex login");
         assert_eq!(login("opencode", None), "opencode auth login");
+    }
+    #[test]
+    fn only_an_opencode_too_old_for_the_adapter_on_the_selected_path_is_refused() {
+        use crate::doctor::Outcome;
+        let mut observed = unavailable(
+            &Selection {
+                cli: "opencode".into(),
+                cwd: "/".into(),
+                model: None,
+                executable: None,
+                executable_image: None,
+                arguments: vec![],
+            },
+            "local",
+            &HerdrTarget::tui("t"),
+            "r",
+        );
+        let cases = [
+            (Some("1.19.6"), false, Outcome::Fail, true),
+            (Some("1.19.6"), true, Outcome::Warn, false),
+            (Some("2.7.0"), false, Outcome::Pass, false),
+            (Some("3.0.0"), false, Outcome::Warn, false),
+            (None, false, Outcome::UnableToDetermine, false),
+        ];
+        for (version, alternative, outcome, refused) in cases {
+            observed.version = version.map(str::to_owned);
+            observed.alternative = alternative;
+            assert_eq!(observed.compatibility_check().unwrap().outcome, outcome);
+            assert_eq!(observed.launch_incompatibility().is_some(), refused);
+        }
+        observed.status = Status::Missing;
+        assert!(observed.compatibility_check().is_none());
     }
     #[tokio::test]
     async fn owned_status_cache_is_context_bound_redacted_and_rechecked() {
@@ -2266,6 +2373,7 @@ mod tests {
             reason: String::new(),
             login_command: String::new(),
             alternative: false,
+            version: None,
         }
     }
 

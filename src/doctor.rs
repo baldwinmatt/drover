@@ -403,7 +403,7 @@ async fn snapshot(client: &HerdrClient) -> anyhow::Result<()> {
             }
         })
 }
-fn version_number(value: &str) -> Option<String> {
+pub(crate) fn version_number(value: &str) -> Option<String> {
     value.split_ascii_whitespace().find_map(|token| {
         let token = token
             .trim_matches(|c| matches!(c, '(' | ')' | ',' | ';'))
@@ -457,6 +457,7 @@ pub async fn inspect_host(
             .unwrap_or_else(|| "/".into());
         let cache = crate::cli_auth::Cache::default();
         let mut observed = Vec::new();
+        let mut compatibility = Vec::new();
         for cli in &clients {
             let selection = crate::cli_auth::Selection {
                 cli: cli.clone(),
@@ -466,20 +467,20 @@ pub async fn inspect_host(
                 executable_image: None,
                 arguments: Vec::new(),
             };
-            observed.push(
-                cache
-                    .observe(
-                        &selection,
-                        "local",
-                        &client.target(),
-                        client.environment_path(),
-                        true,
-                    )
-                    .await
-                    .diagnostic_check(),
-            );
+            let observation = cache
+                .observe(
+                    &selection,
+                    "local",
+                    &client.target(),
+                    client.environment_path(),
+                    true,
+                )
+                .await;
+            compatibility.extend(observation.compatibility_check());
+            observed.push(observation.diagnostic_check());
         }
-        observed
+        compatibility.extend(observed);
+        compatibility
     };
     let versions = async {
         let mut values = Vec::new();
