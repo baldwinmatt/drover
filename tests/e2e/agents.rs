@@ -869,11 +869,7 @@ fn unsupported_startup_native_request_is_answerable_from_the_pane_view() {
         &serde_json::json!({"identity":read["identity"],"text":"","keys":["enter"]}).to_string(),
     );
     assert_eq!(status, 200);
-    let calls = std::fs::read_to_string(&log).unwrap();
-    assert!(
-        calls.contains("demo agent send-keys w1:p9 enter"),
-        "{calls}"
-    );
+    assert_eq!(count(&log, "demo agent send-keys w1:p9 enter"), 1);
 }
 
 #[test]
