@@ -1859,29 +1859,34 @@ impl Hub {
                     })
                 };
                 // If the initializer is cancelled, one waiter performs the
-                // observation.
+                // observation. The result is recorded before the next read may
+                // start, so an older one never overwrites a newer one.
                 let snapshot = observation
-                    .get_or_init(|| async {
+                    .get_or_try_init(|| async {
                         let _reading = self.host_reading.lock().await;
                         // A read can miss what changed after it started, so a
                         // request from here on waits for the next one.
                         *self.host_observations.lock().unwrap() = Weak::new();
                         let snapshot = self.herdr.panes().await;
                         *self.host_snapshot.lock().unwrap() = Some(snapshot.clone());
-                        snapshot
+                        self.record_attention_observation(LOCAL_HOST, &snapshot);
+                        self.store
+                            .lock()
+                            .unwrap()
+                            .observe_host(&self.herdr.session, snapshot.is_err())?;
+                        anyhow::Ok(snapshot)
                     })
-                    .await
-                    .clone();
-                self.record_attention_observation(LOCAL_HOST, &snapshot);
+                    .await;
+                let snapshot = match snapshot {
+                    Ok(snapshot) => snapshot.clone(),
+                    Err(e) => return err(e),
+                };
                 let (panes, error) = match snapshot {
                     Ok(p) => (Some(p), None),
                     Err(e) => (None, Some(e)),
                 };
-                let mut store = self.store.lock().unwrap();
-                let outage = match store.observe_host(&self.herdr.session, error.is_some()) {
-                    Ok(outage) => outage,
-                    Err(e) => return err(e),
-                };
+                let store = self.store.lock().unwrap();
+                let outage = store.data.host_outages.get(&self.herdr.session).cloned();
                 let affected_run_ids = if error.is_some() {
                     store
                         .data

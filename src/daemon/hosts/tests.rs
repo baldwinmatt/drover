@@ -473,19 +473,22 @@ async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("herdr");
     let started = dir.path().join("started");
+    let release = dir.path().join("release");
     std::fs::write(&bin, format!(
-        "#!/bin/sh\nif [ ! -f '{0}' ]; then touch '{0}'; exec sleep 10; fi\nprintf '%s\n' '{{\"panes\":[]}}'\n",
-        started.display()
+        "#!/bin/sh\nif [ ! -f '{started}' ]; then touch '{started}'; while [ ! -f '{release}' ]; do sleep 0.02; done; fi\nprintf '%s\\n' '{{\"panes\":[]}}'\n",
+        started = started.display(),
+        release = release.display()
     )).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut hub = hub(dir.path());
     Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
 
-    let leader = tokio::spawn({
+    let pane_request = || {
         let hub = hub.clone();
         async move { hub.handle(Request::Panes).await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    };
+    let earlier = tokio::spawn(pane_request());
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -493,7 +496,10 @@ async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
     .await
     .unwrap();
 
-    let mut waiting = std::pin::pin!(hub.handle(Request::Panes));
+    // Both wait for the next read; the first of them is the one that would make it.
+    let leader = tokio::spawn(pane_request());
+    tokio::task::yield_now().await;
+    let mut waiting = std::pin::pin!(pane_request());
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
         std::task::Poll::Ready(())
@@ -501,7 +507,8 @@ async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
     .await;
     leader.abort();
     assert!(matches!(leader.await, Err(error) if error.is_cancelled()));
-    let response = tokio::time::timeout(Duration::from_secs(2), waiting)
+    std::fs::write(&release, "").unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(30), waiting)
         .await
         .unwrap();
     assert!(matches!(
@@ -513,4 +520,5 @@ async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
             ..
         }
     ));
+    earlier.await.unwrap();
 }
