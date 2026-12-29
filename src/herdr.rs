@@ -665,6 +665,30 @@ fn runs_cli(process: &serde_json::Value, cli: &str) -> bool {
         || (program(&process["argv0"]).as_deref() == Some("node") && is_cli(&process["argv"][1]))
 }
 
+/// True when Codex's input line is at the bottom of `screen`. Herdr reports
+/// Codex's sign-in screens as `idle` just like its input line, so only the
+/// screen tells them apart, and an unrecognised one counts as not ready.
+///
+/// `screen` may start with scrollback, so only its last lines count. A numbered
+/// `›` line is a menu's selection, not the input line.
+pub fn shows_codex_composer(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(CODEX_COMPOSER_TAIL)
+        .filter_map(|line| line.strip_prefix("› "))
+        .any(|text| {
+            !text
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(". ")
+        })
+}
+
+/// Non-blank lines from the bottom that hold Codex's input line: itself, the
+/// rules around it and the footer, with room for a status line.
+const CODEX_COMPOSER_TAIL: usize = 8;
+
 /// True when `screen` shows one of Claude Code's trust dialogs, including
 /// those only the owner may answer.
 pub fn is_trust_dialog(screen: &str) -> bool {
@@ -1416,6 +1440,29 @@ exit 1
                 assert_eq!(trust_keys(&screen, directory, false), None);
             }
         }
+    }
+
+    #[test]
+    fn only_codex_s_input_line_counts_as_ready_for_a_task() {
+        let rule = "─".repeat(20);
+        let ready = format!(
+            ">_ OpenAI Codex (v0.180.0)\n\n{rule}\n› Ask Codex to do anything\n{rule}\n  ? for shortcuts\n\n"
+        );
+        assert!(shows_codex_composer(&ready));
+        let welcome = "  Welcome to Codex, OpenAI's command-line coding agent\n\n";
+        for not_ready in [
+            "",
+            "> 1. Sign in with ChatGPT\n  2. Sign in with Device Code\n  Press enter to continue",
+            "  Finish signing in via your browser\n\n  Press esc to cancel",
+            "╭API key───╮\n│Paste or type your API key│\n╰──────────╯\n  Press enter to save",
+            "› 1. Update now\n  2. Skip\n  Press enter to continue",
+        ] {
+            let screen = format!("{welcome}{not_ready}");
+            assert!(!shows_codex_composer(&screen), "{screen}");
+        }
+        // An input line that has scrolled away is not the current screen.
+        let scrolled = format!("{ready}{}", "output\n".repeat(CODEX_COMPOSER_TAIL));
+        assert!(!shows_codex_composer(&scrolled));
     }
 
     #[test]

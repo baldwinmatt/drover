@@ -1260,7 +1260,7 @@ fn assert_remote_workflow_launch(cli: &str) {
         "opencode" => "test/model",
         _ => "sonnet",
     };
-    let r = remote(&[]);
+    let r = remote(&[("FAKE_HERDR_CLI", cli)]);
     let mut snapshot = json(launched_snapshot());
     snapshot["result"]["panes"][0]["agent"] = serde_json::json!(cli);
     write_pane_snapshot(&r.panes, snapshot.to_string()).unwrap();
