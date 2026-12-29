@@ -52,12 +52,14 @@ try {
  const staleB=await a.evaluate(()=>launchPreview);
  await a.evaluate(()=>go('ws:wa'));
  await set('[data-key="launch:wa:workstream"]','wb');await preview('Cross-workstream accepted task');
- let accepted=null,confirmationPosts=0;const heldLaunches=[];let holdPlainLaunch=false,holdOverview=false,heldOverview=null;
+ // Reconnecting reads the pending confirmation and settles it, which removes the card under test; that first read is held until the manual check is done.
+ let accepted=null,confirmationPosts=0,heldRecoveryRead=null;const heldLaunches=[];let holdPlainLaunch=false,holdOverview=false,heldOverview=null;
  await a.setRequestInterception(true);a.on('request',guardRequest(interceptionErrors,async request=>{
   if(holdOverview && new URL(request.url()).pathname==='/api/snapshot') {
    holdOverview=false;const cookies=await a.cookies();const response=await fetch(request.url(),{headers:{Cookie:cookies.map(c=>c.name+'='+c.value).join(';')}});
    heldOverview={request,body:await response.text()};return;
   }
+  if(accepted && !heldRecoveryRead && new URL(request.url()).pathname.startsWith('/api/workflow-launches/')) {heldRecoveryRead=request;return;}
   if(holdPlainLaunch && /\/workstreams\/[^/]+\/runs$/.test(new URL(request.url()).pathname)) {heldLaunches.push(request);return;}
   if(request.url().endsWith('/workflow-runs')) {
    confirmationPosts++;
@@ -69,6 +71,7 @@ try {
  await activate(a,'[data-confirm-launch]');await a.waitForFunction(()=>$('banner').textContent.includes('Launch outcome unknown'));
  assert(accepted?.id);
  await a.evaluate(()=>go('ws:wb'));
+ for(let i=0;!heldRecoveryRead;i++){assert(i<500,'reconnecting did not read the pending confirmation');await new Promise(r=>setTimeout(r,10));}
  assert(await a.$('[data-pending-launch]'),'target page must show its uncertain confirmation');
  await a.evaluate(()=>document.querySelector('[data-reconcile-launch]').focus());await a.evaluate(()=>render());
  assert(await a.evaluate(()=>document.activeElement.hasAttribute('data-reconcile-launch')),'reconciliation focus survives rendering');
@@ -76,6 +79,7 @@ try {
  await a.evaluate(async p=>{await confirmWorkflow(p);},staleB);
  assert.equal(confirmationPosts,1,'stale target preview must not create another run');
  await activate(a,'[data-reconcile-launch]');await a.waitForSelector('[data-launch-settings]');
+ await heldRecoveryRead.continue();
  await a.evaluate(()=>go('ws:wa'));
  assert.equal(await a.$eval('[aria-label="Task prompt"]',e=>e.value),'','reconciliation must clear the accepted origin task');
  await a.evaluate(()=>go('ws:wb'));
@@ -137,6 +141,8 @@ try {
  await a.evaluate(async()=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});await refresh(false);});
  assert.equal(observedRequests.length,beforeHidden,'hidden tab continued polling the full run list');
  await a.evaluate(async()=>{delete document.hidden;await refresh(true);});
+ // A launch reply reaches the page before the run list does when that refresh is superseded or fails.
+ assert.match(await a.evaluate(()=>{rememberRunDetail({id:'run_unlisted',status:'launching'});go('run:run_unlisted');return $('detail').textContent;}),/Loading run details/);
  assert.deepEqual(errors,[]);
  // Automatic acceptance can beat both a manual read and the original POST reply.
  // The current pending record owns the old origin draft; late replies own no new draft.
