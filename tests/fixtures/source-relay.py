@@ -55,8 +55,9 @@ try:
             trigger = pathlib.Path(retire_drop)
             if trigger.exists():
                 trigger.unlink()
-                pathlib.Path(str(trigger) + '.observed').write_text('durable retirement reply lost')
                 pathlib.Path(os.environ['FAKE_SSH_DOWN']).touch()
+                # Last: the test removes FAKE_SSH_DOWN as soon as this marker exists.
+                pathlib.Path(str(trigger) + '.observed').write_text('durable retirement reply lost')
                 break
         sys.stdout.buffer.write(reply)
         sys.stdout.buffer.flush()
