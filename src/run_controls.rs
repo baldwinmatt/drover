@@ -705,6 +705,24 @@ pub(crate) fn capability_seen(
         if let Some(seen) = seen {
             return Capability::disabled(seen.unverified_reason(&run.cli, action));
         }
+        if run.native_session.is_some() {
+            let remedy = match (run.cli.as_str(), action) {
+                ("codex", Action::Interrupt) => "press Escape to interrupt in Codex",
+                (_, Action::Interrupt) => {
+                    return Capability::disabled(
+                        "Interrupt has been live-verified for Codex only; open the pane",
+                    );
+                }
+                ("claude", Action::Exit) => {
+                    "run /mcp reconnect drover. If Exit stays disabled, use /exit in Claude Code"
+                }
+                ("codex", Action::Exit) => "use /exit in Codex",
+                (_, Action::Exit) => "reconnect the drover MCP server",
+            };
+            return Capability::disabled(format!(
+                "The current MCP connection could not be verified. Open the pane and {remedy}"
+            ));
+        }
         return Capability::disabled(
             "Running CLI version could not be verified for this conversation. Open the pane",
         );
@@ -1335,6 +1353,23 @@ mod tests {
         }
         let no_seen = capability_seen(&run, Some(&pane), None, Action::Exit, "macos", None);
         assert!(no_seen.reason.contains("could not be verified"));
+
+        // A previous witness can explain a lost connection without granting
+        // anything after the hub's in-memory proof disappears.
+        run.native_session = Some(crate::continuation::NativeSession {
+            identity: policy_proof(&run, "2.1.336 (Claude Code)").identity,
+        });
+        for (cli, action, instruction) in [
+            ("claude", Action::Exit, "/mcp reconnect drover"),
+            ("claude", Action::Interrupt, "Codex only"),
+            ("codex", Action::Exit, "/exit"),
+            ("codex", Action::Interrupt, "Escape"),
+        ] {
+            run.cli = cli.into();
+            let cap = capability_seen(&run, Some(&pane), None, action, "macos", None);
+            assert!(!cap.enabled && cap.method.is_none());
+            assert!(cap.reason.contains(instruction), "{}", cap.reason);
+        }
     }
 
     fn client(cli_name: &str, version: &str) -> ClientInfo {
