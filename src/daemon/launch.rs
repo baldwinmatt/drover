@@ -701,12 +701,6 @@ impl Hub {
                         if idle && input_line_check(&run.cli).is_some() {
                             let screen = endpoint.read_agent(&pane.pane_id).await.ok();
                             hold = ScreenHold::of(&run.cli, screen.as_deref());
-                            if let Some(hold) = hold {
-                                self.screen_holds
-                                    .lock()
-                                    .unwrap()
-                                    .insert(id.to_string(), hold);
-                            }
                         }
                         if idle && hold.is_none() {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
@@ -750,8 +744,12 @@ impl Hub {
                 }
             }
             // A pass that did not see a hold, say on a busy pane, ends the shown wait.
-            if hold.is_none() {
-                self.screen_holds.lock().unwrap().remove(id);
+            {
+                let mut holds = self.screen_holds.lock().unwrap();
+                match hold {
+                    Some(hold) => holds.insert(id.to_string(), hold),
+                    None => holds.remove(id),
+                };
             }
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
