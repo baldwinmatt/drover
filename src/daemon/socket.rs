@@ -100,6 +100,13 @@ pub(super) async fn serve_conn(hub: Arc<Hub>, stream: UnixStream) -> Result<()> 
                 };
                 match resolved {
                     Ok(run_id) => Response::StandingClient { ok: true, run_id },
+                    Err(e) if e.is::<crate::mcp::ReconnectRequired>() => {
+                        Response::ReconnectRequired {
+                            ok: false,
+                            reconnect: true,
+                            error: e.to_string(),
+                        }
+                    }
                     Err(e) => Response::Err {
                         ok: false,
                         error: e.to_string(),

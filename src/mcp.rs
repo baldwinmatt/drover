@@ -53,13 +53,23 @@ const STANDING_GUIDANCE: &str = concat!(
     tool_guidance!()
 );
 
-/// The hub's refusal of a bridge it can no longer identify, which a tracked
-/// session must be offered tools to hear. Bridges match this text exactly, and
-/// after an upgrade they are older than the hub: changing it strands them.
-pub(crate) const RECONNECT_REQUIRED: &str =
-    "Drover can no longer verify this session's connection, \
-usually because the drover binary was replaced. Reconnect the drover MCP server \
-(/mcp reconnect drover in Claude Code); ask the owner if you cannot.";
+/// The hub's refusal of a bridge it can no longer identify, sent with
+/// `reconnect: true` so that a tracked session is offered tools to hear it.
+/// Bridges older than the hub only pass the text on.
+#[derive(Debug)]
+pub(crate) struct ReconnectRequired;
+
+impl std::fmt::Display for ReconnectRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Drover can no longer verify this session's connection, usually because the drover \
+             binary was replaced. Reconnect the drover MCP server (/mcp reconnect drover in \
+             Claude Code); ask the owner if you cannot.",
+        )
+    }
+}
+
+impl std::error::Error for ReconnectRequired {}
 
 /// The hub's reply, or its refusal as an error.
 fn accepted(reply: Value) -> Result<Value> {
@@ -227,6 +237,7 @@ impl Standing {
         )
         .await
         .context("the Drover hub did not answer")??;
+        anyhow::ensure!(reply["reconnect"] != true, ReconnectRequired);
         Ok(accepted(reply)?["run_id"].as_str().map(str::to_string))
     }
 
@@ -234,7 +245,7 @@ impl Standing {
     async fn offers_tools(&self) -> Option<bool> {
         match self.run().await {
             Ok(run) => Some(run.is_some()),
-            Err(refused) => (refused.to_string() == RECONNECT_REQUIRED).then_some(true),
+            Err(refused) => refused.is::<ReconnectRequired>().then_some(true),
         }
     }
 
@@ -1910,7 +1921,10 @@ mod tests {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
                 BufReader::new(read).read_line(&mut line).await.unwrap();
-                let reply = format!("{}\n", json!({"ok": false, "error": RECONNECT_REQUIRED}));
+                let reply = format!(
+                    "{}\n",
+                    json!({"ok": false, "reconnect": true, "error": "no"})
+                );
                 write.write_all(reply.as_bytes()).await.unwrap();
             }
         });
@@ -1925,7 +1939,7 @@ mod tests {
         );
         assert_eq!(session.tools().await, tools());
         let error = session.bridge().await.err().unwrap();
-        assert_eq!(error.to_string(), RECONNECT_REQUIRED);
+        assert!(error.is::<ReconnectRequired>());
     }
 
     #[tokio::test]
