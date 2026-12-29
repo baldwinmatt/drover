@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use drover::{daemon, herdr::HerdrClient, http, state};
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -396,7 +397,9 @@ async fn run() -> Result<()> {
             match drover::spoke::relay(&socket).await {
                 Ok(()) => std::process::exit(0),
                 Err(error) => {
-                    eprintln!("{error:#}");
+                    // Not `eprintln!`: it panics when stderr has no reader,
+                    // and unwinding waits on that read too.
+                    let _ = writeln!(std::io::stderr(), "{error:#}");
                     std::process::exit(1);
                 }
             }
@@ -607,7 +610,6 @@ async fn run() -> Result<()> {
 }
 
 fn load_or_create_token(path: &std::path::Path) -> Result<String> {
-    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim().to_string();

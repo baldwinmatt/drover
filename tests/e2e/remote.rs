@@ -48,6 +48,35 @@ fn spoke_readiness_waits_for_identity_commit_and_hello() {
     });
 }
 
+#[test]
+fn relay_exits_on_a_socket_error_when_stderr_has_no_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("spoke.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut relay = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_drover"))
+            .args(["relay", "--socket"])
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (mut spoke, _) = listener.accept().unwrap();
+    // With stdout unread too, forwarding this line is the error the relay
+    // reports. Stdin stays open, so its blocking read is still outstanding.
+    drop(relay.stdout.take());
+    drop(relay.stderr.take());
+    spoke.write_all(b"{}\n").unwrap();
+    let mut status = None;
+    wait_until("relay exit", || {
+        status = relay.try_wait().unwrap();
+        status.is_some()
+    });
+    assert_eq!(status.unwrap().code(), Some(1));
+}
+
 /// A hub with one remote host `linux`, reached through the fake ssh.
 pub(crate) fn start_remote_hub(dir: &std::path::Path, spoke: &Spoke, env: &[(&str, &str)]) -> Hub {
     std::fs::create_dir_all(dir).unwrap();
