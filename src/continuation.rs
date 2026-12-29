@@ -265,6 +265,14 @@ fn executable(native: &NativeSession) -> Result<&str> {
     );
     Ok(&process.executable)
 }
+/// The argument by which `cli` names the conversation to resume.
+pub(crate) fn resume_selector(cli: &str) -> &'static str {
+    if cli == "codex" {
+        "resume"
+    } else {
+        "--resume"
+    }
+}
 /// Quote the exact attested executable and native arguments; never resolve a CLI through PATH.
 pub fn resume_command(native: &NativeSession, session: &str, args: &[String]) -> Result<String> {
     ensure!(
@@ -275,15 +283,20 @@ pub fn resume_command(native: &NativeSession, session: &str, args: &[String]) ->
     let executable = executable(native)?;
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     let args = args.iter().map(String::as_str);
-    let command: Vec<&str> = match native.identity.cli.as_str() {
-        "codex" => [executable, "resume", session]
-            .into_iter()
+    let cli = native.identity.cli.as_str();
+    let selector = [resume_selector(cli), session];
+    // Codex takes a subcommand before its settings; Claude Code takes a flag after them.
+    let command: Vec<&str> = if cli == "codex" {
+        std::iter::once(executable)
+            .chain(selector)
             .chain(args)
-            .collect(),
-        _ => std::iter::once(executable)
+            .collect()
+    } else {
+        std::iter::once(executable)
             .chain(args)
-            .chain(["--resume", session, "--strict-mcp-config"])
-            .collect(),
+            .chain(selector)
+            .chain(["--strict-mcp-config"])
+            .collect()
     };
     Ok(command.into_iter().map(quote).collect::<Vec<_>>().join(" "))
 }

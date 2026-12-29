@@ -919,13 +919,11 @@ impl Hub {
         if resume.is_some() {
             match started {
                 Ok(()) => {
-                    let unbound = if run.cli == "codex" {
-                        "Codex reports its conversation only after a first message: send one in the pane and Drover finishes the Resume. No task was sent"
-                    } else {
-                        "Resume outcome unknown: no current process-bound original UUID. Inspect the provisional pane; nothing will be repeated"
-                    };
+                    let mut unbound_detail = "Resume outcome unknown: no current process-bound original UUID. Inspect the provisional pane; nothing will be repeated";
                     if run.cli == "codex" {
-                        self.set(&run.id, |r| r.detail = unbound.into());
+                        unbound_detail = "Codex reports its conversation only after a first message: send one in the pane and Drover finishes the Resume. No task was sent";
+                        // The owner has to act while the wait is still running.
+                        self.set(&run.id, |r| r.detail = unbound_detail.into());
                     }
                     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
                     while tokio::time::Instant::now() < deadline {
@@ -934,7 +932,7 @@ impl Hub {
                     }
                     self.set(&run.id, |r| {
                         r.status = RunStatus::Unknown;
-                        r.detail = unbound.into();
+                        r.detail = unbound_detail.into();
                     });
                 }
                 Err(error) if error.kind == "resume_refused" => return fail(error.message, false),
