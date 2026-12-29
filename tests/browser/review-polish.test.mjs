@@ -142,7 +142,10 @@ try {
  assert.equal(observedRequests.length,beforeHidden,'hidden tab continued polling the full run list');
  await a.evaluate(async()=>{delete document.hidden;await refresh(true);});
  // A launch reply reaches the page before the run list does when that refresh is superseded or fails.
- assert.match(await a.evaluate(()=>{rememberRunDetail({id:'run_unlisted',status:'launching'});go('run:run_unlisted');return $('detail').textContent;}),/Loading run details/);
+ const unlisted=await a.evaluate(()=>{const {id}=D.runs[0];D.runs=D.runs.filter(r=>r.id!==id);rememberRunDetail({id,status:'launching'});go('run:'+id);return {id,text:$('detail').textContent};});
+ assert.match(unlisted.text,/Loading run details/);
+ await a.evaluate(()=>refresh(true));
+ await a.waitForSelector(`[data-run-details="${unlisted.id}"]`);
  assert.deepEqual(errors,[]);
  // Automatic acceptance can beat both a manual read and the original POST reply.
  // The current pending record owns the old origin draft; late replies own no new draft.

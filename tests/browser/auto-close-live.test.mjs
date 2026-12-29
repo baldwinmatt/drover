@@ -62,10 +62,9 @@ try {
  await start();browser=await puppeteer.launch({executablePath:chrome,headless:true,args:['--no-sandbox']});page=await browser.newPage();page.setDefaultTimeout(15000);const errors=[];page.on('pageerror',e=>errors.push(String(e)));await login();page.on('dialog',d=>d.accept());
  const map=await api('/projects/p/maps',{host:'local',path:'map.md',workstream_id:'w'});assert(map.ok,JSON.stringify(map));
  const preview=await api('/source-launches/preview',{request:{kind:'map',map_id:map.map.id,ticket:1},options:{model:'haiku',prompt:'This is a disposable test ticket with no work. Reply with the single word READY and stop. Do not call any tool, edit any file, report status or resolve the ticket.'}});assert(preview.ok,JSON.stringify(preview));
- // A checkout with no settled authentication status asks the owner first; post() opens that dialog.
- const launching=page.evaluate(body=>post('/source-launches',body),{request_id:crypto.randomUUID(),expected:preview.source_preview});
- await click('[data-authentication-anyway]');
- const launched=await launching;assert(launched.run,JSON.stringify(launched));native=launched.run.id;
+ // Whether the authentication status asks the owner first depends on this machine; post() waits on that dialog when it does.
+ const launched=await page.evaluate(async body=>{const answer=setInterval(()=>document.querySelector('[data-authentication-anyway]')?.click(),100);try{return await post('/source-launches',body);}finally{clearInterval(answer);}},{request_id:crypto.randomUUID(),expected:preview.source_preview});
+ assert(launched.run,JSON.stringify(launched));native=launched.run.id;
  const view=await exitProof();await agentIdle();const agent=await detail();
  assert.match(view.identity.cli_version,/^2\.\d+\.\d+ \(Claude Code\)$/);assert.equal(view.identity.process.pid,view.identity.process.group);
  const settings=(await api('/settings')).settings;const config=structuredClone(settings.stored);config.project_auto_close??={};config.project_auto_close.p=true;
