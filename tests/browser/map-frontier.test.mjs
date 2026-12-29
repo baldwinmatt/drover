@@ -3,7 +3,7 @@ installSyntheticAuthentication();
 // Actual Chrome and hub; synthetic original Markdown. LIVE_HERDR=1 uses an isolated real session.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
-import {focus} from './actions.mjs';
+import {evalNow,focus} from './actions.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {existsSync,appendFileSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync,realpathSync,chmodSync} from 'node:fs';
 import {resolve,dirname,join} from 'node:path';
@@ -72,24 +72,24 @@ try {
  assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'1/11 resolved · Frontier: 01, 02, 03, 04, 05, 06, 11');
  assert.deepEqual(await page.$$eval('[data-map-group]',es=>es.map(e=>[e.dataset.mapGroup,e.open,e.querySelector('summary').textContent])),[['frontier',true,'Frontier (7)'],['claimed',false,'Claimed (2)'],['blocked',false,'Blocked (1)'],['resolved',false,'Resolved (1)']]);
  for(let n=1;n<=5;n++){
-  const form=`[data-map-ticket="${n}"] [data-source-preview]`;await page.$eval(form,f=>{const group=f.closest('details[data-panel-group]');if(!group.open)group.querySelector('summary').click();});
+  const form=`[data-map-ticket="${n}"] [data-source-preview]`;await evalNow(page,form,f=>{const group=f.closest('details[data-panel-group]');if(!group.open)group.querySelector('summary').click();});
   assert.equal(await page.$eval(form+' button',e=>e.textContent),'Start agent run');
   assert.equal(await page.$eval(`[data-map-ticket="${n}"] [data-map-answer]`,e=>e.classList.contains('primary')),false);
-  await page.$eval(form,f=>f.requestSubmit());await page.waitForFunction((map,n)=>sourcePreview?.origin===JSON.stringify({kind:'map',map_id:map,ticket:n})&&document.querySelector(`[data-map-ticket="${n}"] [data-source-confirmation]`)?.textContent.includes('exact ticket '+String(n).padStart(2,'0')),{},map,n);
+  await evalNow(page,form,f=>f.requestSubmit());await page.waitForFunction((map,n)=>sourcePreview?.origin===JSON.stringify({kind:'map',map_id:map,ticket:n})&&document.querySelector(`[data-map-ticket="${n}"] [data-source-confirmation]`)?.textContent.includes('exact ticket '+String(n).padStart(2,'0')),{},map,n);
   assert.match(await page.$eval('[data-source-confirmation]',e=>e.textContent),new RegExp('exact ticket 0'+n));
  }
  // Synthetic proof: an owner-decision ticket shows the launch panel, a preview notice and a single confirmation.
  assert.equal((await page.$$('[data-map-ticket="6"] [data-source-preview]')).length,1);
  assert.equal(await page.$eval('[data-map-ticket="6"] [data-map-answer]',e=>e.classList.contains('primary')),true);
  assert.match(await page.$eval('[data-map-ticket="6"]',e=>e.textContent),/Owner-decision ticket: only the owner/);
- {const form='[data-map-ticket="6"] [data-source-preview]';await page.$eval(form,f=>{const group=f.closest('details[data-panel-group]');if(!group.open)group.querySelector('summary').click();});await page.$eval(form,f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-ticket="6"] [data-source-confirmation] [data-owner-decision-preview]'));
+ {const form='[data-map-ticket="6"] [data-source-preview]';await evalNow(page,form,f=>{const group=f.closest('details[data-panel-group]');if(!group.open)group.querySelector('summary').click();});await evalNow(page,form,f=>f.requestSubmit());await page.waitForFunction(()=>document.querySelector('[data-map-ticket="6"] [data-source-confirmation] [data-owner-decision-preview]'));
  const text=await page.$eval('[data-map-ticket="6"] [data-source-confirmation]',e=>e.textContent);assert.match(text,/Owner-decision ticket\./);assert.match(text,/This ticket is an owner decision/);assert.equal((await page.$$('[data-map-ticket="6"] [data-confirm-source]')).length,1);}
  assert.match(await page.$eval('[data-map-ticket="5"]',e=>e.textContent),/fresh run.*Conversation fork is unavailable/);
  // A changed source invalidates the displayed preview before any claim or run.
  ticket(5,'open','\nChanged source wording.\n');await page.click('[data-confirm-source]');await page.waitForFunction(()=>document.getElementById('banner').textContent.includes('Source launch refused'));
  assert.equal((await api('/run-summaries/v1')).runs.length,0);assert.match(readFileSync(join(checkout,'issues/05-work.md'),'utf8'),/Status: open/);
  // Counted disclosures persist on reload, independently per group and map.
- await page.$eval('[data-map-group="claimed"]',e=>e.open=true);await page.waitForFunction(()=>localStorage.getItem([...Object.keys(localStorage)].find(k=>k.endsWith(':claimed')))==='true');
+ await evalNow(page,'[data-map-group="claimed"]',e=>e.open=true);await page.waitForFunction(()=>localStorage.getItem([...Object.keys(localStorage)].find(k=>k.endsWith(':claimed')))==='true');
  await page.reload();await page.waitForSelector('[data-map-group="claimed"]');assert(await page.$eval('[data-map-group="claimed"]',e=>e.open));assert(!await page.$eval('[data-map-group="blocked"]',e=>e.open));
  mkdirSync(join(checkout,'empty/issues'),{recursive:true});writeFileSync(join(checkout,'empty/map.md'),'# Empty\n');const empty=(await api('/projects/'+project+'/maps',{host:'local',path:'empty/map.md',workstream_id:ws})).map.id;
  await page.evaluate(async id=>{await refresh(true);go('map:'+id);},empty);assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'0/0 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'empty frontier has no disclosure');assert(!await page.$eval('[data-map-group="claimed"]',e=>e.open));await open();
@@ -186,9 +186,9 @@ try {
   appendFileSync(ledgerFile(join(dir,'state')),gateEvent('g1',`${gmap}:5:review:round 1:issues 4`)+gateEvent('g2',`${gmap}:5:fix:round 1:issues 4`)+gateEvent('g3',`${gmap}:5:pass_with_minors:round 2:issues 1`)+gateEvent('g4',`${gmap}:6:review:round 3:issues 1`));
   const reopen=()=>page.evaluate(id=>{go('workspace:');go('map:'+id);},gmap);
   await reopen();await page.waitForSelector('[data-graph-node="5"] [data-gate-counts]');
-  assert.equal(await page.$eval('[data-graph-node="5"] [data-gate-counts]',e=>e.innerText),'Passed with minors\n2 reviews · 5 issues · 1 pass');
+  assert.equal(await evalNow(page,'[data-graph-node="5"] [data-gate-counts]',e=>e.innerText),'Passed with minors\n2 reviews · 5 issues · 1 pass');
   assert.equal(await page.$eval('[data-map-ticket="5"] [data-gate-counts]',e=>e.textContent),'Passed with minors · 2 reviews · 5 issues · 1 pass');
-  assert.equal(await page.$eval('[data-graph-node="6"] [data-gate-counts]',e=>e.innerText),'In review · incomplete\n1 review · 1 issue · 0 passes');
+  assert.equal(await evalNow(page,'[data-graph-node="6"] [data-gate-counts]',e=>e.innerText),'In review · incomplete\n1 review · 1 issue · 0 passes');
   assert.equal(await page.$('[data-gate-note]'),null);
   assert(await page.$eval('[data-graph-node="5"]',e=>e.scrollHeight<=e.clientHeight),'the counts fit the node');
   if(evidence){await page.setViewport({width:1500,height:900});await (await page.$('[data-map-graph]')).screenshot({path:join(evidence,'map-gate-counts.png')});await page.setViewport({width:800,height:600});}
@@ -206,7 +206,7 @@ try {
  // New valid snapshots replace the summary, including zero and all resolved.
  for(let n=1;n<=11;n++)ticket(n);await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^0\/11 resolved/);assert.equal((await mapNeeds()).all[0].ms,originalAge);assert.equal((await mapNeeds()).all[0].count,11);
  // Agent work also accepts explicit owner-supplied decisions through the guarded writer.
- await page.click('[data-map-ticket="1"] details[data-disclosure^="map-record:"] > summary');await page.waitForSelector('[data-map-ticket="1"] [data-map-decision] textarea',{visible:true});await page.type('[data-map-ticket="1"] [data-map-decision] textarea','Synthetic owner supplied result');assert(await page.$eval('[data-map-ticket="1"] [data-map-decision] textarea',e=>e===document.activeElement));await page.click('[data-map-ticket="1"] [data-map-answer]');await page.waitForFunction(()=>document.querySelector('[data-map-summary]').textContent.startsWith('1/11 resolved'));
+ await page.click('[data-map-ticket="1"] details[data-disclosure^="map-record:"] > summary');await page.waitForSelector('[data-map-ticket="1"] [data-map-decision] textarea',{visible:true});await focus(page,'[data-map-ticket="1"] [data-map-decision] textarea');await page.keyboard.type('Synthetic owner supplied result');assert(await page.$eval('[data-map-ticket="1"] [data-map-decision] textarea',e=>e===document.activeElement));await page.click('[data-map-ticket="1"] [data-map-answer]');await page.waitForFunction(()=>document.querySelector('[data-map-summary]').textContent.startsWith('1/11 resolved'));
  assert.match(readFileSync(join(checkout,'issues/01-work.md'),'utf8'),/## Answer\n\nSynthetic owner supplied result/);
  for(let n=1;n<=11;n++)ticket(n,'resolved');await refresh();assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'resolved map has no empty frontier list');assert.equal((await mapNeeds()).all.length,0);assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).attention_since_ms,null);
 
