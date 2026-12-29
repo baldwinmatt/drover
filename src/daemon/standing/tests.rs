@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::test_support::hub;
+use crate::mcp::ReconnectRequired;
 use crate::process_identity::ProcessIdentity;
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Command, Stdio};
@@ -168,8 +169,9 @@ fn stand_in_process() {
     }
     let mut child = spawn(stand_in(Path::new(&child), ""));
     let pid_file = std::env::current_exe().unwrap().with_file_name("child");
-    std::fs::write(pid_file.with_extension("tmp"), child.id().to_string()).unwrap();
-    std::fs::rename(pid_file.with_extension("tmp"), pid_file).unwrap();
+    let staged = pid_file.with_extension("tmp");
+    std::fs::write(&staged, child.id().to_string()).unwrap();
+    std::fs::rename(staged, pid_file).unwrap();
     child.wait().unwrap();
 }
 
@@ -261,7 +263,7 @@ async fn a_bridge_whose_binary_was_replaced_is_told_to_reconnect() {
     std::fs::remove_file(rig.dir.path().join("calls")).unwrap();
     session.replace("drover");
     let refused = session.resolve(&rig, hello.clone()).await.unwrap_err();
-    assert_eq!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
+    assert!(refused.is::<ReconnectRequired>());
     assert!(
         !rig.dir.path().join("calls").exists(),
         "refused before Herdr"
@@ -272,7 +274,7 @@ async fn a_bridge_whose_binary_was_replaced_is_told_to_reconnect() {
         ..hello
     };
     let refused = session.resolve(&rig, elsewhere).await.unwrap_err();
-    assert_ne!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
+    assert!(!refused.is::<ReconnectRequired>());
 }
 
 #[tokio::test]
@@ -290,5 +292,5 @@ async fn a_changed_cli_or_a_reused_pid_is_still_refused() {
         .resolve(&rig, session.hello.clone())
         .await
         .unwrap_err();
-    assert_ne!(refused.to_string(), crate::mcp::RECONNECT_REQUIRED);
+    assert!(!refused.is::<ReconnectRequired>());
 }

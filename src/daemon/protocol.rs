@@ -681,6 +681,11 @@ pub enum Response {
         ok: bool,
         run_id: Option<String>,
     },
+    ReconnectRequired {
+        ok: bool,
+        reconnect: bool,
+        error: String,
+    },
     Diagnostics {
         ok: bool,
         diagnostics: crate::doctor::Report,

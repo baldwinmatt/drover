@@ -2,7 +2,7 @@
 //! Claude Code run of the pane whose foreground process started it.
 
 use super::*;
-use crate::mcp::StandingHello;
+use crate::mcp::{ReconnectRequired, StandingHello};
 
 #[cfg(test)]
 mod tests;
@@ -30,13 +30,19 @@ impl Hub {
             // binary's replacement lands here, so the foreground process of a
             // pane with a run is told what to do about it.
             anyhow::ensure!(
-                native.pid != native.group || self.claude_runs(&pane_id).is_empty(),
-                crate::mcp::RECONNECT_REQUIRED
+                !self.leads_tracked_pane(&pane_id, native.pid, native.group),
+                ReconnectRequired
             );
             return Err(refused);
         }
         self.run_for_pane_process(&pane_id, native.pid, native.group)
             .await
+    }
+
+    /// Whether the process could hold a run: it leads its group and the pane
+    /// has a Claude Code run. Costs no Herdr call.
+    fn leads_tracked_pane(&self, pane_id: &str, pid: u32, group: u32) -> bool {
+        pid == group && !self.claude_runs(pane_id).is_empty()
     }
 
     /// A CLI that merely inherited the pane's environment (one started by the
@@ -49,7 +55,7 @@ impl Hub {
         group: u32,
     ) -> Result<Option<String>> {
         // Every Claude Code session asks; only a tracked pane costs Herdr calls.
-        if pid != group || self.claude_runs(pane_id).is_empty() {
+        if !self.leads_tracked_pane(pane_id, pid, group) {
             return Ok(None);
         }
         let foreground = self
