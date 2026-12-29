@@ -429,6 +429,7 @@ fn identical_launches_confirmed_together_each_keep_their_own_admission() {
         reason: "r".into(),
         login_command: "l".into(),
         alternative: false,
+        version: None,
     };
     let mut admissions = AuthenticationAdmissions::default();
     let a = admissions.grant("direct:w:1", observation("a"));
@@ -502,6 +503,7 @@ async fn overlapping_dispatches_each_consume_the_admission_granted_to_them() {
         reason: "r".into(),
         login_command: "l".into(),
         alternative: false,
+        version: None,
     };
     let (a, b) = {
         let mut admissions = h.authentication_admissions.lock().unwrap();
@@ -554,6 +556,7 @@ fn dropping_an_admission_guard_tolerates_a_poisoned_mutex() {
         reason: "r".into(),
         login_command: "l".into(),
         alternative: false,
+        version: None,
     };
     let token = admissions.lock().unwrap().grant("k", observation);
     let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -731,4 +734,33 @@ async fn doctor_timeout_retains_request_start_target_after_stored_selection_chan
         h.store.lock().unwrap().data.local_herdr_target,
         Some(replacement)
     );
+}
+
+#[tokio::test]
+async fn an_opencode_older_than_the_adapter_is_refused_before_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (h, workstream, _) = authentication_hub(dir.path(), "unused");
+    let opencode = dir.path().join("opencode");
+    std::fs::write(
+        &opencode,
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.19.6\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut request = direct_auth_request(&workstream, dir.path());
+    if let Request::LaunchRun { cli, .. } = &mut request {
+        *cli = Some("opencode".into());
+    }
+
+    let reply = serde_json::to_value(h.handle(request).await).unwrap();
+
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply.get("authentication").is_none(), "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("OpenCode 1.19.6") && error.contains("requires OpenCode 2.x"),
+        "{error}"
+    );
+    assert!(h.store.lock().unwrap().data.runs.is_empty());
 }

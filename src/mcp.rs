@@ -1093,6 +1093,10 @@ pub(crate) struct LaunchSetup {
 
 pub(crate) type OpenCodeConfig = serde_json::Map<String, Value>;
 
+/// The OpenCode major whose TUI takes `--standalone` and this per-tab config.
+/// Herdr starts it as `opencode`; an `opencode2` command is never used.
+pub(crate) const OPENCODE_ADAPTER_MAJOR: u64 = 2;
+
 pub(crate) fn opencode_env(config: Option<&OpenCodeConfig>) -> Vec<String> {
     config
         .map(|config| vec![format!("OPENCODE_CONFIG_CONTENT={}", json!(config))])

@@ -1048,6 +1048,7 @@ impl Link {
             || observation.reason.len() > crate::cli_auth::MAX_REASON_BYTES
             || observation.context.len() > crate::cli_auth::MAX_CONTEXT_BYTES
             || observation.context_id.len() > 128
+            || observation.version.as_ref().is_some_and(|v| v.len() > 32)
             || observation
                 .executable
                 .as_ref()

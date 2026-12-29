@@ -378,6 +378,7 @@ impl Hub {
                         Some((&link.cfg.ssh_bin, &link.cfg.target)),
                     ),
                     alternative: false,
+                    version: None,
                 }
                 };
                 if !link.is_connected() {
