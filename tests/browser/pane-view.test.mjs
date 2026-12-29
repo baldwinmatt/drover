@@ -34,9 +34,9 @@ try {
  await page.goto(base);await loginWhenReady(page,readFileSync(authTokenPath(dir),'utf8').trim());await page.waitForSelector('#project-name');
  const read=id=>page.evaluate(async id=>{const r=await fetch('/api/runs/'+id+'/screen');return {status:r.status,cache:r.headers.get('cache-control'),...await r.json()};},id);
  const live=await read('live');assert.equal(live.status,200);assert.equal(live.cache,'no-store');assert(live.screen.includes('picked'));
- for(const [id,reason] of [['replaced','no longer runs this agent CLI'],['remote','unknown host']]) {const refused=await read(id);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);assert.equal(refused.screen,undefined);}
  // The hub records an exit only after two spaced snapshots lack the CLI. Until then the refusal reads like 'replaced'.
  await page.waitForFunction(async()=>(await (await fetch('/api/runs/exited/screen')).json()).error?.includes('the recorded CLI exited'),{polling:250});
+ for(const [id,reason] of [['replaced','no longer runs this agent CLI'],['exited','the recorded CLI exited'],['remote','unknown host']]) {const refused=await read(id);assert.equal(refused.status,400);assert(refused.error.includes(reason),refused.error);assert.equal(refused.screen,undefined);}
  const reads=()=>existsSync(log)?readFileSync(log,'utf8').split('\n').filter(l=>l.includes('pane read')).length:0;
  assert.equal(reads(),1,'only the verified run reaches Herdr');
 
