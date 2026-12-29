@@ -336,11 +336,7 @@ impl Hub {
                 selection.executable = Some(process.executable.clone());
                 selection.executable_image = Some(process.image.clone());
                 selection.arguments = vec![
-                    if recorded.cli == "codex" {
-                        "resume".into()
-                    } else {
-                        "--resume".into()
-                    },
+                    crate::continuation::resume_selector(&recorded.cli).into(),
                     expected
                         .native_session
                         .as_ref()
