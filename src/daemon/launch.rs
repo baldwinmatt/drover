@@ -15,8 +15,21 @@ pub(super) struct LaunchSelection<'a> {
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Added to the first-prompt timeout when the screen is what withheld it.
-const NO_CODEX_COMPOSER: &str =
-    " Drover did not see Codex's input line; open the pane to check for a sign-in screen.";
+fn no_input_line(cli: &str) -> String {
+    format!(
+        " Drover did not see {}'s input line; open the pane to check for a sign-in or first-run screen.",
+        cli_label(cli)
+    )
+}
+
+/// The run's detail while the screen withholds the task. It keeps the unsent
+/// prefix so that recording the send replaces it.
+fn waiting_for_input_line(cli: &str) -> String {
+    format!(
+        "Workflow prompt was not sent: waiting at what may be a sign-in or first-run screen. Open the pane to check; Drover sends the task if {}'s input line shows within a minute.",
+        cli_label(cli)
+    )
+}
 
 /// The result of choosing where a launch's tab goes.
 enum Placement {
@@ -649,12 +662,19 @@ impl Hub {
                         .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
                     {
                         let idle = matches!(pane.agent_status.as_deref(), Some("idle" | "done"));
-                        composer_missing = idle
-                            && run.cli == "codex"
-                            && !endpoint
+                        if let Some(shows_input_line) = input_line_check(&run.cli).filter(|_| idle)
+                        {
+                            composer_missing = !endpoint
                                 .read_agent(&pane.pane_id)
                                 .await
-                                .is_ok_and(|screen| shows_codex_composer(&screen));
+                                .is_ok_and(|screen| shows_input_line(&screen));
+                        }
+                        if composer_missing {
+                            let waiting = waiting_for_input_line(&run.cli);
+                            if run.detail != waiting {
+                                self.set(id, |r| r.detail = waiting);
+                            }
+                        }
                         if idle && !composer_missing {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
                             let intent = {
@@ -700,7 +720,7 @@ impl Hub {
             if tokio::time::Instant::now() >= deadline {
                 let mut detail = self.first_prompt_timeout_detail(&run);
                 if composer_missing {
-                    detail.push_str(NO_CODEX_COMPOSER);
+                    detail.push_str(&no_input_line(&run.cli));
                 }
                 self.set(id, |r| {
                     if r.launch_prompt_outcome.is_none() {

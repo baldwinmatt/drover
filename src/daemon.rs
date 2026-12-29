@@ -3,7 +3,7 @@
 
 use crate::herdr::NewTab;
 use crate::herdr::{
-    is_repository_trust_dialog, is_trust_dialog, shows_codex_composer, trust_keys, HerdrClient,
+    input_line_check, is_repository_trust_dialog, is_trust_dialog, trust_keys, HerdrClient,
     HerdrError, HerdrTarget, Pane,
 };
 use crate::host::{Herdr, HostState, Link};
