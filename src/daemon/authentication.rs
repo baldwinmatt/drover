@@ -330,13 +330,17 @@ impl Hub {
                     .context("Resume process image is unverified")?;
                 anyhow::ensure!(
                     process.uid == unsafe { libc::geteuid() }
-                        && process.native_kind() == Some("claude"),
+                        && process.native_kind() == Some(recorded.cli.as_str()),
                     "Resume execution user or native CLI changed"
                 );
                 selection.executable = Some(process.executable.clone());
                 selection.executable_image = Some(process.image.clone());
                 selection.arguments = vec![
-                    "--resume".into(),
+                    if recorded.cli == "codex" {
+                        "resume".into()
+                    } else {
+                        "--resume".into()
+                    },
                     expected
                         .native_session
                         .as_ref()

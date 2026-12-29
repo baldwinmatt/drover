@@ -1198,6 +1198,9 @@ fn launch_setup_with_context(
                     quote_for_toml(json!(command_args))
                 ),
                 "mcp_servers.drover.tool_timeout_sec=3700".into(),
+                // Codex starts MCP servers with a minimal environment; without
+                // the pane id the bridge cannot report native proof.
+                "mcp_servers.drover.env_vars=[\"HERDR_PANE_ID\"]".into(),
                 "mcp_servers.drover.default_tools_approval_mode=\"auto\"".into(),
             ];
             Ok(LaunchSetup {
@@ -1373,6 +1376,7 @@ mod tests {
         let command = settings[1].split_once('=').unwrap().1;
         let args = settings[3].split_once('=').unwrap().1;
         assert!(!command.contains('\x7f') && !args.contains('\x7f'));
+        assert!(settings.contains(&r#"mcp_servers.drover.env_vars=["HERDR_PANE_ID"]"#.to_owned()));
         assert_eq!(serde_json::from_str::<Value>(command).unwrap(), json!(exe));
         assert_eq!(
             serde_json::from_str::<Value>(args).unwrap(),

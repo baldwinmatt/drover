@@ -92,28 +92,38 @@ impl Hub {
         crate::continuation::candidate_frame(&run, &hello, &mut panes)?;
         matching_instance(&run, &panes, &endpoint.session())
             .map_err(|e| anyhow::anyhow!(e.reason))?;
-        let mut store = self.store.lock().unwrap();
-        self.validate_recorded_endpoint(&store.data, &run)?;
-        let current = store
-            .data
-            .runs
-            .iter()
-            .find(|r| r.id == run.id)
-            .context("unknown run")?;
-        let proof = crate::run_controls::VersionProof::bind(
-            hello, current, peer_pid, peer_uid, executable,
-        )?;
-        let native = crate::continuation::NativeSession {
-            identity: proof.identity().clone(),
+        let (proof, ids) = {
+            let mut store = self.store.lock().unwrap();
+            self.validate_recorded_endpoint(&store.data, &run)?;
+            let current = store
+                .data
+                .runs
+                .iter()
+                .find(|r| r.id == run.id)
+                .context("unknown run")?;
+            let proof = crate::run_controls::VersionProof::bind(
+                hello, current, peer_pid, peer_uid, executable,
+            )?;
+            let native = crate::continuation::NativeSession {
+                identity: proof.identity().clone(),
+            };
+            if current.native_session.as_ref() != Some(&native) {
+                store.update_run(&run.id, |r| r.native_session = Some(native))?;
+            }
+            let ids = store.data.runs.iter().map(|r| r.id.clone()).collect();
+            (proof, ids)
         };
-        if current.native_session.as_ref() != Some(&native) {
-            store.update_run(&run.id, |r| r.native_session = Some(native))?;
+        {
+            let mut versions = self.client_versions.lock().unwrap();
+            versions.retain_runs(&ids);
+            versions.observe(proof);
         }
-        let ids = store.data.runs.iter().map(|r| r.id.clone()).collect();
-        drop(store);
-        let mut versions = self.client_versions.lock().unwrap();
-        versions.retain_runs(&ids);
-        versions.observe(proof);
+        // A resumed CLI may report its conversation only after the launch wait
+        // gave up (Codex does so on its first turn). While the run is still
+        // launching, the launch wait owns the binding.
+        if run.status == RunStatus::Unknown {
+            self.confirm_resume_binding(&run.id).await?;
+        }
         Ok(())
     }
 

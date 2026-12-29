@@ -771,7 +771,9 @@ pub(crate) fn capability_seen(
                 ("claude", Action::Exit) => {
                     "run /mcp reconnect drover. If Exit stays disabled, use /exit in Claude Code"
                 }
-                ("codex", Action::Exit) => "use /exit in Codex",
+                ("codex", Action::Exit) => {
+                    "use /exit in Codex, then Resume this run to start a new Drover bridge"
+                }
                 (_, Action::Exit) => "reconnect the drover MCP server",
             };
             return Capability::disabled(format!(
