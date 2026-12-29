@@ -11,6 +11,7 @@ use crate::spoke::{tab_from, Outcome};
 use crate::state::DeliveryState;
 use crate::state::FIRST_PROMPT_TIMEOUT;
 use crate::state::LOCAL_HOST;
+use crate::state::PROMPT_UNSENT;
 use crate::state::{InputOutcome, QuestionStatus, Run, RunStatus, Store};
 use crate::verify::{matching_instance, unchecked, verify, Verification};
 use anyhow::{Context, Result};
