@@ -358,13 +358,9 @@ impl Hub {
                     .await
             }
             Herdr::Remote(link) => {
-                let unsupported = settings.cli != "claude";
-                let fallback = || crate::cli_auth::Observation {
-                    status: if unsupported {
-                        crate::cli_auth::Status::Unsupported
-                    } else {
-                        crate::cli_auth::Status::UnableToDetermine
-                    },
+                let fallback = || {
+                    crate::cli_auth::Observation {
+                    status: crate::cli_auth::Status::UnableToDetermine,
                     cli: settings.cli.clone(),
                     host: settings.host.clone(),
                     target: target.clone(),
@@ -375,29 +371,15 @@ impl Hub {
                     context_id: crate::random_hex(16),
                     executable: None,
                     observed_ms: crate::state::now_ms(),
-                    method: if unsupported {
-                        "Not supported on this host".into()
-                    } else {
-                        "CLI-owned remote Claude status over the selected existing spoke route; no Local fallback".into()
-                    },
-                    reason: if unsupported {
-                        "Not supported on this host".into()
-                    } else {
-                        "Remote CLI authentication status could not be established within its bounded configured route. No usable executable was verified and nothing was launched".into()
-                    },
-                    login_command: if unsupported {
-                        String::new()
-                    } else {
-                        crate::cli_auth::login(
-                            &settings.cli,
-                            Some((&link.cfg.ssh_bin, &link.cfg.target)),
-                        )
-                    },
+                    method: "CLI-owned authentication status over the selected spoke route".into(),
+                    reason: "Remote CLI authentication status could not be established within its bounded configured route. No usable executable was verified and nothing was launched".into(),
+                    login_command: crate::cli_auth::login(
+                        &settings.cli,
+                        Some((&link.cfg.ssh_bin, &link.cfg.target)),
+                    ),
                     alternative: false,
-                };
-                if unsupported {
-                    return Ok(fallback());
                 }
+                };
                 if !link.is_connected() {
                     let mut observation = fallback();
                     observation.reason = format!(
@@ -446,7 +428,7 @@ impl Hub {
                 .unwrap_or_else(|| "/".into())
         };
         let mut results = Vec::new();
-        for cli in ["claude", "codex", "opencode"] {
+        for cli in crate::workflow::SUPPORTED_CLIS {
             let settings = crate::workflow::EffectiveLaunch {
                 agent_kind: Default::default(),
                 workstream_id: String::new(),

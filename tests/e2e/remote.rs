@@ -875,19 +875,60 @@ fn deletion_retires_remote_capabilities_after_durable_commit_and_reconciles_lost
 
 #[test]
 fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answers() {
+    assert_remote_mcp_offline_replay("claude");
+}
+
+#[test]
+fn remote_codex_mcp_queues_and_replays_offline() {
+    assert_remote_mcp_offline_replay("codex");
+}
+
+#[test]
+fn remote_opencode_mcp_queues_and_replays_offline() {
+    assert_remote_mcp_offline_replay("opencode");
+}
+
+fn assert_remote_mcp_offline_replay(cli: &str) {
     let mut r = remote(&[]);
     let mut snapshot = json(launched_snapshot());
+    snapshot["result"]["panes"][0]["agent"] = serde_json::json!(cli);
     snapshot["result"]["panes"][0]["agent_session"] = serde_json::json!("remote-conversation");
     write_pane_snapshot(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
     let ws = workstream(&r.hub, &r.cookie);
-    let (_, v) = remote_launch(&r.hub, &r.cookie, &ws, "/tmp");
+    let (status, v) = post(
+        &r.hub,
+        &r.cookie,
+        &format!("/api/workstreams/{ws}/runs"),
+        &serde_json::json!({"cwd":"/tmp", "host":"linux", "cli":cli}).to_string(),
+    );
+    assert_eq!(status, 200, "{v}");
     let id = v["run"]["id"].as_str().unwrap().to_string();
     wait_until("remote ready", || {
         run_view(&r.hub, &r.cookie, &id)["status"] == "running"
     });
-    let config = r._dir.path().join("spoke/mcp").join(format!("{id}.json"));
-    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let config_dir = r._dir.path().join("spoke/mcp");
+    let bridge = || {
+        if cli == "claude" {
+            let config = config_dir.join(format!("{id}.json"));
+            McpClient::from_config(config.to_str().unwrap())
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            let script = config_dir.join(format!("{id}.sh"));
+            assert_eq!(
+                script.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let log = std::fs::read_to_string(&r.spoke_log).unwrap();
+            assert!(log.contains(script.to_str().unwrap()), "{log}");
+            assert!(
+                !log.contains("--spoke-token"),
+                "capability exposed to Herdr"
+            );
+            McpClient::from_command("/bin/sh", &[script.to_str().unwrap().into()])
+        }
+    };
+    let mut mcp = bridge();
     std::fs::write(&r.down, "").unwrap();
     cut_relays(&r.pids);
     wait_host(&r.hub, &r.cookie, "offline", |h| {
@@ -971,7 +1012,7 @@ fn remote_mcp_reports_and_questions_queue_offline_replay_once_and_deliver_answer
     wait_until("verified remote wake", || {
         count(&r.spoke_log, "agent prompt") == 1
     });
-    let mut mcp = McpClient::from_config(config.to_str().unwrap());
+    let mut mcp = bridge();
     let (error, answer) = mcp.tool("drover_get_answer", serde_json::json!({"question_id":qid}));
     assert!(!error && answer.contains("blue"), "{answer}");
     wait_until("delivery replay", || {
@@ -1200,7 +1241,29 @@ fn remote_sync_progresses_after_large_answer_history_and_event_backlog() {
 
 #[test]
 fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
+    assert_remote_workflow_launch("claude");
+}
+
+#[test]
+fn remote_codex_workflow_uses_the_selected_execution_host() {
+    assert_remote_workflow_launch("codex");
+}
+
+#[test]
+fn remote_opencode_workflow_uses_the_selected_execution_host() {
+    assert_remote_workflow_launch("opencode");
+}
+
+fn assert_remote_workflow_launch(cli: &str) {
+    let model = match cli {
+        "codex" => "gpt-fixture",
+        "opencode" => "test/model",
+        _ => "sonnet",
+    };
     let r = remote(&[]);
+    let mut snapshot = json(launched_snapshot());
+    snapshot["result"]["panes"][0]["agent"] = serde_json::json!(cli);
+    write_pane_snapshot(&r.panes, snapshot.to_string()).unwrap();
     wait_host(&r.hub, &r.cookie, "connect", |h| h["state"] == "connected");
     let ws = workstream(&r.hub, &r.cookie);
     let overview = get(&r.hub, &r.cookie, "/api/overview");
@@ -1221,7 +1284,14 @@ fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
         &r.hub,
         &r.cookie,
         &format!("/api/projects/{pid}/workflows"),
-        r#"{"name":"Remote review","instructions":"Read the remote checkout","cli":"claude","host":"linux"}"#,
+        &serde_json::json!({
+            "name": "Remote review",
+            "instructions": "Read the remote checkout",
+            "cli": cli,
+            "host": "linux",
+            "model": model,
+        })
+        .to_string(),
     );
     let options =
         serde_json::json!({"workflow_id":workflow["workflow"]["id"],"prompt":"Report findings"});
@@ -1233,6 +1303,7 @@ fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
     );
     assert_eq!(status, 200, "{preview}");
     assert_eq!(preview["preview"]["host"], "linux");
+    assert_eq!(preview["preview"]["cli"], cli);
     let body=serde_json::json!({"request_id":"remote-confirmation","options":options,"expected":preview["preview"]}).to_string();
     let (status, run) = post(
         &r.hub,
@@ -1254,6 +1325,19 @@ fn remote_workflow_preview_and_confirmation_use_the_selected_execution_host() {
     );
     assert_eq!(again["run"]["id"], id);
     assert_eq!(count(&r.spoke_log, "agent prompt"), 1);
+    let launch_log = std::fs::read_to_string(&r.spoke_log).unwrap();
+    if cli == "opencode" {
+        assert!(
+            launch_log.contains(r#""model":"test/model""#),
+            "{launch_log}"
+        );
+        assert!(!launch_log.contains("--model"));
+    } else {
+        assert!(
+            launch_log.contains(&format!("--model {model}")),
+            "{launch_log}"
+        );
+    }
     assert_eq!(
         count(&r._dir.path().join("hub-herdr.log"), "agent prompt"),
         0

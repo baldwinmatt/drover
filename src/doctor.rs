@@ -952,7 +952,7 @@ pub async fn diagnose(o: Options) -> Vec<Check> {
     let standalone = crate::herdr::HerdrTarget::tui(&o.herdr_session);
     let standing = standing::Standing::of(&o);
     let clients = if o.cli.is_empty() {
-        vec!["claude".into(), "codex".into(), "opencode".into()]
+        crate::workflow::SUPPORTED_CLIS.map(str::to_owned).to_vec()
     } else {
         o.cli.clone()
     };
