@@ -1421,6 +1421,8 @@ impl RemoteMcp {
             }
             if crate::herdr::input_would_stall(&run.cli, self.herdr.read_agent(&live.pane_id)).await
             {
+                // One look per run and pass, however many answers it holds.
+                woken.insert(q.run_id.clone());
                 continue;
             }
             // The claim is the at-most-once guard for typing into the pane. Only

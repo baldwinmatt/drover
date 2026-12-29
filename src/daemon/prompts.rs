@@ -549,6 +549,8 @@ impl Hub {
                 continue;
             };
             if input_would_stall(&run.cli, self.herdr.read_agent(&pane.pane_id)).await {
+                // One look per run and pass, however many answers it holds.
+                woken.insert(run.id.clone());
                 continue;
             }
             {
