@@ -1097,7 +1097,8 @@ async fn an_uncertain_send_is_never_retried_and_holds_later_prompts_until_dismis
         .unwrap();
     assert_eq!(rig.states()[0].1, DeliveryState::Unknown);
     rig.hub.deliver_owner_prompts().await;
-    assert_eq!(rig.states()[1].1, DeliveryState::Submitted);
+    let second = rig.hub.store.lock().unwrap().delivery("req-2").unwrap();
+    assert_eq!(second.state, DeliveryState::Submitted, "{}", second.detail);
 }
 
 #[tokio::test]
