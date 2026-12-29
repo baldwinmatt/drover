@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::test_clock::SteppedClock;
 
 pub(super) fn hub(dir: &Path) -> Arc<Hub> {
     let mut store = Store::open(dir.join("state.json")).unwrap();
@@ -104,10 +105,12 @@ pub(super) struct PromptRig {
     pub(super) hub: Arc<Hub>,
     pub(super) dir: tempfile::TempDir,
     pub(super) run: String,
+    _clock: SteppedClock,
 }
 impl PromptRig {
     pub(super) fn new(status: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
+        let clock = SteppedClock::start();
         let dir = tempfile::tempdir().unwrap();
         let mut hub = hub(dir.path());
         let run = {
@@ -135,7 +138,12 @@ impl PromptRig {
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
-        let rig = Self { hub, dir, run };
+        let rig = Self {
+            hub,
+            dir,
+            run,
+            _clock: clock,
+        };
         rig.status(status);
         rig
     }
