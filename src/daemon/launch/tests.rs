@@ -164,6 +164,21 @@ async fn first_prompt_recovery_coalesces_tasks_and_releases_admission() {
     assert!(hub.resuming_prompts.lock().unwrap().is_empty());
 }
 
+#[test]
+fn the_screen_hold_names_what_is_in_the_way() {
+    let rule = "───";
+    let input = format!("{rule}\n› Ask Codex to do anything\n{rule}\n");
+    let reconnecting = format!("• Reconnecting to server… (4s)\n{input}  ⌃c quit\n");
+    for (screen, hold) in [
+        (Some(input.as_str()), None),
+        (Some(reconnecting.as_str()), Some(ScreenHold::Reconnecting)),
+        (Some("> 1. Sign in"), Some(ScreenHold::NoInputLine)),
+        (None, Some(ScreenHold::NoInputLine)),
+    ] {
+        assert_eq!(ScreenHold::of("codex", screen), hold, "{screen:?}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls_idle() {
     assert_task_waits_for_the_input_line(
@@ -184,7 +199,7 @@ async fn a_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls_idle(
         "opencode",
         "~/work % opencode\nStarting background server...\n",
         "Error: Server process exited with code 1\n",
-        "  ┃  Ask anything…\n  ╹▀▀▀▀\n",
+        "  ┃  Ask anything…\n  ┃  Build\n  ╹▀▀▀▀\n",
     )
     .await;
 }

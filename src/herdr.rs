@@ -725,17 +725,17 @@ fn shows_codex_reconnecting(screen: &str) -> bool {
         })
 }
 
-/// True when OpenCode's input box is at the bottom of `screen`: a `┃` side
-/// closed by a `╹▀` edge. Herdr reports OpenCode as `idle` while it is still
-/// starting its server and has drawn no input box.
+/// True when OpenCode's input box is at the bottom of `screen`: consecutive
+/// `┃` side lines. Its bottom edge is not matched, as a theme can leave it
+/// undrawn. Herdr reports OpenCode as `idle` while nothing is drawn yet.
 fn shows_opencode_composer(screen: &str) -> bool {
     bottom_lines(screen, OPENCODE_COMPOSER_TAIL)
         .windows(2)
-        .any(|pair| pair[0].trim_start().starts_with('┃') && pair[1].trim_start().starts_with("╹▀"))
+        .any(|pair| pair.iter().all(|line| line.trim_start().starts_with('┃')))
 }
 
-/// Non-blank lines from the bottom that hold OpenCode's input box edge: the
-/// hints and version below it.
+/// Non-blank lines from the bottom that hold OpenCode's input box: its edge,
+/// the hints and the version below it.
 const OPENCODE_COMPOSER_TAIL: usize = 8;
 
 /// True when Claude Code's input line is at the bottom of `screen`. Herdr reports
@@ -1580,6 +1580,7 @@ exit 1
     fn only_opencode_s_input_box_counts_as_ready_for_a_task() {
         let ready = "  ┃\n  ┃  Ask anything…\n  ┃\n  ┃  Build · model\n  ╹▀▀▀▀▀▀\n  /work  ctrl+p commands\n\n  2.4.2\n";
         assert!(shows_opencode_composer(ready));
+        assert!(shows_opencode_composer(&ready.replace("╹▀▀▀▀▀▀", "")));
         for not_ready in [
             "",
             "~/work % opencode\nStarting background server...\n",

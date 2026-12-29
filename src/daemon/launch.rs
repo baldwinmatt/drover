@@ -56,11 +56,11 @@ impl ScreenHold {
 }
 
 // The wait is shown only while the task that would end it is alive.
-struct ScreenWait<'a> {
+struct ScreenHoldGuard<'a> {
     hub: &'a Hub,
     id: &'a str,
 }
-impl Drop for ScreenWait<'_> {
+impl Drop for ScreenHoldGuard<'_> {
     fn drop(&mut self) {
         self.hub.screen_holds.lock().unwrap().remove(self.id);
     }
@@ -641,7 +641,7 @@ impl Hub {
     }
 
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
-        let _wait = ScreenWait { hub: self, id };
+        let _hold_guard = ScreenHoldGuard { hub: self, id };
         loop {
             // What this pass's screen check found in the way of the task.
             let mut hold = None;
@@ -701,11 +701,12 @@ impl Hub {
                         if idle && input_line_check(&run.cli).is_some() {
                             let screen = endpoint.read_agent(&pane.pane_id).await.ok();
                             hold = ScreenHold::of(&run.cli, screen.as_deref());
-                            let mut holds = self.screen_holds.lock().unwrap();
-                            match hold {
-                                Some(hold) => holds.insert(id.to_string(), hold),
-                                None => holds.remove(id),
-                            };
+                            if let Some(hold) = hold {
+                                self.screen_holds
+                                    .lock()
+                                    .unwrap()
+                                    .insert(id.to_string(), hold);
+                            }
                         }
                         if idle && hold.is_none() {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
@@ -747,6 +748,10 @@ impl Hub {
                         }
                     }
                 }
+            }
+            // A pass that did not see a hold, say on a busy pane, ends the shown wait.
+            if hold.is_none() {
+                self.screen_holds.lock().unwrap().remove(id);
             }
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {

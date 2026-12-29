@@ -7,12 +7,12 @@ mod tests;
 
 const PROMPT_UNKNOWN: &str = "The send did not report a result; the prompt may have reached the pane and will not be sent again";
 
-/// A remote refusal that proves nothing was typed, as fixed text. Anything
-/// else (a lost reply, a timeout, an ambiguous journal entry) is uncertain.
 /// Why a queued prompt waits on a CLI that may have lost its server.
 const RECONNECTING_WAIT: &str =
     "Waiting for the agent to reconnect to its server, or for its screen to be readable";
 
+/// A remote refusal that proves nothing was typed, as fixed text. Anything
+/// else (a lost reply, a timeout, an ambiguous journal entry) is uncertain.
 fn nothing_sent(kind: &str) -> Option<String> {
     let reason = match kind {
         "host_unreachable" => "the host was unreachable",
