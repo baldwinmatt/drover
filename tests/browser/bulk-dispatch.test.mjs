@@ -42,6 +42,7 @@ try{
    if(h.abortRow===n){await request.abort('failed').catch(()=>{});return;}
    if(h.unauthorizedRow===n){await request.respond({status:401,contentType:'application/json',body:JSON.stringify({error:'unauthorized'})}).catch(()=>{});return;}
   }
+  if(request.method()==='GET'&&h.holdStatus&&path==='/api/source-launches/'+h.holdStatus.requestId)await h.holdStatus.until;
   if(request.method()==='POST'&&path==='/api/source-launches'){const id=JSON.parse(request.postData()).request_id;h.launchPosts[id]=(h.launchPosts[id]??0)+1;}
   try{await request.continue();}catch{}
  };
@@ -115,6 +116,8 @@ await openPanel(page,1);
  const outside=(await runs()).length;
  // Dialog queue for this batch: row 1 admit, row 3 admit, row 4 cancel (refused admission), row 7 admit then the reply is lost.
  await page.evaluate(()=>{window.authLog.length=0;window.admission=['admit','admit','cancel','admit-drop'];});
+ // The settled batch reconciles its unknown row at once; hold that read so the unknown state stays on screen until it has been checked.
+ let releaseStatus;hooks.holdStatus={requestId:rid(batch,7),until:new Promise(r=>{releaseStatus=r;})};
  await page.$eval('[data-batch-confirm]',e=>e.click());
  await page.waitForFunction(()=>window.confirmDropped===true,{timeout:60000});
  await page.evaluate(()=>document.getElementById('authentication-confirmation').dispatchEvent(new Event('cancel',{cancelable:true})));
@@ -140,7 +143,7 @@ await openPanel(page,1);
  assert.equal((await runs()).length,outside+3,'rows 1, 3 (claim refused record) and 7 produced runs; nothing else');
  // The settled batch reconciles its unknown row on its own, read-only, and finds the accepted run.
  const before=Object.values(hooks.launchPosts).reduce((a,b)=>a+b,0);
- await available(page);
+ releaseStatus();await available(page);
  await page.waitForFunction(id=>document.querySelector(`[data-batch-record="${id}"] [data-batch-state="7"]`)?.dataset.state==='started',{timeout:15000},batch);
  assert.equal(Object.values(hooks.launchPosts).reduce((a,b)=>a+b,0),before,'reconciliation sends no launch');
 assert.match(await page.$eval(`[data-batch-record="${batch}"] [data-batch-state="7"]`,e=>e.textContent),/open run/);
