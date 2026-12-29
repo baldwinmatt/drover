@@ -220,9 +220,13 @@ function savedRunDetails(r) {
 }
 const controlViews=new Map(),controlReads=new Set();
 function controlPending(id) {try{return JSON.parse(localStorage.getItem('drover.control:'+id)||'null');}catch{return null;}}
+// The run list and a controls view are read separately, so either can be the older one. A view is read
+// again once per list version it disagrees with, or a list older than the view would refetch forever.
+const autoCloseVersion=(state,decisions)=>state?state.phase+':'+decisions:'';
 async function loadControls(id) {
  if(controlReads.has(id))return;controlReads.add(id);
- try {const value=await api('/runs/'+encodeURIComponent(id)+'/controls');controlViews.set(id,{...value.controls,read_ms:Date.now()});if(controlPending(id)&&value.controls.attempts.some(a=>a.request_id===controlPending(id).request_id)){settleMutation(controlPending(id).request_id,true);localStorage.removeItem('drover.control:'+id);}}
+ const listed=runOf(id)?.auto_close,listedVersion=autoCloseVersion(listed,listed?.decision_count);
+ try {const value=await api('/runs/'+encodeURIComponent(id)+'/controls');controlViews.set(id,{...value.controls,listedVersion,read_ms:Date.now()});if(controlPending(id)&&value.controls.attempts.some(a=>a.request_id===controlPending(id).request_id)){settleMutation(controlPending(id).request_id,true);localStorage.removeItem('drover.control:'+id);}}
  catch(error){controlViews.set(id,{error:error.message,read_ms:Date.now()});}
  finally{controlReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
 }
@@ -253,7 +257,8 @@ function disabledControlsNote(view) {
 }
 function controlPanel(r, row = {buttons: '', note: ''}) {
  let view=controlViews.get(r.id);const pending=controlPending(r.id);
- if(view?.auto_close && r.auto_close && (view.auto_close.phase!==r.auto_close.phase || view.auto_close.decisions.length!==r.auto_close.decision_count)){controlViews.delete(r.id);view=null;}
+ const listedVersion=autoCloseVersion(r.auto_close,r.auto_close?.decision_count);
+ if(view?.auto_close && listedVersion && listedVersion!==view.listedVersion && listedVersion!==autoCloseVersion(view.auto_close,view.auto_close.decisions.length)){controlViews.delete(r.id);view=null;}
  if(!view || Date.now()-view.read_ms>5000)void loadControls(r.id);
  if(!view)return `<p>Checking native controls…</p><div class="actions">${row.buttons}</div>${row.note}`;
  if(view.error)return `<p class="muted">Controls unavailable: ${esc(view.error)}</p><div class="actions">${row.buttons}<button class="b" data-check-control="${esc(r.id)}">Re-check controls</button></div>${row.note}`;

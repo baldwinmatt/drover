@@ -28,6 +28,11 @@ try {
  await page.goto(`http://127.0.0.1:${port}`);await loginWhenReady(page,readFileSync(authTokenPath(state),'utf8').trim());await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());await page.evaluate(()=>{clearInterval(timer);trackMutation({id:'unrelated-unknown',path:'/projects',outcome:'unknown'});});const writes=posts.length;
  // A timed-out wait prints the page's connection state, so a failing run says which step stalled.
  const waitLogged=(what,predicate)=>page.waitForFunction(predicate).catch(async error=>{console.log(JSON.stringify({phase:'wait_timeout',what,state:await page.evaluate(()=>({connection,epoch:connectionEpoch,generation:refreshGeneration,refreshing,online:navigator.onLine,authenticated,unconfirmed:[...unconfirmedMutations.keys()],notice:$('reconnect-notice').textContent,hidden:$('reconnect-notice').hidden,banner:$('banner').textContent}))}));throw error;});
+ // A run list older than the controls view must cost one more read, not a read per render.
+ await page.evaluate(()=>go('run:accepted'));await page.waitForSelector('[data-native-controls]');await fetchesDone();
+ let controlReads=0;const countRead=request=>{if(request.url().endsWith('/runs/accepted/controls'))controlReads++;};page.on('request',countRead);
+ await page.evaluate(()=>{runOf('accepted').auto_close.decision_count+=5;render();});await pause(500);await fetchesDone();await page.waitForSelector('[data-native-controls]');page.off('request',countRead);
+ assert.equal(controlReads,1,'a stale run list rereads controls once');
  for(const recoveryMode of ['manual','automatic']){
   await page.reload();await page.waitForSelector('#project-name');await page.waitForFunction(()=>mutationsAvailable());
  for(const shape of ['workflow','source','continuation'])for(const accepted of [true,false]){
