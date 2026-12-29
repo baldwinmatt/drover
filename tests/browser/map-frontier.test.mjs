@@ -190,7 +190,7 @@ try {
   assert.equal(await page.$eval('[data-map-ticket="5"] [data-gate-counts]',e=>e.textContent),'Passed with minors · 2 reviews · 5 issues · 1 pass');
   assert.equal(await evalNow(page,'[data-graph-node="6"] [data-gate-counts]',e=>e.innerText),'In review · incomplete\n1 review · 1 issue · 0 passes');
   assert.equal(await page.$('[data-gate-note]'),null);
-  assert(await page.$eval('[data-graph-node="5"]',e=>e.scrollHeight<=e.clientHeight),'the counts fit the node');
+  assert(await evalNow(page,'[data-graph-node="5"]',e=>e.scrollHeight<=e.clientHeight),'the counts fit the node');
   if(evidence){await page.setViewport({width:1500,height:900});await (await page.$('[data-map-graph]')).screenshot({path:join(evidence,'map-gate-counts.png')});await page.setViewport({width:800,height:600});}
   // A run reporting a new gate refreshes the counts of the open page, without leaving it.
   appendFileSync(ledgerFile(join(dir,'state')),gateEvent('g5',`${gmap}:6:blocked:round 3:issues 2`));
@@ -206,7 +206,7 @@ try {
  // New valid snapshots replace the summary, including zero and all resolved.
  for(let n=1;n<=11;n++)ticket(n);await refresh();assert.match(await page.$eval('[data-map-summary]',e=>e.textContent),/^0\/11 resolved/);assert.equal((await mapNeeds()).all[0].ms,originalAge);assert.equal((await mapNeeds()).all[0].count,11);
  // Agent work also accepts explicit owner-supplied decisions through the guarded writer.
- await page.click('[data-map-ticket="1"] details[data-disclosure^="map-record:"] > summary');await page.waitForSelector('[data-map-ticket="1"] [data-map-decision] textarea',{visible:true});await focus(page,'[data-map-ticket="1"] [data-map-decision] textarea');await page.keyboard.type('Synthetic owner supplied result');assert(await page.$eval('[data-map-ticket="1"] [data-map-decision] textarea',e=>e===document.activeElement));await page.click('[data-map-ticket="1"] [data-map-answer]');await page.waitForFunction(()=>document.querySelector('[data-map-summary]').textContent.startsWith('1/11 resolved'));
+ await page.click('[data-map-ticket="1"] details[data-disclosure^="map-record:"] > summary');await page.waitForSelector('[data-map-ticket="1"] [data-map-decision] textarea',{visible:true});await focus(page,'[data-map-ticket="1"] [data-map-decision] textarea');await page.keyboard.type('Synthetic owner supplied result');assert(await evalNow(page,'[data-map-ticket="1"] [data-map-decision] textarea',e=>e===document.activeElement));await page.click('[data-map-ticket="1"] [data-map-answer]');await page.waitForFunction(()=>document.querySelector('[data-map-summary]').textContent.startsWith('1/11 resolved'));
  assert.match(readFileSync(join(checkout,'issues/01-work.md'),'utf8'),/## Answer\n\nSynthetic owner supplied result/);
  for(let n=1;n<=11;n++)ticket(n,'resolved');await refresh();assert.equal(await page.$eval('[data-map-summary]',e=>e.textContent),'11/11 resolved · Frontier: none');assert.equal(await page.$('[data-map-group="frontier"]'),null,'resolved map has no empty frontier list');assert.equal((await mapNeeds()).all.length,0);assert.equal((await api('/planning')).planning.maps.find(m=>m.id===map).attention_since_ms,null);
 
