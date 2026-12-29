@@ -23,6 +23,7 @@ pub(super) fn hub(dir: &Path) -> Arc<Hub> {
         interactions: tokio::sync::Mutex::new(()),
         workspace_lock: tokio::sync::Mutex::new(()),
         host_observations: Mutex::new(Weak::new()),
+        host_reading: Default::default(),
         host_snapshot: Mutex::new(None),
         github_observations: tokio::sync::Mutex::new(()),
         github_session: Default::default(),

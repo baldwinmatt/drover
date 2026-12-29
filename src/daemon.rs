@@ -113,7 +113,10 @@ struct Hub {
     interactions: tokio::sync::Mutex<()>,
     /// Serialises every Herdr workspace lookup, create and rebind.
     workspace_lock: tokio::sync::Mutex<()>,
+    /// The local pane read that has not started yet, which new requests join.
     host_observations: Mutex<Weak<tokio::sync::OnceCell<PaneSnapshot>>>,
+    /// Held while a local pane read runs, so the next one gathers its requests.
+    host_reading: tokio::sync::Mutex<()>,
     host_snapshot: Mutex<Option<PaneSnapshot>>,
     github_observations: tokio::sync::Mutex<()>,
     github_session: Arc<Mutex<crate::github::Session>>,
