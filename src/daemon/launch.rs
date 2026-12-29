@@ -593,10 +593,9 @@ impl Hub {
     }
 
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
-        // Whether this pass's screen check is what withheld the task.
-        let mut composer_missing;
         loop {
-            composer_missing = false;
+            // Whether this pass's screen check is what withheld the task.
+            let mut composer_missing = false;
             let local = self
                 .recorded_run(id)
                 .is_ok_and(|run| run.host == LOCAL_HOST);
@@ -710,7 +709,9 @@ impl Hub {
                 });
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // A missing input line usually waits on the owner, so look less often.
+            let pause_ms = if composer_missing { 1000 } else { 250 };
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
         }
     }
 
