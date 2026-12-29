@@ -16,7 +16,7 @@ const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Added to the first-prompt timeout when the screen is what withheld it.
 const NO_CODEX_COMPOSER: &str =
-    " Codex did not show its input line; open the pane to check for a sign-in screen.";
+    " Drover did not see Codex's input line; open the pane to check for a sign-in screen.";
 
 /// The result of choosing where a launch's tab goes.
 enum Placement {
@@ -593,8 +593,10 @@ impl Hub {
     }
 
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
-        let mut no_composer = false;
+        // Whether this pass's screen check is what withheld the task.
+        let mut composer_missing;
         loop {
+            composer_missing = false;
             let local = self
                 .recorded_run(id)
                 .is_ok_and(|run| run.host == LOCAL_HOST);
@@ -648,14 +650,13 @@ impl Hub {
                         .find(|p| Some(&p.pane_id) == run.pane_id.as_ref())
                     {
                         let idle = matches!(pane.agent_status.as_deref(), Some("idle" | "done"));
-                        // Codex's sign-in screens are `idle` too.
-                        no_composer = idle
+                        composer_missing = idle
                             && run.cli == "codex"
                             && !endpoint
                                 .read_agent(&pane.pane_id)
                                 .await
                                 .is_ok_and(|screen| shows_codex_composer(&screen));
-                        if idle && !no_composer {
+                        if idle && !composer_missing {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
                             let intent = {
                                 let mut store = self.store.lock().unwrap();
@@ -699,7 +700,7 @@ impl Hub {
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
                 let mut detail = self.first_prompt_timeout_detail(&run);
-                if no_composer {
+                if composer_missing {
                     detail.push_str(NO_CODEX_COMPOSER);
                 }
                 self.set(id, |r| {

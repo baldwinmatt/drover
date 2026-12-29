@@ -201,6 +201,14 @@ esac
     assert!(run.detail.ends_with(NO_CODEX_COMPOSER), "{}", run.detail);
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "read\n");
 
+    // A screen that cannot be read is not a ready one.
+    std::fs::remove_file(&screen).unwrap();
+    h.set(&id, |r| r.detail.clear());
+    h.submit_workflow_prompt_before(&id, tokio::time::Instant::now())
+        .await;
+    assert!(h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none());
+    std::fs::write(&screen, "  Finish signing in via your browser\n").unwrap();
+
     let worker = h.clone();
     let worker_id = id.clone();
     let task = tokio::spawn(async move {
@@ -212,7 +220,7 @@ esac
             .await;
     });
     tokio::time::timeout(Duration::from_secs(30), async {
-        while std::fs::read_to_string(&calls).unwrap().lines().count() < 3 {
+        while std::fs::read_to_string(&calls).unwrap().lines().count() < 4 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

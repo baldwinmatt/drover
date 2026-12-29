@@ -22,7 +22,7 @@ The selected model must use its CLI's naming format: Claude aliases `sonnet`, `o
 
 ## Initial prompt delivery
 
-Herdr's safe launch-argument encoding does not accept multiline prompt arguments. Drover starts the CLI with its run-scoped MCP/model configuration, waits through any supported startup dialog, freshly verifies the idle pane, then submits the exact frozen prompt through Herdr's agent input interface. The input intent is saved first. **Submitted** means Herdr admitted the input, not that the agent confirmed receipt. A failure or an interrupted in-flight submission is **Delivery unknown** and is never sent again automatically. Inspect the pane before taking further action. If the pane never becomes verified and idle, the run reports that the prompt was not sent.
+Herdr's safe launch-argument encoding does not accept multiline prompt arguments. Drover starts the CLI with its run-scoped MCP/model configuration, waits through any supported startup dialog, freshly verifies the idle pane, for Codex also waits until its input line is on screen (Herdr reports its sign-in screens as idle), then submits the exact frozen prompt through Herdr's agent input interface. The input intent is saved first. **Submitted** means Herdr admitted the input, not that the agent confirmed receipt. A failure or an interrupted in-flight submission is **Delivery unknown** and is never sent again automatically. Inspect the pane before taking further action. If the pane never becomes ready in this sense, the run reports that the prompt was not sent.
 
 ## The attention queue
 
