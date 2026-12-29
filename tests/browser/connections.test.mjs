@@ -47,7 +47,11 @@ try {
  assert.equal(await page.evaluate(()=>window.preventedMutationOutcome),'not_sent','the pre-I/O gate classifies an action that was never sent separately');
  assert.equal(posts.length,before,'synthetic submission, keyboard action and direct API helper send no writes');assert.deepEqual(await page.evaluate(()=>needs().map(n=>n.id)),needsBefore,'outer failure adds no attention');
  assert.equal(await page.evaluate(()=>drafts['project-name']),'Retained connection draft');
- await page.setOfflineMode(false);await page.waitForFunction(()=>mutationsAvailable());await page.waitForFunction(()=>document.querySelector('#reconnect-notice').innerText.includes('nothing was resent'));
+ // Coming back online is not a failed read: hold the snapshot and see what is claimed meanwhile.
+ await page.evaluate(()=>{const hubFetch=window.fetch,held=new Promise(resolve=>window.releaseReconnect=resolve);window.fetch=async(url,options)=>{if(String(url).startsWith('/api/snapshot')){window.reconnectReadHeld=true;await held;window.fetch=hubFetch;}return hubFetch(url,options);};});
+ await page.setOfflineMode(false);await page.waitForFunction(()=>window.reconnectReadHeld);
+ assert.deepEqual(await page.evaluate(()=>({scope:document.querySelector('#connection').dataset.scope,writes:mutationsAvailable()})),{scope:'browser',writes:false},'no hub failure is reported before the reconnect read settles');
+ await page.evaluate(()=>window.releaseReconnect());await page.waitForFunction(()=>mutationsAvailable());await page.waitForFunction(()=>document.querySelector('#reconnect-notice').innerText.includes('nothing was resent'));
  await page.waitForFunction(previous=>runObservations.get('r')>previous,{},nativeObservation);
  assert.doesNotMatch(await page.$eval('#banner',e=>e.innerText),/Changes disabled:/,'a recovered connection must clear its obsolete blocking error');
  assert.match(await page.$eval('#reconnect-notice',e=>e.innerText),/1 action unconfirmed/);assert.equal(posts.length,before);assert(await page.evaluate(()=>!!localStorage.getItem('drover.control:r')),'uncertain control survives read reconciliation');
@@ -66,6 +70,7 @@ try {
  const unreadView=()=>page.evaluate(()=>{go('proj:p');return {strip:!document.querySelector('#connection').hidden,stale:!document.querySelector('#stale-since').hidden,writes:mutationsAvailable()};});
  const nothingReported={strip:false,stale:false,writes:false};
  await page.reload();await page.waitForFunction(()=>authenticated);assert.deepEqual(await unreadView(),nothingReported,'first load');
+ await page.evaluate(()=>window.dispatchEvent(new Event('online')));assert.deepEqual(await unreadView(),nothingReported,'online before the first read');
  await page.evaluate(()=>act(async()=>{},'Refused'));assert.match(await page.$eval('#banner',e=>e.innerText),/still loading/);
  await page.evaluate(()=>window.releaseSnapshot(503));await page.waitForFunction(()=>!document.querySelector('#connection').hidden);assert.match(await page.$eval('#connection',e=>e.innerText),/Hub unavailable/,'a failed first read is reported');
  await page.evaluate(()=>{window.heldSnapshot=null;return refresh(true);});await page.waitForFunction(()=>mutationsAvailable());assert.equal(await page.$eval('#banner',e=>e.hidden),true,'the first successful read clears the blocked notice');

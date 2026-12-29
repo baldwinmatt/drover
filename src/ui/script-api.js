@@ -156,7 +156,7 @@ async function reconcileConnection() {
   updateConnection();render();
 }
 window.addEventListener('offline',()=>connectionFailed('browser'));
-window.addEventListener('online',()=>{connectionFailed('hub');void refresh(true);});
+window.addEventListener('online',()=>void refresh(true));
 // Capture also blocks synthetic clicks/Enter submissions before draft or journal changes.
 document.addEventListener('click',event=>{const button=event.target.closest('button');if(button?.matches('[data-retry-connection]')){event.preventDefault();void refresh(true);return;}if(button?.closest('#shell,#top')&&!button.matches(readOnlyButton)&&!mutationsAvailable()){event.preventDefault();event.stopImmediatePropagation();showConnectionBlock();}},true);
 document.addEventListener('submit',event=>{if(event.target.id!=='login-form'&&!mutationsAvailable()){event.preventDefault();event.stopImmediatePropagation();showConnectionBlock();}},true);
