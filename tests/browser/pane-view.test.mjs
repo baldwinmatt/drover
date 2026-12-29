@@ -84,6 +84,8 @@ try {
  assert.equal((await input('live',{identity,text:'--session=x'})).status,200);await sent(['pane send-text w1:p1 -','pane send-text w1:p1 -session=x']);
 
  await page.setViewport({width:1200,height:900});
+ // Leaving isMobile reloads the page. Until its first full read the page disables its buttons, and a click on one is lost.
+ await page.waitForFunction(()=>mutationsAvailable());
  await page.evaluate(()=>go('run:live'));await page.waitForSelector('[data-show-screen="live"]');await activate(page,'[data-show-screen="live"]');await page.waitForSelector('[data-start-input]');
  assert.equal(await page.$('[data-screen-form]'),null,'input starts off');
  await activate(page,'[data-start-input]');await page.waitForSelector('[data-screen-form]');
