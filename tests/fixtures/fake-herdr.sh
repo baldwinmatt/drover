@@ -258,8 +258,9 @@ PYLIMIT
 ;;
 "pane send-text") echo '{"result":{"type":"ok"}}' ;;
 "pane process-info")
-  # While $FAKE_HERDR_SUSPENDED exists, a shell holds the pane's foreground.
-  cli=claude
+  # The foreground CLI is $FAKE_HERDR_CLI (claude). While $FAKE_HERDR_SUSPENDED exists, a shell
+  # holds the pane's foreground.
+  cli=${FAKE_HERDR_CLI:-claude}
   if [ -n "$FAKE_HERDR_SUSPENDED" ] && [ -f "$FAKE_HERDR_SUSPENDED" ]; then cli=zsh; fi
   printf '{"result":{"process_info":{"foreground_processes":[{"argv0":"%s","name":"%s"}]}}}\n' "$cli" "$cli"
 ;;
