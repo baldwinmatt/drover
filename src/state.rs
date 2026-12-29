@@ -3562,9 +3562,53 @@ impl Store {
 }
 
 pub(crate) fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = test_clock::read_ms() {
+        return now;
+    }
+    system_now_ms()
+}
+
+fn system_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A clock that moves one millisecond per read, so a test's delivery windows
+/// stay open however long the machine takes, while later events still carry
+/// later times (delivery proof needs that). Per thread: `#[tokio::test]` runs
+/// the hub on the test's own thread, and other tests keep the real clock.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+
+    thread_local! {
+        static STEPPED_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn read_ms() -> Option<u64> {
+        let now = STEPPED_MS.get()? + 1;
+        STEPPED_MS.set(Some(now));
+        Some(now)
+    }
+
+    /// Steps this thread's clock until dropped.
+    pub(crate) struct SteppedClock(PhantomData<*const ()>);
+
+    impl SteppedClock {
+        pub(crate) fn start() -> Self {
+            STEPPED_MS.set(Some(super::system_now_ms()));
+            Self(PhantomData)
+        }
+    }
+
+    impl Drop for SteppedClock {
+        fn drop(&mut self) {
+            STEPPED_MS.set(None);
+        }
+    }
 }
 
 pub fn state_path(dir: &Path) -> PathBuf {
