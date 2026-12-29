@@ -269,7 +269,7 @@ pub(crate) fn synthetic_authentication() -> tempfile::TempDir {
     for (cli, version) in [
         ("claude", "2.1.336"),
         ("codex", "0.173.0"),
-        ("opencode", "1.0.204"),
+        ("opencode", "2.4.2"),
     ] {
         let group = if cli == "codex" { "login" } else { "auth" };
         let root = if cli == "opencode" {
