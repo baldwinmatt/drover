@@ -25,18 +25,18 @@ impl Hub {
             "Unverified native MCP peer"
         );
         native.ensure_current()?;
-        // A bridge that outlived its binary's replacement fails this and stays
-        // refused. Only a session with a run is told to reconnect; the others
-        // have no tools to lose.
-        let verified = bridge.ensure_current();
-        let run = self
-            .run_for_pane_process(&pane_id, native.pid, native.group)
-            .await?;
-        anyhow::ensure!(
-            run.is_none() || verified.is_ok(),
-            crate::mcp::RECONNECT_REQUIRED
-        );
-        Ok(run)
+        if let Err(refused) = bridge.ensure_current() {
+            // Refused before anything is reconciled. A bridge that outlived its
+            // binary's replacement lands here, so the foreground process of a
+            // pane with a run is told what to do about it.
+            anyhow::ensure!(
+                native.pid != native.group || self.claude_runs(&pane_id).is_empty(),
+                crate::mcp::RECONNECT_REQUIRED
+            );
+            return Err(refused);
+        }
+        self.run_for_pane_process(&pane_id, native.pid, native.group)
+            .await
     }
 
     /// A CLI that merely inherited the pane's environment (one started by the

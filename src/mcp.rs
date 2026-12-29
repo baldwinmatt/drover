@@ -54,7 +54,8 @@ const STANDING_GUIDANCE: &str = concat!(
 );
 
 /// The hub's refusal of a bridge it can no longer identify, which a tracked
-/// session must be offered tools to hear.
+/// session must be offered tools to hear. Bridges match this text exactly, and
+/// after an upgrade they are older than the hub: changing it strands them.
 pub(crate) const RECONNECT_REQUIRED: &str =
     "Drover can no longer verify this session's connection, \
 usually because the drover binary was replaced. Reconnect the drover MCP server \
