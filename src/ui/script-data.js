@@ -14,10 +14,10 @@ async function refresh(force) {
     const observationTimes = new Set(volatile.map(pointer => pointer.slice(pointer.lastIndexOf('/')+1)));
     const s = JSON.stringify({data:next,page:{...page,next_cursor:!!page.next_cursor}},(key,value)=>observationTimes.has(key)?undefined:value);
     $('session').textContent = `Herdr session: ${o.herdr_session}`;$('session').title=$('session').textContent;
-    const recovering=connection.lastUpdated!==null && ['browser','hub'].includes(connection.scope);
+    const recovering=connection.lastUpdated!==null && connection.scope!=='connected';
     if(recovering){controlViews.clear();continuationViews.clear();runDetailErrors.clear();}
     connection={scope:'connected',since:null,lastUpdated:Date.now(),uncertain:false};
-    if(recovering&&$('banner').dataset.connectionBlocked==='true')banner('');
+    if($('banner').dataset.connectionBlocked==='true')banner('');
     if(!p.error)hostObservations.set('local',Date.now());
     for(const host of next.hosts)if(host.last_seen_ms)hostObservations.set(host.id,host.last_seen_ms);
     D = next;runPage=page;if(Array.isArray(q.batches)){reconcileBatchSubmissions();pruneBatchDrafts();}

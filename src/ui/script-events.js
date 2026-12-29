@@ -180,7 +180,7 @@ function showLogin() {
   if(authenticated)$('session-ended').hidden=false;
   // An open modal would leave the login form inert.
   $('authentication-confirmation')?.dispatchEvent(new Event('cancel',{cancelable:true}));
-  authenticated=false;screenView=null;$('detail').innerHTML='';document.title='Drover';connection.scope='hub';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
+  authenticated=false;screenView=null;$('detail').innerHTML='';document.title='Drover';connection.scope='loading';connectionEpoch++;updateConnection();clearQueueToast();clearInterval(timer); $('login').hidden = false; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = true; }
 async function start() {
   authenticated=true;
   $('login').hidden = true; $('session-ended').hidden = true; for (const id of ['top', 'workspace-attention', 'shell', 'keys']) $(id).hidden = false;

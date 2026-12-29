@@ -52,7 +52,8 @@ async function api(path, opts = {}) {
 const post = async (path, body) => { const value=await api(path, { method: 'POST', body: JSON.stringify(body ?? {}) }); if(value?.run && Object.hasOwn(value.run,'launch')) rememberRunDetail(value.run); return value; };
 
 // Connection loss is a UI safety boundary. Only a complete fresh read restores writes.
-let connection = {scope:'hub', since:Date.now(), lastUpdated:null, uncertain:false};
+// 'loading' means no read has succeeded or failed yet for this sign-in.
+let connection = {scope:'loading', since:null, lastUpdated:null, uncertain:false};
 let connectionEpoch=0, authenticated=false, reconnectText='';
 const runObservations=new Map(),runAliveObservations=new Map(),hostObservations=new Map(),unconfirmedMutations=readUnconfirmed(),settledRequestIds=new Set();
 function readUnconfirmed(){try{return new Map(JSON.parse(sessionStorage.getItem('drover.unconfirmed')||'[]'));}catch{return new Map();}}
@@ -63,8 +64,11 @@ function settleMutation(id,terminal=false){if(terminal)settledRequestIds.add(id)
 function saveUnconfirmed(){try{sessionStorage.setItem('drover.unconfirmed',JSON.stringify([...unconfirmedMutations]));}catch{}}
 function mutationIdentity(path,body) {let request;try{request=JSON.parse(body);}catch{}const target=request?.expected?.target;return {id:request?.request_id??(path==='/deletions'&&target?'deletion:'+target.kind+':'+target.id:'request:'+crypto.randomUUID()), path, outcome:'pending',...(typeof request?.decision_binding==='string'&&/^sha256:[a-f0-9]{64}$/.test(request.decision_binding)?{decision_binding:request.decision_binding}:{})};}
 const readOnlyButton = '[data-open-wizard],[data-wizard="back"],[data-wizard="cancel"],[data-wizard="skip"],[data-scroll-section],[data-sel],[data-tog],[data-back],[data-run-group],[data-add-project],[data-history-action],[data-load-more-runs],[data-sort-runs],[data-select-matching],[data-clear-selection],[data-bulk-close],[data-check-decision],[data-check-batch],[data-batch-review],[data-retry-run-detail],[data-refresh-run-observation],[data-read-document],[data-check-control],[data-check-continuation],[data-read-continuation],[data-check-source],[data-reconcile-launch],[data-cancel-continuation],[data-delete-cancel],[data-reload-settings],[data-retry-connection],[data-service-refresh],[data-doctor-check],[data-authentication-check],[data-authentication-cancel],[data-authentication-read]';
-function mutationsAvailable() {return authenticated && !['browser','hub'].includes(connection.scope) && navigator.onLine;}
-function connectionReason() {return 'Changes disabled: '+(connection.scope==='browser'?'browser connection lost':'hub unavailable')+'. Nothing is queued; reconnect and review before acting.';}
+function mutationsAvailable() {return authenticated && connection.scope==='connected' && navigator.onLine;}
+function connectionReason() {
+  if(connection.scope==='loading')return 'Changes disabled: still loading from the hub.';
+  return 'Changes disabled: '+(connection.scope==='browser'?'browser connection lost':'hub unavailable')+'. Nothing is queued; reconnect and review before acting.';
+}
 function showConnectionBlock(){banner(connectionReason());$('banner').dataset.connectionBlocked='true';}
 function exactTime(ms) {return ms ? new Date(ms).toISOString() : '';}
 function observationTime(ms) {return ms ? `<time datetime="${esc(exactTime(ms))}" title="${esc(exactTime(ms))}">${esc(ago(ms))} ago</time>` : 'not observed';}
@@ -98,7 +102,7 @@ function activeRecovery() {
 }
 function updateConnection() {
   const outer=['browser','hub'].includes(connection.scope),recovery=outer?null:activeRecovery(),node=$('connection');
-  node.hidden=!authenticated||(!outer&&recovery.scope==='connected');node.dataset.scope=outer?connection.scope:recovery.scope;
+  node.hidden=!authenticated||connection.scope==='loading'||(!outer&&recovery.scope==='connected');node.dataset.scope=outer?connection.scope:recovery.scope;
   let message=outer?(connection.scope==='browser'?(connection.uncertain?'Browser cannot reach the hub. The network failure does not locate the fault. Check your network.':'Browser disconnected. Check your network.'):'Hub unavailable. Retry now, or restart the hub using its existing startup method.'):recovery.html;
   if(outer)message+=' Host and agent state cannot currently be checked. Nothing is queued.';
   node.innerHTML=message+` Last updated ${observationTime(connection.lastUpdated)}.${outer?' Retrying automatically. <button class="b" data-retry-connection>Retry now</button>':''}`;
