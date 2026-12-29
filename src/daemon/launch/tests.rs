@@ -198,7 +198,11 @@ esac
     let run = h.recorded_run(&id).unwrap();
     assert!(run.launch_prompt_outcome.is_none());
     assert!(run.detail.starts_with("Workflow prompt was not sent:"));
-    assert!(run.detail.ends_with(NO_CODEX_COMPOSER), "{}", run.detail);
+    assert!(
+        run.detail.ends_with(&no_input_line("codex")),
+        "{}",
+        run.detail
+    );
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "read\n");
 
     // A screen that cannot be read is not a ready one.
@@ -226,13 +230,14 @@ esac
     })
     .await
     .unwrap();
-    assert!(h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none());
+    let waiting = h.recorded_run(&id).unwrap();
+    assert!(waiting.launch_prompt_outcome.is_none());
+    assert_eq!(waiting.detail, waiting_for_input_line("codex"));
     std::fs::write(&screen, "› Ask Codex to do anything\n  ? for shortcuts\n").unwrap();
     task.await.unwrap();
-    assert_eq!(
-        h.recorded_run(&id).unwrap().launch_prompt_outcome,
-        Some(InputOutcome::Submitted)
-    );
+    let sent = h.recorded_run(&id).unwrap();
+    assert_eq!(sent.launch_prompt_outcome, Some(InputOutcome::Submitted));
+    assert!(!sent.detail.contains("sign-in"), "{}", sent.detail);
     let calls = std::fs::read_to_string(&calls).unwrap();
     assert_eq!(calls.lines().filter(|line| *line != "read").count(), 1);
 }
@@ -253,6 +258,8 @@ if [ "$3 $4" = 'api snapshot' ]; then
  touch '{}'
  while [ ! -f '{}' ]; do sleep 0.01; done
  printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"claude","agent_session":"recorded","agent_status":"idle"}}]}}'
+elif [ "$3 $4" = 'agent read' ]; then
+ printf '───\n❯\n'
 else
  printf '%s\n' "$3 $4" >> '{}'
  touch '{}'

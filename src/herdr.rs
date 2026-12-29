@@ -665,6 +665,36 @@ fn runs_cli(process: &serde_json::Value, cli: &str) -> bool {
         || (program(&process["argv0"]).as_deref() == Some("node") && is_cli(&process["argv"][1]))
 }
 
+/// The check that `cli`'s input line is on screen, for the CLIs whose first-run
+/// and sign-in screens Herdr reports as ready. `None` leaves readiness to Herdr.
+pub fn input_line_check(cli: &str) -> Option<fn(&str) -> bool> {
+    match cli {
+        "claude" => Some(shows_claude_composer),
+        "codex" => Some(shows_codex_composer),
+        _ => None,
+    }
+}
+
+/// True when Claude Code's input line is at the bottom of `screen`. Herdr reports
+/// its first-run and sign-in screens as `idle` or `done`, so an unrecognised
+/// screen counts as not ready.
+///
+/// The input line is `❯` and a no-break space (trimmed away when empty) under a
+/// rule; menus and earlier messages follow `❯` with an ordinary space.
+pub fn shows_claude_composer(screen: &str) -> bool {
+    let lines: Vec<_> = screen
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(CLAUDE_COMPOSER_TAIL)..]
+        .windows(2)
+        .any(|pair| pair[0].starts_with("──") && (pair[1] == "❯" || pair[1].starts_with("❯\u{a0}")))
+}
+
+/// Non-blank lines from the bottom that hold Claude Code's input line: the rules
+/// around it, the footer and a status line of several rows.
+const CLAUDE_COMPOSER_TAIL: usize = 12;
+
 /// True when Codex's input line is at the bottom of `screen`. Herdr reports
 /// Codex's sign-in screens as `idle` just like its input line, so only the
 /// screen tells them apart, and an unrecognised one counts as not ready.
@@ -1463,6 +1493,34 @@ exit 1
         // An input line that has scrolled away is not the current screen.
         let scrolled = format!("{ready}{}", "output\n".repeat(CODEX_COMPOSER_TAIL));
         assert!(!shows_codex_composer(&scrolled));
+    }
+
+    #[test]
+    fn only_claude_code_s_input_line_counts_as_ready_for_a_task() {
+        let rule = "─".repeat(20);
+        let footer = "  ⏵⏵ auto mode on (shift+tab to cycle)\n                ◐ medium · /effort\n";
+        for input in ["❯\u{a0}Try \"fix lint errors\"", "❯"] {
+            let screen = format!("Claude Code v2.1.358\n\n{rule}\n{input}\n{rule}\n{footer}");
+            assert!(shows_claude_composer(&screen), "{screen}");
+            // An input line that has scrolled away is not the current screen.
+            let scrolled = format!("{screen}{}", "output\n".repeat(CLAUDE_COMPOSER_TAIL));
+            assert!(!shows_claude_composer(&scrolled));
+        }
+        for not_ready in [
+            "",
+            " Choose the text style that looks best with your terminal\n ❯ ✔ Auto (match terminal)\n     Dark mode",
+            " Select login method:\n\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account",
+            " Security notes:\n\n 1. Claude can make mistakes.\n\n Press Enter to continue",
+            " Do you want to use this API key?\n\n     Yes\n   ❯ No (recommended)",
+            " Trust this folder?\n\n ❯ No, exit\n   Yes, I trust this folder",
+        ] {
+            let screen = format!("{rule}\n{not_ready}\n");
+            assert!(!shows_claude_composer(&screen), "{screen}");
+        }
+        // A message already sent, and a shell prompt, sit under no rule or use an
+        // ordinary space.
+        assert!(!shows_claude_composer(&format!("{rule}\n❯ Say hello\n")));
+        assert!(!shows_claude_composer("~/project\n❯\n"));
     }
 
     #[test]
