@@ -1859,9 +1859,13 @@ impl Hub {
                     })
                 };
                 // If the initializer is cancelled, one waiter performs the
-                // observation. Only overlapping requests share the result.
+                // observation.
                 let snapshot = observation
                     .get_or_init(|| async {
+                        let _reading = self.host_reading.lock().await;
+                        // A read can miss what changed after it started, so a
+                        // request from here on waits for the next one.
+                        *self.host_observations.lock().unwrap() = Weak::new();
                         let snapshot = self.herdr.panes().await;
                         *self.host_snapshot.lock().unwrap() = Some(snapshot.clone());
                         snapshot

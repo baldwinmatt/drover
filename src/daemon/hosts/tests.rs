@@ -387,7 +387,7 @@ async fn outage_summary_pages_reuse_the_monitored_snapshot() {
 }
 
 #[tokio::test]
-async fn concurrent_pane_requests_share_one_slow_snapshot() {
+async fn concurrent_pane_requests_share_slow_snapshots() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("herdr");
@@ -408,7 +408,7 @@ async fn concurrent_pane_requests_share_one_slow_snapshot() {
         let hub = hub.clone();
         tasks.spawn(async move { hub.handle(Request::Panes).await });
     }
-    // The single-snapshot assertion below pins sharing; the bound only
+    // The snapshot count below pins sharing; the bound only
     // keeps a hung test from stalling the suite.
     tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(result) = tasks.join_next().await {
@@ -424,7 +424,47 @@ async fn concurrent_pane_requests_share_one_slow_snapshot() {
     })
     .await
     .expect("pane polls queued a separate slow snapshot per request");
-    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+    // The first request starts a read at once; the five behind it share the next.
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[tokio::test]
+async fn a_pane_request_never_takes_a_read_that_started_before_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("herdr");
+    let started = dir.path().join("started");
+    let down = dir.path().join("down");
+    std::fs::write(&bin, format!(
+        "#!/bin/sh\nif [ -f '{down}' ]; then exit 1; fi\ntouch '{started}'\nsleep 0.5\nprintf '%s\\n' '{{\"panes\":[]}}'\n",
+        down = down.display(),
+        started = started.display()
+    )).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut hub = hub(dir.path());
+    Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
+
+    let earlier = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.handle(Request::Panes).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::write(&down, "").unwrap();
+
+    assert!(matches!(
+        hub.handle(Request::Panes).await,
+        Response::Panes { error: Some(_), .. }
+    ));
+    assert!(matches!(
+        earlier.await.unwrap(),
+        Response::Panes { error: None, .. }
+    ));
 }
 
 #[tokio::test]
