@@ -121,7 +121,11 @@ impl Hub {
         // A resumed CLI may report its conversation only after the launch wait
         // gave up (Codex does so on its first turn). While the run is still
         // launching, the launch wait owns the binding.
-        if run.status == RunStatus::Unknown {
+        let unconfirmed = run
+            .continuations
+            .last()
+            .is_some_and(|a| a.confirmed_ms.is_none());
+        if run.status == RunStatus::Unknown && unconfirmed {
             self.confirm_resume_binding(&run.id).await?;
         }
         Ok(())

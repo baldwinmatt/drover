@@ -281,24 +281,23 @@ pub fn resume_command(native: &NativeSession, session: &str, args: &[String]) ->
     );
     native_not_running(native)?;
     let executable = executable(native)?;
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    let args = args.iter().map(String::as_str);
     let cli = native.identity.cli.as_str();
+    let mut command = vec![executable];
     let selector = [resume_selector(cli), session];
     // Codex takes a subcommand before its settings; Claude Code takes a flag after them.
-    let command: Vec<&str> = if cli == "codex" {
-        std::iter::once(executable)
-            .chain(selector)
-            .chain(args)
-            .collect()
+    if cli == "codex" {
+        command.extend(selector);
+        command.extend(args.iter().map(String::as_str));
     } else {
-        std::iter::once(executable)
-            .chain(args)
-            .chain(selector)
-            .chain(["--strict-mcp-config"])
-            .collect()
-    };
-    Ok(command.into_iter().map(quote).collect::<Vec<_>>().join(" "))
+        command.extend(args.iter().map(String::as_str));
+        command.extend(selector);
+        command.push("--strict-mcp-config");
+    }
+    Ok(command
+        .into_iter()
+        .map(crate::cli_auth::quote)
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 /// A process witness can prevent a false exit; it never supplies idle or approval state.
 pub fn witness_matches(run: &Run) -> bool {
