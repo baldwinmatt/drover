@@ -870,7 +870,10 @@ fn unsupported_startup_native_request_is_answerable_from_the_pane_view() {
     );
     assert_eq!(status, 200);
     let calls = std::fs::read_to_string(&log).unwrap();
-    assert!(calls.contains("demo agent send-keys w1:p9 enter"), "{calls}");
+    assert!(
+        calls.contains("demo agent send-keys w1:p9 enter"),
+        "{calls}"
+    );
 }
 
 #[test]
