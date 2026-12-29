@@ -3,6 +3,7 @@ installSyntheticAuthentication();
 // Actual Chrome and hub; synthetic original Markdown. LIVE_HERDR=1 uses an isolated real session.
 import puppeteer from 'puppeteer-core';
 import {loginWhenReady} from './login.mjs';
+import {focus} from './actions.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {existsSync,appendFileSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync,realpathSync,chmodSync} from 'node:fs';
 import {resolve,dirname,join} from 'node:path';
@@ -116,7 +117,7 @@ try {
   // Keyboard: the scroll region and one node are tab stops; the arrow keys, Home and End move between nodes.
   const tabStops=()=>page.$$eval('[data-graph-node]',es=>es.filter(e=>e.tabIndex===0).map(e=>e.dataset.graphNode));assert.deepEqual(await tabStops(),['1']);assert.equal(await page.$eval('.map-graph-scroll',e=>e.tabIndex),0);
   const focused=()=>page.evaluate(()=>document.activeElement.dataset.graphNode);
-  await page.focus('[data-graph-node="1"]');await page.keyboard.press('ArrowDown');const second=await focused();assert.notEqual(second,'1');assert.deepEqual(await tabStops(),[second]);
+  await focus(page,'[data-graph-node="1"]');await page.keyboard.press('ArrowDown');const second=await focused();assert.notEqual(second,'1');assert.deepEqual(await tabStops(),[second]);
   await page.keyboard.press('ArrowUp');assert.equal(await focused(),'1');await page.keyboard.press('End');const last=await focused();assert.notEqual(last,'1');assert.deepEqual(await tabStops(),[last]);await page.keyboard.press('ArrowDown');assert.equal(await focused(),last,'the last node stays last');await page.keyboard.press('Home');assert.equal(await focused(),'1');
   // Run link: the run holding the claim, in the existing #run:<id> form. Synthetic run record; the real-run case is in planning.test.mjs.
   const link=await page.evaluate(id=>{const saved=D,m=structuredClone(mapOf(id));m.snapshot.tickets.find(t=>t.number===3).drover_claim=true;try{D={...D,planning:{...D.planning,maps:[m,...D.planning.maps.filter(x=>x.id!==id)]},runs:[{id:'run-graph-3',custom_name:'Graph agent',status:'running',agent_kind:'claude',verification:{state:'verified'},source:{kind:'map',map_id:id,ticket:3},source_request_id:'req-3'},{id:'run-graph-other',custom_name:'Other',status:'running',agent_kind:'claude',verification:{state:'verified'},source:{kind:'map',map_id:id,ticket:3},source_request_id:'req-old'}]};render();const a=document.querySelector('[data-graph-node="3"] [data-graph-run]');return {href:a?.getAttribute('href'),text:a?.textContent,label:document.querySelector('[data-graph-node="3"] .graph-label').textContent,none:document.querySelector('[data-graph-node="2"] [data-graph-run]')===null};}finally{D=saved;render();}},gmap);
@@ -151,7 +152,7 @@ try {
   await page.setViewport({width:1100,height:700});
   const kept=await page.evaluate(async()=>{const sc=document.querySelector('.map-graph-scroll');sc.scrollLeft=240;sc.scrollTop=0;const before=sc.scrollLeft;document.querySelector('[data-graph-node="5"]').focus();const marker=document.querySelector('[data-graph-node="5"]');await refresh(true);render();const sc2=document.querySelector('.map-graph-scroll');return {before,replaced:marker!==document.querySelector('[data-graph-node="5"]'),after:sc2.scrollLeft,focus:document.activeElement?.closest?.('[data-graph-node]')?.dataset.graphNode??null,scrollable:sc2.scrollWidth>sc2.clientWidth};});
   assert.equal(kept.scrollable,true);assert(kept.before>0);assert.equal(kept.replaced,true,'the graph really was redrawn');assert.equal(kept.after,kept.before);assert.equal(kept.focus,'5');
-  await page.focus('.map-graph-scroll');const regionFocus=await page.evaluate(async()=>{await refresh(true);render();return document.activeElement.classList.contains('map-graph-scroll');});assert.equal(regionFocus,true,'the scroll region keeps focus too');
+  await focus(page,'.map-graph-scroll');const regionFocus=await page.evaluate(async()=>{await refresh(true);render();return document.activeElement.classList.contains('map-graph-scroll');});assert.equal(regionFocus,true,'the scroll region keeps focus too');
   await page.setViewport({width:800,height:600});
   // Self-block, duplicate numbers and a 500-ticket map.
   const odd=await page.evaluate(id=>{const m=structuredClone(mapOf(id)),ts=m.snapshot.tickets.map(x=>x.number===2?{...x,blockers:[1,2]}:x);ts.push({...ts.find(x=>x.number===4),title:'Duplicate four'});const box=document.createElement('div');box.innerHTML=mapGraph(m,ts);return {nodes4:box.querySelectorAll('[data-graph-node="4"]').length,dup:box.querySelector('[data-graph-problem="duplicate"]')?.textContent,cycle:box.querySelector('[data-graph-problem="cycle"]')?.textContent,self:box.querySelector('[data-graph-node="2"]')?.dataset.graphState,selfEdge:!!box.querySelector('[data-graph-edge="2-2"]')};},gmap);
