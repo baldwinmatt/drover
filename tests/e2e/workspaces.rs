@@ -1366,6 +1366,7 @@ for line in sys.stdin:
     reply = child.stdout.readline()
     out = json.loads(reply)
     if op == "hello":
+        out["data"]["capabilities"].remove("managed-codex-opencode")
         if {protocol} == 0:
             out["data"].pop("protocol", None)
         else:
@@ -1448,6 +1449,35 @@ fn shimmed_remote(
     });
     let ws = named_workstream(&hub, &cookie, "Alpha", "Feature");
     (dir, spoke_log, hub, cookie, ws, spoke)
+}
+
+#[test]
+fn remote_codex_and_opencode_require_the_capability_even_at_protocol_6() {
+    let (dir, spoke_log, hub, cookie, ws, _spoke) = shimmed_remote(6, false, ShimCreate::Relay);
+    for cli in ["codex", "opencode"] {
+        let (status, body) = post(
+            &hub,
+            &cookie,
+            &format!("/api/workstreams/{ws}/runs"),
+            &serde_json::json!({"cwd":dir.path(), "host":"linux", "cli":cli}).to_string(),
+        );
+        assert_eq!(status, 200, "{body}");
+        let id = body["run"]["id"].as_str().unwrap();
+        wait_until("launch refused by spoke capability gate", || {
+            run_view(&hub, &cookie, id)["status"] == "failed"
+        });
+        let run = run_view(&hub, &cookie, id);
+        let detail = run["detail"].as_str().unwrap();
+        assert!(detail.contains("managed-codex-opencode"), "{run}");
+        assert!(detail.contains("upgrade Drover on host linux"), "{run}");
+    }
+    assert_eq!(count(&spoke_log, "workspace create --cwd"), 0);
+    assert_eq!(count(&spoke_log, "tab create"), 0);
+    assert_eq!(count(&spoke_log, "agent start"), 0);
+    let state = std::fs::read_to_string(dir.path().join("spoke/agent-state.json")).unwrap();
+    assert!(json(&state)["channels"].as_object().unwrap().is_empty());
+    let claude = remote_launch_settled(&hub, &cookie, &ws, dir.path().to_str().unwrap());
+    assert_eq!(claude["status"], "running", "{claude}");
 }
 
 #[test]

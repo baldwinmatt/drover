@@ -248,9 +248,7 @@ impl Cache {
         force: bool,
         attempt: &ObservationAttempt,
     ) -> Observation {
-        if !crate::workflow::is_supported_cli(&selection.cli)
-            || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
-        {
+        if !crate::workflow::is_supported_cli(&selection.cli) {
             let mut result = unavailable(selection, host, target, "Not supported on this host");
             result.status = Status::Unsupported;
             return result;
@@ -341,9 +339,7 @@ impl Cache {
                 alternative,
             };
             *attempt.resolved.lock().unwrap() = Some((key, result.clone()));
-            if !crate::workflow::is_supported_cli(&selection.cli)
-                || (host != crate::state::LOCAL_HOST && selection.cli != "claude")
-            {
+            if !crate::workflow::is_supported_cli(&selection.cli) {
                 result.status = Status::Unsupported;
                 result.reason = "Not supported on this host".into();
             } else if let Some(executable) = &executable {

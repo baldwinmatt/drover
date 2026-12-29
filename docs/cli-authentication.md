@@ -1,6 +1,6 @@
 # CLI authentication and launch confirmation
 
-Settings → Diagnostics includes an explicit **Re-check authentication** action. It runs CLI-owned status commands: Claude `auth status`, Codex `login status`, and OpenCode `auth list`. The result identifies its host, selected target, checkout/process context, observation time and method. Remote hosts support Claude only; other cells say **Not supported on this host**. No login runs automatically and Drover does not inspect credential files.
+Settings → Diagnostics includes an explicit **Re-check authentication** action. It runs CLI-owned status commands: Claude `auth status`, Codex `login status`, and OpenCode `auth list`. The result identifies its host, selected target, checkout/process context, observation time and method. Managed hosts check Claude Code, Codex and OpenCode through the configured spoke. Older spokes may return **Not supported on this host** for Codex and OpenCode. No login runs automatically and Drover does not inspect credential files.
 
 Remote login instructions use the host's configured SSH executable and target, including custom wrappers. Each shell argument and the complete remote login command are quoted; local login instructions stay unchanged. Drover displays these commands for the user to run explicitly.
 

@@ -130,7 +130,7 @@ impl Hub {
             }
             let mut checks = inspect_host(
                 &self.herdr,
-                vec!["claude".into(), "codex".into(), "opencode".into()],
+                crate::workflow::SUPPORTED_CLIS.map(str::to_owned).to_vec(),
                 checkouts
                     .clone()
                     .into_iter()

@@ -20,7 +20,7 @@ fn reconciled_session(run: &Run, tab: &NewTab, start: &Outcome, panes: &[Pane]) 
         .or(evidence.agent_session.as_ref())?;
     if evidence.pane_id != tab.pane_id
         || evidence.terminal_id != tab.terminal_id
-        || evidence.agent.as_deref() != Some("claude")
+        || evidence.agent.as_deref() != Some(run.cli.as_str())
         || run.agent_session.as_ref().is_some_and(|pinned| {
             evidence
                 .agent_session
@@ -35,7 +35,7 @@ fn reconciled_session(run: &Run, tab: &NewTab, start: &Outcome, panes: &[Pane]) 
         .any(|pane| {
             pane.pane_id == tab.pane_id
                 && pane.terminal_id == tab.terminal_id
-                && pane.agent.as_deref() == Some("claude")
+                && pane.agent.as_deref() == Some(run.cli.as_str())
                 && pane.agent_session.as_ref() == Some(expected)
         })
         .then(|| expected.clone())
@@ -281,12 +281,6 @@ impl Hub {
     ) -> Result<()> {
         self.ensure_host_connected(&settings.host, "workflow execution host is unavailable")?;
         let endpoint = self.herdr_for(&settings.host)?;
-        if let Herdr::Remote(_) = &endpoint {
-            anyhow::ensure!(
-                settings.cli == "claude",
-                "remote workflows currently support Claude Code only"
-            );
-        }
         anyhow::ensure!(
             endpoint
                 .directory_exists(&settings.cwd)

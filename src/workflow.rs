@@ -81,8 +81,10 @@ impl LaunchOptions {
     }
 }
 
+pub(crate) const SUPPORTED_CLIS: [&str; 3] = ["claude", "codex", "opencode"];
+
 pub fn is_supported_cli(cli: &str) -> bool {
-    matches!(cli, "claude" | "codex" | "opencode")
+    SUPPORTED_CLIS.contains(&cli)
 }
 
 pub fn supported_cli(cli: &str) -> Result<()> {

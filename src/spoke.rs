@@ -29,6 +29,7 @@ pub fn accepts_protocol(protocol: Option<u64>) -> bool {
 const MAX_WORKSPACE_LABEL: usize = 512;
 /// Source identity recorded by the build script; Cargo stays at its version.
 pub const BUILD_LABEL: &str = env!("DROVER_BUILD_LABEL");
+pub(crate) const MANAGED_MULTI_CLI: &str = "managed-codex-opencode";
 /// Additive features this spoke offers. Peers ignore names they do not know.
 pub const CAPABILITIES: &[&str] = &[
     "hello-build",
@@ -38,6 +39,7 @@ pub const CAPABILITIES: &[&str] = &[
     "herdr-tab-rename",
     "create-directory",
     "pane-view",
+    MANAGED_MULTI_CLI,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +101,10 @@ pub enum SpokeRequest {
         workspace: String,
         cwd: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opencode_config: Option<crate::mcp::OpenCodeConfig>,
     },
     FindTabPane {
         label: String,
@@ -532,7 +538,7 @@ impl Spoke {
                     serde_json::to_value(
                         crate::doctor::inspect_host(
                             &self.herdr,
-                            vec!["claude".into()],
+                            crate::workflow::SUPPORTED_CLIS.map(str::to_owned).to_vec(),
                             checkouts.into_iter().map(PathBuf::from).collect(),
                         )
                         .await,
@@ -558,7 +564,19 @@ impl Spoke {
                         message: "run belongs to another spoke".into(),
                     });
                 }
-                SpokeReply::from(self.remote_mcp.prepare(*run).map_err(Into::into))
+                let legacy_reply = run.cli == "claude";
+                SpokeReply::from(
+                    self.remote_mcp
+                        .prepare(*run)
+                        .map(|setup| {
+                            if legacy_reply {
+                                serde_json::json!(setup.args)
+                            } else {
+                                serde_json::json!(setup)
+                            }
+                        })
+                        .map_err(Into::into),
+                )
             }
             SpokeRequest::RetireAgents { run_ids } => {
                 SpokeReply::from(self.remote_mcp.retire(&run_ids).await.map_err(Into::into))
@@ -612,9 +630,18 @@ impl Spoke {
                 workspace,
                 cwd,
                 label,
+                cli,
+                opencode_config,
             } => {
+                if (cli.as_deref() == Some("opencode")) != opencode_config.is_some() {
+                    return SpokeReply::err(HerdrError::new(
+                        "bad_request",
+                        "OpenCode tab configuration does not match the CLI; nothing was sent to Herdr",
+                    ));
+                }
+                let env = crate::mcp::opencode_env(opencode_config.as_ref());
                 self.once(&request_id, || async {
-                    SpokeReply::from(self.herdr.create_tab(&workspace, &cwd, &label, &[]).await)
+                    SpokeReply::from(self.herdr.create_tab(&workspace, &cwd, &label, &env).await)
                 })
                 .await
             }
@@ -1122,7 +1149,8 @@ mod tests {
                 "herdr-workspaces",
                 "herdr-tab-rename",
                 "create-directory",
-                "pane-view"
+                "pane-view",
+                "managed-codex-opencode"
             ])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);

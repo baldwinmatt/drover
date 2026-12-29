@@ -540,7 +540,7 @@ impl RemoteMcp {
     pub fn durability_warning(&self) -> Option<String> {
         self.store.lock().unwrap().durability_warning.clone()
     }
-    pub fn prepare(&self, run: Run) -> Result<Vec<String>> {
+    pub(crate) fn prepare(&self, run: Run) -> Result<crate::mcp::LaunchSetup> {
         ensure!(
             run.id.starts_with("run_")
                 && run
@@ -550,7 +550,7 @@ impl RemoteMcp {
             "invalid run ID"
         );
         ensure!(
-            run.cli == "claude"
+            crate::workflow::is_supported_cli(&run.cli)
                 && run.herdr_session == self.herdr.session
                 && run.herdr_target.as_ref() == Some(&self.herdr.target()),
             "unsupported remote CLI or execution session"
@@ -586,13 +586,12 @@ impl RemoteMcp {
             );
             Ok(token)
         })?;
-        crate::mcp::launch_args_with_context(
+        crate::mcp::launch_setup_for_run_scoped(
             &self.dir.join("mcp"),
             &self.exe,
             &self.socket,
-            &run.id,
+            &run,
             Some(&token),
-            crate::planning::WorkerContext::for_run(&run).as_ref(),
         )
     }
     /// Record the terminal before starting the CLI, so its first MCP report can

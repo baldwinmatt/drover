@@ -154,6 +154,7 @@ struct Binding {
 }
 
 struct Conn {
+    hello: Value,
     identity: Option<ConnectionIdentity>,
     alive: Arc<AtomicBool>,
     _child: Child,
@@ -584,6 +585,7 @@ impl Link {
             });
         }
         Ok(Conn {
+            hello: Value::Null,
             identity: None,
             alive: Arc::new(AtomicBool::new(true)),
             _child: child,
@@ -753,6 +755,7 @@ impl Link {
         *self.accepted_protocol.lock().unwrap() =
             spoke_protocol.map(|protocol| (spoke_id.clone(), protocol, seq));
         self.mark_ok_serial(&spoke_id, session.as_deref(), target.as_ref());
+        conn.hello = hello.data;
         Ok(conn)
     }
 
@@ -794,6 +797,7 @@ impl Link {
                             && hello_target(&hello.data)
                                 == c.identity.as_ref().and_then(|i| i.target.clone()) =>
                     {
+                        c.hello = hello.data;
                         c
                     }
                     Ok(_) => {
@@ -829,6 +833,30 @@ impl Link {
                 return Err(CallErr::Obsolete(
                     "the execution session changed before control; no control was sent".into(),
                 ));
+            }
+            let needs_multi_cli = match req {
+                SpokeRequest::PrepareRun { run } => run.cli != "claude",
+                SpokeRequest::CreateTab { cli, .. } => cli.is_some(),
+                SpokeRequest::StartAgent { kind, .. } => kind != "claude",
+                _ => false,
+            };
+            // Authorize against the verified socket's Hello, never a
+            // host-wide observation from a different connection.
+            let capability = crate::spoke::MANAGED_MULTI_CLI;
+            if needs_multi_cli
+                && !conn.hello["capabilities"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(capability)))
+            {
+                let build = peer_build(&conn.hello);
+                self.cache_reply(conn);
+                return Err(CallErr::Remote(HerdrError::new(
+                    "spoke_unsupported",
+                    format!(
+                        "the spoke ({build}) lacks {capability}; upgrade Drover on host {} and restart its spoke to launch Codex or OpenCode",
+                        self.cfg.id
+                    ),
+                )));
             }
             return match Self::roundtrip(&mut conn, &outgoing, timeout).await {
                 Ok(r) if r.ok => {
@@ -1337,10 +1365,14 @@ impl Herdr {
         workspace: &str,
         cwd: &str,
         label: &str,
-        env: &[String],
+        cli: &str,
+        opencode_config: Option<crate::mcp::OpenCodeConfig>,
     ) -> Result<NewTab, HerdrError> {
         match self {
-            Herdr::Local(c) => c.create_tab(workspace, cwd, label, env).await,
+            Herdr::Local(c) => {
+                let env = crate::mcp::opencode_env(opencode_config.as_ref());
+                c.create_tab(workspace, cwd, label, &env).await
+            }
             Herdr::Remote(l) => {
                 let v = l
                     .bound_call(
@@ -1349,6 +1381,8 @@ impl Herdr {
                             workspace: workspace.into(),
                             cwd: cwd.into(),
                             label: label.into(),
+                            cli: (cli != "claude").then(|| cli.to_owned()),
+                            opencode_config,
                         },
                         &identity,
                         CREATE_TAB_TIMEOUT,
@@ -1426,7 +1460,10 @@ impl Herdr {
             Self::Remote(link) => link.spoke_protocol(),
         }
     }
-    pub async fn prepare_run(&self, run: &crate::state::Run) -> Result<Vec<String>, HerdrError> {
+    pub(crate) async fn prepare_run(
+        &self,
+        run: &crate::state::Run,
+    ) -> Result<crate::mcp::LaunchSetup, HerdrError> {
         match self {
             Self::Local(_) => Err(bad("prepare run", "local setup must use the hub")),
             Self::Remote(link) => {
@@ -1446,7 +1483,24 @@ impl Herdr {
                         CALL_TIMEOUT,
                     )
                     .await?;
-                serde_json::from_value(value).map_err(|e| bad("MCP launch arguments", e))
+                if run.cli == "claude" {
+                    serde_json::from_value(value)
+                        .map(|args| crate::mcp::LaunchSetup {
+                            args,
+                            opencode_config: None,
+                        })
+                        .map_err(|e| bad("MCP launch arguments", e))
+                } else {
+                    let setup: crate::mcp::LaunchSetup =
+                        serde_json::from_value(value).map_err(|e| bad("MCP launch setup", e))?;
+                    if (run.cli == "opencode") != setup.opencode_config.is_some() {
+                        return Err(bad(
+                            "MCP launch setup",
+                            "OpenCode configuration does not match the CLI",
+                        ));
+                    }
+                    Ok(setup)
+                }
             }
         }
     }

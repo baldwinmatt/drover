@@ -1066,26 +1066,37 @@ fn command_args(
     run_id: &str,
     token: Option<&str>,
     context: Option<&crate::planning::WorkerContext>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<String>> {
     let socket = socket.to_str().context("MCP socket path is not UTF-8")?;
     let mut args = vec![
-        json!("mcp"),
-        json!("--socket"),
-        json!(socket),
-        json!("--run"),
-        json!(run_id),
+        "mcp".into(),
+        "--socket".into(),
+        socket.into(),
+        "--run".into(),
+        run_id.into(),
     ];
     if let Some(token) = token {
-        args.extend([json!("--spoke-token"), json!(token)]);
+        args.extend(["--spoke-token".into(), token.into()]);
     }
     if let Some(context) = context {
         context.validate(run_id)?;
-        args.extend([
-            json!("--worker-context"),
-            json!(serde_json::to_string(context)?),
-        ]);
+        args.extend(["--worker-context".into(), serde_json::to_string(context)?]);
     }
     Ok(args)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LaunchSetup {
+    pub args: Vec<String>,
+    pub opencode_config: Option<OpenCodeConfig>,
+}
+
+pub(crate) type OpenCodeConfig = serde_json::Map<String, Value>;
+
+pub(crate) fn opencode_env(config: Option<&OpenCodeConfig>) -> Vec<String> {
+    config
+        .map(|config| vec![format!("OPENCODE_CONFIG_CONTENT={}", json!(config))])
+        .unwrap_or_default()
 }
 
 /// Per-invocation configuration. No shared CLI or checkout configuration is edited.
@@ -1096,7 +1107,8 @@ pub fn launch_setup(
     run_id: &str,
     cli: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    launch_setup_with_context(dir, exe, socket, run_id, cli, None)
+    let setup = launch_setup_with_context(dir, exe, socket, run_id, cli, None, None)?;
+    Ok((setup.args, opencode_env(setup.opencode_config.as_ref())))
 }
 
 /// Prepare MCP with immutable dispatch metadata from this run. The initial task stays unchanged.
@@ -1106,12 +1118,24 @@ pub fn launch_setup_for_run(
     socket: &Path,
     run: &crate::state::Run,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let setup = launch_setup_for_run_scoped(dir, exe, socket, run, None)?;
+    Ok((setup.args, opencode_env(setup.opencode_config.as_ref())))
+}
+
+pub(crate) fn launch_setup_for_run_scoped(
+    dir: &Path,
+    exe: &Path,
+    socket: &Path,
+    run: &crate::state::Run,
+    token: Option<&str>,
+) -> Result<LaunchSetup> {
     launch_setup_with_context(
         dir,
         exe,
         socket,
         &run.id,
         &run.cli,
+        token,
         crate::planning::WorkerContext::for_run(run).as_ref(),
     )
 }
@@ -1122,46 +1146,75 @@ fn launch_setup_with_context(
     socket: &Path,
     run_id: &str,
     cli: &str,
+    token: Option<&str>,
     context: Option<&crate::planning::WorkerContext>,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<LaunchSetup> {
+    if cli == "claude" {
+        return Ok(LaunchSetup {
+            args: launch_args_with_context(dir, exe, socket, run_id, token, context)?,
+            opencode_config: None,
+        });
+    }
     let (exe_text, _) = mcp_paths(exe, socket)?;
-    let command_args = json!(command_args(socket, run_id, None, context)?);
+    let args = command_args(socket, run_id, token, context)?;
+    // Keep the spoke capability and worker context out of the Herdr launch
+    // line, tab environment and operation journal. The bridge reads them
+    // from the spoke's private file, just as it does for Claude.
+    let (command, command_args) = if token.is_some() {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{run_id}.sh"));
+        let path_text = path.to_str().context("MCP script path is not UTF-8")?;
+        let command_line = std::iter::once(exe_text)
+            .chain(args.iter().map(String::as_str))
+            .map(crate::cli_auth::quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let staged = path.with_extension(crate::random_hex(8));
+        crate::durable::replace(
+            &path,
+            format!("exec {command_line}\n").as_bytes(),
+            crate::durable::Temp::Exclusive(&staged),
+        )?
+        .require_synced()?;
+        ("/bin/sh", vec![path_text.to_owned()])
+    } else {
+        (exe_text, args)
+    };
     match cli {
-        "claude" => Ok((
-            launch_args_with_context(dir, exe, socket, run_id, None, context)?,
-            vec![],
-        )),
         "codex" => {
             // TOML needs DEL escaped in addition to JSON's usual escapes.
             let quote_for_toml = |value: Value| value.to_string().replace('\x7f', "\\u007f");
             let settings = [
                 format!(
                     "mcp_servers.drover.command={}",
-                    quote_for_toml(json!(exe_text))
+                    quote_for_toml(json!(command))
                 ),
-                format!("mcp_servers.drover.args={}", quote_for_toml(command_args)),
+                format!(
+                    "mcp_servers.drover.args={}",
+                    quote_for_toml(json!(command_args))
+                ),
                 "mcp_servers.drover.tool_timeout_sec=3700".into(),
                 "mcp_servers.drover.default_tools_approval_mode=\"auto\"".into(),
             ];
-            Ok((
-                settings
+            Ok(LaunchSetup {
+                args: settings
                     .into_iter()
                     .flat_map(|s| ["-c".into(), s])
                     .collect(),
-                vec![],
-            ))
+                opencode_config: None,
+            })
         }
         "opencode" => {
-            let mut command = vec![json!(exe)];
-            command.extend(command_args.as_array().unwrap().clone());
+            let mut command = vec![command.to_owned()];
+            command.extend(command_args);
             let config = json!({"mcp":{"servers":{"drover":{
                 "type":"local", "command":command, "protocol":"legacy", "codemode":false,
                 "timeout":{"execution":3700000}
             }}}, "permissions":[{"action":"drover_*", "resource":"*", "effect":"allow"}]});
-            Ok((
-                vec!["--standalone".into()],
-                vec![format!("OPENCODE_CONFIG_CONTENT={config}")],
-            ))
+            Ok(LaunchSetup {
+                args: vec!["--standalone".into()],
+                opencode_config: config.as_object().cloned(),
+            })
         }
         _ => anyhow::bail!("unsupported agent CLI {cli}"),
     }

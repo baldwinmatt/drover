@@ -74,9 +74,6 @@ impl Hub {
             &format!("host {host} is not connected, so nothing was launched"),
         )?;
         let herdr = self.herdr_for(host)?;
-        if host != LOCAL_HOST && cli != "claude" {
-            anyhow::bail!("remote launches currently support Claude Code only");
-        }
         if !Path::new(cwd).is_absolute() {
             anyhow::bail!("working directory must be an absolute path");
         }
@@ -718,6 +715,40 @@ impl Hub {
             Err(e) => return refuse(format!("{e:#}")),
         };
         let remote = matches!(herdr, Herdr::Remote(_));
+        let mut setup = if remote {
+            match herdr.prepare_run(&run).await {
+                Ok(setup) => setup,
+                Err(e) => {
+                    return refuse(format!(
+                        "could not prepare execution-host MCP: {}",
+                        e.message
+                    ))
+                }
+            }
+        } else {
+            match crate::mcp::launch_setup_for_run_scoped(
+                &self.mcp.dir,
+                &self.mcp.exe,
+                &self.mcp.socket,
+                &run,
+                None,
+            ) {
+                Ok(setup) => setup,
+                Err(e) => return refuse(format!("could not prepare MCP configuration: {e:#}")),
+            }
+        };
+        if let Some(model) = run
+            .launch
+            .as_ref()
+            .and_then(|settings| settings.model.as_ref())
+        {
+            if let Some(config) = setup.opencode_config.as_mut() {
+                // The OpenCode TUI reads its model from the per-tab config.
+                config.insert("model".into(), serde_json::json!(model));
+            } else if run.cli != "opencode" {
+                setup.args.extend(["--model".into(), model.clone()]);
+            }
+        }
         let (workspace, grouping_note) = match self.workspace_placement(&run, &herdr).await {
             Placement::Workspace(id) => (id, String::new()),
             Placement::Refused(reason) => return refuse(reason),
@@ -735,44 +766,7 @@ impl Hub {
                 )
             }
         };
-        let (mut agent_args, mut env) = if remote {
-            match herdr.prepare_run(&run).await {
-                Ok(args) => (args, Vec::new()),
-                Err(e) => {
-                    return refuse(format!(
-                        "could not prepare execution-host MCP: {}",
-                        e.message
-                    ))
-                }
-            }
-        } else {
-            match crate::mcp::launch_setup_for_run(
-                &self.mcp.dir,
-                &self.mcp.exe,
-                &self.mcp.socket,
-                &run,
-            ) {
-                Ok(setup) => setup,
-                Err(e) => return refuse(format!("could not prepare MCP configuration: {e:#}")),
-            }
-        };
-        if let Some(settings) = &run.launch {
-            if let Some(model) = &settings.model {
-                if run.cli == "opencode" {
-                    // This TUI has no --model flag. Its per-tab config supplies the default.
-                    for entry in &mut env {
-                        if let Some(raw) = entry.strip_prefix("OPENCODE_CONFIG_CONTENT=") {
-                            let mut config: serde_json::Value =
-                                serde_json::from_str(raw).expect("our generated MCP config");
-                            config["model"] = serde_json::json!(model);
-                            *entry = format!("OPENCODE_CONFIG_CONTENT={config}");
-                        }
-                    }
-                } else {
-                    agent_args.extend(["--model".into(), model.clone()]);
-                }
-            }
-        }
+        let agent_args = setup.args;
         // Nothing reaches Herdr for a command its terminal would refuse.
         let line = crate::herdr::launch_line_len(&run.cli, &agent_args);
         if line > crate::herdr::LAUNCH_LINE_BUDGET {
@@ -851,7 +845,8 @@ impl Hub {
                 &workspace,
                 &run.cwd,
                 &label,
-                &env,
+                &run.cli,
+                setup.opencode_config,
             )
             .await
         {

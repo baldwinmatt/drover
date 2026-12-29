@@ -4,7 +4,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[test]
-fn web_doctor_uses_the_existing_remote_spoke_route_and_claude_only_context() {
+fn web_doctor_uses_the_existing_remote_spoke_route_and_checks_all_supported_clis() {
     let dir = tempfile::tempdir().unwrap();
     let spoke = start_spoke(&dir.path().join("spoke"), &[]);
     let state = dir.path().join("hub");
@@ -46,10 +46,14 @@ fn web_doctor_uses_the_existing_remote_spoke_route_and_claude_only_context() {
             assert!(remedy.starts_with("ssh 'fakehost'"), "{row}");
         }
     }
-    assert!(checks.iter().any(|row| row["check"] == "claude version"));
-    assert!(!checks
-        .iter()
-        .any(|row| row["check"] == "codex version" || row["check"] == "opencode version"));
+    for cli in ["claude", "codex", "opencode"] {
+        assert!(checks
+            .iter()
+            .any(|row| row["check"] == format!("{cli} version")));
+        assert!(checks
+            .iter()
+            .any(|row| row["check"] == format!("{cli} authentication")));
+    }
     assert!(checks
         .iter()
         .any(|row| row["check"] == "SSH spoke connection"));

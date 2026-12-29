@@ -12,7 +12,7 @@ If the browser loses the response, it blocks another confirmation and offers **C
 
 ## Host and model
 
-Host choice follows launch override, workflow preference, then project default. An absent choice, missing checkout or unavailable host gives an error. The local host supports the installed CLI adapters; registered connected spokes currently execute Claude Code workflows. Remote checkout validation happens on the spoke. It never silently substitutes another host.
+Host choice follows launch override, workflow preference, then project default. An absent choice, missing checkout or unavailable host gives an error. The local host supports the installed CLI adapters; registered connected spokes execute Claude Code, Codex and OpenCode workflows (the latter two require `managed-codex-opencode` in the spoke’s Hello). Remote checkout validation happens on the spoke. It never silently substitutes another host.
 
 ## What a run retains
 
