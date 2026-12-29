@@ -821,8 +821,11 @@ fn saved_answer_wakes_only_verified_idle_session_once_and_survives_restart() {
 }
 
 #[test]
-fn unsupported_startup_native_request_offers_only_the_verified_pane() {
+fn unsupported_startup_native_request_is_answerable_from_the_pane_view() {
     let dir = tempfile::tempdir().unwrap();
+    let screen = dir.path().join("screen");
+    std::fs::write(&screen, "Trust this folder?").unwrap();
+    let log = dir.path().join("herdr.log");
     let panes = dir.path().join("panes");
     write_pane_snapshot(&panes,serde_json::json!({"panes":[{"pane_id":"w1:p9","terminal_id":"term_new","workspace_id":"w1","agent":"codex","agent_status":"blocked"}]}).to_string()).unwrap();
     let h = start_with(
@@ -831,6 +834,9 @@ fn unsupported_startup_native_request_offers_only_the_verified_pane() {
         &[
             ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
             ("FAKE_HERDR_NOT_READY", "1"),
+            ("FAKE_HERDR_CLI", "codex"),
+            ("FAKE_HERDR_SCREEN", screen.to_str().unwrap()),
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
         ],
     );
     let cookie = login(&h);
@@ -853,6 +859,18 @@ fn unsupported_startup_native_request_offers_only_the_verified_pane() {
     assert_eq!(r["native_blocked"], true);
     assert_eq!(r["verification"]["controls"], serde_json::json!(["focus"]));
     assert!(r["trust_request_id"].is_null());
+
+    let read = get(&h, &cookie, &format!("/api/runs/{id}/screen"));
+    assert_eq!(read["screen"], "Trust this folder?");
+    let (status, _) = post(
+        &h,
+        &cookie,
+        &format!("/api/runs/{id}/input"),
+        &serde_json::json!({"identity":read["identity"],"text":"","keys":["enter"]}).to_string(),
+    );
+    assert_eq!(status, 200);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("demo agent send-keys w1:p9 enter"), "{calls}");
 }
 
 #[test]
