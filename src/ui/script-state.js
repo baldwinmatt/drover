@@ -16,7 +16,7 @@ try{localStorage.removeItem('drover.cwd');}catch{}
 const dk=el=>el.dataset.scope?el.dataset.scope+'|'+el.dataset.key:el.dataset.key;
 const directHostKey=w=>'direct:'+w.id+'|host',directHost=w=>valueOf(directHostKey(w),'')||proj(w.project_id)?.default_host||D.settings?.effective.defaults.host||'local';
 // A launch or control reply carries a run without the summary's derived fields, so a detail alone cannot be rendered.
-const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => {const summary=D.runs.find(r=>r.id===id), detail=runDetails.get(id);return summary && {...detail,...summary};};
+const proj = (id) => D.projects.find(p => p.id === id), wsOf = (id) => D.workstreams.find(w => w.id === id), runOf = (id) => {const summary=D.runs.find(r=>r.id===id), detail=runDetails.get(id);return summary && (detail ? {...detail,...summary} : summary);};
 function fetchLinkedSummary(id) {
   // Polling re-asks for every linked run outside the loaded pages; answer from a short cache.
   const cached=linkedSummaryCache.get(id);

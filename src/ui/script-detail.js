@@ -208,9 +208,10 @@ function sourceCrumb(r) {
 function targetLabel(t) { return t ? `${t.backend} · session ${t.session} · socket ${t.socket ?? 'session endpoint'} · machine ${t.machine ?? 'local to execution host'}${t.backend === 'core' ? ' · unsupported in 0.1.1' : ''}` : 'Unverified target; controls unavailable'; }
 function updateRunDetails(id) {
   const section=document.querySelector(`[data-run-details="${CSS.escape(id)}"]`);
-  if(!section||!runOf(id)){render();return;}
+  const run=runOf(id);
+  if(!section||!run){render();return;}
   if(pointerRenderHeld){deferredRender=true;return;}
-  section.innerHTML=savedRunDetails(runOf(id));
+  section.innerHTML=savedRunDetails(run);
 }
 function savedRunDetails(r) {
   r=runOf(r.id) ?? r;
