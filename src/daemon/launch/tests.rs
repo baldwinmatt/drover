@@ -165,7 +165,29 @@ async fn first_prompt_recovery_coalesces_tasks_and_releases_admission() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_codex_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls_idle() {
+async fn a_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls_idle() {
+    assert_task_waits_for_the_input_line(
+        "codex",
+        "Welcome to Codex\n> 1. Sign in with ChatGPT\n  Press enter to continue\n",
+        "  Finish signing in via your browser\n",
+        "› Ask Codex to do anything\n  ? for shortcuts\n",
+    )
+    .await;
+    assert_task_waits_for_the_input_line(
+        "claude",
+        " Select login method:\n ❯ 1. Claude account with subscription\n",
+        " Security notes:\n Press Enter to continue\n",
+        "───\n❯\u{a0}Try \"fix lint errors\"\n───\n",
+    )
+    .await;
+}
+
+async fn assert_task_waits_for_the_input_line(
+    cli: &str,
+    sign_in: &str,
+    browser: &str,
+    ready: &str,
+) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("herdr");
@@ -173,22 +195,18 @@ async fn a_codex_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls
     let calls = dir.path().join("calls");
     std::fs::write(&script, format!(r#"#!/bin/sh
 case "$3 $4" in
-'api snapshot') printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"codex","agent_status":"idle"}}]}}' ;;
+'api snapshot') printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"{cli}","agent_status":"idle"}}]}}' ;;
 'agent read') echo read >> '{calls}'; cat '{screen}' ;;
 *) echo "$4" >> '{calls}'; echo '{{"result":{{}}}}' ;;
 esac
-"#, calls = calls.display(), screen = screen.display())).unwrap();
+"#, calls = calls.display(), screen = screen.display(), cli = cli)).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        &screen,
-        "Welcome to Codex\n> 1. Sign in with ChatGPT\n  Press enter to continue\n",
-    )
-    .unwrap();
+    std::fs::write(&screen, sign_in).unwrap();
     let mut h = hub(dir.path());
     Arc::get_mut(&mut h).unwrap().herdr = HerdrClient::fixture_script(&script, "none");
     let id = unsent_workflow(&h);
     h.set(&id, |r| {
-        r.cli = "codex".into();
+        r.cli = cli.into();
         r.pane_id = Some("w1:p9".into());
         r.terminal_id = Some("term".into());
     });
@@ -199,7 +217,7 @@ esac
     assert!(run.launch_prompt_outcome.is_none());
     assert!(run.detail.starts_with("Workflow prompt was not sent:"));
     assert!(
-        run.detail.ends_with(&no_input_line("codex")),
+        run.detail.ends_with(&input_line_hint(cli)),
         "{}",
         run.detail
     );
@@ -211,7 +229,7 @@ esac
     h.submit_workflow_prompt_before(&id, tokio::time::Instant::now())
         .await;
     assert!(h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none());
-    std::fs::write(&screen, "  Finish signing in via your browser\n").unwrap();
+    std::fs::write(&screen, browser).unwrap();
 
     let worker = h.clone();
     let worker_id = id.clone();
@@ -232,14 +250,25 @@ esac
     .unwrap();
     let waiting = h.recorded_run(&id).unwrap();
     assert!(waiting.launch_prompt_outcome.is_none());
-    assert_eq!(waiting.detail, waiting_for_input_line("codex"));
-    std::fs::write(&screen, "› Ask Codex to do anything\n  ? for shortcuts\n").unwrap();
+    assert_eq!(waiting.detail, waiting_for_input_line(cli));
+    std::fs::write(&screen, ready).unwrap();
     task.await.unwrap();
     let sent = h.recorded_run(&id).unwrap();
     assert_eq!(sent.launch_prompt_outcome, Some(InputOutcome::Submitted));
     assert!(!sent.detail.contains("sign-in"), "{}", sent.detail);
     let calls = std::fs::read_to_string(&calls).unwrap();
     assert_eq!(calls.lines().filter(|line| *line != "read").count(), 1);
+
+    // A run that ends during the wait must stop saying it will send.
+    let ended = unsent_workflow(&h);
+    h.set(&ended, |r| {
+        r.cli = cli.into();
+        r.exited_ms = Some(1);
+        r.detail = waiting_for_input_line(cli);
+    });
+    h.submit_workflow_prompt_before(&ended, tokio::time::Instant::now())
+        .await;
+    assert!(!h.recorded_run(&ended).unwrap().detail.contains("sign-in"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -259,7 +288,7 @@ if [ "$3 $4" = 'api snapshot' ]; then
  while [ ! -f '{}' ]; do sleep 0.01; done
  printf '%s\n' '{{"panes":[{{"pane_id":"w1:p9","terminal_id":"term","workspace_id":"w1","agent":"claude","agent_session":"recorded","agent_status":"idle"}}]}}'
 elif [ "$3 $4" = 'agent read' ]; then
- printf '───\n❯\n'
+ printf '───\n❯\n───\n'
 else
  printf '%s\n' "$3 $4" >> '{}'
  touch '{}'

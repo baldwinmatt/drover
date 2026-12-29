@@ -15,7 +15,7 @@ pub(super) struct LaunchSelection<'a> {
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Added to the first-prompt timeout when the screen is what withheld it.
-fn no_input_line(cli: &str) -> String {
+fn input_line_hint(cli: &str) -> String {
     format!(
         " Drover did not see {}'s input line; open the pane to check for a sign-in or first-run screen.",
         cli_label(cli)
@@ -26,8 +26,9 @@ fn no_input_line(cli: &str) -> String {
 /// prefix so that recording the send replaces it.
 fn waiting_for_input_line(cli: &str) -> String {
     format!(
-        "Workflow prompt was not sent: waiting at what may be a sign-in or first-run screen. Open the pane to check; Drover sends the task if {}'s input line shows within a minute.",
-        cli_label(cli)
+        "Workflow prompt was not sent: waiting at what may be a sign-in or first-run screen. Open the pane to check; Drover sends the task if {}'s input line shows within {} seconds.",
+        cli_label(cli),
+        READY_TIMEOUT.as_secs()
     )
 }
 
@@ -608,7 +609,7 @@ impl Hub {
     async fn submit_workflow_prompt_before(&self, id: &str, deadline: tokio::time::Instant) {
         loop {
             // Whether this pass's screen check is what withheld the task.
-            let mut composer_missing = false;
+            let mut input_line_missing = false;
             let local = self
                 .recorded_run(id)
                 .is_ok_and(|run| run.host == LOCAL_HOST);
@@ -632,6 +633,12 @@ impl Hub {
                 || run.status != RunStatus::Running
                 || run.launch_prompt_outcome.is_some()
             {
+                // Nothing waits for the screen any more.
+                if run.detail == waiting_for_input_line(&run.cli) {
+                    self.set(id, |r| {
+                        r.detail = "Workflow prompt was not sent: the run ended while waiting for the input line.".into()
+                    });
+                }
                 return;
             }
             if let Err(error) =
@@ -664,18 +671,16 @@ impl Hub {
                         let idle = matches!(pane.agent_status.as_deref(), Some("idle" | "done"));
                         if let Some(shows_input_line) = input_line_check(&run.cli).filter(|_| idle)
                         {
-                            composer_missing = !endpoint
+                            input_line_missing = !endpoint
                                 .read_agent(&pane.pane_id)
                                 .await
                                 .is_ok_and(|screen| shows_input_line(&screen));
-                        }
-                        if composer_missing {
                             let waiting = waiting_for_input_line(&run.cli);
-                            if run.detail != waiting {
+                            if input_line_missing && run.detail != waiting {
                                 self.set(id, |r| r.detail = waiting);
                             }
                         }
-                        if idle && !composer_missing {
+                        if idle && !input_line_missing {
                             let timeout_detail = self.first_prompt_timeout_detail(&run);
                             let intent = {
                                 let mut store = self.store.lock().unwrap();
@@ -719,8 +724,8 @@ impl Hub {
             drop(_guard);
             if tokio::time::Instant::now() >= deadline {
                 let mut detail = self.first_prompt_timeout_detail(&run);
-                if composer_missing {
-                    detail.push_str(&no_input_line(&run.cli));
+                if input_line_missing {
+                    detail.push_str(&input_line_hint(&run.cli));
                 }
                 self.set(id, |r| {
                     if r.launch_prompt_outcome.is_none() {
@@ -730,7 +735,7 @@ impl Hub {
                 return;
             }
             // A missing input line usually waits on the owner, so look less often.
-            let pause_ms = if composer_missing { 1000 } else { 250 };
+            let pause_ms = if input_line_missing { 1000 } else { 250 };
             tokio::time::sleep(Duration::from_millis(pause_ms)).await;
         }
     }

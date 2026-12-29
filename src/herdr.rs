@@ -679,16 +679,20 @@ pub fn input_line_check(cli: &str) -> Option<fn(&str) -> bool> {
 /// its first-run and sign-in screens as `idle` or `done`, so an unrecognised
 /// screen counts as not ready.
 ///
-/// The input line is `❯` and a no-break space (trimmed away when empty) under a
-/// rule; menus and earlier messages follow `❯` with an ordinary space.
+/// The input line is `❯` and a no-break space (trimmed away when empty) between
+/// two rules; menus and earlier messages follow `❯` with an ordinary space.
 pub fn shows_claude_composer(screen: &str) -> bool {
     let lines: Vec<_> = screen
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    lines[lines.len().saturating_sub(CLAUDE_COMPOSER_TAIL)..]
-        .windows(2)
-        .any(|pair| pair[0].starts_with("──") && (pair[1] == "❯" || pair[1].starts_with("❯\u{a0}")))
+    let tail = &lines[lines.len().saturating_sub(CLAUDE_COMPOSER_TAIL)..];
+    let is_rule = |line: &&str| line.starts_with("──");
+    tail.windows(2).enumerate().any(|(above, pair)| {
+        is_rule(&pair[0])
+            && (pair[1] == "❯" || pair[1].starts_with("❯\u{a0}"))
+            && tail[above + 2..].iter().any(is_rule)
+    })
 }
 
 /// Non-blank lines from the bottom that hold Claude Code's input line: the rules
@@ -1519,7 +1523,10 @@ exit 1
         }
         // A message already sent, and a shell prompt, sit under no rule or use an
         // ordinary space.
-        assert!(!shows_claude_composer(&format!("{rule}\n❯ Say hello\n")));
+        assert!(!shows_claude_composer(&format!(
+            "{rule}\n❯ Say hello\n{rule}\n"
+        )));
+        assert!(!shows_claude_composer(&format!("{rule}\n❯\n  label\n")));
         assert!(!shows_claude_composer("~/project\n❯\n"));
     }
 
