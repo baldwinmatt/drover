@@ -135,6 +135,9 @@ impl HerdrClient {
     pub(crate) fn fixture_script(path: &std::path::Path, session: &str) -> Self {
         let mut client = Self::new(path.to_str().unwrap(), session);
         client.run_fixture_via_shell = true;
+        // A loaded machine can stall a fake past the real command deadline,
+        // which callers rightly report as an unanswered or uncertain command.
+        client.timeout = Duration::from_secs(60);
         client
     }
 
