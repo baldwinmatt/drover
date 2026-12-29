@@ -196,7 +196,7 @@ PYCLOSE
     printf 'Quick safety check: Is this a project you created?\n\n ❯ No, exit\n   Yes, I trust this folder\n'
   else
     # Claude Code's and Codex's input lines, so a launch of either finds its own.
-    printf '  ┃\n  ╹▀\n› Ask Codex to do anything\n───\n❯\302\240\n───\n'
+    printf '  ┃\n  ┃\n  ╹▀\n› Ask Codex to do anything\n───\n❯\302\240\n───\n'
   fi
 ;;
 "agent start")
