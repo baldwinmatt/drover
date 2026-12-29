@@ -678,15 +678,65 @@ fn bottom_lines(screen: &str, count: usize) -> Vec<&str> {
     lines
 }
 
-/// The check that `cli`'s input line is on screen, for the CLIs whose first-run
-/// and sign-in screens Herdr reports as ready. `None` leaves readiness to Herdr.
+/// The check that `cli`'s input line is on screen, for the CLIs that Herdr
+/// reports as ready before it is. `None` leaves readiness to Herdr.
 pub fn input_line_check(cli: &str) -> Option<fn(&str) -> bool> {
     match cli {
         "claude" => Some(shows_claude_composer),
         "codex" => Some(shows_codex_composer),
+        "opencode" => Some(shows_opencode_composer),
         _ => None,
     }
 }
+
+/// The check that `cli` has lost its server, for the CLIs that then keep typed
+/// text on the input line, unsent, while Herdr reports them as ready.
+pub fn reconnecting_check(cli: &str) -> Option<fn(&str) -> bool> {
+    match cli {
+        "codex" => Some(shows_codex_reconnecting),
+        _ => None,
+    }
+}
+
+/// Whether typing into `cli` must wait because it may have lost its server.
+/// `read` reads the pane's screen and runs only for a CLI that can be in that
+/// state; a screen that cannot be read does not rule it out.
+pub async fn input_would_stall(
+    cli: &str,
+    read: impl std::future::Future<Output = Result<String, HerdrError>>,
+) -> bool {
+    let Some(reconnecting) = reconnecting_check(cli) else {
+        return false;
+    };
+    !read.await.is_ok_and(|screen| !reconnecting(&screen))
+}
+
+/// Codex 0.180.0 shows a status line on the rule above its input line while its
+/// app server is gone, and swaps the footer's shortcut hint for `⌃c quit`. Both
+/// must be present, so a reply that quotes the status line does not count.
+fn shows_codex_reconnecting(screen: &str) -> bool {
+    let lines = bottom_lines(screen, usize::MAX);
+    let quit_footer = lines
+        .last()
+        .is_some_and(|line| line.trim_start().starts_with("⌃c quit"));
+    quit_footer
+        && lines.windows(2).any(|pair| {
+            pair[0].starts_with("• Reconnecting to server…") && pair[1].starts_with("──")
+        })
+}
+
+/// True when OpenCode's input box is at the bottom of `screen`: a `┃` side
+/// closed by a `╹▀` edge. Herdr reports OpenCode as `idle` while it is still
+/// starting its server and has drawn no input box.
+fn shows_opencode_composer(screen: &str) -> bool {
+    bottom_lines(screen, OPENCODE_COMPOSER_TAIL)
+        .windows(2)
+        .any(|pair| pair[0].trim_start().starts_with('┃') && pair[1].trim_start().starts_with("╹▀"))
+}
+
+/// Non-blank lines from the bottom that hold OpenCode's input box edge: the
+/// hints and version below it.
+const OPENCODE_COMPOSER_TAIL: usize = 8;
 
 /// True when Claude Code's input line is at the bottom of `screen`. Herdr reports
 /// its first-run and sign-in screens as `idle` or `done`, so an unrecognised
@@ -1503,6 +1553,42 @@ exit 1
         // An input line that has scrolled away is not the current screen.
         let scrolled = format!("{ready}{}", "output\n".repeat(CODEX_COMPOSER_TAIL));
         assert!(!shows_codex_composer(&scrolled));
+    }
+
+    #[test]
+    fn codex_is_reconnecting_only_with_its_status_line_and_quit_footer() {
+        let rule = "─".repeat(20);
+        let screen = |status: &str, input: &str, footer: &str| {
+            format!("{status}\n{rule}\n› {input}\n{rule}\n  model · /work\n  {footer}\n\n")
+        };
+        let status = "• Reconnecting to server… (1m 08s)";
+        for input in ["Ask Codex to do anything", "one\n  two"] {
+            assert!(shows_codex_reconnecting(&screen(status, input, "⌃c quit")));
+        }
+        let ready = "← for agents · ? for shortcuts";
+        // A reply that ends by quoting the status line.
+        assert!(!shows_codex_reconnecting(&screen(status, "Ask", ready)));
+        assert!(!shows_codex_reconnecting(&screen("• Done", "Ask", ready)));
+        assert!(!shows_codex_reconnecting(&screen(
+            "• Done",
+            "Ask",
+            "⌃c quit"
+        )));
+    }
+
+    #[test]
+    fn only_opencode_s_input_box_counts_as_ready_for_a_task() {
+        let ready = "  ┃\n  ┃  Ask anything…\n  ┃\n  ┃  Build · model\n  ╹▀▀▀▀▀▀\n  /work  ctrl+p commands\n\n  2.4.2\n";
+        assert!(shows_opencode_composer(ready));
+        for not_ready in [
+            "",
+            "~/work % opencode\nStarting background server...\n",
+            "Error: Server process exited with code 1\n~/work %\n",
+        ] {
+            assert!(!shows_opencode_composer(not_ready), "{not_ready}");
+        }
+        let scrolled = format!("{ready}{}", "output\n".repeat(OPENCODE_COMPOSER_TAIL));
+        assert!(!shows_opencode_composer(&scrolled));
     }
 
     #[test]

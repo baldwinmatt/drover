@@ -180,6 +180,13 @@ async fn a_task_waits_for_the_input_line_past_a_sign_in_screen_herdr_calls_idle(
         "───\n❯\u{a0}Try \"fix lint errors\"\n───\n",
     )
     .await;
+    assert_task_waits_for_the_input_line(
+        "opencode",
+        "~/work % opencode\nStarting background server...\n",
+        "Error: Server process exited with code 1\n",
+        "  ┃  Ask anything…\n  ╹▀▀▀▀\n",
+    )
+    .await;
 }
 
 async fn assert_task_waits_for_the_input_line(
@@ -217,7 +224,8 @@ esac
     assert!(run.launch_prompt_outcome.is_none());
     assert!(run.detail.starts_with("Workflow prompt was not sent:"));
     assert!(
-        run.detail.ends_with(&input_line_hint(cli)),
+        run.detail
+            .ends_with(&ScreenHold::NoInputLine.timeout_hint(cli)),
         "{}",
         run.detail
     );
@@ -230,6 +238,7 @@ esac
         .await;
     assert!(h.recorded_run(&id).unwrap().launch_prompt_outcome.is_none());
     std::fs::write(&screen, browser).unwrap();
+    h.set(&id, |r| r.detail.clear());
 
     let worker = h.clone();
     let worker_id = id.clone();
@@ -250,7 +259,12 @@ esac
     .unwrap();
     let waiting = h.recorded_run(&id).unwrap();
     assert!(waiting.launch_prompt_outcome.is_none());
-    assert_eq!(waiting.detail, waiting_for_input_line(cli));
+    assert!(!waiting.detail.contains("sign-in"), "{}", waiting.detail);
+    let shown = h.view(waiting, &h.host_panes(LOCAL_HOST).await).await;
+    assert_eq!(
+        shown.run.detail,
+        ScreenHold::NoInputLine.waiting_detail(cli)
+    );
     std::fs::write(&screen, ready).unwrap();
     task.await.unwrap();
     let sent = h.recorded_run(&id).unwrap();
@@ -259,16 +273,7 @@ esac
     let calls = std::fs::read_to_string(&calls).unwrap();
     assert_eq!(calls.lines().filter(|line| *line != "read").count(), 1);
 
-    // A run that ends during the wait must stop saying it will send.
-    let ended = unsent_workflow(&h);
-    h.set(&ended, |r| {
-        r.cli = cli.into();
-        r.exited_ms = Some(1);
-        r.detail = waiting_for_input_line(cli);
-    });
-    h.submit_workflow_prompt_before(&ended, tokio::time::Instant::now())
-        .await;
-    assert!(!h.recorded_run(&ended).unwrap().detail.contains("sign-in"));
+    assert!(h.screen_holds.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]

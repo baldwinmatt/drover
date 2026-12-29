@@ -3,8 +3,8 @@
 
 use crate::herdr::NewTab;
 use crate::herdr::{
-    input_line_check, is_repository_trust_dialog, is_trust_dialog, trust_keys, HerdrClient,
-    HerdrError, HerdrTarget, Pane,
+    input_line_check, input_would_stall, is_repository_trust_dialog, is_trust_dialog,
+    reconnecting_check, trust_keys, HerdrClient, HerdrError, HerdrTarget, Pane,
 };
 use crate::host::{Herdr, HostState, Link};
 use crate::spoke::{tab_from, Outcome};
@@ -135,6 +135,8 @@ struct Hub {
     local_map_reads: Arc<Mutex<HashSet<String>>>,
     active_waits: Mutex<HashMap<String, usize>>,
     resuming_prompts: Mutex<HashSet<String>>,
+    /// Runs whose task prompt the pane's screen is withholding right now.
+    screen_holds: Mutex<HashMap<String, launch::ScreenHold>>,
     /// Questions whose failed wake claim has been logged in this process.
     wake_claim_failures_logged: Mutex<HashSet<String>>,
     history_reader: Arc<tokio::sync::Mutex<crate::history::Reader>>,

@@ -1419,6 +1419,10 @@ impl RemoteMcp {
             if !matches!(live.agent_status.as_deref(), Some("idle" | "done")) {
                 continue;
             }
+            if crate::herdr::input_would_stall(&run.cli, self.herdr.read_agent(&live.pane_id)).await
+            {
+                continue;
+            }
             // The claim is the at-most-once guard for typing into the pane. Only
             // type when the claim is confirmed durable: a landed-but-unsynced
             // rename may be lost in a crash, and the same answer would then be

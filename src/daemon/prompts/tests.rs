@@ -410,6 +410,65 @@ async fn an_unknown_owner_prompt_blocks_saved_answer_wakes() {
     );
 }
 
+/// An idle Codex run whose pane shows what `codex_screen` last wrote.
+fn codex_rig() -> PromptRig {
+    let rig = PromptRig::new("idle");
+    rig.hub.set(&rig.run, |r| r.cli = "codex".into());
+    let bin = rig.dir.path().join("herdr");
+    let script = std::fs::read_to_string(&bin).unwrap();
+    std::fs::write(&bin, script.replace("claude", "codex")).unwrap();
+    rig
+}
+
+fn codex_screen(rig: &PromptRig, reconnecting: bool) {
+    let (status, footer) = if reconnecting {
+        ("• Reconnecting to server… (4s)", "⌃c quit")
+    } else {
+        ("• Done", "? for shortcuts")
+    };
+    std::fs::write(
+        rig.dir.path().join("screen"),
+        format!("{status}\n───\n› Ask Codex to do anything\n───\n  {footer}\n"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_prompt_waits_while_codex_reconnects_to_its_server() {
+    let rig = codex_rig();
+    codex_screen(&rig, true);
+    let held = rig.send("req-1", "next").await.unwrap();
+    assert_eq!(held[0].state, DeliveryState::Queued);
+    assert_eq!(held[0].detail, RECONNECTING_WAIT);
+    assert!(rig.sends().is_empty());
+
+    codex_screen(&rig, false);
+    rig.hub.deliver_owner_prompts().await;
+    assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+    assert_eq!(rig.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn a_saved_answer_wake_waits_while_codex_reconnects_to_its_server() {
+    let rig = codex_rig();
+    codex_screen(&rig, true);
+    {
+        let mut store = rig.hub.store.lock().unwrap();
+        let q = store.ask_question(&rig.run, "Which?", &[]).unwrap();
+        store.answer_question(&q.id, "A").unwrap();
+        store.data.questions[0].answered_ms = Some(1);
+    }
+    rig.hub.wake_saved_answers().await;
+    assert!(rig.sends().is_empty());
+    assert!(rig.hub.store.lock().unwrap().data.questions[0]
+        .wake_outcome
+        .is_none());
+
+    codex_screen(&rig, false);
+    rig.hub.wake_saved_answers().await;
+    assert_eq!(rig.sends().len(), 1);
+}
+
 #[tokio::test]
 async fn a_delivered_prompt_is_not_expired_while_a_control_suppresses_wakes() {
     use crate::run_controls::{Action, Attempt, Identity, Outcome};
