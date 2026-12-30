@@ -19,7 +19,7 @@ const port=await new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1'
 const evidence=process.env.DROVER_EVIDENCE_DIR;if(evidence)mkdirSync(evidence,{recursive:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const targets={normal:['w1:p1','term_a'],adopted:['w1:p1','term_a'],lost:['w1:p2','term_lost'],delayed:['w1:p2','term_lost'],approval:['w1:p3','term_approval'],exec:['w1:p4','term_exec'],natural:['w1:p5','term_natural'],lost_interrupt:['w1:p6','term_interrupt'],unverified:['w1:p7','term_unverified']};
-const snapshot=(status='idle',terminal,only,conversation='sess-1')=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>({pane_id,terminal_id:(!only||pane_id===only?terminal:undefined)??recorded,agent:'codex',agent_session:(!only||pane_id===only)?conversation:'sess-1',agent_status:status}))}));snapshot();
+const snapshot=(status='idle',terminal,only,conversation)=>writeFileSync(panes,JSON.stringify({panes:Object.values(targets).filter((t,i,all)=>all.findIndex(x=>x[0]===t[0])===i).map(([pane_id,recorded])=>{const changed=!only||pane_id===only;return {pane_id,terminal_id:(changed?terminal:undefined)??recorded,agent:'codex',agent_session:(changed?conversation:undefined)??'sess-1',agent_status:status};})}));snapshot();
 const setPane=pane=>{const live=JSON.parse(readFileSync(panes,'utf8'));live.panes=live.panes.filter(p=>p.pane_id!==pane.pane_id);live.panes.push(pane);writeFileSync(panes,JSON.stringify(live));};
 const runs=Object.keys(targets).map((id,i)=>({id,workstream_id:'w',cli:'codex',cwd:dir,status:'running',detail:'Fixture '+id,herdr_session:'demo',pane_id:targets[id][0],terminal_id:targets[id][1],agent_session:'sess-1',created_ms:i+1,adopted:id==='adopted',source_request_id:'preserved-claim-'+id}));
 writeFileSync(stateFile(state),JSON.stringify({projects:[{id:'p',name:'Controls'}],workstreams:[{id:'w',project_id:'p',name:'Controls demo'}],runs}));
@@ -111,7 +111,7 @@ try {
  const calls=()=>readFileSync(log,'utf8').split('\n').filter(x=>/agent (prompt|send-keys)/.test(x));assert.equal(calls().length,1);
  assert((await send('normal','interrupt-once','interrupt',view.identity)).ok);assert.equal(calls().length,1,'duplicate never repeats');
  assert(!(await send('normal','interrupt-once','exit',view.identity)).ok,'immutable action');
- view=(await controls('normal')).controls;snapshot('idle','term_reused');assert(!(await send('normal','replaced','exit',view.identity)).ok);assert.equal(calls().length,1,'replacement never receives input');snapshot();
+ view=(await controls('normal')).controls;snapshot('idle','term_reused','w1:p1','sess-reused');assert(!(await send('normal','replaced','exit',view.identity)).ok);assert.equal(calls().length,1,'replacement never receives input');snapshot();
  const q=await rpc({op:'ask_question',run_id:'normal',text:'Owner choice remains?',choices:[]});assert(q.ok);
  writeFileSync(hold,'1');await navigate('run:normal');await page.waitForSelector('[data-control-run="normal"][data-action="exit"]:not(:disabled)');await click('[data-control-run="normal"][data-action="exit"]');
  await page.waitForFunction(()=>controlViews.get('normal')?.attempts.some(a=>a.action==='exit'&&a.outcome==='submitted'));rmSync(hold);setPane({pane_id:'w1:p1',terminal_id:'term_a',agent_status:'unknown'});await page.waitForSelector('[data-control-action="exit"][data-control-outcome="confirmed"]');assert.match(dialogs.at(-1),/waits up to 30 seconds for a verified exit, then closes its pane and archives/);await page.waitForSelector('[data-exit-closure="closed"]');assert.match(await page.$eval('[data-exit-closure]',e=>e.innerText),/Pane closed after a verified Exit.*Not archived: .*questions/);assert.match(readFileSync(log,'utf8'),/pane close w1:p1/);for(let i=0;i<100;i++){if((await controls('normal')).controls.exited_ms)break;await pause(50);}
@@ -139,7 +139,8 @@ try {
  // verified continuing idle conversation or a record-only owner dismissal.
  snapshot('blocked');await api('/runs/approval/summary/v1');assert(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending);
  snapshot('idle');await api('/runs/approval/summary/v1');assert(!JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'verified continuing idle clears resolved approval');
- snapshot('blocked');await controls('approval');// Another conversation too: the same one under a new terminal is a restored terminal, which the monitor follows.
+ snapshot('blocked');await controls('approval');
+ // Another conversation too: the same one under a new terminal is a restored terminal, which the monitor follows.
  snapshot('idle','term_replaced','w1:p3','sess-replaced');view=(await controls('approval')).controls;assert(!view.exited_ms);assert(JSON.parse(readFileSync(stateFile(state),'utf8')).runs.find(r=>r.id==='approval').native_approval_pending,'unknown identity cannot clear marker');
  setPane({pane_id:'w1:p3',terminal_id:'term_approval',agent_status:'unknown'});view=(await exitedControls('approval')).controls;assert(view.exited_ms);assert(view.exited_approval_pending);assert(!(await api('/runs/approval/archive',{anyway:true})).ok);
  assert(!(await api('/runs/approval/exited-approval/dismiss',{expected_exited_ms:view.exited_ms+1})).ok,'dismissal bound to exited observation');
