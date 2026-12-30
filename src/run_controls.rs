@@ -685,6 +685,21 @@ fn extras_reason(cli: &str, action: Action, extras: &[String]) -> String {
     )
 }
 
+const INTERRUPT_UNMEASURED: &str =
+    "Interrupt is enabled for Claude Code and Codex only; open the pane";
+
+/// What Interrupt sends to `cli`, for the CLIs it was measured on. OpenCode's
+/// is left out: its MCP server has no terminal, so no process proof exists.
+fn interrupt_method(cli: &str) -> Option<&'static str> {
+    match cli {
+        "claude" => Some(
+            "Send Escape to interrupt the current turn, then Ctrl+C if Claude Code puts the prompt back in its input box",
+        ),
+        "codex" => Some("Send Escape to interrupt the current turn"),
+        _ => None,
+    }
+}
+
 /// How long a sent Exit may wait for a verified exit before it is called unconfirmed.
 pub const EXIT_WAIT_MS: u64 = 30_000;
 
@@ -756,18 +771,15 @@ pub(crate) fn capability_seen(
         if let Some(seen) = seen {
             return Capability::disabled(seen.unverified_reason(&run.cli, action));
         }
-        // Interrupt is measured for Codex only, so no terminal state enables it elsewhere.
-        if !extras.is_empty() && (action == Action::Exit || run.cli == "codex") {
+        // No terminal state enables Interrupt for a CLI it was not measured on.
+        if !extras.is_empty() && (action == Action::Exit || interrupt_method(&run.cli).is_some()) {
             return Capability::disabled(extras_reason(&run.cli, action, extras));
         }
         if run.native_session.is_some() {
             let remedy = match (run.cli.as_str(), action) {
                 ("codex", Action::Interrupt) => "press Escape to interrupt in Codex",
-                (_, Action::Interrupt) => {
-                    return Capability::disabled(
-                        "Interrupt has been live-verified for Codex only; open the pane",
-                    );
-                }
+                ("claude", Action::Interrupt) => "press Escape to interrupt in Claude Code",
+                (_, Action::Interrupt) => return Capability::disabled(INTERRUPT_UNMEASURED),
                 ("claude", Action::Exit) => {
                     "run /mcp reconnect drover. If Exit stays disabled, use /exit in Claude Code"
                 }
@@ -786,21 +798,21 @@ pub(crate) fn capability_seen(
     };
     let version = proof.identity.cli_version.as_str();
     if action == Action::Interrupt {
-        // Interrupt was measured for Codex only; its version is trusted by major.
-        if run.cli == "codex" && trusted_proof_version("codex", version) {
-            if pane.agent_status.as_deref() == Some("working") {
-                return Capability {
-                    enabled: true,
-                    method: Some("Send Escape to interrupt the current turn".into()),
-                    reason: "Native Escape interruption live-verified while the test conversation was working"
-                        .into(),
-                };
-            }
+        let Some(method) =
+            interrupt_method(&run.cli).filter(|_| trusted_proof_version(&run.cli, version))
+        else {
+            return Capability::disabled(INTERRUPT_UNMEASURED);
+        };
+        if pane.agent_status.as_deref() != Some("working") {
             return Capability::disabled("Interrupt requires the pinned conversation to be working; native approvals must be handled in the pane");
         }
-        return Capability::disabled(
-            "Interrupt has been live-verified for Codex only; open the pane",
-        );
+        return Capability {
+            enabled: true,
+            method: Some(method.into()),
+            reason:
+                "Native Escape interruption live-verified while the test conversation was working"
+                    .into(),
+        };
     }
     if !matches!(pane.agent_status.as_deref(), Some("idle" | "done"))
         || run.awaiting_owner.is_some()
@@ -1431,7 +1443,8 @@ mod tests {
         });
         for (cli, action, instruction) in [
             ("claude", Action::Exit, "/mcp reconnect drover"),
-            ("claude", Action::Interrupt, "Codex only"),
+            ("claude", Action::Interrupt, "Escape"),
+            ("opencode", Action::Interrupt, "Claude Code and Codex only"),
             ("codex", Action::Exit, "/exit"),
             ("codex", Action::Interrupt, "Escape"),
         ] {
@@ -1576,7 +1589,7 @@ mod tests {
     /// A newer minor of the trusted major turns Exit on and Codex Interrupt on;
     /// the proof records the version actually reported.
     #[test]
-    fn a_newer_minor_of_the_trusted_major_enables_exit_and_codex_interrupt() {
+    fn a_newer_minor_of_the_trusted_major_enables_exit_and_measured_interrupts() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("state.json")).unwrap();
         let p = store.create_project("P").unwrap();
@@ -1616,7 +1629,7 @@ mod tests {
             );
             assert_eq!(
                 interrupt.enabled,
-                cli == "codex",
+                cli != "opencode",
                 "{proof}: {}",
                 interrupt.reason
             );

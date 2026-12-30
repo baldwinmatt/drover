@@ -716,3 +716,21 @@ async fn a_run_rebound_during_a_host_read_is_read_again() {
     let view = controls.await.unwrap().unwrap();
     assert_eq!(view.identity.terminal_id.as_deref(), Some("t1"));
 }
+
+#[tokio::test]
+async fn a_prompt_claude_puts_back_is_cleared_with_one_ctrl_c() {
+    let rig = PromptRig::new("idle");
+    let run = rig.hub.recorded_run(&rig.run).unwrap();
+    let identity = crate::run_controls::Identity::of(&run, "2.1.358 (Claude Code)".into());
+    let rule = "─".repeat(20);
+    for (input, ctrl_c) in [("❯\u{a0}", 0), ("❯\u{a0}Write a story", 1)] {
+        std::fs::write(
+            rig.dir.path().join("screen"),
+            format!("{rule}\n{input}\n{rule}\n"),
+        )
+        .unwrap();
+        assert!(rig.hub.clear_returned_prompt(&rig.run, &identity).await);
+        let calls = std::fs::read_to_string(rig.dir.path().join("calls")).unwrap_or_default();
+        assert_eq!(calls.matches("agent send-keys p0 ctrl+c").count(), ctrl_c);
+    }
+}
