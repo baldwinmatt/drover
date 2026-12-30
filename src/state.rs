@@ -350,7 +350,8 @@ pub struct Run {
     #[serde(default)]
     pub archive_cascade: Option<String>,
     /// The run that adopted this run's pane when its conversation was cleared.
-    /// Set together with the archive; Restore leaves it as history.
+    /// Set together with the archive; Restore leaves it as history and a
+    /// confirmed Resume clears it.
     #[serde(default)]
     pub replaced_by: Option<String>,
     /// The run this one replaced: the previous conversation in the same pane.
@@ -1212,8 +1213,9 @@ impl StateData {
     }
 
     /// Whether `run` was replaced and has not been resumed since, which would
-    /// give it a conversation of its own again. A deleted successor leaves no
-    /// way to tell, so the run stays replaced.
+    /// give it a conversation of its own again. A confirmed Resume drops
+    /// `replaced_by`. A run still carrying it after a Resume attempt is judged
+    /// by the successor's age, and stays replaced once that run is deleted.
     pub fn superseded(&self, run: &Run) -> bool {
         let Some(next_id) = run.replaced_by.as_deref() else {
             return false;
