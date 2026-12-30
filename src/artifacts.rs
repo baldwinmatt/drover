@@ -249,7 +249,9 @@ pub struct ArtifactReport {
     pub reported_ms: u64,
 }
 impl ArtifactReport {
-    /// Whether a report with these fields is an exact retry of this one.
+    /// Whether a report with these fields is an exact retry of this one. It
+    /// compares the reference as sent, not the identity it resolves to, which
+    /// needs a filesystem read.
     pub(crate) fn repeats(
         &self,
         report_id: &str,
@@ -259,13 +261,14 @@ impl ArtifactReport {
         handoff: bool,
         declared_type: Option<ArtifactType>,
     ) -> bool {
+        if self.id != report_id.trim() {
+            return false;
+        }
         validate_report(report_id, reference, group, title, handoff).is_ok_and(
-            |(report_id, title, _, group)| {
-                self.id == report_id
-                    && self
-                        .reference
-                        .as_ref()
-                        .is_some_and(|own| own.same_reference(reference))
+            |(_, title, _, group)| {
+                self.reference
+                    .as_ref()
+                    .is_some_and(|own| own.same_reference(reference))
                     && self.title == title
                     && self.group == group
                     && self.handoff == handoff
