@@ -743,36 +743,38 @@ const OPENCODE_COMPOSER_TAIL: usize = 8;
 /// screen counts as not ready.
 ///
 /// The input line is `❯` and a no-break space (trimmed away when empty) between
-/// two rules; menus and earlier messages follow `❯` with an ordinary space.
+/// two rules.
 fn shows_claude_composer(screen: &str) -> bool {
     let tail = bottom_lines(screen, CLAUDE_COMPOSER_TAIL);
-    let is_rule = |line: &&str| line.starts_with("──");
     tail.windows(2).enumerate().any(|(above, pair)| {
-        is_rule(&pair[0])
-            && (pair[1] == "❯" || pair[1].starts_with("❯\u{a0}"))
-            && tail[above + 2..].iter().any(is_rule)
+        is_claude_rule(pair[0])
+            && after_claude_prompt_mark(pair[1]).is_some()
+            && tail[above + 2..].iter().any(|line| is_claude_rule(line))
     })
 }
 
-/// Whether Claude Code's input box holds text, or `None` when no input box is
-/// at the bottom of `screen`. The box is every line between the last two rules.
+/// Whether Claude Code's input box holds text, or `None` when `screen` shows
+/// no input box. The box is every line between the last two rules; a long
+/// prompt makes it taller than any fixed tail of the screen.
 pub fn claude_input_holds_text(screen: &str) -> Option<bool> {
-    let tail = bottom_lines(screen, CLAUDE_COMPOSER_TAIL);
-    let mut rules = tail
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, line)| line.starts_with("──"))
-        .map(|(index, _)| index);
+    let lines = bottom_lines(screen, usize::MAX);
+    let mut rules = (0..lines.len()).rev().filter(|&i| is_claude_rule(lines[i]));
     let below = rules.next()?;
     let above = rules.next()?;
-    let (first, rest) = tail[above + 1..below].split_first()?;
-    // A menu follows `❯` with an ordinary space; the input line does not.
-    let first = first.strip_prefix('❯')?;
-    if !first.is_empty() && !first.starts_with('\u{a0}') {
-        return None;
-    }
-    Some(!first.trim().is_empty() || rest.iter().any(|line| !line.trim().is_empty()))
+    let (first, rest) = lines[above + 1..below].split_first()?;
+    let typed = after_claude_prompt_mark(first)?;
+    Some(!typed.trim().is_empty() || rest.iter().any(|line| !line.trim().is_empty()))
+}
+
+fn is_claude_rule(line: &str) -> bool {
+    line.starts_with("──")
+}
+
+/// What follows `❯` on Claude Code's input line. Menus and earlier messages
+/// follow it with an ordinary space, so they are not the input line.
+fn after_claude_prompt_mark(line: &str) -> Option<&str> {
+    let typed = line.strip_prefix('❯')?;
+    (typed.is_empty() || typed.starts_with('\u{a0}')).then_some(typed)
 }
 
 /// Non-blank lines from the bottom that hold Claude Code's input line: the rules
@@ -1569,6 +1571,8 @@ exit 1
             claude_input_holds_text(&screen("❯\u{a0}\n  second line")),
             Some(true)
         );
+        let long = format!("❯\u{a0}first{}", "\n  more".repeat(30));
+        assert_eq!(claude_input_holds_text(&screen(&long)), Some(true));
         assert_eq!(claude_input_holds_text(&screen("❯ 1. Yes")), None);
         assert_eq!(
             claude_input_holds_text("Trust this folder?\n❯ No, exit\n"),

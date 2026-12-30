@@ -618,6 +618,7 @@ async fn uncertain_input_and_unsettled_controls_do_not_block_and_stay_on_the_old
                 detail: "Unknown delivery".into(),
                 owner_confirmed_running_ms: None,
                 observed_absent_ms: None,
+                input_box_unverified: false,
             });
         })
         .unwrap();

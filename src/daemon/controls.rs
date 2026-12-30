@@ -8,9 +8,9 @@ mod tests;
 const MAX_PANE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_PANE_KEYS: usize = 64;
 /// How Interrupt waits for Claude Code's turn to stop: up to this many reads,
-/// ending once this many idle reads showed an empty input box.
+/// ending once this many of them found it stopped with an empty input box.
 const INTERRUPT_SETTLE_READS: u32 = 25;
-const INTERRUPT_IDLE_READS: u32 = 5;
+const INTERRUPT_EMPTY_READS: u32 = 5;
 const INTERRUPT_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct ControlDelivery<'a> {
@@ -382,6 +382,7 @@ impl Hub {
             detail: "Intent saved before native input".into(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
+            input_box_unverified: action == Action::Interrupt && run.cli == "claude",
         };
         {
             let mut store = self.store.lock().unwrap();
@@ -396,6 +397,14 @@ impl Hub {
             run_id: id,
             request_id,
             armed: true,
+        };
+        // Read ahead of the final check: only a box that was empty beforehand
+        // shows that text in it afterwards is the returned prompt.
+        let claude_interrupt = action == Action::Interrupt && run.cli == "claude";
+        let had_text = if claude_interrupt {
+            self.claude_input_has_text(&expected).await
+        } else {
+            None
         };
         // Final fresh identity/state check after durable intent, immediately before input.
         let ready = async {
@@ -518,10 +527,6 @@ impl Hub {
             delivery.armed = false;
             return self.run_controls_locked(id).await;
         }
-        // Only an input box that was empty beforehand can show that a prompt came back.
-        let input_was_empty = action == Action::Interrupt
-            && run.cli == "claude"
-            && self.claude_input(&expected).await == Some(false);
         // Remote cells are deliberately disabled until native transport evidence exists.
         let result = match action {
             Action::Exit => {
@@ -541,19 +546,33 @@ impl Hub {
                     .await
             }
         };
-        let (outcome, detail) = match result {
-            Err(_) => (
+        let box_left_clear = claude_interrupt
+            && result.is_ok()
+            && (had_text == Some(true)
+                || self
+                    .clear_returned_prompt(id, &expected, had_text == Some(false))
+                    .await);
+        if box_left_clear {
+            self.store
+                .lock()
+                .unwrap()
+                .verify_input_box(id, request_id)?;
+        }
+        let (outcome, detail) = if result.is_err() {
+            (
                 Outcome::Uncertain,
                 "Native reply lost or refused after admission; never resend automatically",
-            ),
-            Ok(()) if input_was_empty && !self.clear_returned_prompt(id, &expected).await => (
+            )
+        } else if claude_interrupt && !box_left_clear {
+            (
                 Outcome::Uncertain,
-                "Escape was sent, but Claude Code's input box may still hold the prompt; clear it in the pane",
-            ),
-            Ok(()) => (
+                "Escape was sent, but Claude Code's input box may still hold the prompt; check it in the pane",
+            )
+        } else {
+            (
                 Outcome::Submitted,
                 "Native input submitted; receipt awaits observation",
-            ),
+            )
         };
         self.store
             .lock()
@@ -564,7 +583,10 @@ impl Hub {
     }
 
     /// Whether the input box of a local Claude Code pane holds text, when it can be told.
-    async fn claude_input(&self, identity: &crate::run_controls::Identity) -> Option<bool> {
+    async fn claude_input_has_text(
+        &self,
+        identity: &crate::run_controls::Identity,
+    ) -> Option<bool> {
         let screen = self
             .herdr
             .read_agent(identity.pane_id.as_deref()?)
@@ -576,20 +598,23 @@ impl Hub {
     /// Claude Code puts an interrupted prompt back in its input box when the
     /// turn had shown nothing yet, and the next input typed there would be
     /// appended to it. One Ctrl+C empties the box; on an empty box it only asks
-    /// for a second press. False only when a returned prompt could not be cleared.
+    /// for a second press. True once the stopped conversation's box is seen
+    /// empty or Ctrl+C was sent; `may_clear` is false when text found there
+    /// could be the owner's own.
     async fn clear_returned_prompt(
         &self,
         id: &str,
         identity: &crate::run_controls::Identity,
+        may_clear: bool,
     ) -> bool {
         let Some(pane_id) = identity.pane_id.as_deref() else {
-            return true;
+            return false;
         };
-        let mut idle_reads = 0;
+        let mut empty_reads = 0;
         for _ in 0..INTERRUPT_SETTLE_READS {
             tokio::time::sleep(INTERRUPT_SETTLE_INTERVAL).await;
             let Ok(run) = self.recorded_run(id) else {
-                return true;
+                return false;
             };
             let (Ok(endpoint), Ok(panes)) = (
                 self.endpoint_for_run(&run),
@@ -598,20 +623,34 @@ impl Hub {
                 continue;
             };
             let Ok(pane) = matching_instance(&run, &panes, &endpoint.session()) else {
-                return true;
+                return false;
             };
             if !matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
                 continue;
             }
-            if self.claude_input(identity).await == Some(true) {
-                return self.herdr.send_keys(pane_id, &["ctrl+c"]).await.is_ok();
+            match self.claude_input_has_text(identity).await {
+                Some(true) => {
+                    let same_conversation =
+                        crate::run_controls::Identity::of(&run, identity.cli_version.clone())
+                            .with_process(identity.process.clone())
+                            == *identity;
+                    return may_clear
+                        && same_conversation
+                        && matches!(
+                            self.herdr.cli_in_foreground(pane_id, "claude").await,
+                            Ok(true)
+                        )
+                        && self.herdr.send_keys(pane_id, &["ctrl+c"]).await.is_ok();
+                }
+                Some(false) => empty_reads += 1,
+                None => {}
             }
-            idle_reads += 1;
-            if idle_reads == INTERRUPT_IDLE_READS {
-                break;
+            // The returned prompt can be drawn after the turn reads as stopped.
+            if empty_reads == INTERRUPT_EMPTY_READS {
+                return true;
             }
         }
-        true
+        false
     }
 
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane

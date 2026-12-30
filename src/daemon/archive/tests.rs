@@ -1009,6 +1009,7 @@ async fn an_unverified_exit_never_closes_a_pane() {
                 detail: "submitted".into(),
                 owner_confirmed_running_ms: None,
                 observed_absent_ms: None,
+                input_box_unverified: false,
             });
         })
         .unwrap();
