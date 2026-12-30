@@ -344,8 +344,9 @@ fn github_watch_health_reports_fixed_codes_and_logs_transitions_not_the_ledger()
     assert!(!log.contains(secret), "no provider text in the log: {log}");
 }
 
+/// A GitHub that answers only while `gate` is free.
 fn counting_github(
-    delay_ms: u64,
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
     status: &'static str,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -356,6 +357,7 @@ fn counting_github(
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let counted = counted.clone();
+            let gate = gate.clone();
             std::thread::spawn(move || {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -363,7 +365,7 @@ fn counting_github(
                 let mut request = [0; 4096];
                 let _ = stream.read(&mut request);
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                drop(gate.lock());
                 let _ = stream.write_all(github_response(status, "", "[]").as_bytes());
             });
         }
@@ -386,14 +388,15 @@ fn wait_for_health(h: &Hub, cookie: &str, code: &str) -> serde_json::Value {
 /// Synthetic proof: a slow GitHub never blocks the add reply, and the result lands later.
 #[test]
 fn adding_a_watch_never_waits_for_a_slow_github() {
-    let (base, _hits) = counting_github(2500, "404 Not Found");
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let (base, _hits) = counting_github(gate.clone(), "404 Not Found");
     let dir = tempfile::tempdir().unwrap();
     let mut store = open_store(dir.path());
     let project = store.create_project("P").unwrap();
     drop(store);
     let h = start_with(dir.path(), "demo", &[("DROVER_GITHUB_API_BASE", &base)]);
     let cookie = login(&h);
-    let started = Instant::now();
+    let unanswered = gate.lock().unwrap();
     assert_eq!(
         post(
             &h,
@@ -404,11 +407,13 @@ fn adding_a_watch_never_waits_for_a_slow_github() {
         .0,
         200
     );
+    // Had the add waited, GitHub's silence would already show as a failed check.
+    let card = get(&h, &cookie, "/api/artifacts")["artifact_data"]["watches"][0].clone();
     assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "add waited for GitHub: {:?}",
-        started.elapsed()
+        card["health_code"].is_null(),
+        "add waited for GitHub: {card}"
     );
+    drop(unanswered);
     wait_for_health(&h, &cookie, "no_credential");
 }
 
@@ -416,7 +421,7 @@ fn adding_a_watch_never_waits_for_a_slow_github() {
 /// pressed too quickly on a failing watch returns the current state without another request.
 #[test]
 fn repeat_adds_and_quick_refreshes_do_not_hammer_github() {
-    let (base, hits) = counting_github(0, "404 Not Found");
+    let (base, hits) = counting_github(Default::default(), "404 Not Found");
     let dir = tempfile::tempdir().unwrap();
     let mut store = open_store(dir.path());
     let project = store.create_project("P").unwrap();
