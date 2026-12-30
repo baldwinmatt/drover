@@ -14,6 +14,12 @@ pub(super) enum Observation {
     /// cleared conversation in place.
     Poll,
 }
+/// Whether an observation made of `a` still applies to `b`.
+fn same_binding(a: &Run, b: &Run) -> bool {
+    use crate::run_controls::Identity;
+    Identity::of(a, String::new()) == Identity::of(b, String::new())
+}
+
 impl Observation {
     fn may_record_exit(self) -> bool {
         self != Self::Read
@@ -65,9 +71,8 @@ impl Hub {
                     "could not save observed native state for {}: {error:#}",
                     run.id
                 );
-                use crate::run_controls::Identity;
                 if let Ok(current) = self.recorded_run(&run.id) {
-                    if Identity::of(&current, String::new()) == Identity::of(&run, String::new()) {
+                    if same_binding(&current, &run) {
                         run.attention_since_ms = current.attention_since_ms;
                     }
                 }
@@ -184,15 +189,13 @@ impl Hub {
         &self,
         id: &str,
     ) -> Result<(Run, Result<Vec<Pane>, HerdrError>)> {
-        use crate::run_controls::Identity;
-        let binding = |run: &Run| Identity::of(run, String::new());
         let mut retries = 2;
         loop {
             let run = self.recorded_run(id)?;
             let panes = self.host_panes(&run.host).await;
             match self.record_run_observation(&run, &panes) {
                 Ok(observed) => return Ok((observed, panes)),
-                Err(_) if retries > 0 && binding(&self.recorded_run(id)?) != binding(&run) => {
+                Err(_) if retries > 0 && !same_binding(&self.recorded_run(id)?, &run) => {
                     retries -= 1;
                 }
                 Err(error) => return Err(error),
@@ -294,7 +297,6 @@ impl Hub {
         panes: &Result<Vec<Pane>, HerdrError>,
         mode: Observation,
     ) -> Result<Run> {
-        use crate::run_controls::Identity;
         let endpoint = self.endpoint_for_run(expected).ok();
         let mut store = self.store.lock().unwrap();
         let index = store
@@ -305,7 +307,7 @@ impl Hub {
             .context("unknown run")?;
         let mut current = store.data.runs[index].clone();
         anyhow::ensure!(
-            Identity::of(&current, String::new()) == Identity::of(expected, String::new()),
+            same_binding(&current, expected),
             "Run identity changed during native observation"
         );
         if mode.may_replace() {
