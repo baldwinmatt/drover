@@ -41,8 +41,8 @@ try{
  assert.equal(await page.$$eval(section+' [data-report-count]',e=>e.length),1);assert.equal(await page.$eval(section+' [data-report-count]',e=>e.dataset.reportCount),'5');const times=await page.$$eval(section+' time',e=>e.map(e=>Date.parse(e.dateTime)));assert(times.every((t,i)=>i===0||times[i-1]>=t));
  // A new report may replace only the history section, independently of
  // the full view refresh. A pressed original run link must keep its identity.
- // The page's two-second poll can re-render between the hit test and the press, which moves the link under the pointer. Stop it and drain the read in flight; the poll is re-armed after the release.
- await page.evaluate(()=>clearInterval(timer));await page.waitForFunction(()=>refreshing===0);
+ // The page's two-second poll can re-render between the hit test and the press, which moves the link under the pointer. Stop it and drain the reads in flight; the poll is re-armed after the release. refreshHistory() does nothing while a read of the same page is pending, so a pending one would hide the report appended below.
+ await page.evaluate(()=>clearInterval(timer));await page.waitForFunction(()=>refreshing===0&&historyRequests.size===0);
  const pressedLink=section+` [data-sel="run:${adopted}"]`;
  await page.waitForSelector(pressedLink,{timeout:15000});const pressedPoint=await page.$eval(pressedLink,e=>{e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return{x,y,hit:document.elementFromPoint(x,y)?.closest('[data-sel]')?.dataset.sel};});
  assert.equal(pressedPoint.hit,'run:'+adopted);

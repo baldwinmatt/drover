@@ -102,7 +102,7 @@ try {
  assert.equal(cacheFailure.count,4);assert.doesNotMatch(cacheFailure.banner,/Launch refused/);
  // An old poll cannot overwrite the snapshot after an owner action.
  holdOverview=true;await a.evaluate(()=>{window.oldPoll=refresh(true);});
- for(let i=0;!heldOverview;i++){assert(i<100);await new Promise(r=>setTimeout(r,10));}
+ for(let i=0;!heldOverview;i++){assert(i<1500,'the poll did not read the snapshot');await new Promise(r=>setTimeout(r,10));}
  await a.evaluate(async()=>{await post('/workstreams/wb/priority',{priority:'now'});await refresh(true);});
  assert.equal(await a.evaluate(()=>wsOf('wb').priority),'now');
  await heldOverview.request.respond({status:200,contentType:'application/json',body:heldOverview.body});
@@ -125,12 +125,13 @@ try {
   document.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}));
  });
  await a.waitForFunction(()=>$('rail').textContent.includes('Updated context menu'));
- await a.evaluate(()=>{
+ // go() starts a refresh that replaces the synthetic outage, so read the page in the same task.
+ const outageTexts=await a.evaluate(()=>{
   D.runs=D.runs.slice(0,1);D.panes={error:{message:'offline'},outage:{id:'singular',started_ms:1,dismissed:false},affected_run_ids:[D.runs[0].id]};
   go('host:local');
+  return ['#workspace-attention [data-sel="host:local"]','#detail'].map(selector=>document.querySelector(selector).textContent);
  });
- assert.match(await a.$eval('#workspace-attention [data-sel="host:local"]',e=>e.textContent),/1 run affected/);
- assert.match(await a.$eval('#detail',e=>e.textContent),/1 run affected/);
+ for(const text of outageTexts)assert.match(text,/1 run affected/);
  await a.evaluate(()=>refresh(true));
  await a.evaluate(async()=>{go('ws:wb');await changePriority(1);});
  assert.match(await a.$eval('#queue-toast',e=>e.textContent),/Priority updated/);

@@ -433,19 +433,19 @@ async fn explicit_near_limit_socket_supports_long_state_directory_and_other_cwd(
         .unwrap();
     let selected = std::fs::canonicalize(&dir).unwrap();
     let state_tier = selected.join("state");
-    let mut ready = false;
-    for _ in 0..100 {
-        if drover::browser_login::mint(&state_tier).await.is_ok() {
-            ready = true;
-            break;
-        }
+    // Process startup has no useful bound on a loaded machine; this only stops a hang.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(error) = drover::browser_login::mint(&state_tier).await {
         assert!(
             hub.try_wait().unwrap().is_none(),
             "explicit hub startup failed"
         );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "explicit hub never served logins: {error:#}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(ready);
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_drover"))
         .args(["open", "--state-dir"])
         .arg(&selected)
