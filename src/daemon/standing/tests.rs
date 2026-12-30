@@ -347,10 +347,13 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // Beside the test binary, not in TMPDIR: each session copies that binary
+        // twice, and concurrent suites can exhaust a tmpfs quota.
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
         let [claude, drover] = ["claude", "drover"].map(|name| dir.path().join(name));
         for copy in [&claude, &drover] {
-            std::fs::copy(std::env::current_exe().unwrap(), copy).unwrap();
+            std::fs::copy(&exe, copy).unwrap();
         }
         let mut claude = stand_in(&claude, drover.to_str().unwrap());
         claude.process_group(0);
