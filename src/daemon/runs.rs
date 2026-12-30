@@ -36,8 +36,21 @@ impl Observation {
 fn renamed_label_slot(run: &Run) -> (String, bool) {
     (
         super::continuation::continuation_label(run),
-        super::continuation::resume_request(run).is_some(),
+        uses_resume_label(run),
     )
+}
+
+fn uses_resume_label(run: &Run) -> bool {
+    super::continuation::resume_request(run).is_some()
+}
+
+/// The label last recorded in the slot `renamed_label_slot` picks.
+fn recorded_tab_label(run: &Run) -> Option<&str> {
+    if uses_resume_label(run) {
+        run.resume_tab_label.as_deref()
+    } else {
+        run.tab_label.as_deref()
+    }
 }
 
 /// A detached map's claims were released by the owner, and an archived map is
@@ -62,6 +75,8 @@ impl Hub {
         mut run: Run,
         panes: &Result<Vec<Pane>, HerdrError>,
     ) -> RunView {
+        let reread = self.reread_if_rebound(&mut run).await;
+        let panes = reread.as_ref().unwrap_or(panes);
         // Summary/detail/background reads reconcile the same native evidence
         // as controls; opening a control sheet is never required to see exit.
         match self.record_view_observation(&run, panes) {
@@ -171,6 +186,35 @@ impl Hub {
             owner_prompts: Vec::new(),
             send_control: None,
         }
+    }
+
+    /// `observe_run` for views, which hold panes already read and never fail:
+    /// if the run was rebound since, moves `run` to the recorded binding and
+    /// returns the host read again for it.
+    pub(super) async fn reread_if_rebound(
+        &self,
+        run: &mut Run,
+    ) -> Option<Result<Vec<Pane>, HerdrError>> {
+        let mut reread = None;
+        for _ in 0..2 {
+            if !self.follow_binding(run) {
+                break;
+            }
+            reread = Some(Box::pin(self.host_panes(&run.host)).await);
+        }
+        reread
+    }
+
+    /// Replaces `run` with its record if that is bound elsewhere. Synchronous, so
+    /// no second `Run` is held in the request futures, which are near the stack limit.
+    fn follow_binding(&self, run: &mut Run) -> bool {
+        let store = self.store.lock().unwrap();
+        let rebound = store
+            .data
+            .runs
+            .iter()
+            .find(|r| r.id == run.id && !same_binding(r, run));
+        rebound.inspect(|r| run.clone_from(r)).is_some()
     }
 
     /// Reconcile only current, exact-target native evidence while the final
@@ -469,6 +513,9 @@ impl Hub {
     /// Renames of one run run one at a time and each works out its label from the
     /// run's current state once it holds the lock, so overlapping renames end with
     /// the tab and the recorded label on the latest name.
+    ///
+    /// A run still launching or unconfirmed is skipped; whatever settles one
+    /// calls `rename_settled_tab` to apply a rename made meanwhile.
     pub(super) async fn rename_live_tab(&self, run_id: &str) {
         let lock = self
             .tab_renames
@@ -484,6 +531,20 @@ impl Hub {
             }
         }
         self.release_tab_rename_lock(run_id, lock);
+    }
+
+    /// Apply a rename skipped while the run was launching or unconfirmed. Spawned,
+    /// so neither the caller nor a lock it holds waits for Herdr or a spoke.
+    pub(super) fn rename_settled_tab(self: &Arc<Self>, run_id: &str) {
+        // With no recorded label, no tab was made under a name to bring up to date.
+        if !self
+            .recorded_run(run_id)
+            .is_ok_and(|run| recorded_tab_label(&run).is_some())
+        {
+            return;
+        }
+        let (hub, run_id) = (self.clone(), run_id.to_string());
+        tokio::spawn(async move { hub.rename_live_tab(&run_id).await });
     }
 
     /// Drop this caller's clone of the run's lock and, if only the map holds it
@@ -505,6 +566,10 @@ impl Hub {
         if matches!(run.status, RunStatus::Launching | RunStatus::Unknown) {
             return Ok(());
         }
+        let (label, resumed) = renamed_label_slot(&run);
+        if recorded_tab_label(&run) == Some(label.as_str()) {
+            return Ok(());
+        }
         let (Some(pane), Some(terminal)) = (run.pane_id.clone(), run.terminal_id.clone()) else {
             return Ok(());
         };
@@ -521,15 +586,6 @@ impl Hub {
             // The recorded pane is gone or is another terminal's now.
             return Ok(());
         };
-        let (label, resumed) = renamed_label_slot(&run);
-        let recorded = if resumed {
-            &run.resume_tab_label
-        } else {
-            &run.tab_label
-        };
-        if recorded.as_deref() == Some(label.as_str()) {
-            return Ok(());
-        }
         herdr
             .rename_tab(
                 &tab,

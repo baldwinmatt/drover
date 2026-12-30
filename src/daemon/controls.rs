@@ -39,7 +39,7 @@ impl Hub {
         self.client_versions.lock().unwrap().get(run)
     }
     pub(super) async fn observe_mcp_client(
-        &self,
+        self: &Arc<Self>,
         hello: crate::run_controls::ClientHello,
         peer_pid: u32,
         peer_uid: u32,
@@ -130,8 +130,11 @@ impl Hub {
             .continuations
             .last()
             .is_some_and(|a| a.confirmed_ms.is_none());
-        if run.status == RunStatus::Unknown && unconfirmed {
-            self.confirm_resume_binding(&run.id).await?;
+        if run.status == RunStatus::Unknown
+            && unconfirmed
+            && self.confirm_resume_binding(&run.id).await?
+        {
+            self.rename_settled_tab(&run.id);
         }
         Ok(())
     }

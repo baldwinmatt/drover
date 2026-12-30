@@ -677,16 +677,23 @@ async fn a_hello_before_the_pane_is_recorded_still_words_the_reason_later() {
     );
 }
 
-#[tokio::test]
-async fn a_run_rebound_during_a_host_read_is_read_again() {
-    let rig = PromptRig::new("idle");
+/// Starts `read` against a Herdr that answers `snapshot` only once the run has
+/// been rebound to terminal `t1`, so the rebind lands during the host read.
+async fn rebound_during_read<T: Send + 'static, F>(
+    rig: PromptRig,
+    snapshot: &str,
+    read: impl FnOnce(Arc<Hub>, String) -> F,
+) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+{
     let dir = rig.dir.path().to_path_buf();
     let (started, release) = (dir.join("started"), dir.join("release"));
     let bin = dir.join("slow-herdr");
     crate::write_script(
         &bin,
         &format!(
-            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf '%s\\n' '{{\"panes\":[]}}'\n",
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf '%s\\n' '{snapshot}'\n",
             started.display(),
             release.display()
         ),
@@ -695,10 +702,7 @@ async fn a_run_rebound_during_a_host_read_is_read_again() {
     let run = rig.run.clone();
     Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
 
-    let controls = tokio::spawn({
-        let (hub, run) = (hub.clone(), run.clone());
-        async move { hub.run_controls(&run).await }
-    });
+    let reading = tokio::spawn(read(hub.clone(), run.clone()));
     tokio::time::timeout(Duration::from_secs(30), async {
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -712,9 +716,44 @@ async fn a_run_rebound_during_a_host_read_is_read_again() {
         .update_run(&run, |r| r.terminal_id = Some("t1".into()))
         .unwrap();
     std::fs::write(&release, "").unwrap();
+    reading.await.unwrap()
+}
 
-    let view = controls.await.unwrap().unwrap();
-    assert_eq!(view.identity.terminal_id.as_deref(), Some("t1"));
+#[tokio::test]
+async fn a_run_rebound_during_a_host_read_is_read_again() {
+    let rig = PromptRig::new("idle");
+    let controls = rebound_during_read(rig, r#"{"panes":[]}"#, |hub, run| async move {
+        hub.run_controls(&run).await
+    })
+    .await;
+
+    assert_eq!(
+        controls.unwrap().identity.terminal_id.as_deref(),
+        Some("t1")
+    );
+}
+
+#[tokio::test]
+async fn a_view_of_a_run_rebound_during_its_host_read_reads_again() {
+    let rig = PromptRig::new("idle");
+    let snapshot = r#"{"panes":[{"pane_id":"p0","terminal_id":"t1","agent":"claude","agent_session":"s0","agent_status":"idle"}]}"#;
+    let detail = rebound_during_read(rig, snapshot, |hub, run_id| async move {
+        hub.handle(Request::RunDetailV1 { run_id }).await
+    })
+    .await;
+
+    let Response::RunView { run: view, .. } = detail else {
+        panic!("expected a run view");
+    };
+    assert_eq!(
+        view.verification.state,
+        crate::verify::VerificationState::Verified,
+        "{}",
+        view.verification.reason
+    );
+    assert_eq!(view.run.terminal_id.as_deref(), Some("t1"));
+    let send = view.send_control.unwrap();
+    assert!(send.enabled, "{}", send.reason);
 }
 
 #[tokio::test]

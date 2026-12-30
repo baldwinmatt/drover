@@ -1587,8 +1587,12 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::RunDetailV1 { run_id } => match self.recorded_run(&run_id) {
-                Ok(run) => {
-                    let panes = self.host_panes(&run.host).await;
+                Ok(mut run) => {
+                    let mut panes = self.host_panes(&run.host).await;
+                    // Reread here so the send control below can judge the panes the view does.
+                    if let Some(reread) = self.reread_if_rebound(&mut run).await {
+                        panes = reread;
+                    }
                     let mut view = self.view(run, &panes).await;
                     view.owner_prompts = self.store.lock().unwrap().deliveries_for(&run_id);
                     view.send_control = Some(Box::new(self.prompt_gate(&view.run, &panes)));
