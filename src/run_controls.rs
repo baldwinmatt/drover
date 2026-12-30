@@ -94,7 +94,9 @@ impl Observation {
                 Some("Observed agent absence; pending questions and claims retained")
             } else if attempt.action == Action::Interrupt
                 && self.idle
-                && !attempt.input_box_unverified
+                // Claude Code's is Submitted only once its input box is known not
+                // to hold the returned prompt, so idleness alone confirms nothing.
+                && (attempt.identity.cli != "claude" || attempt.outcome == Outcome::Submitted)
             {
                 Some("Observed the same conversation idle after interrupt")
             } else {
@@ -624,10 +626,6 @@ pub struct Attempt {
     pub owner_confirmed_running_ms: Option<u64>,
     #[serde(default)]
     pub observed_absent_ms: Option<u64>,
-    /// Set on a Claude Code Interrupt until its input box is known not to hold
-    /// the returned prompt. Seeing the conversation idle does not confirm it.
-    #[serde(default)]
-    pub input_box_unverified: bool,
 }
 impl Attempt {
     pub fn unsettled(&self) -> bool {
@@ -1057,24 +1055,6 @@ impl Store {
         }
         Ok(())
     }
-    pub fn verify_input_box(&mut self, run_id: &str, request_id: &str) -> Result<()> {
-        let previous = self.data.clone();
-        self.data
-            .runs
-            .iter_mut()
-            .find(|r| r.id == run_id)
-            .context("unknown run")?
-            .control_actions
-            .iter_mut()
-            .find(|a| a.request_id == request_id)
-            .context("unknown control request")?
-            .input_box_unverified = false;
-        if let Err(e) = self.save() {
-            self.data = previous;
-            return Err(e);
-        }
-        Ok(())
-    }
     pub fn settle_control(
         &mut self,
         run_id: &str,
@@ -1128,7 +1108,6 @@ mod tests {
             detail: "Intent".into(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
-            input_box_unverified: false,
         }
     }
     #[test]
@@ -1816,7 +1795,6 @@ mod tests {
             detail: String::new(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
-            input_box_unverified: false,
         };
         run.control_actions.push(attempt.clone());
         assert!(!run.exit_unconfirmed(1_000 + EXIT_WAIT_MS));

@@ -1192,7 +1192,6 @@ mod tests {
             detail: "Refused before input".into(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
-            input_box_unverified: false,
         };
         assert!(state.observe_attempt(&refused, 300));
         assert!(state.request_id.is_none());
@@ -1227,7 +1226,6 @@ mod tests {
             detail: "Reply lost".into(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
-            input_box_unverified: false,
         };
         assert!(state.observe_attempt(&attempt, 300));
         assert_eq!(state.phase, Phase::Uncertain);

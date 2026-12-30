@@ -489,7 +489,6 @@ async fn a_delivered_prompt_is_not_expired_while_a_control_suppresses_wakes() {
                 detail: "Unknown delivery".into(),
                 owner_confirmed_running_ms: None,
                 observed_absent_ms: None,
-                input_box_unverified: false,
             });
         })
         .unwrap();
