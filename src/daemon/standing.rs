@@ -1,5 +1,6 @@
-//! Which run the standing MCP bridge (ADR 0012) may act for: the live local
-//! Claude Code run of the pane whose foreground process started it.
+//! Which run an MCP bridge may act for. The standing bridge (ADR 0012) gets
+//! the live local Claude Code run of the pane whose foreground process started
+//! it; any bridge follows its run's replacements (ADR 0006).
 
 use super::*;
 use crate::mcp::{ReconnectRequired, StandingHello};
@@ -7,7 +8,93 @@ use crate::mcp::{ReconnectRequired, StandingHello};
 #[cfg(test)]
 mod tests;
 
+/// What a bridge's call is about.
+enum Subject<'a> {
+    /// Something new, for the run that holds the conversation now.
+    New,
+    Question(&'a str),
+    Batch(&'a str),
+    Wait(&'a str),
+}
+
 impl Hub {
+    /// Point a call at the run the hub recorded as replacing the one it names:
+    /// a launched bridge keeps that run ID across `/clear`. A call about
+    /// something already asked or registered stays with the run that owns it.
+    pub(super) async fn follow_replacement(&self, request: &mut Request) {
+        let (run_id, subject) = match request {
+            Request::ReportStatus { run_id, .. }
+            | Request::ReportArtifact { run_id, .. }
+            | Request::ReportPush { run_id, .. }
+            | Request::AskQuestion { run_id, .. }
+            | Request::AskQuestionBatch { run_id, .. }
+            | Request::Work { run_id, .. }
+            | Request::SendMessage { run_id, .. }
+            | Request::Wait { run_id, .. } => (run_id, Subject::New),
+            Request::WaitAnswer {
+                run_id,
+                question_id,
+                ..
+            }
+            | Request::AckDelivery {
+                run_id,
+                question_id,
+            } => (run_id, Subject::Question(question_id)),
+            Request::GetQuestionBatch { run_id, batch_id } => (run_id, Subject::Batch(batch_id)),
+            Request::CancelWait { run_id, wait_id } => (run_id, Subject::Wait(wait_id)),
+            _ => return,
+        };
+        if matches!(subject, Subject::New) {
+            self.adopt_unseen_clear(run_id).await;
+        }
+        let store = self.store.lock().unwrap();
+        let data = &store.data;
+        let mut chain = data.replacement_chain(run_id);
+        let owner = match subject {
+            Subject::New => chain.last(),
+            Subject::Question(id) => {
+                chain.find(|run| store.question(id).is_some_and(|q| q.run_id == run.id))
+            }
+            Subject::Batch(id) => chain.find(|run| {
+                data.question_batches
+                    .iter()
+                    .any(|b| b.id == id && b.run_id == run.id)
+            }),
+            Subject::Wait(id) => {
+                chain.find(|run| data.waits.iter().any(|w| w.id == id && w.run_id == run.id))
+            }
+        };
+        if let Some(run) = owner {
+            run_id.clone_from(&run.id);
+        }
+    }
+
+    /// Adopt a `/clear` the poll has not seen yet, so a new call does not land
+    /// on a run that is about to be replaced.
+    async fn adopt_unseen_clear(&self, run_id: &str) {
+        let latest = self
+            .store
+            .lock()
+            .unwrap()
+            .data
+            .replacement_chain(run_id)
+            .last()
+            .cloned();
+        let Some(run) = latest.filter(|run| {
+            run.host == LOCAL_HOST
+                && run.cli == "claude"
+                && run.status == RunStatus::Running
+                && run.exited_ms.is_none()
+                && run.archived_ms.is_none()
+        }) else {
+            return;
+        };
+        let panes = self.host_panes(LOCAL_HOST).await;
+        if let Err(error) = self.record_observation(&run, &panes, runs::Observation::Poll) {
+            eprintln!("could not observe {} before its report: {error:#}", run.id);
+        }
+    }
+
     pub(super) async fn resolve_standing_client(
         &self,
         hello: StandingHello,

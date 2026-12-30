@@ -233,13 +233,14 @@ impl Hub {
 
     pub(super) async fn dispatch(
         self: &Arc<Self>,
-        req: Request,
+        mut req: Request,
         authenticated_settings: Option<crate::workflow::EffectiveLaunch>,
     ) -> Response {
         let err = |e: anyhow::Error| Response::Err {
             ok: false,
             error: e.to_string(),
         };
+        self.follow_replacement(&mut req).await;
         let reporting_run = match &req {
             Request::ReportStatus { run_id, .. }
             | Request::AskQuestion { run_id, .. }

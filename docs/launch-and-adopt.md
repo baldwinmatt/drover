@@ -15,7 +15,7 @@ Adopt: in the live panes table, pick a workstream and press **Adopt** on a pane 
 
 ## Questions
 
-A launched run gets its own MCP server (`drover mcp`, configured for its CLI at launch).
+A launched run gets its own MCP server (`drover mcp`, configured for its CLI at launch). After `/clear` it acts for the [run that replaced it](run-controls.md#a-cleared-conversation-is-adopted-in-place).
 
 ### Adopted, cleared and resumed sessions
 

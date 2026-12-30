@@ -1037,6 +1037,51 @@ fn a_cleared_conversation_is_adopted_in_place_and_survives_a_restart() {
     );
     let next_id = next["id"].as_str().unwrap().to_string();
 
+    // A launched session's bridge keeps the old run ID across `/clear`.
+    let socket = hub_socket(dir.path());
+    let mut bridge = McpClient::from_command(
+        env!("CARGO_BIN_EXE_drover"),
+        &[
+            "mcp".into(),
+            "--socket".into(),
+            socket.to_str().unwrap().into(),
+            "--run".into(),
+            id.clone(),
+        ],
+    );
+    let (failed, text) = bridge.tool(
+        "drover_work",
+        serde_json::json!({"repository":"o/r","branch":"b","intent":"claim"}),
+    );
+    assert!(!failed, "{text}");
+    let (failed, text) = bridge.tool(
+        "drover_report_status",
+        serde_json::json!({"message":"After the clear"}),
+    );
+    assert!(!failed, "{text}");
+    assert_eq!(
+        run_view(&h, &cookie, &next_id)["reported_status"],
+        "After the clear"
+    );
+    bridge.tool_send(
+        "drover_ask_question",
+        serde_json::json!({"question":"Go on?"}),
+    );
+    let question = wait_for_question(&h, &cookie);
+    assert_eq!(question["run_id"], next_id.as_str());
+    let answer = format!("/api/questions/{}/answer", question["id"].as_str().unwrap());
+    assert_eq!(post(&h, &cookie, &answer, r#"{"answer":"yes"}"#).0, 200);
+    let reply = bridge.recv();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    poll_until("the answer to be delivered", || {
+        let all = questions(&h, &cookie);
+        match all[0]["status"].as_str() {
+            Some("delivered") => Ok(()),
+            _ => Err(all),
+        }
+    });
+    drop(bridge);
+
     // A hub restart finds both runs, replaces nothing again and adds no run.
     h.child.kill().unwrap();
     h.child.wait().unwrap();
