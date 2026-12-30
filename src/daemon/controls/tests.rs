@@ -679,24 +679,20 @@ async fn a_hello_before_the_pane_is_recorded_still_words_the_reason_later() {
 
 #[tokio::test]
 async fn a_run_rebound_during_a_host_read_is_read_again() {
-    use std::os::unix::fs::PermissionsExt;
     let rig = PromptRig::new("idle");
     let dir = rig.dir.path().to_path_buf();
     let (started, release) = (dir.join("started"), dir.join("release"));
     let bin = dir.join("slow-herdr");
-    std::fs::write(
+    crate::write_script(
         &bin,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf '%s\\n' '{{\"panes\":[]}}'\n",
             started.display(),
             release.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut hub = rig.hub.clone();
+    );
+    let mut hub = rig.hub;
     let run = rig.run.clone();
-    drop(rig.hub);
     Arc::get_mut(&mut hub).unwrap().herdr = HerdrClient::fixture_script(&bin, "none");
 
     let controls = tokio::spawn({
