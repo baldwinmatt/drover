@@ -1202,10 +1202,17 @@ impl InputHold {
 
 impl StateData {
     /// The run `id`, then each run the hub recorded as replacing it, in order.
+    /// A run resumed since it was replaced holds its own conversation again, so
+    /// the chain ends there.
     pub fn replacement_chain<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Run> {
         let find = move |id: &str| self.runs.iter().find(|r| r.id == id);
         std::iter::successors(find(id), move |run| {
-            run.replaced_by.as_deref().and_then(find)
+            let next = find(run.replaced_by.as_deref()?)?;
+            let resumed = run.continuations.iter().any(|a| {
+                a.preview.action == crate::continuation::Action::Resume
+                    && a.at_ms >= next.created_ms
+            });
+            (!resumed).then_some(next)
         })
     }
 

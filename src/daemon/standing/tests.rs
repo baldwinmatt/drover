@@ -157,6 +157,82 @@ async fn a_question_asked_before_the_clear_stays_on_its_own_run() {
 }
 
 #[tokio::test]
+async fn a_batch_and_a_wait_from_before_the_clear_stay_on_their_own_run() {
+    let rig = Rig::new();
+    let (batch, wait) = {
+        let mut store = rig.hub.store.lock().unwrap();
+        let batch = store
+            .ask_question_batch(
+                &rig.run,
+                "ask-1",
+                serde_json::from_value(serde_json::json!([{"text": "Before?"}])).unwrap(),
+            )
+            .unwrap()
+            .batch
+            .id;
+        let wait = store
+            .register_wait(&rig.run, crate::waits::WaitTarget::Deadline, Some(60), None)
+            .unwrap()
+            .wait_id
+            .unwrap();
+        (batch, wait)
+    };
+    rig.clear("second");
+    rig.report(&rig.run).await;
+    for mut request in [
+        Request::GetQuestionBatch {
+            run_id: rig.run.clone(),
+            batch_id: batch,
+        },
+        Request::CancelWait {
+            run_id: rig.run.clone(),
+            wait_id: wait,
+        },
+    ] {
+        assert_eq!(
+            rig.hub.follow_replacement(&mut request).await,
+            Some(rig.run.clone())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_run_resumed_after_it_was_replaced_acts_for_itself() {
+    let rig = Rig::new();
+    rig.clear("second");
+    let second = rig.report(&rig.run).await;
+    rig.hub.set(&rig.run, |run| {
+        run.archived_ms = None;
+        run.continuations
+            .push(resume_attempt(&run.id, second.created_ms + 1));
+    });
+    assert_eq!(rig.report(&rig.run).await.id, rig.run);
+}
+
+fn resume_attempt(run: &str, at_ms: u64) -> crate::continuation::Attempt {
+    serde_json::from_value(serde_json::json!({
+        "request_id": "resume-1",
+        "preview": {
+            "action": "resume",
+            "run_id": run,
+            "settings": {
+                "workflow_id": "", "workflow_revision": 0, "workflow_name": "",
+                "host": "local", "cwd": "/work", "cli": "claude", "model": null,
+                "instructions": "", "prompt": "", "final_prompt": ""
+            },
+            "target": {"backend": "tui", "session": "none", "socket": null, "machine": null},
+            "spoke_id": null, "exited_ms": null, "native_session": null, "method": ""
+        },
+        "result_run_id": run,
+        "at_ms": at_ms,
+        "previous_pane": null, "previous_terminal": null,
+        "previous_completed_ms": null,
+        "previous_reported_status": null, "previous_reported_ms": null
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
 async fn a_bridge_never_reaches_a_run_that_did_not_replace_its_own() {
     let rig = Rig::new();
     let stranger = {

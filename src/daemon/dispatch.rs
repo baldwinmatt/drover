@@ -240,23 +240,8 @@ impl Hub {
             ok: false,
             error: e.to_string(),
         };
-        self.follow_replacement(&mut req).await;
-        let reporting_run = match &req {
-            Request::ReportStatus { run_id, .. }
-            | Request::AskQuestion { run_id, .. }
-            | Request::AskQuestionBatch { run_id, .. }
-            | Request::GetQuestionBatch { run_id, .. }
-            | Request::WaitAnswer { run_id, .. }
-            | Request::AckDelivery { run_id, .. }
-            | Request::ReportArtifact { run_id, .. }
-            | Request::ReportPush { run_id, .. }
-            | Request::Work { run_id, .. }
-            | Request::SendMessage { run_id, .. }
-            | Request::Wait { run_id, .. }
-            | Request::CancelWait { run_id, .. } => Some(run_id),
-            _ => None,
-        };
-        if let Some(id) = reporting_run {
+        let reporting_run = self.follow_replacement(&mut req).await;
+        if let Some(id) = &reporting_run {
             if self.recorded_run(id).is_ok_and(|r| {
                 r.continuations
                     .last()
