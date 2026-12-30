@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub const PROTOCOL: u32 = 6;
@@ -1055,8 +1055,16 @@ pub fn default_dir() -> Result<PathBuf> {
 }
 
 /// Copy stdin to the spoke socket and the socket to stdout, so an SSH session
-/// becomes a byte pipe to the spoke. Returns when either side closes.
+/// becomes a byte pipe to the spoke. Returns when either side closes; a panic
+/// exits the process with status 101.
 pub async fn relay(socket: &Path) -> Result<()> {
+    relay_to(socket, tokio::io::stdout()).await
+}
+
+async fn relay_to(
+    socket: &Path,
+    mut stdout: impl AsyncWrite + Send + Unpin + 'static,
+) -> Result<()> {
     let stream = UnixStream::connect(socket).await.with_context(|| {
         format!(
             "no spoke is listening on {}: start `drover spoke` on this host",
@@ -1064,26 +1072,34 @@ pub async fn relay(socket: &Path) -> Result<()> {
         )
     })?;
     let (mut sr, mut sw) = stream.into_split();
-    let up = async {
-        let mut stdin = tokio::io::stdin();
-        tokio::io::copy(&mut stdin, &mut sw).await?;
-        sw.shutdown().await
-    };
-    let down = async {
-        let mut stdout = tokio::io::stdout();
-        tokio::io::copy(&mut sr, &mut stdout).await?;
-        stdout.flush().await
-    };
-    tokio::select! {
-        r = up => r?,
-        r = down => r?,
+    // A task, so that a panic returns here instead of unwinding out of
+    // `block_on`: that drops the runtime, which waits for tokio's blocking stdin
+    // read and stdout write, and neither can be cancelled.
+    let pipe = tokio::spawn(async move {
+        let up = async {
+            let mut stdin = tokio::io::stdin();
+            tokio::io::copy(&mut stdin, &mut sw).await?;
+            sw.shutdown().await
+        };
+        let down = async {
+            tokio::io::copy(&mut sr, &mut stdout).await?;
+            stdout.flush().await
+        };
+        tokio::select! {
+            r = up => r,
+            r = down => r,
+        }
+    });
+    match pipe.await {
+        Ok(copied) => Ok(copied?),
+        Err(_) => std::process::exit(101),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     /// Reopen a state directory just released. Another test's child can sit
     /// between fork and exec holding a copy of the released flock descriptor
@@ -1102,6 +1118,95 @@ mod tests {
                 result => return result,
             }
         }
+    }
+
+    const PANICKING_RELAY_SOCKET: &str = "DROVER_TEST_PANICKING_RELAY_SOCKET";
+
+    struct PanicOnWrite;
+
+    impl AsyncWrite for PanicOnWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            panic!("forced relay panic")
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Runs itself in a child process, whose exit is what is under test.
+    #[test]
+    fn a_relay_panic_exits_while_stdin_is_being_read() {
+        if let Some(socket) = std::env::var_os(PANICKING_RELAY_SOCKET) {
+            // As in `main`: the runtime is dropped while a panic unwinds.
+            let _ = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(relay_to(Path::new(&socket), PanicOnWrite));
+            unreachable!("the relay outlived its panic");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("spoke.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("spoke::tests::a_relay_panic_exits_while_stdin_is_being_read")
+            .env(PANICKING_RELAY_SOCKET, &socket)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The panic report must not matter: #106's stderr had no reader.
+        drop(child.stderr.take());
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut peer = loop {
+            if let Ok((peer, _)) = listener.accept() {
+                break peer;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+                "the relay never connected"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // macOS hands the listener's non-blocking mode to the accepted socket.
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // A forwarded line shows that the relay is reading stdin.
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"up\n").unwrap();
+        let mut forwarded = [0; 3];
+        peer.read_exact(&mut forwarded).unwrap();
+        peer.write_all(b"down\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("timed out waiting for the relay to exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(101));
     }
 
     #[tokio::test]

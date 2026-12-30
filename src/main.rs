@@ -392,13 +392,13 @@ async fn run() -> Result<()> {
                 (None, Some(d)) => d.join("spoke.sock"),
                 (None, None) => drover::spoke::default_dir()?.join("spoke.sock"),
             };
-            // Tokio's stdin uses a blocking read that cannot be cancelled. Do
-            // not wait for that read during runtime shutdown after spoke EOF.
+            // Tokio's stdin and stdout block in calls that cannot be cancelled,
+            // so exit without waiting for runtime shutdown.
             match drover::spoke::relay(&socket).await {
                 Ok(()) => std::process::exit(0),
                 Err(error) => {
                     // Not `eprintln!`: it panics when stderr has no reader,
-                    // and unwinding waits on that read too.
+                    // which would replace the exit status.
                     let _ = writeln!(std::io::stderr(), "{error:#}");
                     std::process::exit(1);
                 }
