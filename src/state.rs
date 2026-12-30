@@ -1201,6 +1201,14 @@ impl InputHold {
 }
 
 impl StateData {
+    /// The run `id`, then each run the hub recorded as replacing it, in order.
+    pub fn replacement_chain<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Run> {
+        let find = move |id: &str| self.runs.iter().find(|r| r.id == id);
+        std::iter::successors(find(id), move |run| {
+            run.replaced_by.as_deref().and_then(find)
+        })
+    }
+
     /// An unknown owner prompt the owner has not dismissed: the existing
     /// uncertain-input attention condition.
     pub fn unresolved_prompt(&self, run_id: &str) -> bool {

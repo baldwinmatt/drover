@@ -106,6 +106,71 @@ async fn a_cleared_conversation_resolves_to_its_replacement_run() {
     assert_eq!(replacement.replaces, Some(rig.run.clone()));
 }
 
+impl Rig {
+    /// What a bridge naming `run` gets back for a status report.
+    async fn report(&self, run: &str) -> Run {
+        let request = Request::ReportStatus {
+            run_id: run.into(),
+            message: "Working".into(),
+            completed: false,
+            completion_outcome: None,
+            ticket_gate: None,
+        };
+        match self.hub.dispatch(request, None).await {
+            Response::Run { run, .. } => run,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn clear(&self, conversation: &str) {
+        std::fs::write(self.dir.path().join("conversation"), conversation).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_launched_bridge_follows_every_clear_of_its_own_run_before_the_poll_sees_it() {
+    let rig = Rig::new();
+    rig.clear("second");
+    let second = rig.report(&rig.run).await;
+    assert_eq!(second.replaces, Some(rig.run.clone()));
+    rig.clear("third");
+    let third = rig.report(&rig.run).await;
+    assert_eq!(third.replaces, Some(second.id));
+}
+
+#[tokio::test]
+async fn a_question_asked_before_the_clear_stays_on_its_own_run() {
+    let rig = Rig::new();
+    let question = {
+        let mut store = rig.hub.store.lock().unwrap();
+        store.ask_question(&rig.run, "Before?", &[]).unwrap().id
+    };
+    rig.clear("second");
+    rig.report(&rig.run).await;
+    let mut request = Request::WaitAnswer {
+        run_id: rig.run.clone(),
+        question_id: question,
+        wait_ms: 0,
+    };
+    rig.hub.follow_replacement(&mut request).await;
+    assert!(matches!(request, Request::WaitAnswer { run_id, .. } if run_id == rig.run));
+}
+
+#[tokio::test]
+async fn a_bridge_never_reaches_a_run_that_did_not_replace_its_own() {
+    let rig = Rig::new();
+    let stranger = {
+        let mut store = rig.hub.store.lock().unwrap();
+        let workstream = store.data.runs[0].workstream_id.clone();
+        store
+            .create_run(&workstream, "claude", "/work", "none")
+            .unwrap()
+            .id
+    };
+    rig.clear("second");
+    assert_eq!(rig.report(&stranger).await.id, stranger);
+}
+
 #[tokio::test]
 async fn an_archived_run_gets_no_tools() {
     let rig = Rig::new();

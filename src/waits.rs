@@ -86,14 +86,10 @@ impl Wait {
 
 /// How `run_id` finished; `None` while it may still be working.
 fn finished(data: &StateData, run_id: &str) -> Option<String> {
-    let find = |id: &str| data.runs.iter().find(|r| r.id == id);
-    let Some(mut run) = find(run_id) else {
+    // A cleared conversation carries on in its successor.
+    let Some(run) = data.replacement_chain(run_id).last() else {
         return Some(format!("run {run_id} was deleted"));
     };
-    // A cleared conversation carries on in its successor.
-    while let Some(next) = run.replaced_by.as_deref().and_then(find) {
-        run = next;
-    }
     let how = if run.exited_ms.is_some() {
         "exited".into()
     } else if run.completed_ms.is_some() && data.pending_waits(&run.id).next().is_none() {
