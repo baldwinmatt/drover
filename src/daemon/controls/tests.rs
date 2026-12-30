@@ -47,7 +47,6 @@ async fn shared_native_observation_records_natural_exit_without_controls_and_ref
                             detail: "Unknown delivery".into(),
                             owner_confirmed_running_ms: None,
                             observed_absent_ms: None,
-                            input_box_unverified: false,
                         });
                     })
                     .unwrap();
@@ -745,10 +744,10 @@ async fn a_prompt_claude_puts_back_is_cleared_with_one_ctrl_c() {
 }
 
 #[tokio::test]
-async fn an_interrupt_with_an_unverified_input_box_is_not_confirmed_by_idleness() {
+async fn a_claude_interrupt_is_confirmed_by_idleness_only_once_submitted() {
     use crate::run_controls::{Action, Attempt, Identity, Outcome};
     let rig = PromptRig::new("idle");
-    let interrupt = |store: &mut Store, unverified| {
+    let interrupt = |store: &mut Store, outcome| {
         store
             .update_run(&rig.run, |r| {
                 r.control_actions = vec![Attempt {
@@ -756,18 +755,20 @@ async fn an_interrupt_with_an_unverified_input_box_is_not_confirmed_by_idleness(
                     action: Action::Interrupt,
                     identity: Identity::of(r, "2.1.358 (Claude Code)".into()),
                     method: "esc".into(),
-                    outcome: Outcome::Uncertain,
+                    outcome,
                     at_ms: 1,
                     detail: String::new(),
                     owner_confirmed_running_ms: None,
                     observed_absent_ms: None,
-                    input_box_unverified: unverified,
                 }];
             })
             .unwrap();
     };
-    for (unverified, expected) in [(true, Outcome::Uncertain), (false, Outcome::Confirmed)] {
-        interrupt(&mut rig.hub.store.lock().unwrap(), unverified);
+    for (settled, expected) in [
+        (Outcome::Uncertain, Outcome::Uncertain),
+        (Outcome::Submitted, Outcome::Confirmed),
+    ] {
+        interrupt(&mut rig.hub.store.lock().unwrap(), settled);
         let view = rig.hub.run_controls_locked(&rig.run).await.unwrap();
         assert_eq!(view.attempts[0].outcome, expected);
     }

@@ -7,9 +7,9 @@ mod tests;
 /// One request's text travels as a process argument.
 const MAX_PANE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_PANE_KEYS: usize = 64;
-/// How Interrupt waits for Claude Code's turn to stop: up to this many reads,
-/// ending once this many of them found it stopped with an empty input box.
-const INTERRUPT_SETTLE_READS: u32 = 25;
+/// How long Interrupt waits for Claude Code's turn to stop, ending early once
+/// this many reads found it stopped with an empty input box.
+const INTERRUPT_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const INTERRUPT_EMPTY_READS: u32 = 5;
 const INTERRUPT_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -382,7 +382,6 @@ impl Hub {
             detail: "Intent saved before native input".into(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
-            input_box_unverified: action == Action::Interrupt && run.cli == "claude",
         };
         {
             let mut store = self.store.lock().unwrap();
@@ -546,24 +545,19 @@ impl Hub {
                     .await
             }
         };
-        let box_left_clear = claude_interrupt
+        // Claude Code returns a prompt only to an empty box.
+        let no_returned_prompt_left = claude_interrupt
             && result.is_ok()
             && (had_text == Some(true)
                 || self
                     .clear_returned_prompt(id, &expected, had_text == Some(false))
                     .await);
-        if box_left_clear {
-            self.store
-                .lock()
-                .unwrap()
-                .verify_input_box(id, request_id)?;
-        }
         let (outcome, detail) = if result.is_err() {
             (
                 Outcome::Uncertain,
                 "Native reply lost or refused after admission; never resend automatically",
             )
-        } else if claude_interrupt && !box_left_clear {
+        } else if claude_interrupt && !no_returned_prompt_left {
             (
                 Outcome::Uncertain,
                 "Escape was sent, but Claude Code's input box may still hold the prompt; check it in the pane",
@@ -611,7 +605,8 @@ impl Hub {
             return false;
         };
         let mut empty_reads = 0;
-        for _ in 0..INTERRUPT_SETTLE_READS {
+        let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLE_WAIT;
+        while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(INTERRUPT_SETTLE_INTERVAL).await;
             let Ok(run) = self.recorded_run(id) else {
                 return false;

@@ -186,7 +186,6 @@ impl PromptRig {
                     detail: "Observed agent absence".into(),
                     owner_confirmed_running_ms: None,
                     observed_absent_ms: Some(1),
-                    input_box_unverified: false,
                 });
             })
             .unwrap();
