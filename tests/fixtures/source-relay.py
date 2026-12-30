@@ -5,6 +5,10 @@ child = subprocess.Popen(['sh', '-c', 'exec ' + sys.argv[1]], stdin=subprocess.P
 try:
     for line in sys.stdin.buffer:
         req = json.loads(line)
+        # A host that is down also loses the connections opened before it was.
+        down = os.environ.get('FAKE_SSH_DOWN')
+        if down and os.path.exists(down):
+            break
         source_log = os.environ.get('FAKE_SSH_SOURCE_LOG')
         if req.get('op') == 'source' and source_log:
             with open(source_log, 'a') as log:
@@ -17,6 +21,8 @@ try:
                 deadline = time.monotonic() + 12
                 while hold.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
+                if hold.exists():
+                    pathlib.Path(str(hold) + '.expired').write_text('claim forwarded while still held')
         child.stdin.write(line)
         child.stdin.flush()
         reply = child.stdout.readline()
