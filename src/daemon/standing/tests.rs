@@ -280,6 +280,22 @@ async fn a_run_cannot_wait_for_the_conversation_it_replaced() {
     }
 }
 
+fn doc_report(run: &str, group: Option<crate::artifacts::ArtifactGroup>) -> Request {
+    Request::ReportArtifact {
+        run_id: run.into(),
+        report_id: "doc-1".into(),
+        reference: serde_json::from_value(
+            serde_json::json!({"kind": "url", "url": "https://example.test/doc"}),
+        )
+        .unwrap(),
+        group,
+        title: "Doc".into(),
+        handoff: false,
+        declared_type: None,
+        type_detection: None,
+    }
+}
+
 #[tokio::test]
 async fn an_exact_retry_across_a_clear_is_not_recorded_twice() {
     let rig = Rig::new();
@@ -298,19 +314,7 @@ async fn an_exact_retry_across_a_clear_is_not_recorded_twice() {
                 reference: "refs/heads/topic".into(),
                 sha: None,
             },
-            Request::ReportArtifact {
-                run_id: run.into(),
-                report_id: "doc-1".into(),
-                reference: serde_json::from_value(
-                    serde_json::json!({"kind": "url", "url": "https://example.test/doc"}),
-                )
-                .unwrap(),
-                group: None,
-                title: "Doc".into(),
-                handoff: false,
-                declared_type: None,
-                type_detection: None,
-            },
+            doc_report(run, None),
             Request::SendMessage {
                 run_id: run.into(),
                 to_run: peer.clone(),
@@ -377,19 +381,7 @@ async fn a_replaced_run_stays_history_after_its_successor_is_deleted() {
 #[tokio::test]
 async fn an_artifact_report_without_its_group_is_another_payload() {
     let rig = Rig::new();
-    let doc = |group| Request::ReportArtifact {
-        run_id: rig.run.clone(),
-        report_id: "doc-1".into(),
-        reference: serde_json::from_value(
-            serde_json::json!({"kind": "url", "url": "https://example.test/doc"}),
-        )
-        .unwrap(),
-        group,
-        title: "Doc".into(),
-        handoff: false,
-        declared_type: None,
-        type_detection: None,
-    };
+    let doc = |group| doc_report(&rig.run, group);
     rig.accepted(doc(Some(crate::artifacts::ArtifactGroup::Doc)))
         .await;
     rig.clear("second");
