@@ -18,10 +18,11 @@ enum Subject<'a> {
 }
 
 impl Hub {
-    /// Point a call at the run the hub recorded as replacing the one it names:
-    /// a launched bridge keeps that run ID across `/clear`. A call about
-    /// something already asked or registered stays with the run that owns it.
-    pub(super) async fn follow_replacement(&self, request: &mut Request) {
+    /// Point an agent's call at the run the hub recorded as replacing the one
+    /// it names: a launched bridge keeps that run ID across `/clear`. A call
+    /// about something already asked or registered stays with the run that owns
+    /// it. Returns the run now named, or `None` for any other request.
+    pub(super) async fn follow_replacement(&self, request: &mut Request) -> Option<String> {
         let (run_id, subject) = match request {
             Request::ReportStatus { run_id, .. }
             | Request::ReportArtifact { run_id, .. }
@@ -42,7 +43,7 @@ impl Hub {
             } => (run_id, Subject::Question(question_id)),
             Request::GetQuestionBatch { run_id, batch_id } => (run_id, Subject::Batch(batch_id)),
             Request::CancelWait { run_id, wait_id } => (run_id, Subject::Wait(wait_id)),
-            _ => return,
+            _ => return None,
         };
         if matches!(subject, Subject::New) {
             self.adopt_unseen_clear(run_id).await;
@@ -51,22 +52,23 @@ impl Hub {
         let data = &store.data;
         let mut chain = data.replacement_chain(run_id);
         let owner = match subject {
-            Subject::New => chain.last(),
-            Subject::Question(id) => {
-                chain.find(|run| store.question(id).is_some_and(|q| q.run_id == run.id))
-            }
-            Subject::Batch(id) => chain.find(|run| {
-                data.question_batches
-                    .iter()
-                    .any(|b| b.id == id && b.run_id == run.id)
-            }),
-            Subject::Wait(id) => {
-                chain.find(|run| data.waits.iter().any(|w| w.id == id && w.run_id == run.id))
-            }
+            Subject::New => None,
+            Subject::Question(id) => store.question(id).map(|q| &q.run_id),
+            Subject::Batch(id) => data
+                .question_batches
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| &b.run_id),
+            Subject::Wait(id) => data.waits.iter().find(|w| w.id == id).map(|w| &w.run_id),
         };
-        if let Some(run) = owner {
+        let acting = match subject {
+            Subject::New => chain.last(),
+            _ => chain.find(|run| Some(&run.id) == owner),
+        };
+        if let Some(run) = acting {
             run_id.clone_from(&run.id);
         }
+        Some(run_id.clone())
     }
 
     /// Adopt a `/clear` the poll has not seen yet, so a new call does not land
@@ -89,6 +91,9 @@ impl Hub {
         }) else {
             return;
         };
+        // An older snapshot recorded after this adoption would replace the new
+        // run with one for the cleared conversation.
+        let _reading = self.host_reading.lock().await;
         let panes = self.host_panes(LOCAL_HOST).await;
         if let Err(error) = self.record_observation(&run, &panes, runs::Observation::Poll) {
             eprintln!("could not observe {} before its report: {error:#}", run.id);
@@ -153,6 +158,7 @@ impl Hub {
         if foreground != Some(group) {
             return Ok(None);
         }
+        let _reading = self.host_reading.lock().await;
         let panes = self.host_panes(LOCAL_HOST).await;
         // A `/clear`, a resume or a Herdr restart the poll has not seen yet is
         // reconciled first, so the call never lands on a replaced run.
