@@ -34,7 +34,7 @@ if '--daemon' in args:
     sys.exit(1)
 server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(('127.0.0.1', port)); server.listen(8); server.settimeout(0.1)
-stop = time.time() + 120
+stop = time.time() + 600
 while time.time() < stop:
     try:
         conn, _ = server.accept(); conn.recv(1024)

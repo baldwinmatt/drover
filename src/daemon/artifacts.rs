@@ -671,7 +671,13 @@ impl Hub {
                         problem = Some(("port_mismatch", format!("Read-only page: another program holds port {port} on this machine, so the browser cannot reach Markview through the forward on the same port number. Free the port and open it again.")));
                         break;
                     }
-                    av::Proof::Unproven if settled.elapsed() >= Duration::from_millis(400) => break,
+                    // A slow listener lookup can outlast ssh. The loop head classifies an exit.
+                    av::Proof::Unproven
+                        if settled.elapsed() >= Duration::from_millis(400)
+                            && matches!(child.try_wait(), Ok(None)) =>
+                    {
+                        break
+                    }
                     _ => {}
                 }
             }

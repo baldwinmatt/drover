@@ -2381,9 +2381,14 @@ pub fn port_conflict(port: u16, ignore: Option<u32>) -> Option<String> {
     if port_is_free(port) {
         return None;
     }
-    if let (Some(ignored), Listeners::Pids(pids)) = (ignore, listeners_on_port(port)) {
-        if !pids.is_empty() && pids.iter().all(|p| *p == ignored) {
-            return None;
+    if let Some(ignored) = ignore {
+        match listeners_on_port(port) {
+            // As in `listener_proof`, no listing is no evidence of another program.
+            Listeners::Unknown => return None,
+            Listeners::Pids(pids) if !pids.is_empty() && pids.iter().all(|p| *p == ignored) => {
+                return None
+            }
+            Listeners::Pids(_) => {}
         }
     }
     Some(format!(
