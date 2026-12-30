@@ -1,6 +1,6 @@
 use super::*;
 use crate::daemon::test_support::hub;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 #[tokio::test]
@@ -16,7 +16,7 @@ case "$3 $4" in
 'agent read') cat <<'SCREEN'
 {screen}SCREEN
 ;;
-'agent send-keys') echo keys >> '{}'; exec sleep 4;;
+'agent send-keys') echo keys >> '{}'; exec sleep 600;;
 esac
 "#, calls.display())).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -46,15 +46,22 @@ esac
     let mut bytes = serde_json::to_vec(&request).unwrap();
     bytes.push(b'\n');
     client.write_all(&bytes).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while std::fs::read_to_string(&calls).ok().as_deref() != Some("keys\n") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    // No deadline: a loaded machine can take seconds to start the fake, and a
+    // decision that fails before the key press answers the client instead.
+    let mut client = BufReader::new(client);
+    let mut reply = String::new();
+    tokio::select! {
+        () = async {
+            while std::fs::read_to_string(&calls).ok().as_deref() != Some("keys\n") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+        read = client.read_line(&mut reply) => panic!("answered before the key press: {read:?} {reply}"),
+    }
     drop(client);
-    tokio::time::timeout(Duration::from_secs(1), conn)
+    // Shorter than the fixture's 60 s command deadline, so only the hang-up
+    // can end the connection in time.
+    tokio::time::timeout(Duration::from_secs(30), conn)
         .await
         .unwrap()
         .unwrap()
