@@ -1207,11 +1207,7 @@ impl StateData {
     pub fn replacement_chain<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Run> {
         let find = move |id: &str| self.runs.iter().find(|r| r.id == id);
         std::iter::successors(find(id), move |run| {
-            find(
-                run.replaced_by
-                    .as_deref()
-                    .filter(|_| self.superseded(run))?,
-            )
+            find(run.replaced_by.as_deref()?).filter(|_| self.superseded(run))
         })
     }
 
@@ -1223,8 +1219,8 @@ impl StateData {
             return false;
         };
         let next = self.runs.iter().find(|r| r.id == next_id);
-        !next.is_some_and(|next| {
-            run.continuations.iter().any(|a| {
+        next.is_none_or(|next| {
+            !run.continuations.iter().any(|a| {
                 a.preview.action == crate::continuation::Action::Resume
                     && a.at_ms >= next.created_ms
             })
