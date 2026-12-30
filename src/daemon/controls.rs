@@ -218,9 +218,7 @@ impl Hub {
     }
     pub(super) async fn run_controls_locked(&self, id: &str) -> Result<crate::run_controls::View> {
         use crate::run_controls::{Action, Identity, View};
-        let run = self.recorded_run(id)?;
-        let panes = self.host_panes(&run.host).await;
-        let run = self.record_run_observation(&run, &panes)?;
+        let (run, panes) = self.observe_run(id).await?;
         let endpoint = self.endpoint_for_run(&run);
         let pane = endpoint
             .as_ref()

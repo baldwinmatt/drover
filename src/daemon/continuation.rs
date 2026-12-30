@@ -9,9 +9,7 @@ impl Hub {
         id: &str,
         action: crate::continuation::Action,
     ) -> Result<crate::continuation::Preview> {
-        let run = self.recorded_run(id)?;
-        let panes = self.host_panes(&run.host).await;
-        let run = self.record_run_observation(&run, &panes)?;
+        let (run, _) = self.observe_run(id).await?;
         self.verify_archive_absence(&run)
             .await
             .map_err(|e| anyhow::anyhow!("Continuation refused: {e:#}"))?;

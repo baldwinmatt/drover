@@ -177,6 +177,28 @@ impl Hub {
     ) -> Result<Run> {
         self.record_observation(expected, panes, Observation::RecordExit)
     }
+    /// Records what the run's host shows now and returns the run with the panes read.
+    /// The monitor may rebind a run while its host is being read (a restored terminal,
+    /// say); those panes were read for the old binding, so the host is read again.
+    pub(super) async fn observe_run(
+        &self,
+        id: &str,
+    ) -> Result<(Run, Result<Vec<Pane>, HerdrError>)> {
+        use crate::run_controls::Identity;
+        let binding = |run: &Run| Identity::of(run, String::new());
+        let mut retries = 2;
+        loop {
+            let run = self.recorded_run(id)?;
+            let panes = self.host_panes(&run.host).await;
+            match self.record_run_observation(&run, &panes) {
+                Ok(observed) => return Ok((observed, panes)),
+                Err(_) if retries > 0 && binding(&self.recorded_run(id)?) != binding(&run) => {
+                    retries -= 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     /// Read-only views reconcile approval and attention but never record an
     /// exit: a GET must not persist state that authorizes archive or disables controls.
     pub(super) fn record_view_observation(
