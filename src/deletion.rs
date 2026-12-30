@@ -827,6 +827,7 @@ mod tests {
             detail: "Delivery unknown".into(),
             owner_confirmed_running_ms: None,
             observed_absent_ms: None,
+            input_box_unverified: false,
         });
         assert!(store.data.deletion_preview(&target).is_err());
         let checked = store.data.deletion_runs(&target).unwrap();

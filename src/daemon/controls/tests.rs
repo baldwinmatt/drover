@@ -47,6 +47,7 @@ async fn shared_native_observation_records_natural_exit_without_controls_and_ref
                             detail: "Unknown delivery".into(),
                             owner_confirmed_running_ms: None,
                             observed_absent_ms: None,
+                            input_box_unverified: false,
                         });
                     })
                     .unwrap();
@@ -723,14 +724,51 @@ async fn a_prompt_claude_puts_back_is_cleared_with_one_ctrl_c() {
     let run = rig.hub.recorded_run(&rig.run).unwrap();
     let identity = crate::run_controls::Identity::of(&run, "2.1.358 (Claude Code)".into());
     let rule = "─".repeat(20);
-    for (input, ctrl_c) in [("❯\u{a0}", 0), ("❯\u{a0}Write a story", 1)] {
-        std::fs::write(
-            rig.dir.path().join("screen"),
-            format!("{rule}\n{input}\n{rule}\n"),
-        )
-        .unwrap();
-        assert!(rig.hub.clear_returned_prompt(&rig.run, &identity).await);
+    for (input, may_clear, verified, ctrl_c) in [
+        (Some("❯\u{a0}"), true, true, 0),
+        (Some("❯\u{a0}A draft"), false, false, 0),
+        (None, true, false, 0),
+        (Some("❯\u{a0}Write a story"), true, true, 1),
+    ] {
+        let screen = input.map_or("a menu".into(), |input| {
+            format!("{rule}\n{input}\n{rule}\n")
+        });
+        std::fs::write(rig.dir.path().join("screen"), screen).unwrap();
+        let cleared = rig
+            .hub
+            .clear_returned_prompt(&rig.run, &identity, may_clear)
+            .await;
+        assert_eq!(cleared, verified, "{input:?}");
         let calls = std::fs::read_to_string(rig.dir.path().join("calls")).unwrap_or_default();
         assert_eq!(calls.matches("agent send-keys p0 ctrl+c").count(), ctrl_c);
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_with_an_unverified_input_box_is_not_confirmed_by_idleness() {
+    use crate::run_controls::{Action, Attempt, Identity, Outcome};
+    let rig = PromptRig::new("idle");
+    let interrupt = |store: &mut Store, unverified| {
+        store
+            .update_run(&rig.run, |r| {
+                r.control_actions = vec![Attempt {
+                    request_id: "int".into(),
+                    action: Action::Interrupt,
+                    identity: Identity::of(r, "2.1.358 (Claude Code)".into()),
+                    method: "esc".into(),
+                    outcome: Outcome::Uncertain,
+                    at_ms: 1,
+                    detail: String::new(),
+                    owner_confirmed_running_ms: None,
+                    observed_absent_ms: None,
+                    input_box_unverified: unverified,
+                }];
+            })
+            .unwrap();
+    };
+    for (unverified, expected) in [(true, Outcome::Uncertain), (false, Outcome::Confirmed)] {
+        interrupt(&mut rig.hub.store.lock().unwrap(), unverified);
+        let view = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+        assert_eq!(view.attempts[0].outcome, expected);
     }
 }
