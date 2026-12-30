@@ -19,6 +19,12 @@ pub struct PushReport {
     pub reported_ms: u64,
     pub evidence_artifacts: BTreeSet<String>,
 }
+impl PushReport {
+    /// Whether a report with these normalized fields is an exact retry of this one.
+    fn repeats(&self, repository: &str, reference: &str, sha: Option<&str>) -> bool {
+        self.repository == repository && self.reference == reference && self.sha.as_deref() == sha
+    }
+}
 pub(crate) fn git_reference(reference: &str) -> Result<String> {
     anyhow::ensure!(
         (reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
@@ -78,9 +84,7 @@ impl Store {
                 self.data.push_reports.iter().any(|p| {
                     p.run_id == run_id
                         && p.report_id == report_id
-                        && p.repository == repository
-                        && p.reference == reference
-                        && p.sha == sha
+                        && p.repeats(&repository, &reference, sha.as_deref())
                 })
             },
         )
@@ -112,7 +116,7 @@ impl Store {
             let run=s.data.runs.iter().find(|r|r.id==run_id).context("unknown reporting run")?;
             anyhow::ensure!(run.status!=RunStatus::Failed,"run did not start");
             if let Some(report)=s.data.push_reports.iter().find(|p|p.run_id==run_id && p.report_id==report_id) {
-                anyhow::ensure!(report.repository==repository && report.reference==reference && report.sha==sha,"push report ID already belongs to another payload");
+                anyhow::ensure!(report.repeats(&repository,&reference,sha.as_deref()),"push report ID already belongs to another payload");
                 return Ok(report.clone());
             }
             let workstream=s.data.workstreams.iter().find(|w|w.id==run.workstream_id).context("unknown workstream")?;
