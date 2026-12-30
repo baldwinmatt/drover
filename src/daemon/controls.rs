@@ -7,6 +7,11 @@ mod tests;
 /// One request's text travels as a process argument.
 const MAX_PANE_TEXT_BYTES: usize = 16 * 1024;
 const MAX_PANE_KEYS: usize = 64;
+/// How Interrupt waits for Claude Code's turn to stop: up to this many reads,
+/// ending once this many idle reads showed an empty input box.
+const INTERRUPT_SETTLE_READS: u32 = 25;
+const INTERRUPT_IDLE_READS: u32 = 5;
+const INTERRUPT_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct ControlDelivery<'a> {
     store: &'a Mutex<Store>,
@@ -513,6 +518,10 @@ impl Hub {
             delivery.armed = false;
             return self.run_controls_locked(id).await;
         }
+        // Only an input box that was empty beforehand can show that a prompt came back.
+        let input_was_empty = action == Action::Interrupt
+            && run.cli == "claude"
+            && self.claude_input(&expected).await == Some(false);
         // Remote cells are deliberately disabled until native transport evidence exists.
         let result = match action {
             Action::Exit => {
@@ -532,22 +541,77 @@ impl Hub {
                     .await
             }
         };
-        self.store.lock().unwrap().settle_control(
-            id,
-            request_id,
-            if result.is_ok() {
-                Outcome::Submitted
-            } else {
-                Outcome::Uncertain
-            },
-            if result.is_ok() {
-                "Native input submitted; receipt awaits observation"
-            } else {
-                "Native reply lost or refused after admission; never resend automatically"
-            },
-        )?;
+        let (outcome, detail) = match result {
+            Err(_) => (
+                Outcome::Uncertain,
+                "Native reply lost or refused after admission; never resend automatically",
+            ),
+            Ok(()) if input_was_empty && !self.clear_returned_prompt(id, &expected).await => (
+                Outcome::Uncertain,
+                "Escape was sent, but Claude Code's input box may still hold the prompt; clear it in the pane",
+            ),
+            Ok(()) => (
+                Outcome::Submitted,
+                "Native input submitted; receipt awaits observation",
+            ),
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .settle_control(id, request_id, outcome, detail)?;
         delivery.armed = false;
         self.run_controls_locked(id).await
+    }
+
+    /// Whether the input box of a local Claude Code pane holds text, when it can be told.
+    async fn claude_input(&self, identity: &crate::run_controls::Identity) -> Option<bool> {
+        let screen = self
+            .herdr
+            .read_agent(identity.pane_id.as_deref()?)
+            .await
+            .ok()?;
+        crate::herdr::claude_input_holds_text(&screen)
+    }
+
+    /// Claude Code puts an interrupted prompt back in its input box when the
+    /// turn had shown nothing yet, and the next input typed there would be
+    /// appended to it. One Ctrl+C empties the box; on an empty box it only asks
+    /// for a second press. False only when a returned prompt could not be cleared.
+    async fn clear_returned_prompt(
+        &self,
+        id: &str,
+        identity: &crate::run_controls::Identity,
+    ) -> bool {
+        let Some(pane_id) = identity.pane_id.as_deref() else {
+            return true;
+        };
+        let mut idle_reads = 0;
+        for _ in 0..INTERRUPT_SETTLE_READS {
+            tokio::time::sleep(INTERRUPT_SETTLE_INTERVAL).await;
+            let Ok(run) = self.recorded_run(id) else {
+                return true;
+            };
+            let (Ok(endpoint), Ok(panes)) = (
+                self.endpoint_for_run(&run),
+                self.host_panes(&run.host).await,
+            ) else {
+                continue;
+            };
+            let Ok(pane) = matching_instance(&run, &panes, &endpoint.session()) else {
+                return true;
+            };
+            if !matches!(pane.agent_status.as_deref(), Some("idle" | "done")) {
+                continue;
+            }
+            if self.claude_input(identity).await == Some(true) {
+                return self.herdr.send_keys(pane_id, &["ctrl+c"]).await.is_ok();
+            }
+            idle_reads += 1;
+            if idle_reads == INTERRUPT_IDLE_READS {
+                break;
+            }
+        }
+        true
     }
 
     /// Re-verify against a fresh snapshot, then focus. A stale or reused pane

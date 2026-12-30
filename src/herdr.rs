@@ -754,6 +754,27 @@ fn shows_claude_composer(screen: &str) -> bool {
     })
 }
 
+/// Whether Claude Code's input box holds text, or `None` when no input box is
+/// at the bottom of `screen`. The box is every line between the last two rules.
+pub fn claude_input_holds_text(screen: &str) -> Option<bool> {
+    let tail = bottom_lines(screen, CLAUDE_COMPOSER_TAIL);
+    let mut rules = tail
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, line)| line.starts_with("──"))
+        .map(|(index, _)| index);
+    let below = rules.next()?;
+    let above = rules.next()?;
+    let (first, rest) = tail[above + 1..below].split_first()?;
+    // A menu follows `❯` with an ordinary space; the input line does not.
+    let first = first.strip_prefix('❯')?;
+    if !first.is_empty() && !first.starts_with('\u{a0}') {
+        return None;
+    }
+    Some(!first.trim().is_empty() || rest.iter().any(|line| !line.trim().is_empty()))
+}
+
 /// Non-blank lines from the bottom that hold Claude Code's input line: the rules
 /// around it, the footer and a status line of several rows.
 const CLAUDE_COMPOSER_TAIL: usize = 12;
@@ -1530,6 +1551,29 @@ exit 1
                 assert_eq!(trust_keys(&screen, directory, false), None);
             }
         }
+    }
+
+    #[test]
+    fn claude_s_input_box_is_told_empty_from_holding_text() {
+        let rule = "─".repeat(20);
+        let screen = |input: &str| {
+            format!("❯ An earlier prompt\n  Interrupted\n{rule}\n{input}\n{rule}\n  footer\n")
+        };
+        assert_eq!(claude_input_holds_text(&screen("❯")), Some(false));
+        assert_eq!(claude_input_holds_text(&screen("❯\u{a0}")), Some(false));
+        assert_eq!(
+            claude_input_holds_text(&screen("❯\u{a0}Write a story")),
+            Some(true)
+        );
+        assert_eq!(
+            claude_input_holds_text(&screen("❯\u{a0}\n  second line")),
+            Some(true)
+        );
+        assert_eq!(claude_input_holds_text(&screen("❯ 1. Yes")), None);
+        assert_eq!(
+            claude_input_holds_text("Trust this folder?\n❯ No, exit\n"),
+            None
+        );
     }
 
     #[test]

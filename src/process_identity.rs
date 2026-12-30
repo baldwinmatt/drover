@@ -135,13 +135,19 @@ impl ProcessIdentity {
         extra_names(self, members, bridge_executable)
     }
 
+    /// Claude Code 2.x keeps a `caffeinate` child in its own process group for
+    /// the whole of a turn and for minutes after. It never reads the terminal.
     fn admits(&self, member: &Self, bridge_executable: &str) -> bool {
         member == self
             || (member.parent == self.pid
-                && member.executable == bridge_executable
-                && member.uid == self.uid)
+                && member.uid == self.uid
+                && (member.executable == bridge_executable
+                    || (member.executable == CAFFEINATE && self.native_kind() == Some("claude"))))
     }
 }
+
+/// The system `caffeinate`, on the macOS volume that SIP protects.
+const CAFFEINATE: &str = "/usr/bin/caffeinate";
 
 fn extra_names(
     native: &ProcessIdentity,
@@ -497,6 +503,34 @@ mod tests {
                 size: 8,
             },
         }
+    }
+    #[test]
+    fn only_claude_s_own_caffeinate_child_shares_its_terminal() {
+        let caffeinate = ProcessIdentity {
+            pid: 44,
+            executable: CAFFEINATE.into(),
+            ..bridge()
+        };
+        let admits =
+            |cli: &ProcessIdentity, member: &ProcessIdentity| cli.admits(member, "/test/drover");
+        assert!(admits(&native(), &caffeinate));
+        for refused in [
+            ProcessIdentity {
+                parent: 7,
+                ..caffeinate.clone()
+            },
+            ProcessIdentity {
+                executable: "/tmp/caffeinate".into(),
+                ..caffeinate.clone()
+            },
+        ] {
+            assert!(!admits(&native(), &refused), "{refused:?}");
+        }
+        let codex = ProcessIdentity {
+            executable: "/test/codex".into(),
+            ..native()
+        };
+        assert!(!admits(&codex, &caffeinate));
     }
     #[test]
     fn foreground_proof_rejects_pid_reuse_background_and_nested_replacement() {

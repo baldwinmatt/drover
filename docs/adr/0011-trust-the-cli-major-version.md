@@ -16,7 +16,7 @@ Drover enabled native Exit (and Codex Interrupt) only for the exact CLI versions
 
 - The process proof still binds the run's pane, terminal, conversation, PID, executable image and foreground group. An unproven process, a remote host, an unmeasured operating system or an adopted conversation still gets no control.
 - The proof records the version the CLI actually reported, tail included, and the checks that compare a run's identity between preview and action compare that exact text. A CLI that changes version in between is refused.
-- Interrupt stays measured for Codex only.
+- Interrupt is enabled only for the CLIs it was measured on ([Measured capability cells](../run-controls.md#measured-capability-cells)).
 
 ## Consequences
 
