@@ -938,8 +938,15 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     assert_eq!(rv["verification"]["state"], "verified");
 
     // Same pane ID, new terminal: reused. No controls, and focus is refused
-    // without reaching Herdr.
-    let mut other = json(&snapshot("term_other", "sess-1", "claude"));
+    // without reaching Herdr. The occupant reports no conversation, because the
+    // hub follows a new terminal that has this run's conversation (Herdr
+    // renumbered it) or a new one in the same folder (the work carried on).
+    let mut stranger = json(&snapshot("term_other", "sess-1", "claude"));
+    stranger["result"]["panes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_session");
+    let mut other = stranger.clone();
     other["result"]["panes"][0]["agent_status"] = serde_json::json!("blocked");
     write_pane_snapshot(&panes, other.to_string()).unwrap();
     let before = std::fs::read_to_string(&log)
@@ -979,7 +986,7 @@ fn adopt_tracks_a_running_pane_and_refuses_actions_once_it_is_reused() {
     assert_eq!(before, after, "refused focuses never reach Herdr");
 
     // Once the old pane is reused, the new occupant can be adopted as its own run.
-    write_pane_snapshot(&panes, snapshot("term_other", "sess-9", "claude")).unwrap();
+    write_pane_snapshot(&panes, stranger.to_string()).unwrap();
     let ws2 = format!("/api/workstreams/{ws}/adopt");
     let (st, v) = post(&h2, &cookie2, &ws2, r#"{"pane_id":"w1:p1"}"#);
     assert_eq!(st, 200, "{v}");
