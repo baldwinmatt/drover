@@ -356,6 +356,51 @@ async fn a_reused_id_with_another_payload_is_new_on_the_replacement() {
     assert_eq!(owners, [&rig.run, &second.id]);
 }
 
+#[tokio::test]
+async fn a_replaced_run_stays_history_after_its_successor_is_deleted() {
+    let rig = Rig::new();
+    rig.clear("second");
+    let second = rig.report(&rig.run).await;
+    rig.hub
+        .store
+        .lock()
+        .unwrap()
+        .data
+        .runs
+        .retain(|run| run.id != second.id);
+    rig.hub.set(&rig.run, |run| run.archived_ms = None);
+    rig.clear("third");
+    assert_eq!(rig.report(&rig.run).await.id, rig.run);
+    assert_eq!(rig.resolve(PANE, GROUP, GROUP).await, None);
+}
+
+#[tokio::test]
+async fn an_artifact_report_without_its_group_is_another_payload() {
+    let rig = Rig::new();
+    let doc = |group| Request::ReportArtifact {
+        run_id: rig.run.clone(),
+        report_id: "doc-1".into(),
+        reference: serde_json::from_value(
+            serde_json::json!({"kind": "url", "url": "https://example.test/doc"}),
+        )
+        .unwrap(),
+        group,
+        title: "Doc".into(),
+        handoff: false,
+        declared_type: None,
+        type_detection: None,
+    };
+    rig.accepted(doc(Some(crate::artifacts::ArtifactGroup::Doc)))
+        .await;
+    rig.clear("second");
+    let second = rig.report(&rig.run).await;
+    rig.accepted(doc(None)).await;
+    let store = rig.hub.store.lock().unwrap();
+    let reports = &store.data.artifact_data.reports;
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1].run_id, second.id);
+}
+
 fn resume_attempt(run: &str, at_ms: u64) -> crate::continuation::Attempt {
     serde_json::from_value(serde_json::json!({
         "request_id": "resume-1",
