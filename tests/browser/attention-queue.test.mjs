@@ -59,7 +59,7 @@ try {
  // Ack posts to the hub, which stores it; the item leaves the queue.
  await setup(finished(1));
  const before=await page.evaluate(()=>({q:queue().length,all:needs().length}));assert.deepEqual(before,{q:1,all:1});
- await page.evaluate(()=>{window.__acks=[];const f=window.fetch;window.fetch=(u,o)=>{if(String(u).includes('/attention/ack'))window.__acks.push(JSON.parse(o.body));return f(u,o);};});
+ await page.evaluate(()=>{window.__acks=[];const f=window.fetch;window.fetch=(u,o)=>{const sent=f(u,o);if(String(u).includes('/attention/ack'))sent.then(()=>window.__acks.push(JSON.parse(o.body)));return sent;};});
  await page.click('#workspace-attention [data-ack-need]');
  await page.waitForFunction(()=>window.__acks.length===1);
  assert.deepEqual(await page.evaluate(()=>window.__acks[0]),{item_id:'fin:d0',version:10});
