@@ -231,6 +231,28 @@ async fn a_run_resumed_after_it_was_replaced_acts_for_itself() {
 }
 
 #[tokio::test]
+async fn a_replaced_run_cannot_be_continued_while_its_replacement_is_live() {
+    use crate::continuation::Action;
+    let rig = Rig::new();
+    rig.clear("second");
+    rig.report(&rig.run).await;
+    rig.hub
+        .store
+        .lock()
+        .unwrap()
+        .set_run_archived(&rig.run, false, None)
+        .unwrap();
+    rig.hub.absences.with_gap_ms(0);
+    // Resume twice: one sighting of an absence never records an exit.
+    for action in [Action::Resume, Action::Resume, Action::LaunchAgain] {
+        let refusal = rig.hub.continuation_preview(&rig.run, action).await;
+        let refusal = refusal.unwrap_err().to_string();
+        assert!(refusal.contains("different agent session"), "{refusal}");
+    }
+    assert_eq!(rig.hub.recorded_run(&rig.run).unwrap().exited_ms, None);
+}
+
+#[tokio::test]
 async fn a_resumed_run_is_adopted_again_by_its_next_clear() {
     let rig = Rig::new();
     rig.clear("second");

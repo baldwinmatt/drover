@@ -442,6 +442,8 @@ impl Run {
     /// Production caller has verified the new native binding before committing this boundary.
     pub(crate) fn confirm_resumed(&mut self, at: u64) {
         self.begin_process(at);
+        // It holds its own conversation again. The successor keeps `replaces`.
+        self.replaced_by = None;
         self.reported_status = None;
         self.reported_ms = None;
         self.continuations
@@ -625,6 +627,35 @@ mod tests {
             })
             .unwrap();
         (s, run)
+    }
+    #[test]
+    fn a_resumed_run_stays_resumed_after_its_replacement_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, run) = fixture(&dir.path().join("state.json"));
+        let run = store.update_run(&run.id, |r| r.exited_ms = None).unwrap();
+        let pane: crate::herdr::Pane = serde_json::from_value(serde_json::json!({
+            "pane_id": "old-pane", "terminal_id": "old-terminal", "focused": false,
+            "agent": "claude", "agent_session": "second"
+        }))
+        .unwrap();
+        let successor = store.replace_conversation(&run.id, &pane).unwrap().new;
+        store.data.runs.retain(|r| r.id != successor.id);
+        store.set_run_archived(&run.id, false, None).unwrap();
+        let run = store
+            .update_run(&run.id, |r| r.exited_ms = Some(10))
+            .unwrap();
+        assert!(store.data.superseded(&run));
+        let mut expected = preview(&store.data, &run, Action::LaunchAgain).unwrap();
+        expected.action = Action::Resume; // Pure transition; production still requires native admission.
+        store
+            .record_continuation("after-deletion", &expected)
+            .unwrap();
+        // An attempt that may still fail or be rolled back keeps the link.
+        assert_eq!(store.data.runs[0].replaced_by, Some(successor.id));
+        let resumed = store
+            .update_run(&run.id, |r| r.confirm_resumed(100))
+            .unwrap();
+        assert!(!store.data.superseded(&resumed));
     }
     #[cfg(target_os = "macos")]
     #[test]

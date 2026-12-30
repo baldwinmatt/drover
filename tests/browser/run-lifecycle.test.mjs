@@ -125,7 +125,9 @@ try {
   await navigate('run:cleared');await page.waitForSelector('[data-conversation-replaced="'+next.id+'"]');assert.match(await page.$eval('#detail',e=>e.innerText),/Conversation replaced by/);
   await mcp('cleared',{message:'Late report from the cleared conversation'});assert((await api('/runs/cleared/detail/v1')).run.archived_ms,'a late report does not restore the archived run');
   assert.equal((await api('/run-summaries/v1')).runs.filter(r=>r.id===next.id||r.id==='cleared').length,2,'repeated polls add no run');
-  assert(!/pane close|agent (start|prompt|send-keys)/.test(readFileSync(log,'utf8')),'the replacement sent no input and closed no pane');}
+  assert(!/pane close|agent (start|prompt|send-keys)/.test(readFileSync(log,'utf8')),'the replacement sent no input and closed no pane');
+  assert((await api('/runs/cleared/restore',{})).ok);await navigate('run:cleared');await page.waitForSelector('[data-archive-run="cleared"]');
+  assert.doesNotMatch(await page.$eval('[data-conversation-replaced]',e=>e.innerText),/archived/,'a restored run is not called archived');}
  // Dispatch one synthetic tracker ticket to prove real ticket links/claims survive.
  const checkout=join(dir,'checkout');mkdirSync(checkout);mkdirSync(join(checkout,'issues'));
  const ticketPath=join(checkout,'issues/01-demo.md'),mapPath=join(checkout,'map.md');

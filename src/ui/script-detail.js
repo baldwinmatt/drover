@@ -232,9 +232,9 @@ async function loadControls(id) {
  catch(error){controlViews.set(id,{error:error.message,read_ms:Date.now()});}
  finally{controlReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
 }
-// A cleared conversation: the archived run names its replacement, the new run its predecessor.
+// A cleared conversation: the replaced run names its replacement, the new run its predecessor.
 function replacementNote(r) {
- if(r.replaced_by)return `<p data-conversation-replaced="${esc(r.replaced_by)}">Conversation replaced by ${runReferenceLink(r.replaced_by)}. This run is archived; its questions and approvals stay recorded here, and any ticket claim stays with it.</p>`;
+ if(r.replaced_by)return `<p data-conversation-replaced="${esc(r.replaced_by)}">Conversation replaced by ${runReferenceLink(r.replaced_by)}. ${r.archived_ms?'This run is archived; its':'Its'} questions and approvals stay recorded here, and any ticket claim stays with it.</p>`;
  if(r.replaces)return `<p class="muted" data-replaces-run="${esc(r.replaces)}">Continues in this pane after ${runReferenceLink(r.replaces)} was cleared.</p>`;
  return '';
 }
