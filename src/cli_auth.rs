@@ -164,6 +164,10 @@ static CONTEXT_WORKERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 pub struct Cache {
     state: Mutex<CacheState>,
     context_workers: Arc<tokio::sync::Semaphore>,
+    /// Bound on one whole observation.
+    refresh_budget: Duration,
+    /// Bound on the CLI's own commands, inside `refresh_budget`.
+    probe_bound: Duration,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -172,6 +176,8 @@ impl Default for Cache {
             context_workers: CONTEXT_WORKERS
                 .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
                 .clone(),
+            refresh_budget: Duration::from_secs(5),
+            probe_bound: Duration::from_secs(4),
         }
     }
 }
@@ -238,7 +244,7 @@ impl Cache {
         path: Option<&str>,
         force: bool,
     ) -> Observation {
-        self.observe_with_budget(selection, host, target, path, force, Duration::from_secs(5))
+        self.observe_with_budget(selection, host, target, path, force, self.refresh_budget)
             .await
     }
     async fn observe_with_budget(
@@ -397,7 +403,15 @@ impl Cache {
                 result.status = Status::Unsupported;
                 result.reason = "Not supported on this host".into();
             } else if let Some(executable) = &executable {
-                match probe(executable, selection, &path, &mut result.version).await {
+                match probe(
+                    executable,
+                    selection,
+                    &path,
+                    self.probe_bound,
+                    &mut result.version,
+                )
+                .await
+                {
                     Ok((code, stdout, stderr)) => {
                         let (mut status, mut reason) =
                             classify(&selection.cli, code, &stdout, &stderr);
@@ -936,6 +950,7 @@ async fn probe(
     executable: &Path,
     selection: &Selection,
     path: &str,
+    bound: Duration,
     installed_version: &mut Option<String>,
 ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), (Status, &'static str)> {
     let (group, status) = match selection.cli.as_str() {
@@ -963,7 +978,7 @@ async fn probe(
         }
         command_output(executable, selection, path, &[group, status]).await
     };
-    tokio::time::timeout(Duration::from_secs(4),work).await.unwrap_or(Err((Status::UnableToDetermine,"CLI compatibility and authentication probe exceeded its four-second work bound within the five-second refresh budget; no status established")))
+    tokio::time::timeout(bound,work).await.unwrap_or(Err((Status::UnableToDetermine,"CLI compatibility and authentication probe exceeded its four-second work bound within the five-second refresh budget; no status established")))
 }
 async fn command_output(
     executable: &Path,
@@ -1079,6 +1094,24 @@ pub(crate) fn owned_claude_status_script(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for something that must happen. Only a hang
+    /// reaches it, so a loaded machine does not.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// A cache whose bounds a loaded machine cannot reach, for tests of what a
+    /// probe concludes rather than of how long it may take.
+    fn patient_cache() -> Cache {
+        Cache {
+            refresh_budget: HANG_GUARD,
+            probe_bound: HANG_GUARD,
+            ..Cache::default()
+        }
+    }
+
+    /// The budget of an observation that a test times out by freezing the clock.
+    /// It is long enough that no real time reaches it, and shorter than the probe bound.
+    const FROZEN_BUDGET: Duration = Duration::from_secs(30);
     #[tokio::test]
     async fn context_stays_within_the_hub_bound_for_a_long_checkout_path() {
         let cwd = format!("/{}", "é".repeat(750));
@@ -1093,7 +1126,7 @@ mod tests {
                 executable_image: None,
                 arguments: vec![],
             };
-            let observed = Cache::default()
+            let observed = patient_cache()
                 .observe(&selection, host, &target, Some("/nonexistent"), false)
                 .await;
             assert!(
@@ -1111,7 +1144,7 @@ mod tests {
             executable_image: None,
             arguments: vec![],
         };
-        let observed = Cache::default()
+        let observed = patient_cache()
             .observe(&short, "local", &target, None, false)
             .await;
         assert!(observed.context.contains("/short") && !observed.context.contains("truncated"));
@@ -1327,7 +1360,7 @@ mod tests {
             arguments: vec![],
         };
         let target = HerdrTarget::tui("owned");
-        let cache = Cache::default();
+        let cache = patient_cache();
         let first = cache
             .observe(&selection, "local", &target, Some("/usr/bin:/bin"), false)
             .await;
@@ -1397,7 +1430,7 @@ mod tests {
             arguments: vec![],
         };
         let target = HerdrTarget::tui("owned");
-        let cache = Cache::default();
+        let cache = patient_cache();
         let observe = |delay: u64| {
             let (cache, selection, target) = (&cache, &selection, &target);
             async move {
@@ -1422,7 +1455,7 @@ mod tests {
     #[tokio::test]
     async fn expired_cache_cannot_be_reused_after_clock_correction() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::default();
+        let cache = patient_cache();
         let selection = Selection {
             cli: "claude".into(),
             cwd: dir.path().to_string_lossy().into(),
@@ -1444,6 +1477,12 @@ mod tests {
             .await;
         assert_ne!(first.context_id, second.context_id);
     }
+    #[test]
+    fn the_probe_is_bounded_inside_the_refresh_budget() {
+        let cache = Cache::default();
+        assert_eq!(cache.refresh_budget, Duration::from_secs(5));
+        assert_eq!(cache.probe_bound, Duration::from_secs(4));
+    }
     #[tokio::test]
     async fn owned_timeout_and_oversized_output_remain_unknown() {
         use std::os::unix::fs::PermissionsExt;
@@ -1459,26 +1498,27 @@ mod tests {
         };
         std::fs::write(&exe, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let started = tokio::time::Instant::now();
-        let result = Cache::default()
-            .observe(
-                &selection,
-                "local",
-                &HerdrTarget::tui("owned"),
-                Some("/bin"),
-                false,
-            )
-            .await;
+        let result = Cache {
+            probe_bound: Duration::from_millis(100),
+            ..patient_cache()
+        }
+        .observe(
+            &selection,
+            "local",
+            &HerdrTarget::tui("owned"),
+            Some("/bin"),
+            false,
+        )
+        .await;
         assert_eq!(result.status, Status::UnableToDetermine);
-        assert!(result.reason.contains("bound"));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(result.reason.contains("work bound"));
         assert!(result.executable.is_some());
         std::fs::write(
             &exe,
             format!("#!/bin/sh\nprintf '%s' '{}'\n", "x".repeat(32769)),
         )
         .unwrap();
-        let result = Cache::default()
+        let result = patient_cache()
             .observe(
                 &selection,
                 "local",
@@ -1521,18 +1561,15 @@ mod tests {
             executable_image: None,
             arguments: vec![],
         };
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let target = HerdrTarget::tui("owned-recheck-race");
-        // The default five-second budget could run out on a loaded machine
-        // while the leader waits for the Re-check and then looks again.
-        let budget = Duration::from_secs(30);
         let old = tokio::spawn({
             let cache = cache.clone();
             let selection = b_selection.clone();
             let target = target.clone();
             async move {
                 cache
-                    .observe_with_budget(&selection, "local", &target, Some("/bin"), false, budget)
+                    .observe(&selection, "local", &target, Some("/bin"), false)
                     .await
             }
         });
@@ -1543,7 +1580,7 @@ mod tests {
             ..b_selection.clone()
         };
         let checked = cache
-            .observe_with_budget(&a_selection, "local", &target, Some("/bin"), true, budget)
+            .observe(&a_selection, "local", &target, Some("/bin"), true)
             .await;
         // Release before assertions so even a failed check drains the old CLI.
         std::fs::write(&release, "release").unwrap();
@@ -1590,7 +1627,7 @@ mod tests {
             executable_image: None,
             arguments: vec![],
         };
-        let cache = Cache::default();
+        let cache = patient_cache();
         let target = HerdrTarget::tui("owned-recheck");
         let old = cache
             .observe(&selection, "local", &target, Some("/bin"), false)
@@ -1634,8 +1671,8 @@ mod tests {
     #[tokio::test]
     async fn overall_refresh_deadline_covers_context_worker_wait_without_starting_a_probe() {
         let cache = Cache {
-            state: Mutex::default(),
             context_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+            ..Cache::default()
         };
         let _workers = cache
             .context_workers
@@ -1705,7 +1742,7 @@ mod tests {
     }
 
     async fn until_exists(path: &Path) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !path.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1740,7 +1777,7 @@ mod tests {
 
     /// Real time: wait until `count` tasks are queued behind a flight holder.
     async fn until_queued(cache: &Cache, count: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while queued_on_flights(cache) < count {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1752,11 +1789,8 @@ mod tests {
     /// Call once everything that needs real time has happened (the probe is
     /// running and blocked, the marker files exist, any waiter is queued, any
     /// re-check has finished). The clock stops, so the runtime jumps to the
-    /// leader's 3 s deadline as soon as it is idle instead of the test waiting
-    /// it out. This does not remove the real-time window before this call: a
-    /// leader can still time out before it under a very heavy load, exactly as
-    /// before; it only stops the test spending the remaining seconds.
-    /// A test that then runs a real probe must `resume()` first.
+    /// leader's deadline as soon as it is idle instead of the test waiting it
+    /// out. A test that then does real work must `resume()` first.
     fn freeze_clock_until_leader_deadline() {
         tokio::time::pause();
     }
@@ -1770,7 +1804,7 @@ mod tests {
         let exe = gated_claude(&root);
         let selection = gated_selection(&exe, &work);
         let target = HerdrTarget::tui("owned-flight");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let observe = |cache: Arc<Cache>, budget: Duration, force: bool| {
             let (selection, target) = (selection.clone(), target.clone());
             tokio::spawn(async move {
@@ -1781,13 +1815,11 @@ mod tests {
         };
         // Whatever happens, never leave the probe's shell loop running.
         let _drain = ReleaseOnDrop(root.join("release"));
-        // The leader's probe blocks; its budget is generous enough that the
-        // probe has started well before it runs out, so the timeout always
-        // fires with the probe blocked inside the CLI.
-        let leader = observe(cache.clone(), Duration::from_secs(3), false);
+        // The leader's probe blocks, so the timeout fires with it inside the CLI.
+        let leader = observe(cache.clone(), FROZEN_BUDGET, false);
         until_exists(&root.join("started-work")).await;
         // A waiter queues on the leader's flight with a generous budget.
-        let waiter = observe(cache.clone(), Duration::from_secs(20), false);
+        let waiter = observe(cache.clone(), HANG_GUARD, false);
         until_queued(&cache, 1).await;
         freeze_clock_until_leader_deadline();
         let leader = leader.await.unwrap();
@@ -1796,41 +1828,27 @@ mod tests {
         // The waiter returns once the leader's flight is gone, without a probe
         // of its own having to finish (the probe is still blocked): it reads
         // the leader's remembered result.
-        let waiter = tokio::time::timeout(Duration::from_secs(10), waiter)
+        let waiter = tokio::time::timeout(HANG_GUARD, waiter)
             .await
             .expect("waiter hung behind a timed-out leader")
             .unwrap();
         assert_eq!(waiter.context_id, leader.context_id);
         assert!(no_flight_is_held(&cache), "no stuck flight slot");
+        // Everything below does real work, which a frozen clock would jump past.
+        tokio::time::resume();
         // A later call does not hang either.
         let later = tokio::time::timeout(
-            Duration::from_secs(10),
-            cache.observe_with_budget(
-                &selection,
-                "local",
-                &target,
-                Some("/bin"),
-                false,
-                Duration::from_secs(20),
-            ),
+            HANG_GUARD,
+            cache.observe(&selection, "local", &target, Some("/bin"), false),
         )
         .await
         .expect("a later call hung");
         assert_eq!(later.context_id, leader.context_id);
-        // The re-check below runs a real probe, so time runs in real time again.
-        tokio::time::resume();
         // And once the CLI answers, a re-check returns the real status.
         std::fs::write(root.join("mode"), "answer").unwrap();
         let checked = tokio::time::timeout(
-            Duration::from_secs(10),
-            cache.observe_with_budget(
-                &selection,
-                "local",
-                &target,
-                Some("/bin"),
-                true,
-                Duration::from_secs(20),
-            ),
+            HANG_GUARD,
+            cache.observe(&selection, "local", &target, Some("/bin"), true),
         )
         .await
         .expect("a re-check hung");
@@ -1848,7 +1866,7 @@ mod tests {
         std::fs::create_dir(&b).unwrap();
         let exe = gated_claude(&root);
         let target = HerdrTarget::tui("owned-two-keys");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let spawn = |cwd: PathBuf| {
             let (cache, target, exe) = (cache.clone(), target.clone(), exe.clone());
             tokio::spawn(async move {
@@ -1885,7 +1903,7 @@ mod tests {
         let exe = gated_claude(&root);
         std::fs::write(root.join("mode"), "answer").unwrap();
         let target = HerdrTarget::tui("owned-key");
-        let cache = Cache::default();
+        let cache = patient_cache();
         let observe = |selection: Selection, target: HerdrTarget| {
             let cache = &cache;
             async move {
@@ -1921,7 +1939,7 @@ mod tests {
         let exe = gated_claude(&root);
         let selection = gated_selection(&exe, &work);
         let target = HerdrTarget::tui("owned-superseded");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let leader = tokio::spawn({
             let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
             async move {
@@ -1959,7 +1977,7 @@ mod tests {
         let exe = gated_claude(&root);
         let selection = gated_selection(&exe, &work);
         let target = HerdrTarget::tui("owned-timeout-superseded");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let leader = tokio::spawn({
             let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
             async move {
@@ -1970,7 +1988,7 @@ mod tests {
                         &target,
                         Some("/bin"),
                         false,
-                        Duration::from_secs(3),
+                        FROZEN_BUDGET,
                     )
                     .await
             }
@@ -2003,7 +2021,7 @@ mod tests {
         let exe = gated_claude(&root);
         let selection = gated_selection(&exe, &work);
         let target = HerdrTarget::tui("owned-superseded-elsewhere");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let leader = tokio::spawn({
             let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
             async move {
@@ -2082,7 +2100,7 @@ mod tests {
                 elsewhere: in_checkout("elsewhere"),
                 another: in_checkout("another"),
                 target: HerdrTarget::tui(name),
-                cache: Arc::new(Cache::default()),
+                cache: Arc::new(patient_cache()),
                 // Whatever happens, never leave a probe's shell loop running.
                 _drain: (1..=12)
                     .map(|n| ReleaseOnDrop(root.join(format!("release-{n}"))))
@@ -2114,7 +2132,7 @@ mod tests {
         /// A Re-check in another checkout that finishes at once: it supersedes
         /// every leader that began earlier, and caches nothing for their keys.
         async fn recheck_elsewhere(&self, selection: &Selection, probe: usize) -> Observation {
-            let recheck = self.observe(selection, true, Duration::from_secs(20));
+            let recheck = self.observe(selection, true, HANG_GUARD);
             self.started(probe).await;
             self.release(probe);
             recheck.await.unwrap()
@@ -2129,7 +2147,7 @@ mod tests {
     #[tokio::test]
     async fn a_leader_superseded_again_while_it_reobserves_still_returns_the_cached_id() {
         let t = Numbered::new("owned-superseded-twice");
-        let leader = t.observe(&t.selection, false, Duration::from_secs(20));
+        let leader = t.observe(&t.selection, false, HANG_GUARD);
         t.started(1).await;
         // R1 wipes the leader's entry elsewhere; the leader's probe 1 finishes
         // and it looks again (probe 3), which R2, in a third checkout, also
@@ -2158,7 +2176,7 @@ mod tests {
     #[tokio::test]
     async fn a_leader_that_a_second_recheck_supersedes_returns_that_rechecks_entry_for_its_key() {
         let t = Numbered::new("owned-superseded-then-stored");
-        let leader = t.observe(&t.selection, false, Duration::from_secs(20));
+        let leader = t.observe(&t.selection, false, HANG_GUARD);
         t.started(1).await;
         t.recheck_elsewhere(&t.elsewhere, 2).await;
         t.release(1);
@@ -2175,7 +2193,7 @@ mod tests {
     #[tokio::test]
     async fn a_timed_out_leader_that_a_recheck_elsewhere_superseded_returns_the_cached_id() {
         let t = Numbered::new("owned-timeout-superseded-elsewhere");
-        let leader = t.observe(&t.selection, false, Duration::from_secs(3));
+        let leader = t.observe(&t.selection, false, FROZEN_BUDGET);
         t.started(1).await;
         t.recheck_elsewhere(&t.elsewhere, 2).await;
         // The leader's budget runs out with probe 1 still blocked; nothing is
@@ -2223,7 +2241,7 @@ mod tests {
         let exe = staged_claude(&root);
         let selection = gated_selection(&exe, &work);
         let target = HerdrTarget::tui("owned-overlap");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let spawn = |force: bool| {
             tokio::spawn({
                 let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
@@ -2288,7 +2306,7 @@ mod tests {
         let exe = staged_claude(&root);
         let selection = gated_selection(&exe, &work);
         let target = HerdrTarget::tui("owned-timeout-overlap");
-        let cache = Arc::new(Cache::default());
+        let cache = Arc::new(patient_cache());
         let recheck = tokio::spawn({
             let (cache, selection, target) = (cache.clone(), selection.clone(), target.clone());
             async move {
@@ -2308,7 +2326,7 @@ mod tests {
                         &target,
                         Some("/bin"),
                         false,
-                        Duration::from_secs(3),
+                        FROZEN_BUDGET,
                     )
                     .await
             }
@@ -2512,7 +2530,7 @@ mod tests {
                 executable_image: None,
                 arguments: vec![],
             };
-            let result = Cache::default()
+            let result = patient_cache()
                 .observe(
                     &selection,
                     "local",
@@ -2545,8 +2563,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let cache = Arc::new(Cache {
-            state: Mutex::default(),
             context_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+            ..patient_cache()
         });
         let held = cache
             .context_workers
@@ -2575,21 +2593,25 @@ mod tests {
                         &target,
                         Some("/bin"),
                         false,
-                        // The metadata and compatibility work must finish inside this
-                        // budget for the status probe to start, and the probe's own
-                        // four-second bound must not fire first.
-                        Duration::from_secs(3),
+                        FROZEN_BUDGET,
                     )
                     .await
             })
         };
         tokio::time::sleep(Duration::from_millis(40)).await;
         drop(held);
+        // The status probe starts only after metadata and compatibility work. Wait
+        // for what it writes: the file exists before the text is in it.
+        tokio::time::timeout(HANG_GUARD, async {
+            while std::fs::read_to_string(&marker).unwrap_or_default() != "status" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the status probe never started");
+        freeze_clock_until_leader_deadline();
         let result = pending.await.unwrap();
-        assert!(
-            marker.exists(),
-            "metadata and compatibility completed before timeout"
-        );
+        tokio::time::resume();
         assert_eq!(result.status, Status::UnableToDetermine);
         assert!(result.executable.is_some());
         assert!(result
@@ -2614,7 +2636,7 @@ mod tests {
     ) -> (u32, crate::process_identity::ProcessIdentity) {
         let expected = std::fs::canonicalize("/bin/sleep").unwrap();
         let mut last_observation = String::from("PID marker not ready");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             loop {
                 if let Ok(pid) = std::fs::read_to_string(marker)
                     .unwrap_or_default()
@@ -2638,7 +2660,7 @@ mod tests {
         pid: u32,
         born: &crate::process_identity::ProcessIdentity,
     ) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             loop {
                 match crate::process_identity::ProcessIdentity::read(pid) {
                     Ok(current) if current.started != born.started => break,
@@ -2667,7 +2689,7 @@ mod tests {
             .kill_on_drop(false);
         private_session(&mut command);
         let mut group = ProcessGroup::new(command.spawn().unwrap()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), group.observe_exit())
+        tokio::time::timeout(HANG_GUARD, group.observe_exit())
             .await
             .unwrap()
             .unwrap();
@@ -2703,7 +2725,7 @@ mod tests {
             .kill_on_drop(false);
         private_session(&mut command);
         let mut group = ProcessGroup::new(command.spawn().unwrap()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), group.observe_exit())
+        tokio::time::timeout(HANG_GUARD, group.observe_exit())
             .await
             .unwrap()
             .unwrap();
@@ -2739,21 +2761,21 @@ mod tests {
             arguments: vec![],
         };
         let pending = tokio::spawn(async move {
-            Cache::default()
+            patient_cache()
                 .observe_with_budget(
                     &selection,
                     "local",
                     &HerdrTarget::tui("owned"),
                     Some("/bin"),
                     false,
-                    // Inside the probe's own four-second bound, and long enough
-                    // that a loaded machine still starts the status script.
-                    Duration::from_secs(3),
+                    FROZEN_BUDGET,
                 )
                 .await
         });
         let (pid, born) = owned_sleep_identity(&marker).await;
+        freeze_clock_until_leader_deadline();
         let result = pending.await.unwrap();
+        tokio::time::resume();
         assert_eq!(result.status, Status::UnableToDetermine);
         assert_owned_descendant_absent(pid, &born).await;
     }
