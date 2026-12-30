@@ -231,7 +231,7 @@ impl Hub {
             return None;
         }
         // A restored run that was already replaced is history, not a candidate.
-        if store.data.replacement_of(current).is_some() {
+        if store.data.superseded(current) {
             return None;
         }
         let pane = crate::verify::cleared_conversation(current, live, session)?;
@@ -268,7 +268,7 @@ impl Hub {
         if current.exited_ms.is_none() {
             return current;
         }
-        let returned = store.data.replacement_of(&current).is_none()
+        let returned = !store.data.superseded(&current)
             && self
                 .validate_recorded_endpoint(&store.data, &current)
                 .is_ok()

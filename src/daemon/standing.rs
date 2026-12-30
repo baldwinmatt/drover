@@ -14,8 +14,8 @@ mod tests;
 enum Subject<'a> {
     /// Something new, for the run that holds the conversation now.
     New,
-    /// The four below are new too, unless a run of the chain already recorded
-    /// exactly this: then the call is a retry, answered by that run.
+    // `AskBatch`, `Message`, `Push` and `Artifact` are new too, unless a run of
+    // the chain already recorded exactly that: a retry, answered by that run.
     AskBatch {
         request_id: &'a str,
         questions: &'a [BatchQuestionInput],
@@ -86,8 +86,7 @@ impl Subject<'_> {
                 declared_type,
             } => data.artifact_data.reports.iter().any(|r| {
                 r.run_id == run_id
-                    && r.id == report_id.trim()
-                    && r.repeats(reference, group, title, handoff, declared_type)
+                    && r.repeats(report_id, reference, group, title, handoff, declared_type)
             }),
             Self::Question(id) => store.question(id).is_some_and(|q| q.run_id == run_id),
             Self::Batch(id) => data
@@ -103,7 +102,8 @@ impl Hub {
     /// Point an agent's call at the run the hub recorded as replacing the one
     /// it names: a launched bridge keeps that run ID across `/clear`. A call
     /// about something already asked, sent, reported or registered, an exact
-    /// retry included, stays with the run that owns it. Returns the run now named, or `None` for any other request.
+    /// retry included, stays with the run that owns it. Returns the run now
+    /// named, or `None` for any other request.
     pub(super) async fn follow_replacement(&self, request: &mut Request) -> Option<String> {
         let (run_id, subject) = match request {
             Request::ReportStatus { run_id, .. }
@@ -311,7 +311,7 @@ impl Hub {
                     && run.pane_id.as_deref() == Some(pane_id)
                     && run.herdr_session == self.herdr.session
                     && run.archived_ms.is_none()
-                    && data.replacement_of(run).is_none()
+                    && !data.superseded(run)
             })
             .cloned()
             .collect()

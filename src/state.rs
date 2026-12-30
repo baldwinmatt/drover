@@ -1205,20 +1205,30 @@ impl StateData {
     /// A run resumed since it was replaced holds its own conversation again, so
     /// the chain ends there.
     pub fn replacement_chain<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Run> {
-        std::iter::successors(self.runs.iter().find(|r| r.id == id), move |run| {
-            self.replacement_of(run)
+        let find = move |id: &str| self.runs.iter().find(|r| r.id == id);
+        std::iter::successors(find(id), move |run| {
+            find(
+                run.replaced_by
+                    .as_deref()
+                    .filter(|_| self.superseded(run))?,
+            )
         })
     }
 
-    /// The run that holds `run`'s conversation now. `None` for a run never
-    /// replaced, or resumed since it was and so holding its own again.
-    pub fn replacement_of(&self, run: &Run) -> Option<&Run> {
-        let id = run.replaced_by.as_deref()?;
-        let next = self.runs.iter().find(|r| r.id == id)?;
-        let resumed = run.continuations.iter().any(|a| {
-            a.preview.action == crate::continuation::Action::Resume && a.at_ms >= next.created_ms
-        });
-        (!resumed).then_some(next)
+    /// Whether `run` was replaced and has not been resumed since, which would
+    /// give it a conversation of its own again. A deleted successor leaves no
+    /// way to tell, so the run stays replaced.
+    pub fn superseded(&self, run: &Run) -> bool {
+        let Some(next_id) = run.replaced_by.as_deref() else {
+            return false;
+        };
+        let next = self.runs.iter().find(|r| r.id == next_id);
+        !next.is_some_and(|next| {
+            run.continuations.iter().any(|a| {
+                a.preview.action == crate::continuation::Action::Resume
+                    && a.at_ms >= next.created_ms
+            })
+        })
     }
 
     /// An unknown owner prompt the owner has not dismissed: the existing
@@ -2596,9 +2606,7 @@ impl Store {
             .cloned()
             .context("unknown run")?;
         anyhow::ensure!(
-            old.archived_ms.is_none()
-                && old.exited_ms.is_none()
-                && self.data.replacement_of(&old).is_none(),
+            old.archived_ms.is_none() && old.exited_ms.is_none() && !self.data.superseded(&old),
             "run {old_id} is already closed or replaced"
         );
         self.transaction(|this| {

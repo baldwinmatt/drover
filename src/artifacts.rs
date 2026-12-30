@@ -252,19 +252,26 @@ impl ArtifactReport {
     /// Whether a report with these fields is an exact retry of this one.
     pub(crate) fn repeats(
         &self,
+        report_id: &str,
         reference: &ArtifactReference,
         group: Option<ArtifactGroup>,
         title: &str,
         handoff: bool,
         declared_type: Option<ArtifactType>,
     ) -> bool {
-        self.reference
-            .as_ref()
-            .is_some_and(|own| own.same_reference(reference))
-            && group.is_none_or(|g| g == self.group)
-            && self.title == title.trim()
-            && self.handoff == handoff
-            && self.declared_type == declared_type
+        validate_report(report_id, reference, group, title, handoff).is_ok_and(
+            |(report_id, title, _, group)| {
+                self.id == report_id
+                    && self
+                        .reference
+                        .as_ref()
+                        .is_some_and(|own| own.same_reference(reference))
+                    && self.title == title
+                    && self.group == group
+                    && self.handoff == handoff
+                    && self.declared_type == declared_type
+            },
+        )
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
