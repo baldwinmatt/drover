@@ -85,10 +85,13 @@ fn loopback_github_fixtures_bypass_ambient_proxies() {
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let fixture = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Covers the hub's startup, which can take many seconds under load.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // macOS hands the listener's non-blocking flag to the accepted socket.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
