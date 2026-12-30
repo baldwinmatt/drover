@@ -233,8 +233,6 @@ pub fn cleared_conversation<'a>(
         || run.status != RunStatus::Running
         || run.exited_ms.is_some()
         || run.archived_ms.is_some()
-        // A restored run that was already replaced is history, not a candidate.
-        || run.replaced_by.is_some()
     {
         return None;
     }
@@ -259,7 +257,6 @@ pub fn returned_conversation(run: &Run, panes: &[Pane], server_session: &str) ->
         && run.status == RunStatus::Running
         && run.exited_ms.is_some()
         && run.archived_ms.is_none()
-        && run.replaced_by.is_none()
         && run.agent_session.is_some()
         && matching_instance(run, panes, server_session).is_ok()
 }

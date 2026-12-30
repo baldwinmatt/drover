@@ -64,6 +64,27 @@ pub(crate) fn validate_report(
     Ok((repository, reference, sha))
 }
 impl Store {
+    /// Whether `run_id` already reported exactly this push under `report_id`.
+    pub(crate) fn push_reported(
+        &self,
+        run_id: &str,
+        report_id: &str,
+        raw_repository: &str,
+        reference: &str,
+        sha: Option<&str>,
+    ) -> bool {
+        validate_report(report_id, raw_repository, reference, sha).is_ok_and(
+            |(repository, reference, sha)| {
+                self.data.push_reports.iter().any(|p| {
+                    p.run_id == run_id
+                        && p.report_id == report_id
+                        && p.repository == repository
+                        && p.reference == reference
+                        && p.sha == sha
+                })
+            },
+        )
+    }
     pub fn report_push(
         &mut self,
         run_id: &str,

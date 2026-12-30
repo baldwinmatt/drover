@@ -35,7 +35,7 @@ impl Rig {
                 r#"#!/bin/sh
 echo "$3 $4" >> '{calls}'
 if [ "$3 $4" = 'api snapshot' ]; then
- printf '{{"panes":[{{"pane_id":"{PANE}","terminal_id":"term","agent":"claude","agent_session":"%s","agent_status":"idle"}}]}}\n' "$(cat '{conversation}')"
+ printf '{{"panes":[{{"pane_id":"{PANE}","terminal_id":"term","agent":"claude","agent_session":"%s","agent_status":"idle"}},{{"pane_id":"w1:p2","terminal_id":"peer","agent":"claude","agent_session":"peer","agent_status":"idle"}}]}}\n' "$(cat '{conversation}')"
 else
  echo '{{"result":{{"process_info":{{"foreground_process_group_id":{group}}}}}}}'
 fi
@@ -119,6 +119,27 @@ impl Rig {
         match self.hub.dispatch(request, None).await {
             Response::Run { run, .. } => run,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Another live run, to send messages to.
+    fn live_peer(&self) -> String {
+        let mut store = self.hub.store.lock().unwrap();
+        let workstream = store.data.runs[0].workstream_id.clone();
+        let pane: Pane = serde_json::from_value(serde_json::json!({
+            "pane_id": "w1:p2", "terminal_id": "peer", "focused": false,
+            "agent": "claude", "agent_session": "peer"
+        }))
+        .unwrap();
+        store
+            .adopt_run(&workstream, "claude", "none", &pane)
+            .unwrap()
+            .id
+    }
+
+    async fn accepted(&self, request: Request) {
+        if let Response::Err { error, .. } = Box::pin(self.hub.dispatch(request, None)).await {
+            panic!("{error}");
         }
     }
 
@@ -207,6 +228,132 @@ async fn a_run_resumed_after_it_was_replaced_acts_for_itself() {
             .push(resume_attempt(&run.id, second.created_ms + 1));
     });
     assert_eq!(rig.report(&rig.run).await.id, rig.run);
+}
+
+#[tokio::test]
+async fn a_resumed_run_is_adopted_again_by_its_next_clear() {
+    let rig = Rig::new();
+    rig.clear("second");
+    let second = rig.report(&rig.run).await;
+    rig.hub.set(&second.id, |run| run.archived_ms = Some(1));
+    rig.hub.set(&rig.run, |run| {
+        run.archived_ms = None;
+        run.continuations
+            .push(resume_attempt(&run.id, second.created_ms));
+    });
+    rig.clear("first");
+    assert_eq!(rig.resolve(PANE, GROUP, GROUP).await, Some(rig.run.clone()));
+    rig.clear("third");
+    let third = rig.report(&rig.run).await;
+    assert_eq!(third.replaces, Some(rig.run.clone()));
+    assert_eq!(rig.resolve(PANE, GROUP, GROUP).await, Some(third.id));
+}
+
+#[tokio::test]
+async fn calls_that_arrive_during_a_pane_read_share_the_next_one() {
+    let rig = Rig::new();
+    tokio::join!(
+        Box::pin(rig.report(&rig.run)),
+        Box::pin(rig.report(&rig.run)),
+        Box::pin(rig.report(&rig.run)),
+        Box::pin(rig.report(&rig.run)),
+    );
+    let calls = std::fs::read_to_string(rig.dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().filter(|c| *c == "api snapshot").count(), 2);
+}
+
+#[tokio::test]
+async fn a_run_cannot_wait_for_the_conversation_it_replaced() {
+    let rig = Rig::new();
+    rig.clear("second");
+    rig.report(&rig.run).await;
+    let request = Request::Wait {
+        run_id: rig.run.clone(),
+        target: crate::waits::WaitTarget::RunFinished {
+            run_id: rig.run.clone(),
+        },
+        deadline_seconds: None,
+    };
+    match rig.hub.dispatch(request, None).await {
+        Response::Err { error, .. } => assert_eq!(error, "a run cannot wait for itself"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_exact_retry_across_a_clear_is_not_recorded_twice() {
+    let rig = Rig::new();
+    let peer = rig.live_peer();
+    let calls = |run: &str| {
+        vec![
+            Request::AskQuestionBatch {
+                run_id: run.into(),
+                request_id: "ask-1".into(),
+                questions: serde_json::from_value(serde_json::json!([{"text": "Ship?"}])).unwrap(),
+            },
+            Request::ReportPush {
+                run_id: run.into(),
+                report_id: "push-1".into(),
+                repository: "Owner/Repo".into(),
+                reference: "refs/heads/topic".into(),
+                sha: None,
+            },
+            Request::ReportArtifact {
+                run_id: run.into(),
+                report_id: "doc-1".into(),
+                reference: serde_json::from_value(
+                    serde_json::json!({"kind": "url", "url": "https://example.test/doc"}),
+                )
+                .unwrap(),
+                group: None,
+                title: "Doc".into(),
+                handoff: false,
+                declared_type: None,
+                type_detection: None,
+            },
+            Request::SendMessage {
+                run_id: run.into(),
+                to_run: peer.clone(),
+                request_id: "msg-1".into(),
+                text: "Done".into(),
+            },
+        ]
+    };
+    for request in calls(&rig.run) {
+        rig.accepted(request).await;
+    }
+    rig.clear("second");
+    rig.report(&rig.run).await;
+    for request in calls(&rig.run) {
+        rig.accepted(request).await;
+    }
+    let store = rig.hub.store.lock().unwrap();
+    let data = &store.data;
+    assert_eq!(data.question_batches.len(), 1);
+    assert_eq!(data.push_reports.len(), 1);
+    assert_eq!(data.artifact_data.reports.len(), 1);
+    assert_eq!(data.sent_messages.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reused_id_with_another_payload_is_new_on_the_replacement() {
+    let rig = Rig::new();
+    let push = |branch: &str| Request::ReportPush {
+        run_id: rig.run.clone(),
+        report_id: "push-1".into(),
+        repository: "owner/repo".into(),
+        reference: format!("refs/heads/{branch}"),
+        sha: None,
+    };
+    rig.accepted(push("before")).await;
+    rig.clear("second");
+    let second = rig.report(&rig.run).await;
+    rig.accepted(push("after")).await;
+    // Its retry finds the replacement's own record.
+    rig.accepted(push("after")).await;
+    let store = rig.hub.store.lock().unwrap();
+    let owners: Vec<_> = store.data.push_reports.iter().map(|r| &r.run_id).collect();
+    assert_eq!(owners, [&rig.run, &second.id]);
 }
 
 fn resume_attempt(run: &str, at_ms: u64) -> crate::continuation::Attempt {

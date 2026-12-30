@@ -1205,15 +1205,20 @@ impl StateData {
     /// A run resumed since it was replaced holds its own conversation again, so
     /// the chain ends there.
     pub fn replacement_chain<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Run> {
-        let find = move |id: &str| self.runs.iter().find(|r| r.id == id);
-        std::iter::successors(find(id), move |run| {
-            let next = find(run.replaced_by.as_deref()?)?;
-            let resumed = run.continuations.iter().any(|a| {
-                a.preview.action == crate::continuation::Action::Resume
-                    && a.at_ms >= next.created_ms
-            });
-            (!resumed).then_some(next)
+        std::iter::successors(self.runs.iter().find(|r| r.id == id), move |run| {
+            self.replacement_of(run)
         })
+    }
+
+    /// The run that holds `run`'s conversation now. `None` for a run never
+    /// replaced, or resumed since it was and so holding its own again.
+    pub fn replacement_of(&self, run: &Run) -> Option<&Run> {
+        let id = run.replaced_by.as_deref()?;
+        let next = self.runs.iter().find(|r| r.id == id)?;
+        let resumed = run.continuations.iter().any(|a| {
+            a.preview.action == crate::continuation::Action::Resume && a.at_ms >= next.created_ms
+        });
+        (!resumed).then_some(next)
     }
 
     /// An unknown owner prompt the owner has not dismissed: the existing
@@ -2591,7 +2596,9 @@ impl Store {
             .cloned()
             .context("unknown run")?;
         anyhow::ensure!(
-            old.archived_ms.is_none() && old.exited_ms.is_none() && old.replaced_by.is_none(),
+            old.archived_ms.is_none()
+                && old.exited_ms.is_none()
+                && self.data.replacement_of(&old).is_none(),
             "run {old_id} is already closed or replaced"
         );
         self.transaction(|this| {
