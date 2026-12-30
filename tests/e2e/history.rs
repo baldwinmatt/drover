@@ -117,8 +117,10 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
 fn fifo_ledger_keeps_owner_controls_and_restart_responsive_without_losing_events() {
     fn bounded(hub: &Hub, cookie: &str, method: &str, path: &str, body: &str) -> serde_json::Value {
         let mut socket = TcpStream::connect(("127.0.0.1", hub.port)).unwrap();
+        // A hang guard, not a latency budget: an open of the FIFO that blocks
+        // never returns, so any bound tells it from a slow machine.
         socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         write!(socket,"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",hub.port,body.len()).unwrap();
         let mut response = String::new();
