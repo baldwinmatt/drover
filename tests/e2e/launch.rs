@@ -589,9 +589,9 @@ fn remote_tabs_carry_the_friendly_run_name_and_a_rename_leaves_them_alone() {
         );
         assert_eq!(st, 200, "{v}");
         ids.push(v["run"]["id"].as_str().unwrap().to_string());
-        let wanted = ids.len();
-        wait_until("the remote tab to be created", || {
-            count(&r.spoke_log, "tab create") == wanted
+        // A rename leaves the tab of a launch still in flight alone.
+        wait_until("the remote run to be running", || {
+            run_view(&r.hub, &r.cookie, ids.last().unwrap())["status"] == "running"
         });
     }
     let labels = created_tab_labels(&r.spoke_log);
