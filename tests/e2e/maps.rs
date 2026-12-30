@@ -530,7 +530,7 @@ fn a_held_remote_claim_does_not_block_local_confirmation_or_get_recovered_as_aba
             hold.with_extension("observed").exists()
                 || std::path::PathBuf::from(format!("{}.observed", hold.display())).exists()
         });
-        let start = Instant::now();
+        let held_since = Instant::now();
         let fast = post(
             &h,
             &cookie,
@@ -538,8 +538,11 @@ fn a_held_remote_claim_does_not_block_local_confirmation_or_get_recovered_as_aba
             &serde_json::json!({"request_id":"independent-local-host","expected":local_preview})
                 .to_string(),
         );
-        let elapsed = start.elapsed();
-        std::thread::sleep(Duration::from_millis(5500));
+        // Had it waited behind the remote claim, only the relay giving up on
+        // the hold could have let it through.
+        let blocked = std::path::PathBuf::from(format!("{}.expired", hold.display())).exists();
+        // Long enough for a recovery sweep to see the held intent.
+        std::thread::sleep(Duration::from_millis(5500).saturating_sub(held_since.elapsed()));
         let runs = get(&h, &cookie, "/api/run-summaries/v1");
         let active = runs["runs"]
             .as_array()
@@ -550,10 +553,7 @@ fn a_held_remote_claim_does_not_block_local_confirmation_or_get_recovered_as_aba
             .clone();
         std::fs::remove_file(&hold).unwrap();
         let slow = slow.join().unwrap();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "remote claim blocked local confirmation for {elapsed:?}"
-        );
+        assert!(!blocked, "remote claim blocked local confirmation");
         assert_eq!(fast.0, 200, "{}", fast.1);
         assert_eq!(slow.0, 200, "{}", slow.1);
         assert_eq!(
@@ -1114,11 +1114,24 @@ fn committed_claim_without_launch_recovers_after_lost_reply_or_failed_hub_save()
                     .unwrap()
                     .contains("release could not be confirmed")
             });
+            let launch_outcome = |detail: &str| {
+                let (outcome, _) = detail.split_once("release could not be confirmed").unwrap();
+                outcome.to_owned()
+            };
             let before = get(&h, &c, "/api/run-summaries/v1")["runs"][0]["detail"].clone();
+            // The next sweep's failure replaces the diagnostic rather than
+            // adding one, though its connection error may read differently.
             std::thread::sleep(Duration::from_millis(5500));
+            let detail = get(&h, &c, "/api/run-summaries/v1")["runs"][0]["detail"].clone();
+            let detail = detail.as_str().unwrap();
             assert_eq!(
-                get(&h, &c, "/api/run-summaries/v1")["runs"][0]["detail"],
-                before
+                launch_outcome(detail),
+                launch_outcome(before.as_str().unwrap())
+            );
+            assert_eq!(
+                detail.matches("release could not be confirmed").count(),
+                1,
+                "{detail}"
             );
         }
         h.child.kill().unwrap();
