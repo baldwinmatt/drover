@@ -281,7 +281,11 @@ impl Store {
                 check_waitable(&self.data, repository, *pull_request)?
             }
             WaitTarget::RunFinished { run_id: other } => {
-                anyhow::ensure!(other != run_id, "a run cannot wait for itself");
+                // Waiting on a run this one replaced is waiting on itself.
+                anyhow::ensure!(
+                    !self.data.replacement_chain(other).any(|r| r.id == run_id),
+                    "a run cannot wait for itself"
+                );
                 anyhow::ensure!(
                     self.data.runs.iter().any(|r| r.id == *other),
                     "unknown run to wait for"

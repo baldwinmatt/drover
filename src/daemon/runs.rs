@@ -230,6 +230,10 @@ impl Hub {
         {
             return None;
         }
+        // A restored run that was already replaced is history, not a candidate.
+        if store.data.replacement_of(current).is_some() {
+            return None;
+        }
         let pane = crate::verify::cleared_conversation(current, live, session)?;
         let tracked = store.data.runs.iter().any(|r| {
             r.id != current.id
@@ -264,9 +268,10 @@ impl Hub {
         if current.exited_ms.is_none() {
             return current;
         }
-        let returned = self
-            .validate_recorded_endpoint(&store.data, &current)
-            .is_ok()
+        let returned = store.data.replacement_of(&current).is_none()
+            && self
+                .validate_recorded_endpoint(&store.data, &current)
+                .is_ok()
             && crate::verify::returned_conversation(&current, live, session)
             && !store.data.runs.iter().any(|other| {
                 other.id != current.id
@@ -389,6 +394,38 @@ impl Hub {
             }
         }
     }
+    /// Read the local panes and record what they show. Readers that arrive
+    /// together share one snapshot, and it is recorded before the next read may
+    /// start, so an older one never overwrites a newer one.
+    pub(super) async fn observe_local_host(&self) -> Result<PaneSnapshot> {
+        let observation = {
+            let mut active = self.host_observations.lock().unwrap();
+            active.upgrade().unwrap_or_else(|| {
+                let observation = Arc::new(tokio::sync::OnceCell::new());
+                *active = Arc::downgrade(&observation);
+                observation
+            })
+        };
+        // If the initializer is cancelled, one waiter performs the observation.
+        let snapshot = observation
+            .get_or_try_init(|| async {
+                let _reading = self.host_reading.lock().await;
+                // A read can miss what changed after it started, so a request
+                // from here on waits for the next one.
+                *self.host_observations.lock().unwrap() = Weak::new();
+                let snapshot = self.herdr.panes().await;
+                *self.host_snapshot.lock().unwrap() = Some(snapshot.clone());
+                self.record_attention_observation(LOCAL_HOST, &snapshot);
+                self.store
+                    .lock()
+                    .unwrap()
+                    .observe_host(&self.herdr.session, snapshot.is_err())?;
+                anyhow::Ok(snapshot)
+            })
+            .await?;
+        Ok(snapshot.clone())
+    }
+
     pub(super) fn record_attention_observation(
         &self,
         host: &str,

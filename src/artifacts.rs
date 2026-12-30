@@ -248,6 +248,25 @@ pub struct ArtifactReport {
     pub handoff: bool,
     pub reported_ms: u64,
 }
+impl ArtifactReport {
+    /// Whether a report with these fields is an exact retry of this one.
+    pub(crate) fn repeats(
+        &self,
+        reference: &ArtifactReference,
+        group: Option<ArtifactGroup>,
+        title: &str,
+        handoff: bool,
+        declared_type: Option<ArtifactType>,
+    ) -> bool {
+        self.reference
+            .as_ref()
+            .is_some_and(|own| own.same_reference(reference))
+            && group.is_none_or(|g| g == self.group)
+            && self.title == title.trim()
+            && self.handoff == handoff
+            && self.declared_type == declared_type
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactAttention {
     #[serde(default)]

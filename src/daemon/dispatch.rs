@@ -1831,35 +1831,8 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Panes => {
-                let observation = {
-                    let mut active = self.host_observations.lock().unwrap();
-                    active.upgrade().unwrap_or_else(|| {
-                        let observation = Arc::new(tokio::sync::OnceCell::new());
-                        *active = Arc::downgrade(&observation);
-                        observation
-                    })
-                };
-                // If the initializer is cancelled, one waiter performs the
-                // observation. The result is recorded before the next read may
-                // start, so an older one never overwrites a newer one.
-                let snapshot = observation
-                    .get_or_try_init(|| async {
-                        let _reading = self.host_reading.lock().await;
-                        // A read can miss what changed after it started, so a
-                        // request from here on waits for the next one.
-                        *self.host_observations.lock().unwrap() = Weak::new();
-                        let snapshot = self.herdr.panes().await;
-                        *self.host_snapshot.lock().unwrap() = Some(snapshot.clone());
-                        self.record_attention_observation(LOCAL_HOST, &snapshot);
-                        self.store
-                            .lock()
-                            .unwrap()
-                            .observe_host(&self.herdr.session, snapshot.is_err())?;
-                        anyhow::Ok(snapshot)
-                    })
-                    .await;
-                let snapshot = match snapshot {
-                    Ok(snapshot) => snapshot.clone(),
+                let snapshot = match self.observe_local_host().await {
+                    Ok(snapshot) => snapshot,
                     Err(e) => return err(e),
                 };
                 let (panes, error) = match snapshot {
