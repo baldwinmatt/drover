@@ -61,9 +61,11 @@ impl Hub {
                 .map(|b| &b.run_id),
             Subject::Wait(id) => data.waits.iter().find(|w| w.id == id).map(|w| &w.run_id),
         };
-        let acting = match subject {
-            Subject::New => chain.last(),
-            _ => chain.find(|run| Some(&run.id) == owner),
+        // With no owner, the latest run: for anything new, and so that an unknown
+        // ID is refused in the name of the run now asking.
+        let acting = match owner {
+            Some(owner) => chain.find(|run| &run.id == owner),
+            None => chain.last(),
         };
         if let Some(run) = acting {
             run_id.clone_from(&run.id);

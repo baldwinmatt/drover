@@ -99,7 +99,7 @@ async fn a_process_that_only_inherited_the_pane_gets_no_run() {
 #[tokio::test]
 async fn a_cleared_conversation_resolves_to_its_replacement_run() {
     let rig = Rig::new();
-    std::fs::write(rig.dir.path().join("conversation"), "second").unwrap();
+    rig.clear("second");
     let resolved = rig.resolve(PANE, GROUP, GROUP).await.unwrap();
     assert_ne!(resolved, rig.run);
     let replacement = rig.hub.recorded_run(&resolved).unwrap();
