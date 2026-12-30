@@ -312,41 +312,33 @@ impl Hub {
                 },
                 Err(error) => err(error),
             },
-            Request::Continuations { run_id } => {
-                let observed = self.recorded_run(&run_id);
-                match observed {
-                    Ok(run) => {
-                        let panes = self.host_panes(&run.host).await;
-                        let run = match self.record_run_observation(&run, &panes) {
-                            Ok(run) => run,
-                            Err(e) => return err(e),
-                        };
-                        let absence = self
-                            .verify_archive_absence(&run)
-                            .await
-                            .err()
-                            .map(|e| format!("{e:#}"));
-                        let store = self.store.lock().unwrap();
-                        let mut continuation = crate::continuation::view(&store.data, &run);
-                        if let Some(error) = absence {
-                            for (label, capability) in [
-                                ("Resume", &mut continuation.resume),
-                                ("Launch again", &mut continuation.launch_again),
-                            ] {
-                                if capability.enabled {
-                                    capability.enabled = false;
-                                    capability.reason = format!("{label} unavailable: {error}");
-                                }
+            Request::Continuations { run_id } => match self.observe_run(&run_id).await {
+                Ok((run, _)) => {
+                    let absence = self
+                        .verify_archive_absence(&run)
+                        .await
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    let store = self.store.lock().unwrap();
+                    let mut continuation = crate::continuation::view(&store.data, &run);
+                    if let Some(error) = absence {
+                        for (label, capability) in [
+                            ("Resume", &mut continuation.resume),
+                            ("Launch again", &mut continuation.launch_again),
+                        ] {
+                            if capability.enabled {
+                                capability.enabled = false;
+                                capability.reason = format!("{label} unavailable: {error}");
                             }
                         }
-                        Response::Continuations {
-                            ok: true,
-                            continuation,
-                        }
                     }
-                    Err(e) => err(e),
+                    Response::Continuations {
+                        ok: true,
+                        continuation,
+                    }
                 }
-            }
+                Err(e) => err(e),
+            },
             Request::PreviewContinuation { run_id, action } => {
                 match self.continuation_preview(&run_id, action).await {
                     Ok(continuation_preview) => Response::ContinuationPreview {
