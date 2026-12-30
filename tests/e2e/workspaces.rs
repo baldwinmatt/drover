@@ -626,7 +626,7 @@ fn overlapping_renames_of_one_run_end_on_the_latest_name() {
 }
 
 #[test]
-fn a_run_still_launching_is_not_renamed_in_its_tab() {
+fn a_rename_made_while_launching_reaches_the_tab_once_the_run_is_running() {
     let dir = tempfile::tempdir().unwrap();
     let (h, log) = two_tab_hub(dir.path(), &[("FAKE_HERDR_TAB_DELAY", "3")]);
     let cookie = login(&h);
@@ -639,7 +639,11 @@ fn a_run_still_launching_is_not_renamed_in_its_tab() {
     rename_run(&h, &cookie, &run, "Security audit");
     let_a_rename_not_happen();
     assert_eq!(run_view(&h, &cookie, &run)["status"], "launching");
-    assert_eq!(count(&log, "tab rename"), 0);
+    assert_eq!(count(&log, "tab rename"), 0, "the create has not settled");
+
+    wait_recorded_label(dir.path(), &run, &format!("Security audit [{run}]"));
+    assert_eq!(run_view(&h, &cookie, &run)["status"], "running");
+    assert_eq!(count(&log, "tab rename"), 1);
 }
 
 #[test]
