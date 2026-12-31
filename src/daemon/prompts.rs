@@ -255,6 +255,15 @@ impl Hub {
             self.hold_owner_prompt(run_id, RECONNECTING_WAIT);
             return;
         }
+        let screen_id = format!("{}:screen", run.id);
+        let screen = endpoint.read_screen(
+            &pane.pane_id,
+            crate::host::RequestIdentity::for_run(&run, &screen_id),
+        );
+        if let Some(reason) = input_box_hold(&run.cli, screen).await {
+            self.hold_owner_prompt(run_id, reason);
+            return;
+        }
         let claimed = {
             let mut store = self.store.lock().unwrap();
             if self.validate_recorded_endpoint(&store.data, &run).is_err()
@@ -558,6 +567,13 @@ impl Hub {
             };
             if input_would_stall(&run.cli, self.herdr.read_agent(&pane.pane_id)).await {
                 // One look per run and pass, however many answers it holds.
+                woken.insert(run.id.clone());
+                continue;
+            }
+            if let Some(reason) =
+                input_box_hold(&run.cli, self.herdr.read_screen(&pane.pane_id)).await
+            {
+                self.store.lock().unwrap().note_wake_wait(&q.id, reason);
                 woken.insert(run.id.clone());
                 continue;
             }

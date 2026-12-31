@@ -554,6 +554,49 @@ async fn auto_close_execute_refuses_while_input_is_in_flight() {
     assert_eq!(rig.sends().len(), 1, "no /exit was typed");
 }
 
+#[tokio::test]
+async fn exit_and_auto_close_wait_while_claude_s_input_box_holds_a_draft() {
+    use crate::auto_close::Phase;
+    let _controls = UnprovenControls::enabled();
+    let rig = auto_close_rig();
+    rig.claude_box("❯\u{a0}");
+    let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+    assert!(controls.exit.enabled, "{}", controls.exit.reason);
+    let mut evaluation = rig
+        .hub
+        .auto_close_evaluation(&rig.run, Ok(None), Some(&controls))
+        .unwrap();
+    // As above: the rig's run is ticketless.
+    for rule in &mut evaluation.rules {
+        if rule.name == "ephemeral_ticket_run" {
+            rule.passed = true;
+        }
+    }
+    let started = {
+        let mut store = rig.hub.store.lock().unwrap();
+        let mut state = store.data.runs[0].auto_close.clone();
+        state.observe(evaluation, crate::state::now_ms());
+        assert_eq!(state.phase, Phase::Grace);
+        let started = state.started_ms.unwrap();
+        store.set_auto_close(&rig.run, state).unwrap();
+        started
+    };
+    // The owner starts typing after the grace began.
+    rig.claude_box("❯\u{a0}draft words");
+    let controls = rig.hub.run_controls_locked(&rig.run).await.unwrap();
+    assert!(!controls.exit.enabled);
+    assert_eq!(controls.exit.reason, crate::herdr::DRAFT_WAIT);
+    rig.hub
+        .auto_close_execute(&rig.run, started)
+        .await
+        .unwrap_err();
+    assert_ne!(
+        rig.hub.recorded_run(&rig.run).unwrap().auto_close.phase,
+        Phase::Closing
+    );
+    assert!(rig.sends().is_empty(), "no /exit was typed");
+}
+
 fn unverified_claude() -> crate::run_controls::ClientInfo {
     crate::run_controls::ClientInfo {
         name: "claude-code".into(),

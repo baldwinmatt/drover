@@ -268,7 +268,7 @@ PYLIMIT
   printf '{"result":{"process_info":{"foreground_processes":[{"argv0":"%s","name":"%s"}]}}}\n' "$cli" "$cli"
 ;;
 "pane read")
-  cat "$FAKE_HERDR_SCREEN"
+  cat "${FAKE_HERDR_SCREEN:-/dev/null}"
 ;;
 "agent focus") echo '{"id":"cli:agent:focus","result":{"type":"agent_info"}}' ;;
 *) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;

@@ -725,6 +725,29 @@ fn shows_codex_reconnecting(screen: &str) -> bool {
         })
 }
 
+/// The wait shown while `cli`'s input box holds text that typed input would be
+/// appended to.
+pub const DRAFT_WAIT: &str =
+    "Claude Code's input box already holds text; send or clear it in the pane";
+const UNREAD_BOX_WAIT: &str = "Waiting to read Claude Code's input box";
+
+/// Why typing into `cli` must wait for its input box, if it must. `read` reads
+/// the pane with its escape sequences and runs only for Claude Code. A screen
+/// that cannot be read does not rule a draft out, except on a spoke too old to
+/// read one at all.
+pub async fn input_box_hold(
+    cli: &str,
+    read: impl std::future::Future<Output = Result<String, HerdrError>>,
+) -> Option<&'static str> {
+    if cli != "claude" {
+        return None;
+    }
+    match read.await {
+        Ok(screen) => (claude_input_holds_text(&screen) == Some(true)).then_some(DRAFT_WAIT),
+        Err(e) => (e.kind != "spoke_unsupported").then_some(UNREAD_BOX_WAIT),
+    }
+}
+
 /// True when OpenCode's input box is at the bottom of `screen`: consecutive
 /// `┃` side lines. Its bottom edge is not matched, as a theme can leave it
 /// undrawn. Herdr reports OpenCode as `idle` while nothing is drawn yet.

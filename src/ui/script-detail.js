@@ -10,7 +10,7 @@ function qcard(q, withRun) {
     h += `<form class="actions" data-answer-form="${esc(q.id)}"><input data-key="a:${esc(q.id)}" placeholder="${q.choices.length ? 'Or type an answer' : 'Your answer'}" aria-label="Your answer" ${q.choices.length ? '' : 'required'}><button class="b primary">Answer</button></form>`;
   } else {
     if (q.answer != null) h += `<p>Answer: ${esc(q.answer)}</p>`;
-    if (q.status === 'answer_saved') h += `<p class="muted">Saved. ${q.wake_outcome === 'submitted' ? 'A wake-up was submitted; retrieval is not yet confirmed.' : q.wake_outcome ? 'Wake-up delivery is unknown; inspect the pane before acting.' : 'Drover will wake the recorded session when it is verified idle. It can retrieve the answer by question ID.'}</p>`;
+    if (q.status === 'answer_saved') h += `<p class="muted">Saved. ${q.wake_outcome === 'submitted' ? 'A wake-up was submitted; retrieval is not yet confirmed.' : q.wake_outcome ? 'Wake-up delivery is unknown; inspect the pane before acting.' : (q.wake_wait ? `Waiting to wake the session. ${esc(q.wake_wait)}.` : 'Drover will wake the recorded session when it is verified idle and its input box is empty. It can retrieve the answer by question ID.')}</p>`;
   }
   if (questionOpen(q) && run?.verification.terminal_absent) {
     const id = esc(q.id);
