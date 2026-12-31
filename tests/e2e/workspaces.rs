@@ -564,6 +564,32 @@ fn a_run_whose_pane_is_no_longer_its_recorded_terminal_renames_no_tab() {
 }
 
 #[test]
+fn a_rename_that_failed_is_applied_after_the_hub_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, log) = two_tab_hub(dir.path(), &[("FAKE_HERDR_TAB_RENAME", "fail")]);
+    let cookie = login(&h);
+    let ws = named_workstream(&h, &cookie, "Alpha", "Feature");
+    let (_, launched) = launch(&h, &cookie, &ws, dir.path().to_str().unwrap());
+    let run = launched["run"]["id"].as_str().unwrap().to_string();
+    rename_run(&h, &cookie, &run, "Security audit");
+    wait_until("the rename to be attempted", || {
+        count(&log, "tab rename") == 1
+    });
+    stop(h);
+
+    let panes = dir.path().join("panes.json");
+    let _h = start_with(
+        dir.path(),
+        "demo",
+        &[
+            ("FAKE_HERDR_LOG", log.to_str().unwrap()),
+            ("FAKE_HERDR_PANES", panes.to_str().unwrap()),
+        ],
+    );
+    wait_recorded_label(dir.path(), &run, &format!("Security audit [{run}]"));
+}
+
+#[test]
 fn a_label_starting_with_a_dash_is_sent_after_the_double_dash() {
     let dir = tempfile::tempdir().unwrap();
     let (h, log) = two_tab_hub(dir.path(), &[]);

@@ -687,7 +687,6 @@ impl Hub {
                         };
                         update(RunStatus::Unknown, detail, Some(tab));
                     }
-                    self.rename_settled_tab(&run.id);
                 }
             }
         }

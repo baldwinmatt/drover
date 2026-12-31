@@ -35,6 +35,7 @@ pub(super) fn hub(dir: &Path) -> Arc<Hub> {
         returns: Default::default(),
         source_launches: Default::default(),
         tab_renames: Default::default(),
+        tab_rename_retries: Default::default(),
         source_observations: Mutex::new(HashMap::new()),
         local_map_reads: Arc::default(),
         active_waits: Mutex::new(HashMap::new()),
