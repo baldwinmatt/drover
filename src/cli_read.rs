@@ -15,8 +15,8 @@ use crate::host::HostState;
 use crate::planning::{PlanningData, TrackedMap};
 use crate::run_list::{status_label, RunFilter, RunSummary};
 use crate::state::{
-    now_ms, run_display_name, uncertain_input_ids, ArchiveOverrides, HostOutage, Priority, Project,
-    Question, QuestionStatus, RunStatus, Workstream, LOCAL_HOST,
+    now_ms, open_blocker, run_display_name, uncertain_input_ids, ArchiveOverrides, HostOutage,
+    Priority, Project, Question, QuestionStatus, RunStatus, Workstream, LOCAL_HOST,
 };
 use crate::verify::VerificationState;
 use crate::work::{Evidence, EvidenceKind, Target, WorkItem};
@@ -493,6 +493,20 @@ fn map_candidate(map: &TrackedMap) -> Option<Candidate<'_>> {
     Some(candidate)
 }
 
+/// The item for a blocker an unfinished run reported.
+fn blocked_candidate(run: &RunSummary) -> Option<Candidate<'_>> {
+    open_blocker(
+        run.status_parts.as_deref(),
+        run.completed_ms,
+        run.completion_outcome,
+        run.exited_ms,
+    )?;
+    let since = run.reported_ms.unwrap_or(run.created_ms);
+    let mut candidate = Candidate::for_run(format!("blocked:{}", run.id), "blocked", since, run);
+    candidate.item.blocking = true;
+    Some(candidate)
+}
+
 fn run_candidates(run: &RunSummary) -> Vec<Candidate<'_>> {
     let mut found = Vec::new();
     if run.control_unsettled
@@ -700,6 +714,18 @@ fn build_queue(sources: QueueSources) -> Queue {
     }
 
     candidates.extend(runs.iter().flat_map(run_candidates));
+    let asking: HashSet<&str> = questions
+        .questions
+        .iter()
+        .filter(|q| q.status == QuestionStatus::Waiting)
+        .map(|q| q.run_id.as_str())
+        .collect();
+    // A waiting question already puts its run in the queue.
+    candidates.extend(
+        runs.iter()
+            .filter(|run| !asking.contains(run.id.as_str()))
+            .filter_map(blocked_candidate),
+    );
 
     if let (Some(_), Some(outage)) = (&panes.error, &panes.outage) {
         if !outage.dismissed {
@@ -821,6 +847,7 @@ fn age(since_ms: u64, now: u64) -> String {
 fn kind_label(kind: &str) -> &str {
     match kind {
         "finished" => "Finished",
+        "blocked" => "Agent blocked",
         "reported" => "Reported outcome",
         "control" => "Agent control",
         "question" => "Question",

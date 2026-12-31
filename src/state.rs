@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_NAME: usize = 200;
 pub(crate) const MAX_TEXT: usize = 4000;
+/// One of the `doing`, `next` and `blocked` parts of a status report.
+pub(crate) const MAX_STATUS_PART: usize = 1000;
 /// The longest task prompt, in characters.
 pub(crate) const MAX_TASK_PROMPT: usize = 16000;
 pub(crate) const MAX_CHOICES: usize = 10;
@@ -240,6 +242,54 @@ impl TicketGate {
     }
 }
 
+/// The structured parts of a status report. Each report replaces all of them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusParts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+impl StatusParts {
+    /// Trim the parts and drop those that say nothing, including a `next` or
+    /// `blocked` of "no" or "none"; `None` when nothing is left.
+    pub fn cleaned(parts: Option<Box<Self>>) -> Result<Option<Box<Self>>> {
+        let Some(mut parts) = parts else {
+            return Ok(None);
+        };
+        let clean = |part: Option<String>, name: &str| {
+            part.filter(|p| !p.trim().is_empty())
+                .map(|p| clean_text(&p, name, MAX_STATUS_PART))
+                .transpose()
+        };
+        let said = |part: &String| {
+            let word = part.strip_suffix('.').unwrap_or(part);
+            !word.eq_ignore_ascii_case("no") && !word.eq_ignore_ascii_case("none")
+        };
+        parts.doing = clean(parts.doing, "doing")?;
+        parts.next = clean(parts.next, "next")?.filter(said);
+        parts.blocked = clean(parts.blocked, "blocked")?.filter(said);
+        Ok((*parts != Self::default()).then_some(parts))
+    }
+}
+
+/// What an unfinished run's latest report says it is blocked on. A finished,
+/// exited or outcome-bearing report is not mid-run.
+pub(crate) fn open_blocker(
+    parts: Option<&StatusParts>,
+    completed_ms: Option<u64>,
+    completion_outcome: Option<CompletionOutcome>,
+    exited_ms: Option<u64>,
+) -> Option<&str> {
+    if completed_ms.is_some() || completion_outcome.is_some() || exited_ms.is_some() {
+        return None;
+    }
+    parts?.blocked.as_deref()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletionIdentity {
     pub host: String,
@@ -437,6 +487,9 @@ pub struct Run {
     pub reported_status: Option<String>,
     #[serde(default)]
     pub reported_ms: Option<u64>,
+    /// Structured parts of that report. Boxed to keep `Run` small on the stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_parts: Option<Box<StatusParts>>,
     /// Set while the CLI waits on the owner for something only its own
     /// dialog can take, such as `trust_folder`. The run stays `launching`.
     #[serde(default)]
@@ -579,6 +632,14 @@ impl Run {
                         && now_ms.saturating_sub(a.at_ms) > crate::run_controls::EXIT_WAIT_MS
                 })
     }
+    pub fn open_blocker(&self) -> Option<&str> {
+        open_blocker(
+            self.status_parts.as_deref(),
+            self.completed_ms,
+            self.completion_outcome,
+            self.exited_ms,
+        )
+    }
     pub fn completion_needs_attention(&self) -> bool {
         match self.completion_outcome {
             Some(CompletionOutcome::Succeeded) => !self.successfully_completed(),
@@ -593,7 +654,9 @@ impl Run {
         outcome: Option<CompletionOutcome>,
         at: u64,
         verified_instance: bool,
+        parts: Option<Box<StatusParts>>,
     ) {
+        self.status_parts = parts;
         self.reported_status = Some(message);
         self.reported_ms = Some(at);
         self.completed_ms = completed.then_some(at);
@@ -2101,6 +2164,7 @@ impl Store {
             adopted: false,
             agent_session: None,
             reported_status: None,
+            status_parts: None,
             reported_ms: None,
             awaiting_owner: None,
             trust_decision: None,
@@ -2678,7 +2742,7 @@ impl Store {
         completed: bool,
         outcome: Option<CompletionOutcome>,
     ) -> Result<Run> {
-        self.report_status_with_gate(id, message, completed, outcome, None)
+        self.report_status_with_gate(id, message, completed, outcome, None, None)
     }
     /// A status report that may also carry the ticket gate. A refused gate refuses
     /// the whole report and writes nothing.
@@ -2689,8 +2753,10 @@ impl Store {
         completed: bool,
         outcome: Option<CompletionOutcome>,
         gate: Option<TicketGate>,
+        parts: Option<Box<StatusParts>>,
     ) -> Result<Run> {
         let message = clean_text(message, "status", MAX_TEXT)?;
+        let parts = StatusParts::cleaned(parts)?;
         if let Some(gate) = &gate {
             gate.validate()?;
             let run = self
@@ -2703,7 +2769,7 @@ impl Store {
         }
         self.transaction(|this| {
             this.update_run(id, |r| {
-                r.record_completion(message, completed, outcome, now_ms(), true);
+                r.record_completion(message, completed, outcome, now_ms(), true, parts);
                 if gate.is_some() {
                     r.ticket_gate = gate;
                 }
@@ -3782,6 +3848,7 @@ impl Store {
                 completed,
                 completion_outcome,
                 ticket_gate,
+                parts,
             } => {
                 let text = clean_text(message, "status", MAX_TEXT)?;
                 let run = &mut self.data.runs[index];
@@ -3799,6 +3866,8 @@ impl Store {
                         *completion_outcome,
                         event.emitted_ms,
                         verified,
+                        // Invalid parts from a spoke are dropped, not the status.
+                        StatusParts::cleaned(parts.clone()).unwrap_or_default(),
                     );
                     // A spoke cannot tell a ticket run from another, so the hub keeps
                     // the status and drops a gate that does not apply.
@@ -6591,11 +6660,71 @@ mod durability_tests {
                 agent_session: Some("pinned conversation".into()),
             }),
             payload: crate::remote_mcp::RemotePayload::Status {
+                parts: None,
                 message: message.into(),
                 completed: false,
                 completion_outcome: None,
                 ticket_gate: None,
             },
+        }
+    }
+
+    fn parts(next: &str, blocked: &str) -> Option<Box<StatusParts>> {
+        Some(Box::new(StatusParts {
+            doing: None,
+            next: Some(next.into()),
+            blocked: Some(blocked.into()),
+        }))
+    }
+
+    #[test]
+    fn a_blocker_is_open_only_while_the_latest_report_is_mid_run() {
+        let (_dir, _path, mut store, run) = remote_fixture();
+        let mut report = |completed, outcome, parts| {
+            store.report_status_with_gate(&run, "Working", completed, outcome, None, parts)
+        };
+
+        let blocked = report(false, None, parts("None.", " needs a token ")).unwrap();
+        assert_eq!(blocked.open_blocker(), Some("needs a token"));
+        assert_eq!(blocked.status_parts.unwrap().next, None);
+
+        let unblocked = report(false, None, parts("test", "No")).unwrap();
+        assert_eq!(unblocked.open_blocker(), None);
+        assert_eq!(report(false, None, None).unwrap().status_parts, None);
+
+        let finished = report(
+            true,
+            Some(CompletionOutcome::Blocked),
+            parts("none", "no access"),
+        )
+        .unwrap();
+        assert_eq!(finished.open_blocker(), None);
+        assert!(finished.completion_needs_attention());
+
+        let long = "x".repeat(MAX_STATUS_PART + 1);
+        assert!(report(false, None, parts("test", &long)).is_err());
+    }
+
+    #[test]
+    fn a_spoke_report_carries_its_parts_and_invalid_ones_drop_alone() {
+        let (_dir, _path, mut store, run) = remote_fixture();
+        for (id, blocked, expected) in [
+            (
+                "event-1",
+                "needs a token".to_string(),
+                Some("needs a token"),
+            ),
+            ("event-2", "x".repeat(MAX_STATUS_PART + 1), None),
+        ] {
+            let mut event = remote_status(&run, id, "Working", true);
+            if let crate::remote_mcp::RemotePayload::Status { parts: sent, .. } = &mut event.payload
+            {
+                *sent = parts("none", &blocked);
+            }
+            store
+                .apply_remote_event("linux", "spoke", "demo", &event)
+                .unwrap();
+            assert_eq!(store.data.runs[0].open_blocker(), expected);
         }
     }
 
@@ -6632,7 +6761,7 @@ mod durability_tests {
         };
         let before = store.data.clone();
         let error = store
-            .report_status_with_gate(&run, "Fixing", false, None, Some(gate))
+            .report_status_with_gate(&run, "Fixing", false, None, Some(gate), None)
             .unwrap_err();
         assert_eq!(error.to_string(), TICKET_GATE_NOT_A_TICKET_RUN);
         assert_eq!(store.data, before, "a refused gate writes nothing");
@@ -6656,13 +6785,14 @@ mod durability_tests {
                         issues_found: bad.1,
                         ..gate
                     }),
+                    None,
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), TICKET_GATE_REFUSAL);
             assert_eq!(store.data, before);
         }
         let recorded = store
-            .report_status_with_gate(&run, "Fixing", false, None, Some(gate))
+            .report_status_with_gate(&run, "Fixing", false, None, Some(gate), None)
             .unwrap();
         assert_eq!(recorded.ticket_gate, Some(gate));
         let later = store.report_status(&run, "Still going").unwrap();
@@ -6695,6 +6825,7 @@ mod durability_tests {
                         round: 1,
                         issues_found: issues,
                     }),
+                    None,
                 )
                 .unwrap();
             crate::ledger::changes(&before, &store.data)

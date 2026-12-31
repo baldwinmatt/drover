@@ -482,6 +482,8 @@ pub enum Request {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket_gate: Option<crate::state::TicketGate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parts: Option<Box<crate::state::StatusParts>>,
     },
     /// Agent: save a structured question for the owner.
     AskQuestion {

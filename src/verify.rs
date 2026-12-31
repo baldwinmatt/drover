@@ -354,6 +354,7 @@ mod tests {
             adopted: true,
             agent_session: Some("sess".into()),
             reported_status: None,
+            status_parts: None,
             reported_ms: None,
             awaiting_owner: None,
             trust_decision: None,

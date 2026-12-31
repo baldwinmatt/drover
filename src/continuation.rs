@@ -58,6 +58,8 @@ pub struct Attempt {
     pub confirmed_ms: Option<u64>,
     pub previous_reported_status: Option<String>,
     pub previous_reported_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status_parts: Option<Box<crate::state::StatusParts>>,
     #[serde(default)]
     pub observed_closed_ms: Option<u64>,
 }
@@ -462,6 +464,7 @@ impl Run {
         self.replaced_by = None;
         self.reported_status = None;
         self.reported_ms = None;
+        self.status_parts = None;
         self.continuations
             .last_mut()
             .expect("verified Resume attempt")
@@ -566,6 +569,7 @@ impl Store {
             run.completion_identity = None;
             run.reported_status = None;
             run.reported_ms = None;
+            run.status_parts = None;
             run.clone()
         };
         let attempt = Attempt {
@@ -581,6 +585,7 @@ impl Store {
             confirmed_ms: None,
             previous_reported_status: previous.reported_status,
             previous_reported_ms: previous.reported_ms,
+            previous_status_parts: previous.status_parts,
             observed_closed_ms: None,
         };
         self.data.runs[index].continuations.push(attempt);
@@ -981,6 +986,7 @@ mod tests {
                 agent_session: old.agent_session.clone(),
             }),
             payload: crate::remote_mcp::RemotePayload::Status {
+                parts: None,
                 message: "Old completed phase".into(),
                 completed: true,
                 completion_outcome: Some(CompletionOutcome::Succeeded),
@@ -1233,6 +1239,7 @@ mod presence_tests {
             confirmed_ms: None,
             previous_reported_status: None,
             previous_reported_ms: None,
+            previous_status_parts: None,
             observed_closed_ms: None,
         });
         run

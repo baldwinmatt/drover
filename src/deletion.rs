@@ -1169,6 +1169,7 @@ mod tests {
             emitted_ms: 1,
             instance: None,
             payload: crate::remote_mcp::RemotePayload::Status {
+                parts: None,
                 completion_outcome: None,
                 ticket_gate: None,
                 message: "private late report".into(),

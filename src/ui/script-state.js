@@ -357,6 +357,8 @@ const needInProject = (n, id) => n.kind === 'github_watch' ? n.watches.some(w =>
 const watchSubject = n => n.repositories.length === 1 ? n.repositories[0] : `${n.repositories.length} repositories (${n.repositories.join(', ')})`;
 const uncertainInputIds = r => [...(r.launch_prompt_outcome==='delivery_unknown'?['initial_task']:[]),...(r.trust_decision?.outcome==='delivery_unknown'?['trust:'+r.trust_decision.request_id]:[])].sort();
 const unacknowledgedInputs = r => uncertainInputIds(r).filter(id=>!(r.delivery_acknowledgements??[]).includes(id));
+// What an unfinished run's latest report says it is blocked on. `open_blocker` in src/state.rs mirrors this.
+const openBlocker = r => r.completed_ms || r.completion_outcome || r.exited_ms ? null : r.status_parts?.blocked ?? null;
 function allNeeds() {
   const items = [];
   for(const map of D.planning.maps.filter(map=>!map.archive)) {
@@ -370,7 +372,10 @@ function allNeeds() {
     const waiting=q.batch_id ? D.questions.some(x=>x.batch_id===q.batch_id && x.status==='waiting') : q.status==='waiting';
     items.push({ id: 'q:' + q.id, kind: waiting ? 'question' : 'saved', blocking: waiting, q, run: runOf(q.run_id), ms: q.asked_ms });
   }
+  const asking = new Set(D.questions.filter(q => q.status === 'waiting').map(q => q.run_id));
   for (const r of D.runs) {
+    // A waiting question already puts its run in the queue.
+    if(openBlocker(r) && !asking.has(r.id)) items.push({id:'blocked:'+r.id,kind:'blocked',blocking:true,run:r,ms:r.reported_ms??r.created_ms});
     if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',blocking:r.native_request_pending && !r.native_blocked && !r.exited_approval_pending,run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
     const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
     if(r.completed_ms && r.completion_outcome==='succeeded' && !r.closed_by_exit && !reported && !r.archived_ms && !r.waits?.length && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});
@@ -398,15 +403,15 @@ const isAcked = n => D.queueAcks && Object.hasOwn(D.queueAcks,n.id) && D.queueAc
 const queue = (items) => needs(items).filter(n => !isAcked(n));
 const needCounts = (N) => { const c = {}; for (const n of N) if (n.run || n.workstream_id) {const id=n.run?.workstream_id ?? n.workstream_id;c[id]=(c[id]||0)+1;} return c; };
 const where = (r) => { const w = r && wsOf(r.workstream_id); return w ? `${proj(w.project_id)?.name ?? ''} / ${w.name}` : ''; };
-const KIND = { finished:'Finished', reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map', github_watch:'GitHub watch' };
+const KIND = { finished:'Finished', blocked:'Agent blocked', reported:'Reported outcome', control:'Agent control', question:'Question', saved:'Answer saved', trust:'Trust dialog', native:'Native request', uncertain:'Delivery unknown', host:'Host warning', artifact:'PR attention', map:'Map', github_watch:'GitHub watch' };
 // Red = broken, amber = a choice is waiting, blue = FYI.
-const NEED_TONE = { reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', github_watch:'warn', saved:'info', finished:'info' };
+const NEED_TONE = { blocked:'warn', reported:'bad', uncertain:'bad', control:'warn', question:'warn', trust:'warn', native:'warn', artifact:'warn', github_watch:'warn', saved:'info', finished:'info' };
 const needTone = n => n.kind === 'map' ? (n.map.unavailable ? 'bad' : 'info') : n.kind === 'host' ? (!n.host || n.host.state === 'unreachable' || n.host.state === 'identity_mismatch' ? 'bad' : 'warn') : NEED_TONE[n.kind] ?? 'warn';
 const worstTone = items => items.some(n => needTone(n) === 'bad') ? 'bad' : items.some(n => needTone(n) === 'warn') ? 'warn' : items.length ? 'info' : 'muted';
 // `reported` clears when `completion_needs_attention` turns false: a new verified success report,
 // a resume (which resets the outcome) or archiving the run; there is no separate acknowledgement.
 const CLEARS_DEFAULT = 'it is resolved or you act on it';
-const CLEARS = { github_watch:'these watches check successfully again, or you stop watching them', finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
+const CLEARS = { blocked:'the agent reports again without a blocker, finishes or exits, or you archive it', github_watch:'these watches check successfully again, or you stop watching them', finished:'you acknowledge it, resume the run, or archive it', reported:'the agent reports a verified success, you resume the run, or you archive it', control:'the control request settles, or you confirm the exit', question:'you answer it or dismiss it', saved:'delivery to the agent is confirmed', trust:'you answer the trust dialog in the pane or the run exits', native:'you handle the request in the pane or the run exits', uncertain:'you acknowledge the unknown delivery after inspecting the run', host:'the host reconnects or you dismiss the local outage', artifact:'you acknowledge the PR attention', map:'the frontier ticket is claimed or resolved, or the source problem is fixed' };
 const HSTATE = { connecting: 'Connecting', connected: 'Connected', unreachable: 'Unreachable', identity_mismatch: 'Different spoke' };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hostLine = (h) => h.state === 'identity_mismatch' ? `Host ${h.id} answers as a different spoke · ${plural(h.affected_runs, 'run')} affected` : `Host ${h.id} unreachable · ${plural(h.affected_runs, 'run')} affected`;
