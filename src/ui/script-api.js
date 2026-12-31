@@ -96,7 +96,7 @@ function activeRecovery() {
   const hosts=D.hosts.filter(h=>['unreachable','identity_mismatch'].includes(h.state));
   if(D.panes?.error && !hosts.some(h=>h.id==='local'))hosts.unshift({id:'local',state:'unreachable'});
   if(hosts.length)return {scope:'host',html:`Host ${hosts.map(h=>lnk('host:'+h.id,h.id)).join(', ')} ${hosts.some(h=>h.state==='identity_mismatch')?'offline or answers as a different spoke':'offline'}. Run state on affected hosts is unknown; inspect the host for recovery.`};
-  const [kind,...parts]=sel.split(':'),r=['run','t','control'].includes(kind)?runOf(parts.join(':')):null;
+  const [kind,...parts]=sel.split(':'),r=['run','t','control','blocked'].includes(kind)?runOf(parts.join(':')):null;
   if(r?.exited_ms && r.verification.state!=='unchecked')return {scope:'agent',html:`Agent stopped: ${lnk('run:'+r.id,runName(r))}. Exit observed ${observationTime(r.exited_ms)}. Last seen alive in this browser: ${observationTime(runAliveObservations.get(r.id))}. Review supported Resume or Launch again below; availability is checked separately.`};
   return {scope:'connected',html:'Connected to hub. Host and run observations are independent; this does not establish agent readiness.'};
 }

@@ -989,10 +989,10 @@ fn assert_remote_mcp_offline_replay(cli: &str) {
     wait_until("status replay", || {
         run_view(&r.hub, &r.cookie, &id)["reported_status"] == "offline status"
     });
-    assert_eq!(
-        run_view(&r.hub, &r.cookie, &id)["status_parts"],
-        serde_json::json!({"doing":"syncing","blocked":"no network"})
-    );
+    let parts = run_view(&r.hub, &r.cookie, &id)["status_parts"].clone();
+    assert_eq!(parts["doing"], "syncing");
+    assert_eq!(parts["blocked"], "no network");
+    assert!(parts["next"].is_null());
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(
         questions(&r.hub, &r.cookie)

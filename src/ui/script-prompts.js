@@ -114,7 +114,7 @@ async function loadContinuations(id) {
  if(continuationReads.has(id))return;continuationReads.add(id);
  try{const value=await api('/runs/'+encodeURIComponent(id)+'/continuations');continuationViews.set(id,{...value.continuation,read_ms:Date.now()});}
  catch(error){continuationViews.set(id,{error:error.message,read_ms:Date.now()});}
- finally{continuationReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
+ finally{continuationReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id||sel==='blocked:'+id)render();}
 }
 function continuationButton(id,view,action,pending) {
  return `<button class="b" data-preview-continuation="${esc(id)}" data-action="${action}" ${!view[action].enabled||pending?'disabled':''}>${action==='resume'?'Resume…':'Launch again…'}</button>`;

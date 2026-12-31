@@ -167,7 +167,8 @@
     "id": "asking",
     "workstream_id": "w-next",
     "status_parts": {
-     "blocked": "covered by its question"
+     "blocked": "covered by its question",
+     "blocked_since_ms": 20
     },
     "created_ms": 8,
     "verification": {
@@ -299,7 +300,8 @@
      "controls": []
     },
     "status_parts": {
-     "blocked": "SECRET-BLOCKER"
+     "blocked": "SECRET-BLOCKER",
+     "blocked_since_ms": 40
     },
     "reported_ms": 40
    },
@@ -313,7 +315,8 @@
      "controls": []
     },
     "status_parts": {
-     "blocked": "SECRET-BLOCKER"
+     "blocked": "SECRET-BLOCKER",
+     "blocked_since_ms": 40
     },
     "reported_ms": 40,
     "completed_ms": 41,

@@ -251,6 +251,10 @@ pub struct StatusParts {
     pub next: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// When the blocker was first reported. The hub sets it, and repeating the
+    /// same blocker keeps it, so an acknowledged item does not come back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since_ms: Option<u64>,
 }
 
 impl StatusParts {
@@ -269,6 +273,7 @@ impl StatusParts {
             let word = part.strip_suffix('.').unwrap_or(part);
             !word.eq_ignore_ascii_case("no") && !word.eq_ignore_ascii_case("none")
         };
+        parts.blocked_since_ms = None;
         parts.doing = clean(parts.doing, "doing")?;
         parts.next = clean(parts.next, "next")?.filter(said);
         parts.blocked = clean(parts.blocked, "blocked")?.filter(said);
@@ -609,9 +614,17 @@ impl Run {
         self.exited_ms = None;
         self.begin_process(now_ms());
     }
+    /// Forget a reported blocker that no longer describes what is running.
+    fn drop_blocker(&mut self) {
+        if let Some(parts) = &mut self.status_parts {
+            parts.blocked = None;
+            parts.blocked_since_ms = None;
+        }
+    }
     /// A new process carries the conversation from `at`: the exit, completion
     /// and auto-close state of the previous one no longer apply.
     pub(crate) fn begin_process(&mut self, at: u64) {
+        self.drop_blocker();
         self.reopened_ms = Some(at);
         self.exit_closure = None;
         self.completed_ms = None;
@@ -632,6 +645,7 @@ impl Run {
                         && now_ms.saturating_sub(a.at_ms) > crate::run_controls::EXIT_WAIT_MS
                 })
     }
+    /// The blocker of this run's latest report, while that report is mid-run.
     pub fn open_blocker(&self) -> Option<&str> {
         open_blocker(
             self.status_parts.as_deref(),
@@ -656,7 +670,16 @@ impl Run {
         verified_instance: bool,
         parts: Option<Box<StatusParts>>,
     ) {
+        let previous = self.status_parts.take();
         self.status_parts = parts;
+        if let Some(parts) = &mut self.status_parts {
+            parts.blocked_since_ms = parts.blocked.as_ref().map(|blocked| {
+                previous
+                    .filter(|p| p.blocked.as_ref() == Some(blocked))
+                    .and_then(|p| p.blocked_since_ms)
+                    .unwrap_or(at)
+            });
+        }
         self.reported_status = Some(message);
         self.reported_ms = Some(at);
         self.completed_ms = completed.then_some(at);
@@ -2722,6 +2745,7 @@ impl Store {
             this.data.runs[i].archived_ms = Some(now_ms());
             this.data.runs[i].archive_cascade = None;
             this.data.runs[i].replaced_by = Some(new_id);
+            this.data.runs[i].drop_blocker();
             this.data.unverified_archives.remove(old_id);
             this.data.runs.push(run.clone());
             this.save()?;
@@ -6674,6 +6698,7 @@ mod durability_tests {
             doing: None,
             next: Some(next.into()),
             blocked: Some(blocked.into()),
+            blocked_since_ms: None,
         }))
     }
 
@@ -6688,9 +6713,25 @@ mod durability_tests {
         assert_eq!(blocked.open_blocker(), Some("needs a token"));
         assert_eq!(blocked.status_parts.unwrap().next, None);
 
+        let since = blocked.reported_ms;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let repeated = report(false, None, parts("test", "needs a token")).unwrap();
+        assert_eq!(repeated.status_parts.unwrap().blocked_since_ms, since);
+        let changed = report(false, None, parts("test", "needs a review")).unwrap();
+        assert_eq!(
+            changed.status_parts.unwrap().blocked_since_ms,
+            changed.reported_ms
+        );
+
         let unblocked = report(false, None, parts("test", "No")).unwrap();
         assert_eq!(unblocked.open_blocker(), None);
         assert_eq!(report(false, None, None).unwrap().status_parts, None);
+        report(false, None, parts("test", "needs a token")).unwrap();
+        store.update_run(&run, |r| r.begin_process(1)).unwrap();
+        assert_eq!(store.data.runs[0].open_blocker(), None);
+        let mut report = |completed, outcome, parts| {
+            store.report_status_with_gate(&run, "Working", completed, outcome, None, parts)
+        };
 
         let finished = report(
             true,

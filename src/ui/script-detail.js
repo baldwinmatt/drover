@@ -230,7 +230,7 @@ async function loadControls(id) {
  const listedVersion=autoCloseVersion(runOf(id)?.auto_close);
  try {const value=await api('/runs/'+encodeURIComponent(id)+'/controls');controlViews.set(id,{...value.controls,listedVersion,read_ms:Date.now()});if(controlPending(id)&&value.controls.attempts.some(a=>a.request_id===controlPending(id).request_id)){settleMutation(controlPending(id).request_id,true);localStorage.removeItem('drover.control:'+id);}}
  catch(error){controlViews.set(id,{error:error.message,read_ms:Date.now()});}
- finally{controlReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id)render();}
+ finally{controlReads.delete(id);if(sel==='run:'+id||sel==='t:'+id||sel==='control:'+id||sel==='blocked:'+id)render();}
 }
 // A cleared conversation: the replaced run names its replacement, the new run its predecessor.
 function replacementNote(r) {

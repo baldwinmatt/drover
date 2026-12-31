@@ -85,6 +85,11 @@ try {
   const expectedButtons={focus:['focus'],trust:['trust','trust','focus'],ack:['ackUncertain'],null:[]}[String(shape.button)];
   assert.deepEqual(got.buttons,expectedButtons,label+'primary actions reuse existing handlers');
  }
+ assert(await page.evaluate(run=>{
+   const saved={runs:D.runs,sel};D.runs=[run];sel='blocked:'+run.id;
+   try{detail();return !!document.querySelector('#detail [data-run-lead="blocked"]');}
+   finally{D.runs=saved.runs;sel=saved.sel;detail();}
+  },{...base,status_parts:{blocked:'needs a token'}}),'selecting a blocked item shows its run');
  const unknownRun={...base,status:'unknown',reported_status:'doing: x | next: y | blocked: no'};
  assert.equal(await page.evaluate(run=>runLead(run,{openQuestions:0,hostDown:false,hubStale:false,artifactAwaitingReview:false}).state,unknownRun),'blocked','unknown status is never Doing');
  {const done={...base,completed_ms:5,completion_outcome:'succeeded',completion_verified:true};

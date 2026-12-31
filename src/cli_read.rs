@@ -501,7 +501,7 @@ fn blocked_candidate(run: &RunSummary) -> Option<Candidate<'_>> {
         run.completion_outcome,
         run.exited_ms,
     )?;
-    let since = run.reported_ms.unwrap_or(run.created_ms);
+    let since = run.status_parts.as_ref()?.blocked_since_ms?;
     let mut candidate = Candidate::for_run(format!("blocked:{}", run.id), "blocked", since, run);
     candidate.item.blocking = true;
     Some(candidate)
@@ -714,18 +714,14 @@ fn build_queue(sources: QueueSources) -> Queue {
     }
 
     candidates.extend(runs.iter().flat_map(run_candidates));
-    let asking: HashSet<&str> = questions
-        .questions
-        .iter()
-        .filter(|q| q.status == QuestionStatus::Waiting)
-        .map(|q| q.run_id.as_str())
-        .collect();
-    // A waiting question already puts its run in the queue.
-    candidates.extend(
-        runs.iter()
-            .filter(|run| !asking.contains(run.id.as_str()))
-            .filter_map(blocked_candidate),
-    );
+    // A question asked since the blocker was reported already puts it in the queue.
+    candidates.extend(runs.iter().filter_map(blocked_candidate).filter(|blocked| {
+        !questions.questions.iter().any(|q| {
+            q.status == QuestionStatus::Waiting
+                && blocked.run.is_some_and(|run| run.id == q.run_id)
+                && q.asked_ms >= blocked.ack_version
+        })
+    }));
 
     if let (Some(_), Some(outage)) = (&panes.error, &panes.outage) {
         if !outage.dismissed {
