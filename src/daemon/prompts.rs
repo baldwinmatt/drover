@@ -92,9 +92,18 @@ impl Hub {
         )
     }
 
+    /// The run and its host's panes, read again if the run was rebound meanwhile.
+    async fn run_with_panes(&self, run_id: &str) -> Result<(Run, Result<Vec<Pane>, HerdrError>)> {
+        let mut run = self.recorded_run(run_id)?;
+        let mut panes = self.host_panes(&run.host).await;
+        if let Some(reread) = self.reread_if_rebound(&mut run).await {
+            panes = reread;
+        }
+        Ok((run, panes))
+    }
+
     pub(super) async fn owner_prompts(&self, run_id: &str) -> Result<Response> {
-        let run = self.recorded_run(run_id)?;
-        let panes = self.host_panes(&run.host).await;
+        let (run, panes) = self.run_with_panes(run_id).await?;
         let (owner_prompts, sent) = {
             let store = self.store.lock().unwrap();
             (store.deliveries_for(run_id), store.deliveries_from(run_id))
@@ -118,8 +127,7 @@ impl Hub {
     ) -> Result<Response> {
         let existing = self.store.lock().unwrap().delivery(request_id);
         if existing.is_none() {
-            let run = self.recorded_run(run_id)?;
-            let panes = self.host_panes(&run.host).await;
+            let (run, panes) = self.run_with_panes(run_id).await?;
             let gate = self.prompt_gate(&run, &panes);
             anyhow::ensure!(gate.enabled, "{}", gate.reason);
         }
