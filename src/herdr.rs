@@ -725,7 +725,7 @@ fn shows_codex_reconnecting(screen: &str) -> bool {
         })
 }
 
-/// The wait shown while `cli`'s input box holds text that typed input would be
+/// The wait shown while Claude Code's input box holds text that typed input would be
 /// appended to.
 pub const DRAFT_WAIT: &str =
     "Claude Code's input box already holds text; send or clear it in the pane";

@@ -3075,16 +3075,23 @@ impl Store {
         Ok(self.data.runs[index].clone())
     }
 
-    /// Say on a saved answer why its wake is held. A failed save keeps the note
-    /// in memory for the next one.
-    pub fn note_wake_wait(&mut self, id: &str, reason: &str) {
-        let Some(question) = self.data.questions.iter_mut().find(|q| q.id == id) else {
-            return;
-        };
-        if question.wake_wait.as_deref() == Some(reason) {
+    /// Say on the run's unwoken saved answers why their wake is held, or with
+    /// `None` that nothing known holds it. A failed save keeps the note in
+    /// memory for the next one.
+    pub fn note_wake_wait(&mut self, run_id: &str, reason: Option<&str>) {
+        let mut changed = false;
+        for question in self.data.questions.iter_mut().filter(|q| {
+            q.run_id == run_id
+                && q.status == QuestionStatus::AnswerSaved
+                && q.wake_outcome.is_none()
+                && q.wake_wait.as_deref() != reason
+        }) {
+            question.wake_wait = reason.map(str::to_owned);
+            changed = true;
+        }
+        if !changed {
             return;
         }
-        question.wake_wait = Some(reason.into());
         if let Err(error) = self.save() {
             eprintln!("could not save why a wake is waiting: {error:#}");
         }
@@ -4055,6 +4062,7 @@ impl Store {
                     .context("wake refers to another question")?;
                 anyhow::ensure!(q.answer.is_some(), "wake has no saved answer");
                 q.wake_outcome = Some(*outcome);
+                q.wake_wait = None;
             }
             // Answered by the hub once the event is accepted.
             RemotePayload::Work { .. }

@@ -509,6 +509,22 @@ impl Hub {
             })
             .cloned()
     }
+    fn note_wake_wait(&self, run_id: &str, reason: Option<&str>) {
+        self.store.lock().unwrap().note_wake_wait(run_id, reason);
+    }
+    /// The input box hold on a remote run that could otherwise be woken. A
+    /// spoke too old for the pane view reports none.
+    async fn remote_draft_wait(&self, run: &Run) -> Option<&'static str> {
+        let panes = self.host_panes(&run.host).await.ok()?;
+        let pane = self.prompt_pane(run, &panes)?;
+        let endpoint = self.endpoint_for_run(run).ok()?;
+        let screen_id = format!("{}:screen", run.id);
+        let screen = endpoint.read_screen(
+            &pane.pane_id,
+            crate::host::RequestIdentity::for_run(run, &screen_id),
+        );
+        input_box_hold(&run.cli, screen).await
+    }
     pub(super) async fn wake_saved_answers(&self) {
         self.prune_wake_claim_failures();
         let pending: Vec<_> = self
@@ -529,13 +545,25 @@ impl Hub {
         let mut snapshot = None;
         let mut woken = HashSet::new();
         for q in pending {
-            if self.active_waits.lock().unwrap().contains_key(&q.id) || woken.contains(&q.run_id) {
+            if woken.contains(&q.run_id) {
+                continue;
+            }
+            if self.active_waits.lock().unwrap().contains_key(&q.id) {
+                self.note_wake_wait(&q.run_id, None);
                 continue;
             }
             let Ok(run) = self.recorded_run(&q.run_id) else {
                 continue;
             };
+            if run.host != LOCAL_HOST {
+                // The spoke wakes its own runs; the hub only says why one is held.
+                let reason = self.remote_draft_wait(&run).await;
+                self.note_wake_wait(&run.id, reason);
+                woken.insert(run.id);
+                continue;
+            }
             if !self.wake_eligible(&run) {
+                self.note_wake_wait(&run.id, None);
                 continue;
             }
             if snapshot.is_none() {
@@ -545,6 +573,7 @@ impl Hub {
                 continue;
             };
             if self.wake_pane(&run, panes).is_none() {
+                self.note_wake_wait(&run.id, None);
                 continue;
             }
             // Scanning busy or ineligible answers never holds owner admission.
@@ -567,13 +596,14 @@ impl Hub {
             };
             if input_would_stall(&run.cli, self.herdr.read_agent(&pane.pane_id)).await {
                 // One look per run and pass, however many answers it holds.
+                self.note_wake_wait(&run.id, None);
                 woken.insert(run.id.clone());
                 continue;
             }
             if let Some(reason) =
                 input_box_hold(&run.cli, self.herdr.read_screen(&pane.pane_id)).await
             {
-                self.store.lock().unwrap().note_wake_wait(&q.id, reason);
+                self.note_wake_wait(&run.id, Some(reason));
                 woken.insert(run.id.clone());
                 continue;
             }
