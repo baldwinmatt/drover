@@ -1,5 +1,6 @@
-//! Private-text-free attributed outcomes, persisted independently in JSONL.
-use crate::state::{now_ms, StateData};
+//! Attributed outcomes, persisted independently in JSONL. The only agent text
+//! kept is the `doing`, `next` and `blocked` parts of a status report.
+use crate::state::{now_ms, StateData, StatusParts};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -29,6 +30,9 @@ pub struct LedgerEvent {
     pub artifact_id: Option<String>,
     pub reference: Option<String>,
     pub outcome: Option<String>,
+    /// Set on `status_reported` only, so History can show what each report said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_parts: Option<Box<StatusParts>>,
 }
 /// Appended when the owner deletes a history entry. The ledger is never
 /// rewritten: readers hide every event whose id a tombstone names.
@@ -110,6 +114,7 @@ fn event(
             .and_then(|id| data.artifact_data.artifacts.iter().find(|a| a.id == id))
             .map(|a| a.identity.ledger_reference()),
         outcome,
+        status_parts: None,
     }
 }
 /// Compare durable domain values, never serialization of private run records.
@@ -704,10 +709,15 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                 }
             }
         }
+        // A report can change only its parts. A new process drops the blocker
+        // without reporting, which leaves `reported_ms` as it was.
         if r.reported_status.is_some()
-            && old.and_then(|o| o.reported_status.as_ref()) != r.reported_status.as_ref()
+            && (old.and_then(|o| o.reported_status.as_ref()) != r.reported_status.as_ref()
+                || old.is_some_and(|o| {
+                    o.status_parts != r.status_parts && o.reported_ms != r.reported_ms
+                }))
         {
-            out.push(event(
+            let mut reported = event(
                 new,
                 "status_reported",
                 &format!("run:{}", r.id),
@@ -718,7 +728,9 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
                     artifact: None,
                 },
                 None,
-            ));
+            );
+            reported.status_parts = r.status_parts.clone();
+            out.push(reported);
         }
         if !r.delivery_acknowledgements.is_empty()
             && old.map(|previous| &previous.delivery_acknowledgements)
@@ -2042,6 +2054,41 @@ mod tests {
             let reopened = Store::open(&path).unwrap();
             assert_eq!(reopened.data.runs[0].reported_status.as_deref(), Some(text));
         }
+    }
+
+    #[test]
+    fn status_events_keep_the_parts_of_each_report_and_not_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        let w = s.create_workstream(&p.id, "W").unwrap();
+        let r = s.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+        let mut report = |message: &str, doing: Option<&str>| {
+            let parts = doing.map(|doing| {
+                Box::new(StatusParts {
+                    doing: Some(doing.into()),
+                    ..Default::default()
+                })
+            });
+            s.report_status_with_gate(&r.id, message, false, None, None, parts)
+                .unwrap();
+            // Reports in one millisecond would be indistinguishable.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        report("PRIVATE_MESSAGE", Some("tests"));
+        report("PRIVATE_MESSAGE", Some("docs"));
+        report("PRIVATE_MESSAGE", Some("docs"));
+        report("PRIVATE_OTHER", None);
+        let doing: Vec<_> = s
+            .ledger_events()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "status_reported")
+            .map(|e| e.status_parts.and_then(|p| p.doing))
+            .collect();
+        assert_eq!(doing, [Some("tests".into()), Some("docs".into()), None]);
+        let bytes = std::fs::read_to_string(s.ledger_path()).unwrap();
+        assert!(!bytes.contains("PRIVATE_"));
     }
 
     #[test]

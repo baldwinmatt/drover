@@ -30,6 +30,7 @@ fn workstream_history_is_scoped_private_restartable_and_independent_of_ledger_he
         reference: Some("PRIVATE_REFERENCE".into()),
         outcome: Some("PRIVATE_QUESTION_AND_ANSWER".into()),
         push: None,
+        status_parts: None,
     };
     let ledger = ledger_file(dir.path());
     let entries = [

@@ -1,6 +1,8 @@
 //! Workstream-only presentation of the authoritative ledger. The disposable
-//! index retains only validated IDs and bounded display labels, never private record text.
+//! index retains only validated IDs, bounded display labels and the validated
+//! parts of status reports, never other record text.
 use crate::ledger::LedgerEvent;
+use crate::state::StatusParts;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -49,6 +51,8 @@ pub struct HistoryEntry {
     pub report_day: Option<u64>,
     pub run_ids: BTreeSet<String>,
     pub artifact_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_parts: Option<Box<StatusParts>>,
 }
 
 #[derive(Clone)]
@@ -312,13 +316,13 @@ fn build(
     // Disk spill is enabled, and mapping/page memory are explicitly bounded.
     let mut db = Connection::open("")?;
     db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
-      CREATE TABLE events(id TEXT PRIMARY KEY,at_ms INTEGER NOT NULL,position INTEGER NOT NULL,label TEXT NOT NULL,report INTEGER NOT NULL,day INTEGER NOT NULL,run_id TEXT,artifact_id TEXT);")?;
+      CREATE TABLE events(id TEXT PRIMARY KEY,at_ms INTEGER NOT NULL,position INTEGER NOT NULL,label TEXT NOT NULL,report INTEGER NOT NULL,day INTEGER NOT NULL,run_id TEXT,artifact_id TEXT,parts TEXT);")?;
     let mut incomplete = false;
     let fingerprint;
     let transaction = db.transaction()?;
     {
-        let mut insert =
-            transaction.prepare("INSERT OR IGNORE INTO events VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+        let mut insert = transaction
+            .prepare("INSERT OR IGNORE INTO events VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
         let mut reader = BufReader::new(Fingerprinted::new((&file).take(stamp.length)));
         let mut position = 0i64;
         while let Some((line, oversized)) = record(&mut reader)? {
@@ -379,6 +383,13 @@ fn build(
             } else {
                 format!("{} · {}", name.trim(), label(&event))
             };
+            // The ledger is a file anyone with the account can edit: parts
+            // that are not what the hub would have written are left out.
+            let parts = StatusParts::cleaned(event.status_parts)
+                .ok()
+                .flatten()
+                .map(|parts| serde_json::to_string(&parts))
+                .transpose()?;
             insert.execute(params![
                 event.id,
                 at,
@@ -387,16 +398,17 @@ fn build(
                 report,
                 event.at_ms / DAY_MS,
                 event.run_id,
-                event.artifact_id
+                event.artifact_id,
+                parts
             ])?;
         }
         fingerprint = reader.into_inner().hash.finish();
     }
     transaction.commit()?;
     db.execute_batch("CREATE INDEX report_order ON events(report,day,at_ms DESC,position DESC);
-      CREATE TABLE timeline(id TEXT PRIMARY KEY,at_ms INTEGER,position INTEGER,label TEXT,day INTEGER,count INTEGER,run_id TEXT,artifact_id TEXT);
-      INSERT INTO timeline SELECT id,at_ms,position,label,NULL,NULL,run_id,artifact_id FROM events WHERE report=0;
-      INSERT INTO timeline SELECT 'reports:'||day,at_ms,position,'Reports',day,total,run_id,artifact_id FROM
+      CREATE TABLE timeline(id TEXT PRIMARY KEY,at_ms INTEGER,position INTEGER,label TEXT,day INTEGER,count INTEGER,run_id TEXT,artifact_id TEXT,parts TEXT);
+      INSERT INTO timeline SELECT id,at_ms,position,label,NULL,NULL,run_id,artifact_id,NULL FROM events WHERE report=0;
+      INSERT INTO timeline SELECT 'reports:'||day,at_ms,position,'Reports',day,total,run_id,artifact_id,NULL FROM
         (SELECT *,count(*) OVER(PARTITION BY day) AS total,row_number() OVER(PARTITION BY day ORDER BY at_ms DESC,position DESC) AS latest FROM events WHERE report=1) WHERE latest=1;
       CREATE INDEX timeline_order ON timeline(at_ms DESC,position DESC);")?;
     observer.at(Phase::Indexed);
@@ -506,8 +518,8 @@ impl Snapshot {
     }
     fn page(&self, offset: usize, report_day: Option<u64>) -> anyhow::Result<WorkstreamHistory> {
         let (sql,day)=match report_day {
-            Some(day)=>("SELECT id,at_ms,position,label,NULL,NULL,run_id,artifact_id FROM events WHERE report=1 AND day=?1 ORDER BY at_ms DESC,position DESC LIMIT ?2 OFFSET ?3",day),
-            None=>("SELECT id,at_ms,position,label,day,count,run_id,artifact_id FROM timeline WHERE ?1>=0 ORDER BY at_ms DESC,position DESC LIMIT ?2 OFFSET ?3",0),
+            Some(day)=>("SELECT id,at_ms,position,label,NULL,NULL,run_id,artifact_id,parts FROM events WHERE report=1 AND day=?1 ORDER BY at_ms DESC,position DESC LIMIT ?2 OFFSET ?3",day),
+            None=>("SELECT id,at_ms,position,label,day,count,run_id,artifact_id,parts FROM timeline WHERE ?1>=0 ORDER BY at_ms DESC,position DESC LIMIT ?2 OFFSET ?3",0),
         };
         let mut statement = self.db.prepare(sql)?;
         let rows = statement.query_map(params![day, PAGE_ENTRIES + 1, offset], |row| {
@@ -521,6 +533,9 @@ impl Snapshot {
                 report_day: day,
                 run_ids: row.get::<_, Option<String>>(6)?.into_iter().collect(),
                 artifact_ids: row.get::<_, Option<String>>(7)?.into_iter().collect(),
+                status_parts: row
+                    .get::<_, Option<String>>(8)?
+                    .and_then(|parts| serde_json::from_str(&parts).ok()),
             })
         })?;
         let mut entries = vec![];
@@ -684,7 +699,44 @@ mod tests {
             artifact_id: None,
             reference: Some("PRIVATE_REFERENCE".into()),
             outcome: Some("PRIVATE_QUESTION_OR_ANSWER".into()),
+            status_parts: None,
         }
+    }
+
+    #[test]
+    fn report_details_carry_status_parts_and_drop_ones_the_hub_would_not_write() {
+        let parts = |doing: String| {
+            Some(Box::new(StatusParts {
+                doing: Some(doing),
+                ..Default::default()
+            }))
+        };
+        let mut good = event("good", "status_reported", 2);
+        good.status_parts = parts("tests".into());
+        let mut oversized = event("oversized", "status_reported", 1);
+        oversized.status_parts = parts("x".repeat(PAGE_BYTES));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let lines = [good, oversized]
+            .map(|e| serde_json::to_string(&e).unwrap() + "\n")
+            .concat();
+        std::fs::write(&path, lines).unwrap();
+        let source = Source {
+            path,
+            deleted: Default::default(),
+            project_id: "p".into(),
+            workstream_id: "w".into(),
+        };
+        let mut reader = Reader::default();
+        let grouped = reader.page(source.clone(), None, None).entries;
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].status_parts, None);
+        let details = reader.page(source, None, Some(0)).entries;
+        let doing: Vec<_> = details
+            .into_iter()
+            .map(|e| e.status_parts.and_then(|p| p.doing))
+            .collect();
+        assert_eq!(doing, [Some("tests".into()), None]);
     }
 
     #[test]
