@@ -32,8 +32,9 @@ impl Observation {
 
 /// The label a live-tab rename gives the run's tab, and whether it belongs in
 /// `resume_tab_label` (the tab is a resume's) or `tab_label`.
-/// Decided by the resume the tab belongs to (`Run::held_resume`), so a resume label is never written
-/// into `tab_label` and is recorded even when none was recorded before.
+/// Decided by the resume the tab belongs to (`Run::held_resume`), so a resume
+/// label is never written into `tab_label` and is recorded even when none was
+/// recorded before.
 fn renamed_label_slot(run: &Run) -> (String, bool) {
     (
         super::continuation::continuation_label(run),
@@ -99,9 +100,21 @@ impl TabRenameRetries {
         );
     }
 
-    fn confirmed(&self, run_id: &str) {
+    fn forget(&self, run_id: &str) {
         self.entries().remove(run_id);
     }
+}
+
+/// Whether the run's tab is settled enough to rename. A create in flight or
+/// unconfirmed is looked up by its recorded label, and a refused Resume is
+/// `Failed` on its provisional tab until the original record is restored.
+fn has_settled_tab(run: &Run) -> bool {
+    let refused_resume = run.status == RunStatus::Failed
+        && run
+            .continuations
+            .last()
+            .is_some_and(|a| a.preview.action == crate::continuation::Action::Resume);
+    !matches!(run.status, RunStatus::Launching | RunStatus::Unknown) && !refused_resume
 }
 
 /// A detached map's claims were released by the owner, and an archived map is
@@ -585,6 +598,13 @@ impl Hub {
         self.release_tab_rename_lock(run_id, lock);
     }
 
+    /// An owner's rename is asked at once, whatever an earlier attempt's retry
+    /// is waiting for.
+    pub(super) async fn rename_tab_for_owner(&self, run_id: &str) {
+        self.tab_rename_retries.forget(run_id);
+        self.rename_live_tab(run_id).await;
+    }
+
     /// One monitor pass: brings the tab of each run up to date with a rename it
     /// has not had, whether the run was still unsettled, the hub stopped first or
     /// Herdr refused. Spawned, so the pass never waits for Herdr or a spoke.
@@ -592,12 +612,13 @@ impl Hub {
         let stale: Vec<String> = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let data = &store.data;
-            // An exited run's pane may be another run's by now.
+            // An exited run's pane may be a live or a later run's by now.
             let taken = |run: &Run| {
                 run.exited_ms.is_some()
                     && data.runs.iter().any(|other| {
-                        other.archived_ms.is_none()
-                            && other.exited_ms.is_none()
+                        other.id != run.id
+                            && (other.created_ms > run.created_ms
+                                || (other.archived_ms.is_none() && other.exited_ms.is_none()))
                             && other.host == run.host
                             && other.herdr_session == run.herdr_session
                             && other.pane_id == run.pane_id
@@ -607,7 +628,7 @@ impl Hub {
                 .iter()
                 .filter(|run| {
                     run.archived_ms.is_none()
-                        && !matches!(run.status, RunStatus::Launching | RunStatus::Unknown)
+                        && has_settled_tab(run)
                         && recorded_tab_label(run).is_some_and(|recorded| {
                             let (label, _) = renamed_label_slot(run);
                             recorded != label && self.tab_rename_retries.due(&run.id, &label)
@@ -638,9 +659,7 @@ impl Hub {
 
     async fn try_rename_live_tab(&self, run_id: &str) -> Result<(), String> {
         let run = self.recorded_run(run_id).map_err(|e| e.to_string())?;
-        // A create that is in flight or unconfirmed has no settled tab: its
-        // recorded label is how the tab is looked up, so leave both alone.
-        if matches!(run.status, RunStatus::Launching | RunStatus::Unknown) {
+        if !has_settled_tab(&run) {
             return Ok(());
         }
         let (label, resumed) = renamed_label_slot(&run);
@@ -680,7 +699,7 @@ impl Hub {
             )
             .await
             .map_err(|e| format!("{}: {}", e.kind, e.message))?;
-        self.tab_rename_retries.confirmed(run_id);
+        self.tab_rename_retries.forget(run_id);
         self.store
             .lock()
             .unwrap_or_else(|e| e.into_inner())

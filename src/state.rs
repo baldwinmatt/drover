@@ -1214,8 +1214,8 @@ impl StateData {
 
     /// Whether `run` was replaced and has not been resumed since, which would
     /// give it a conversation of its own again. A confirmed Resume drops
-    /// `replaced_by`; while one is still open, it is judged by the successor's
-    /// age, and the run stays replaced once that run is deleted.
+    /// `replaced_by`. A Resume that holds while the link remains counts only if
+    /// newer than the successor, and not at all once the successor is deleted.
     pub fn superseded(&self, run: &Run) -> bool {
         let Some(next_id) = run.replaced_by.as_deref() else {
             return false;
@@ -1227,8 +1227,8 @@ impl StateData {
         })
     }
 
-    /// Resumes confirmed before `Run::confirm_resumed` dropped the link still
-    /// carry it, which would show them as replaced once the successor is deleted.
+    /// Saved state may hold confirmed Resumes that still carry `replaced_by`,
+    /// which would show them as replaced once the successor is deleted.
     fn drop_resumed_replacement_links(&mut self) -> bool {
         let resumed: Vec<String> = self
             .runs
