@@ -819,17 +819,16 @@ async fn a_prompt_claude_puts_back_is_cleared_with_one_ctrl_c() {
     let rig = PromptRig::new("idle");
     let run = rig.hub.recorded_run(&rig.run).unwrap();
     let identity = crate::run_controls::Identity::of(&run, "2.1.358 (Claude Code)".into());
-    let rule = "─".repeat(20);
     for (input, may_clear, verified, ctrl_c) in [
         (Some("❯\u{a0}"), true, true, 0),
         (Some("❯\u{a0}A draft"), false, false, 0),
         (None, true, false, 0),
         (Some("❯\u{a0}Write a story"), true, true, 1),
     ] {
-        let screen = input.map_or("a menu".into(), |input| {
-            format!("{rule}\n{input}\n{rule}\n")
-        });
-        std::fs::write(rig.dir.path().join("screen"), screen).unwrap();
+        match input {
+            Some(input) => rig.claude_box(input),
+            None => std::fs::write(rig.dir.path().join("screen"), "a menu").unwrap(),
+        }
         let cleared = rig
             .hub
             .clear_returned_prompt(&rig.run, &identity, may_clear)

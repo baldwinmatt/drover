@@ -34,6 +34,18 @@ impl Drop for ControlDelivery<'_> {
     }
 }
 
+/// What `pane` shows, read as `run`'s own pane on its host.
+pub(super) async fn read_run_screen(
+    endpoint: &Herdr,
+    run: &Run,
+    pane: &str,
+) -> Result<String, HerdrError> {
+    let id = format!("{}:screen", run.id);
+    endpoint
+        .read_screen(pane, crate::host::RequestIdentity::for_run(run, &id))
+        .await
+}
+
 impl Hub {
     pub(super) fn control_proof(&self, run: &Run) -> Option<crate::run_controls::VersionProof> {
         self.client_versions.lock().unwrap().get(run)
@@ -289,11 +301,7 @@ impl Hub {
         // `/exit` is typed, so a draft in the box would be submitted with it.
         if exit.enabled {
             if let Some(reason) = self.claude_draft_hold(&run.cli, &identity).await {
-                exit = crate::run_controls::Capability {
-                    enabled: false,
-                    method: None,
-                    reason: reason.into(),
-                };
+                exit = crate::run_controls::Capability::disabled(reason);
             }
         }
         let exit_unconfirmed = run.exit_unconfirmed(crate::state::now_ms());
@@ -700,12 +708,7 @@ impl Hub {
         let run = self.recorded_run(run_id)?;
         let identity = self.verified_identity(&run).await?;
         let pane = run.pane_id.as_deref().unwrap_or_default();
-        let screen = self
-            .endpoint_for_run(&run)?
-            .read_screen(
-                pane,
-                crate::host::RequestIdentity::for_run(&run, &format!("{}:screen", run.id)),
-            )
+        let screen = read_run_screen(&self.endpoint_for_run(&run)?, &run, pane)
             .await
             .map_err(|e| pane_error("Herdr could not read the pane", &run, e))?;
         // The read names only a pane, whose occupant can change under it.

@@ -1,6 +1,7 @@
 use super::*;
 use crate::host::turn_mark_of;
 use crate::state::TurnMark;
+use controls::read_run_screen;
 
 #[cfg(test)]
 mod tests;
@@ -255,11 +256,7 @@ impl Hub {
             self.hold_owner_prompt(run_id, RECONNECTING_WAIT);
             return;
         }
-        let screen_id = format!("{}:screen", run.id);
-        let screen = endpoint.read_screen(
-            &pane.pane_id,
-            crate::host::RequestIdentity::for_run(&run, &screen_id),
-        );
+        let screen = read_run_screen(&endpoint, &run, &pane.pane_id);
         if let Some(reason) = input_box_hold(&run.cli, screen).await {
             self.hold_owner_prompt(run_id, reason);
             return;
@@ -515,14 +512,13 @@ impl Hub {
     /// The input box hold on a remote run that could otherwise be woken. A
     /// spoke too old for the pane view reports none.
     async fn remote_draft_wait(&self, run: &Run) -> Option<&'static str> {
+        if run.cli != "claude" {
+            return None;
+        }
         let panes = self.host_panes(&run.host).await.ok()?;
         let pane = self.prompt_pane(run, &panes)?;
         let endpoint = self.endpoint_for_run(run).ok()?;
-        let screen_id = format!("{}:screen", run.id);
-        let screen = endpoint.read_screen(
-            &pane.pane_id,
-            crate::host::RequestIdentity::for_run(run, &screen_id),
-        );
+        let screen = read_run_screen(&endpoint, run, &pane.pane_id);
         input_box_hold(&run.cli, screen).await
     }
     pub(super) async fn wake_saved_answers(&self) {
@@ -549,7 +545,6 @@ impl Hub {
                 continue;
             }
             if self.active_waits.lock().unwrap().contains_key(&q.id) {
-                self.note_wake_wait(&q.run_id, None);
                 continue;
             }
             let Ok(run) = self.recorded_run(&q.run_id) else {
