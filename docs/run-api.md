@@ -86,7 +86,7 @@ Owner prompts go to one existing run, local or remote (the hub sends to a remote
 
 ## Status message convention
 
-`drover_report_status` takes free text in `message` (at most 4000 characters) and, optionally, the structured fields `doing`, `next` and `blocked` (at most 1000 characters each). The hub does not parse `message`. A `next` or `blocked` of `no` or `none` counts as absent. Each report replaces all three fields, so a report without `blocked` clears an earlier blocker. They are returned as `status_parts` on `RunView` and `RunSummary`, and a spoke run's arrive with its status event.
+`drover_report_status` takes free text in `message` (at most 4000 characters) and, optionally, the structured fields `doing`, `next` and `blocked` (at most 1000 characters each). The hub does not parse `message`. A `next` or `blocked` of `no` or `none` counts as absent. Each report replaces all three fields, so a report without `blocked` clears an earlier blocker. They are returned as `status_parts` on `RunView` and `RunSummary`, and a spoke run's arrive with its status event. Each report's fields are also kept in the ledger and shown in [workstream history](history.md).
 
 A `blocked` field on a report that does not finish the run raises an **Agent blocked** item in **Needs you** until a later report leaves it out, the run finishes or exits, or it is archived. It is not raised when the run has asked a still-waiting question since first reporting that blocker, because the question is already in the queue. `status_parts.blocked_since_ms` is when the blocker was first reported; repeating the same text keeps it, so an acknowledged item stays acknowledged. `completion_outcome: "blocked"` is different: it means finished but blocked.
 

@@ -109,6 +109,7 @@ mod tests {
             reference: Some(reference.into()),
             outcome: None,
             push: None,
+            status_parts: None,
         };
         crate::ledger::flush(
             &path,
