@@ -493,15 +493,23 @@ fn map_candidate(map: &TrackedMap) -> Option<Candidate<'_>> {
     Some(candidate)
 }
 
-/// The item for a blocker an unfinished run reported.
-fn blocked_candidate(run: &RunSummary) -> Option<Candidate<'_>> {
+/// The item for a blocker an unfinished run reported, unless a question asked
+/// since then already puts the run in the queue.
+fn blocked_candidate<'a>(run: &'a RunSummary, questions: &[Question]) -> Option<Candidate<'a>> {
+    let parts = run.status_parts.as_deref()?;
     open_blocker(
-        run.status_parts.as_deref(),
+        Some(parts),
         run.completed_ms,
         run.completion_outcome,
         run.exited_ms,
     )?;
-    let since = run.status_parts.as_ref()?.blocked_since_ms?;
+    let since = parts.blocked_since_ms?;
+    let asked = questions
+        .iter()
+        .any(|q| q.run_id == run.id && q.status == QuestionStatus::Waiting && q.asked_ms >= since);
+    if asked {
+        return None;
+    }
     let mut candidate = Candidate::for_run(format!("blocked:{}", run.id), "blocked", since, run);
     candidate.item.blocking = true;
     Some(candidate)
@@ -714,14 +722,10 @@ fn build_queue(sources: QueueSources) -> Queue {
     }
 
     candidates.extend(runs.iter().flat_map(run_candidates));
-    // A question asked since the blocker was reported already puts it in the queue.
-    candidates.extend(runs.iter().filter_map(blocked_candidate).filter(|blocked| {
-        !questions.questions.iter().any(|q| {
-            q.status == QuestionStatus::Waiting
-                && blocked.run.is_some_and(|run| run.id == q.run_id)
-                && q.asked_ms >= blocked.ack_version
-        })
-    }));
+    candidates.extend(
+        runs.iter()
+            .filter_map(|run| blocked_candidate(run, &questions.questions)),
+    );
 
     if let (Some(_), Some(outage)) = (&panes.error, &panes.outage) {
         if !outage.dismissed {

@@ -52,6 +52,7 @@ function leadPrimary(r, lastKnown) {
 }
 function runLead(r, world = leadWorld(r)) {
  const said = runReport(r);
+ const blocker = openBlocker(r);
  const lead = { state: 'doing', unverified: false, lastKnown: world.hostDown || world.hubStale, report: said.doing, reportAge: r.reported_ms ? ago(r.reported_ms) + ' ago' : null, blocked: null, agentSaid: null, mismatch: null };
  const outcome = r.completion_outcome;
  const paneStillRunning = !r.archived_ms && r.status === 'running' && !r.exited_ms;
@@ -76,9 +77,9 @@ function runLead(r, world = leadWorld(r)) {
   lead.blocked = blocked.text;
   lead.next = blocked.next;
   if (closedByOutcome && paneStillRunning) lead.mismatch = `Pane status reads "${STATUS(r)}" but the completion outcome is ${outcome}; the strip follows the completion outcome.`;
- } else if (openBlocker(r)) {
+ } else if (blocker) {
   lead.state = 'blocked';
-  lead.blocked = `The agent is blocked: ${openBlocker(r)}`;
+  lead.blocked = `The agent is blocked: ${blocker}`;
   lead.agentSaid = null;
   lead.next = { who: 'you', text: 'Read the report and unblock the agent.' };
  } else {
