@@ -117,6 +117,27 @@ fn has_settled_tab(run: &Run) -> bool {
     !matches!(run.status, RunStatus::Launching | RunStatus::Unknown) && !refused_resume
 }
 
+fn is_live(run: &Run) -> bool {
+    run.archived_ms.is_none() && run.exited_ms.is_none()
+}
+
+fn same_pane(a: &Run, b: &Run) -> bool {
+    a.host == b.host && a.herdr_session == b.herdr_session && a.pane_id == b.pane_id
+}
+
+/// Whether the tab of the run's pane is still this run's to name: a replaced
+/// run shares it with its successor, and an exited run's pane may be a live or
+/// a later run's by now.
+fn owns_tab(data: &crate::state::StateData, run: &Run) -> bool {
+    !data.superseded(run)
+        && (run.exited_ms.is_none()
+            || !data.runs.iter().any(|other| {
+                other.id != run.id
+                    && same_pane(other, run)
+                    && (is_live(other) || other.created_ms > run.created_ms)
+            }))
+}
+
 /// A detached map's claims were released by the owner, and an archived map is
 /// frozen until Restore, so neither raises a claim reminder for its exited runs.
 pub(super) fn claim_attention(data: &crate::state::StateData, run: &Run) -> bool {
@@ -382,12 +403,7 @@ impl Hub {
                 .is_ok()
             && crate::verify::returned_conversation(&current, live, session)
             && !store.data.runs.iter().any(|other| {
-                other.id != current.id
-                    && other.archived_ms.is_none()
-                    && other.exited_ms.is_none()
-                    && other.host == current.host
-                    && other.herdr_session == current.herdr_session
-                    && other.pane_id == current.pane_id
+                other.id != current.id && is_live(other) && same_pane(other, &current)
             });
         if !self
             .returns
@@ -612,29 +628,18 @@ impl Hub {
         let stale: Vec<String> = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let data = &store.data;
-            // An exited run's pane may be a live or a later run's by now.
-            let taken = |run: &Run| {
-                run.exited_ms.is_some()
-                    && data.runs.iter().any(|other| {
-                        other.id != run.id
-                            && (other.created_ms > run.created_ms
-                                || (other.archived_ms.is_none() && other.exited_ms.is_none()))
-                            && other.host == run.host
-                            && other.herdr_session == run.herdr_session
-                            && other.pane_id == run.pane_id
-                    })
-            };
             data.runs
                 .iter()
                 .filter(|run| {
                     run.archived_ms.is_none()
                         && has_settled_tab(run)
+                        && run.pane_id.is_some()
+                        && run.terminal_id.is_some()
                         && recorded_tab_label(run).is_some_and(|recorded| {
                             let (label, _) = renamed_label_slot(run);
                             recorded != label && self.tab_rename_retries.due(&run.id, &label)
                         })
-                        && !data.superseded(run)
-                        && !taken(run)
+                        && owns_tab(data, run)
                 })
                 .map(|run| run.id.clone())
                 .collect()
@@ -660,6 +665,12 @@ impl Hub {
     async fn try_rename_live_tab(&self, run_id: &str) -> Result<(), String> {
         let run = self.recorded_run(run_id).map_err(|e| e.to_string())?;
         if !has_settled_tab(&run) {
+            return Ok(());
+        }
+        if !owns_tab(
+            &self.store.lock().unwrap_or_else(|e| e.into_inner()).data,
+            &run,
+        ) {
             return Ok(());
         }
         let (label, resumed) = renamed_label_slot(&run);

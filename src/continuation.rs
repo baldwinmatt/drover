@@ -444,15 +444,14 @@ impl Run {
     /// leaves the run as it was, so it does not count.
     pub(crate) fn held_resume(&self) -> Option<&Attempt> {
         let open = matches!(self.status, RunStatus::Launching | RunStatus::Unknown);
-        let last = self.continuations.len().checked_sub(1);
         self.continuations
             .iter()
-            .enumerate()
             .rev()
-            .find(|(index, attempt)| {
+            .enumerate()
+            .find(|(age, attempt)| {
                 attempt.preview.action == Action::Resume
                     && (attempt.confirmed_ms.is_some()
-                        || (open && Some(*index) == last && attempt.observed_closed_ms.is_none()))
+                        || (open && *age == 0 && attempt.observed_closed_ms.is_none()))
             })
             .map(|(_, attempt)| attempt)
     }
@@ -648,25 +647,10 @@ mod tests {
     #[test]
     fn a_resumed_run_stays_resumed_after_its_replacement_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut store, run) = fixture(&dir.path().join("state.json"));
-        let run = store.update_run(&run.id, |r| r.exited_ms = None).unwrap();
-        let pane: crate::herdr::Pane = serde_json::from_value(serde_json::json!({
-            "pane_id": "old-pane", "terminal_id": "old-terminal", "focused": false,
-            "agent": "claude", "agent_session": "second"
-        }))
-        .unwrap();
-        let successor = store.replace_conversation(&run.id, &pane).unwrap().new;
+        let (mut store, run, successor) = replaced_fixture(&dir.path().join("state.json"));
         store.data.runs.retain(|r| r.id != successor.id);
-        store.set_run_archived(&run.id, false, None).unwrap();
-        let run = store
-            .update_run(&run.id, |r| r.exited_ms = Some(10))
-            .unwrap();
         assert!(store.data.superseded(&run));
-        let mut expected = preview(&store.data, &run, Action::LaunchAgain).unwrap();
-        expected.action = Action::Resume; // Pure transition; production still requires native admission.
-        store
-            .record_continuation("after-deletion", &expected)
-            .unwrap();
+        begin_resume(&mut store, &run, "after-deletion");
         // An attempt that may still fail or be rolled back keeps the link.
         assert_eq!(store.data.runs[0].replaced_by, Some(successor.id));
         let resumed = store

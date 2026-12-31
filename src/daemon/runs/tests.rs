@@ -240,6 +240,21 @@ fn runs_of(h: &Hub) -> Vec<Run> {
     h.store.lock().unwrap().data.runs.clone()
 }
 
+#[test]
+fn a_replaced_runs_tab_is_its_successors_to_name() {
+    let (h, _dir, old) = cleared_rig("claude");
+    observe(&h, live_pane("claude", "term_a", "sess-2"));
+    let store = h.store.lock().unwrap();
+    let data = &store.data;
+    let owners: Vec<_> = data
+        .runs
+        .iter()
+        .filter(|run| super::owns_tab(data, run))
+        .map(|run| run.replaces.as_deref())
+        .collect();
+    assert_eq!(owners, [Some(old.id.as_str())]);
+}
+
 #[tokio::test]
 async fn a_cleared_claude_conversation_is_adopted_in_place_and_the_old_run_archived() {
     let (h, dir, old) = cleared_rig("claude");
