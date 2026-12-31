@@ -754,16 +754,79 @@ fn shows_claude_composer(screen: &str) -> bool {
 }
 
 /// Whether Claude Code's input box holds text, or `None` when `screen` shows
-/// no input box. The box is every line between the last two rules; a long
-/// prompt makes it taller than any fixed tail of the screen.
+/// no input box. `screen` carries its colour sequences ([`HerdrClient::read_screen`]):
+/// only the dim style tells a placeholder or suggestion from typed text. The box
+/// is every line between the last two rules; a long prompt makes it taller than
+/// any fixed tail of the screen. In shell mode `!` stands in for `❯`, and
+/// anything typed there runs as a command, so it counts as holding text.
 pub fn claude_input_holds_text(screen: &str) -> Option<bool> {
-    let lines = bottom_lines(screen, usize::MAX);
-    let mut rules = (0..lines.len()).rev().filter(|&i| is_claude_rule(lines[i]));
+    let (shown, typed): (Vec<_>, Vec<_>) = screen.lines().map(split_dim).unzip();
+    let rows: Vec<_> = (0..shown.len())
+        .filter(|&row| !shown[row].trim().is_empty())
+        .collect();
+    let mut rules = (0..rows.len())
+        .rev()
+        .filter(|&i| is_claude_rule(&shown[rows[i]]));
     let below = rules.next()?;
     let above = rules.next()?;
-    let (first, rest) = lines[above + 1..below].split_first()?;
-    let typed = after_claude_prompt_mark(first)?;
-    Some(!typed.trim().is_empty() || rest.iter().any(|line| !line.trim().is_empty()))
+    let (&first, rest) = rows[above + 1..below].split_first()?;
+    if shown[first].starts_with("!\u{a0}") {
+        return Some(true);
+    }
+    after_claude_prompt_mark(&shown[first])?;
+    Some(
+        after_claude_prompt_mark(&typed[first]).is_some_and(|text| !text.trim().is_empty())
+            || rest.iter().any(|&row| !typed[row].trim().is_empty()),
+    )
+}
+
+/// `line` without its escape sequences, and the same without its dim text.
+fn split_dim(line: &str) -> (String, String) {
+    let (mut shown, mut typed) = (String::new(), String::new());
+    let mut dim = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            shown.push(c);
+            if !dim {
+                typed.push(c);
+            }
+            continue;
+        }
+        if chars.next() != Some('[') {
+            continue;
+        }
+        let mut params = String::new();
+        let end = chars.by_ref().find(|c| {
+            let ends = ('@'..='~').contains(c);
+            if !ends {
+                params.push(*c);
+            }
+            ends
+        });
+        if end == Some('m') {
+            dim = dim_after(dim, &params);
+        }
+    }
+    (shown, typed)
+}
+
+/// Whether text is dim after the SGR sequence `params`, given whether it was.
+fn dim_after(mut dim: bool, params: &str) -> bool {
+    let mut codes = params.split(';');
+    while let Some(code) = codes.next() {
+        match code {
+            "2" => dim = true,
+            "" | "0" | "22" => dim = false,
+            // An extended colour's own numbers are not styles.
+            "38" | "48" | "58" => {
+                let skipped = if codes.next() == Some("5") { 1 } else { 3 };
+                codes.by_ref().take(skipped).for_each(drop);
+            }
+            _ => {}
+        }
+    }
+    dim
 }
 
 fn is_claude_rule(line: &str) -> bool {
@@ -1573,6 +1636,13 @@ exit 1
         );
         let long = format!("❯\u{a0}first{}", "\n  more".repeat(30));
         assert_eq!(claude_input_holds_text(&screen(&long)), Some(true));
+        // As measured on 2.1.358: the placeholder and the mark of shell mode.
+        let placeholder = "❯\u{a0}\x1b[0m\x1b[2mTry \"fix lint errors\"\x1b[0m";
+        assert_eq!(claude_input_holds_text(&screen(placeholder)), Some(false));
+        let coloured = "❯\u{a0}\x1b[0m\x1b[38;2;2;2;2mdraft\x1b[0m";
+        assert_eq!(claude_input_holds_text(&screen(coloured)), Some(true));
+        let shell = "\x1b[38;2;253;93;177m!\u{a0}\x1b[0m";
+        assert_eq!(claude_input_holds_text(&screen(shell)), Some(true));
         assert_eq!(claude_input_holds_text(&screen("❯ 1. Yes")), None);
         assert_eq!(
             claude_input_holds_text("Trust this folder?\n❯ No, exit\n"),

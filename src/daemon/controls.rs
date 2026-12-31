@@ -583,7 +583,7 @@ impl Hub {
     ) -> Option<bool> {
         let screen = self
             .herdr
-            .read_agent(identity.pane_id.as_deref()?)
+            .read_screen(identity.pane_id.as_deref()?)
             .await
             .ok()?;
         crate::herdr::claude_input_holds_text(&screen)
