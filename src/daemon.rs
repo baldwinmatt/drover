@@ -67,7 +67,7 @@ mod prompts;
 mod questions;
 
 mod runs;
-use runs::claim_attention;
+use runs::{claim_attention, TabRenameRetries};
 
 mod settings;
 
@@ -131,6 +131,7 @@ struct Hub {
     source_launches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One lock per run with a live-tab rename in flight (entries leave when idle).
     tab_renames: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    tab_rename_retries: TabRenameRetries,
     source_observations: MapObservationLocks,
     local_map_reads: Arc<Mutex<HashSet<String>>>,
     active_waits: Mutex<HashMap<String, usize>>,

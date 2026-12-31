@@ -111,6 +111,22 @@ fn a_resume_label_is_never_taken_from_an_earlier_request_whose_id_ends_alike() {
     );
 }
 
+#[test]
+fn a_refused_resume_does_not_lend_the_restored_tab_its_suffix() {
+    let mut run = run_resuming("req-1");
+    run.status = RunStatus::Running;
+    assert_eq!(
+        super::continuation_label(&run),
+        super::launch_tab_label(&run)
+    );
+    // An earlier confirmed resume still names the tab.
+    let mut confirmed = run.continuations[0].clone();
+    confirmed.request_id = "req-0".into();
+    confirmed.confirmed_ms = Some(1);
+    run.continuations.insert(0, confirmed);
+    assert!(super::continuation_label(&run).ends_with(" resume req-0"));
+}
+
 #[tokio::test]
 async fn pending_resume_keeps_batch_retry_retrieval_and_delivery_private() {
     use crate::state::{BatchAnswer, BatchQuestionInput, BatchSubmission};

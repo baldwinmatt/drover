@@ -439,6 +439,23 @@ fn validate_request(id: &str) -> Result<()> {
     Ok(())
 }
 impl Run {
+    /// The latest Resume that took or still may: a confirmed one, or the last
+    /// attempt while its outcome is open. A refused or rolled-back Resume
+    /// leaves the run as it was, so it does not count.
+    pub(crate) fn held_resume(&self) -> Option<&Attempt> {
+        let open = matches!(self.status, RunStatus::Launching | RunStatus::Unknown);
+        let last = self.continuations.len().checked_sub(1);
+        self.continuations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, attempt)| {
+                attempt.preview.action == Action::Resume
+                    && (attempt.confirmed_ms.is_some()
+                        || (open && Some(*index) == last && attempt.observed_closed_ms.is_none()))
+            })
+            .map(|(_, attempt)| attempt)
+    }
     /// Production caller has verified the new native binding before committing this boundary.
     pub(crate) fn confirm_resumed(&mut self, at: u64) {
         self.begin_process(at);
@@ -656,6 +673,64 @@ mod tests {
             .update_run(&run.id, |r| r.confirm_resumed(100))
             .unwrap();
         assert!(!store.data.superseded(&resumed));
+    }
+    /// A run replaced by a cleared conversation, then restored and exited.
+    fn replaced_fixture(path: &Path) -> (Store, Run, Run) {
+        let (mut store, run) = fixture(path);
+        let run = store.update_run(&run.id, |r| r.exited_ms = None).unwrap();
+        let pane: crate::herdr::Pane = serde_json::from_value(serde_json::json!({
+            "pane_id": "old-pane", "terminal_id": "old-terminal", "focused": false,
+            "agent": "claude", "agent_session": "second"
+        }))
+        .unwrap();
+        let successor = store.replace_conversation(&run.id, &pane).unwrap().new;
+        store.set_run_archived(&run.id, false, None).unwrap();
+        let run = store
+            .update_run(&run.id, |r| r.exited_ms = Some(10))
+            .unwrap();
+        (store, run, successor)
+    }
+    fn begin_resume(store: &mut Store, run: &Run, request: &str) -> Run {
+        let mut expected = preview(&store.data, run, Action::LaunchAgain).unwrap();
+        expected.action = Action::Resume; // Pure transition; production still requires native admission.
+        store.record_continuation(request, &expected).unwrap().0
+    }
+    #[test]
+    fn a_resume_that_did_not_take_leaves_the_run_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, run, successor) = replaced_fixture(&dir.path().join("state.json"));
+        let pending = begin_resume(&mut store, &run, "refused");
+        assert!(!store.data.superseded(&pending), "a pending Resume holds");
+        // A refusal restores the stopped record; so does a rollback.
+        let refused = store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.exited_ms = Some(10);
+            })
+            .unwrap();
+        assert!(store.data.superseded(&refused));
+        assert_eq!(
+            store.data.replacement_chain(&run.id).last().unwrap().id,
+            successor.id
+        );
+    }
+    #[test]
+    fn opening_drops_the_link_of_a_run_resumed_before_confirmation_dropped_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let (mut store, run, successor) = replaced_fixture(&path);
+        begin_resume(&mut store, &run, "resumed");
+        store
+            .update_run(&run.id, |r| {
+                r.status = RunStatus::Running;
+                r.continuations.last_mut().unwrap().confirmed_ms = Some(successor.created_ms);
+                r.continuations.last_mut().unwrap().at_ms = successor.created_ms;
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let resumed = store.data.runs.iter().find(|r| r.id == run.id).unwrap();
+        assert_eq!(resumed.replaced_by, None);
     }
     #[cfg(target_os = "macos")]
     #[test]

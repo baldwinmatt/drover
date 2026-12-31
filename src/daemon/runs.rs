@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -30,8 +31,8 @@ impl Observation {
 }
 
 /// The label a live-tab rename gives the run's tab, and whether it belongs in
-/// `resume_tab_label` (the latest continuation is a resume) or `tab_label`.
-/// Decided by the latest continuation alone, so a resume label is never written
+/// `resume_tab_label` (the tab is a resume's) or `tab_label`.
+/// Decided by the resume the tab belongs to (`Run::held_resume`), so a resume label is never written
 /// into `tab_label` and is recorded even when none was recorded before.
 fn renamed_label_slot(run: &Run) -> (String, bool) {
     (
@@ -50,6 +51,56 @@ fn recorded_tab_label(run: &Run) -> Option<&str> {
         run.resume_tab_label.as_deref()
     } else {
         run.tab_label.as_deref()
+    }
+}
+
+/// The first wait before a tab rename is asked again, doubling up to the cap.
+const TAB_RENAME_RETRY: Duration = Duration::from_secs(10);
+const TAB_RENAME_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The label each run's tab was last asked to take and has not confirmed, so
+/// that a gone pane or an unreachable spoke is not asked again on every pass.
+/// Held in memory: a restarted hub asks again.
+#[derive(Default)]
+pub(super) struct TabRenameRetries(Mutex<HashMap<String, TabRenameRetry>>);
+
+struct TabRenameRetry {
+    label: String,
+    due: Instant,
+    delay: Duration,
+}
+
+impl TabRenameRetries {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, TabRenameRetry>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn due(&self, run_id: &str, label: &str) -> bool {
+        self.entries()
+            .get(run_id)
+            .is_none_or(|retry| retry.label != label || retry.due <= Instant::now())
+    }
+
+    fn asked(&self, run_id: &str, label: &str) {
+        let mut entries = self.entries();
+        let delay = entries
+            .get(run_id)
+            .filter(|retry| retry.label == label)
+            .map_or(TAB_RENAME_RETRY, |retry| {
+                (retry.delay * 2).min(TAB_RENAME_RETRY_MAX)
+            });
+        entries.insert(
+            run_id.to_string(),
+            TabRenameRetry {
+                label: label.to_string(),
+                due: Instant::now() + delay,
+                delay,
+            },
+        );
+    }
+
+    fn confirmed(&self, run_id: &str) {
+        self.entries().remove(run_id);
     }
 }
 
@@ -514,8 +565,9 @@ impl Hub {
     /// run's current state once it holds the lock, so overlapping renames end with
     /// the tab and the recorded label on the latest name.
     ///
-    /// A run still launching or unconfirmed is skipped; whatever settles one
-    /// calls `rename_settled_tab` to apply a rename made meanwhile.
+    /// A run still launching or unconfirmed is skipped, and a label already asked
+    /// for waits for its retry (`TabRenameRetries`); `rename_stale_tabs` applies
+    /// both later.
     pub(super) async fn rename_live_tab(&self, run_id: &str) {
         let lock = self
             .tab_renames
@@ -533,18 +585,43 @@ impl Hub {
         self.release_tab_rename_lock(run_id, lock);
     }
 
-    /// Apply a rename skipped while the run was launching or unconfirmed. Spawned,
-    /// so neither the caller nor a lock it holds waits for Herdr or a spoke.
-    pub(super) fn rename_settled_tab(self: &Arc<Self>, run_id: &str) {
-        // With no recorded label, no tab was made under a name to bring up to date.
-        if !self
-            .recorded_run(run_id)
-            .is_ok_and(|run| recorded_tab_label(&run).is_some())
-        {
-            return;
+    /// One monitor pass: brings the tab of each run up to date with a rename it
+    /// has not had, whether the run was still unsettled, the hub stopped first or
+    /// Herdr refused. Spawned, so the pass never waits for Herdr or a spoke.
+    pub(super) fn rename_stale_tabs(self: &Arc<Self>) {
+        let stale: Vec<String> = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let data = &store.data;
+            // An exited run's pane may be another run's by now.
+            let taken = |run: &Run| {
+                run.exited_ms.is_some()
+                    && data.runs.iter().any(|other| {
+                        other.archived_ms.is_none()
+                            && other.exited_ms.is_none()
+                            && other.host == run.host
+                            && other.herdr_session == run.herdr_session
+                            && other.pane_id == run.pane_id
+                    })
+            };
+            data.runs
+                .iter()
+                .filter(|run| {
+                    run.archived_ms.is_none()
+                        && !matches!(run.status, RunStatus::Launching | RunStatus::Unknown)
+                        && recorded_tab_label(run).is_some_and(|recorded| {
+                            let (label, _) = renamed_label_slot(run);
+                            recorded != label && self.tab_rename_retries.due(&run.id, &label)
+                        })
+                        && !data.superseded(run)
+                        && !taken(run)
+                })
+                .map(|run| run.id.clone())
+                .collect()
+        };
+        for run_id in stale {
+            let hub = self.clone();
+            tokio::spawn(async move { hub.rename_live_tab(&run_id).await });
         }
-        let (hub, run_id) = (self.clone(), run_id.to_string());
-        tokio::spawn(async move { hub.rename_live_tab(&run_id).await });
     }
 
     /// Drop this caller's clone of the run's lock and, if only the map holds it
@@ -573,6 +650,10 @@ impl Hub {
         let (Some(pane), Some(terminal)) = (run.pane_id.clone(), run.terminal_id.clone()) else {
             return Ok(());
         };
+        if !self.tab_rename_retries.due(run_id, &label) {
+            return Ok(());
+        }
+        self.tab_rename_retries.asked(run_id, &label);
         let herdr = self.endpoint_for_run(&run).map_err(|e| e.to_string())?;
         let panes = self
             .host_panes(&run.host)
@@ -599,6 +680,7 @@ impl Hub {
             )
             .await
             .map_err(|e| format!("{}: {}", e.kind, e.message))?;
+        self.tab_rename_retries.confirmed(run_id);
         self.store
             .lock()
             .unwrap_or_else(|e| e.into_inner())

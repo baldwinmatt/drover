@@ -155,10 +155,7 @@ impl Hub {
         store.update_run(&run.id,|r|{r.status=RunStatus::Running;r.pane_id=original.pane_id.clone();r.terminal_id=original.terminal_id.clone();r.exited_ms=original.exited_ms;r.native_session=original.native_session.clone();r.completed_ms=attempt.previous_completed_ms;r.completion_outcome=None;r.completion_identity=None;r.reported_status=attempt.previous_reported_status.clone();r.reported_ms=attempt.previous_reported_ms;r.awaiting_owner=None;r.continuations.last_mut().unwrap().observed_closed_ms=Some(crate::state::now_ms());r.detail="Resume delivery remains unconfirmed; its provisional pane is gone and the original stopped record is retained. Nothing was repeated".into();})?;
         Ok(true)
     }
-    pub(super) async fn continuation_status(
-        self: &Arc<Self>,
-        request: &str,
-    ) -> Result<Option<Run>> {
+    pub(super) async fn continuation_status(&self, request: &str) -> Result<Option<Run>> {
         let _guard = self.interactions.lock().await;
         let saved = {
             let store = self.store.lock().unwrap();
@@ -181,7 +178,6 @@ impl Hub {
             if !self.confirm_resume_binding(&run.id).await? {
                 self.reconcile_closed_resume(&run).await?;
             }
-            self.rename_settled_tab(&run.id);
             return Ok(Some(self.recorded_run(&run.id)?));
         }
         if run.status == RunStatus::Unknown && run.agent_session.is_some() {
@@ -230,7 +226,6 @@ impl Hub {
                     .unwrap()
                     .clone();
             }
-            self.rename_settled_tab(&run.id);
         }
         Ok(Some(run))
     }
@@ -302,7 +297,6 @@ impl Hub {
                             }
                         }
                     });
-                    hub.rename_settled_tab(&id);
                 });
             }
         }
@@ -310,12 +304,9 @@ impl Hub {
     }
 }
 
-/// The request of the latest continuation when it is a resume.
+/// The request of the resume the run's tab belongs to, if any.
 pub(super) fn resume_request(run: &Run) -> Option<&str> {
-    run.continuations
-        .last()
-        .filter(|a| a.preview.action == crate::continuation::Action::Resume)
-        .map(|a| a.request_id.as_str())
+    run.held_resume().map(|a| a.request_id.as_str())
 }
 
 /// The label the next create for this run uses: a resume tab adds the request.

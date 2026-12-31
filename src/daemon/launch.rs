@@ -570,10 +570,9 @@ impl Hub {
         }
     }
 
-    async fn finish_launch(self: &Arc<Self>, run: Run) {
+    async fn finish_launch(&self, run: Run) {
         let id = run.id.clone();
         self.start_launch(run).await;
-        self.rename_settled_tab(&id);
         self.submit_workflow_prompt(&id).await;
     }
 

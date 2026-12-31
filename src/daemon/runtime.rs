@@ -19,6 +19,7 @@ pub(super) async fn monitor(hub: Arc<Hub>) {
                 eprintln!("local host observation failed: {error}");
             }
             local.finish_exits().await;
+            local.rename_stale_tabs();
             tokio::time::sleep(HOST_POLL).await;
         }
     });
@@ -206,6 +207,7 @@ pub async fn run_configured(
         returns: Default::default(),
         source_launches: Default::default(),
         tab_renames: Default::default(),
+        tab_rename_retries: Default::default(),
         source_observations: Mutex::new(HashMap::new()),
         local_map_reads: Arc::default(),
         active_waits: Mutex::new(HashMap::new()),

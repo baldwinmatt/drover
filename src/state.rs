@@ -1214,19 +1214,36 @@ impl StateData {
 
     /// Whether `run` was replaced and has not been resumed since, which would
     /// give it a conversation of its own again. A confirmed Resume drops
-    /// `replaced_by`. A run still carrying it after a Resume attempt is judged
-    /// by the successor's age, and stays replaced once that run is deleted.
+    /// `replaced_by`; while one is still open, it is judged by the successor's
+    /// age, and the run stays replaced once that run is deleted.
     pub fn superseded(&self, run: &Run) -> bool {
         let Some(next_id) = run.replaced_by.as_deref() else {
             return false;
         };
         let next = self.runs.iter().find(|r| r.id == next_id);
         next.is_none_or(|next| {
-            !run.continuations.iter().any(|a| {
-                a.preview.action == crate::continuation::Action::Resume
-                    && a.at_ms >= next.created_ms
-            })
+            run.held_resume()
+                .is_none_or(|resume| resume.at_ms < next.created_ms)
         })
+    }
+
+    /// Resumes confirmed before `Run::confirm_resumed` dropped the link still
+    /// carry it, which would show them as replaced once the successor is deleted.
+    fn drop_resumed_replacement_links(&mut self) -> bool {
+        let resumed: Vec<String> = self
+            .runs
+            .iter()
+            .filter(|run| {
+                run.replaced_by.is_some()
+                    && !self.superseded(run)
+                    && run.held_resume().is_some_and(|a| a.confirmed_ms.is_some())
+            })
+            .map(|run| run.id.clone())
+            .collect();
+        for run in self.runs.iter_mut().filter(|r| resumed.contains(&r.id)) {
+            run.replaced_by = None;
+        }
+        !resumed.is_empty()
     }
 
     /// An unknown owner prompt the owner has not dismissed: the existing
@@ -1509,6 +1526,7 @@ impl Store {
         // A hub that died mid-launch cannot know how the launch ended.
         let mut dirty = store.migrate_slugs();
         dirty |= store.migrate_run_names()?;
+        dirty |= store.data.drop_resumed_replacement_links();
         for map in &mut store.data.planning.maps {
             dirty |= map.migrate_attention_age();
         }

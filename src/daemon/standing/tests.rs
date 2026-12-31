@@ -430,7 +430,7 @@ fn resume_attempt(run: &str, at_ms: u64) -> crate::continuation::Attempt {
             "spoke_id": null, "exited_ms": null, "native_session": null, "method": ""
         },
         "result_run_id": run,
-        "at_ms": at_ms,
+        "at_ms": at_ms, "confirmed_ms": at_ms,
         "previous_pane": null, "previous_terminal": null,
         "previous_completed_ms": null,
         "previous_reported_status": null, "previous_reported_ms": null
