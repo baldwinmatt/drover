@@ -757,6 +757,21 @@ async fn a_view_of_a_run_rebound_during_its_host_read_reads_again() {
 }
 
 #[tokio::test]
+async fn owner_prompts_of_a_run_rebound_during_its_host_read_reads_again() {
+    let rig = PromptRig::new("idle");
+    let snapshot = r#"{"panes":[{"pane_id":"p0","terminal_id":"t1","agent":"claude","agent_session":"s0","agent_status":"idle"}]}"#;
+    let prompts = rebound_during_read(rig, snapshot, |hub, run_id| async move {
+        hub.handle(Request::OwnerPrompts { run_id }).await
+    })
+    .await;
+
+    let Response::OwnerPrompts { send, .. } = prompts else {
+        panic!("expected owner prompts");
+    };
+    assert!(send.enabled, "{}", send.reason);
+}
+
+#[tokio::test]
 async fn a_prompt_claude_puts_back_is_cleared_with_one_ctrl_c() {
     let rig = PromptRig::new("idle");
     let run = rig.hub.recorded_run(&rig.run).unwrap();
