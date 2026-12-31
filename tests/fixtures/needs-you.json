@@ -166,6 +166,9 @@
    {
     "id": "asking",
     "workstream_id": "w-next",
+    "status_parts": {
+     "blocked": "covered by its question"
+    },
     "created_ms": 8,
     "verification": {
      "state": "verified",
@@ -285,6 +288,36 @@
     "native_blocked": true,
     "launch_prompt_outcome": "delivery_unknown",
     "attention_since_ms": 24
+   },
+   {
+    "id": "stuck",
+    "workstream_id": "w-now",
+    "created_ms": 18,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "status_parts": {
+     "blocked": "SECRET-BLOCKER"
+    },
+    "reported_ms": 40
+   },
+   {
+    "id": "stuck-done",
+    "workstream_id": "w-now",
+    "created_ms": 19,
+    "verification": {
+     "state": "verified",
+     "reason": "fixture",
+     "controls": []
+    },
+    "status_parts": {
+     "blocked": "SECRET-BLOCKER"
+    },
+    "reported_ms": 40,
+    "completed_ms": 41,
+    "completion_outcome": "blocked"
    }
   ],
   "questions": {
@@ -642,6 +675,7 @@
   }
  },
  "expected": [
+  "blocked:stuck",
   "control:approval",
   "t:trust",
   "t:native",

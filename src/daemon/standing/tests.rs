@@ -110,6 +110,7 @@ impl Rig {
     /// What a bridge naming `run` gets back for a status report.
     async fn report(&self, run: &str) -> Run {
         let request = Request::ReportStatus {
+            parts: None,
             run_id: run.into(),
             message: "Working".into(),
             completed: false,

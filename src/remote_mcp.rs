@@ -42,6 +42,8 @@ pub enum RemotePayload {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticket_gate: Option<crate::state::TicketGate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parts: Option<Box<crate::state::StatusParts>>,
     },
     Tool {
         request: Value,
@@ -1046,6 +1048,7 @@ impl RemoteMcp {
                 completed,
                 completion_outcome,
                 ticket_gate,
+                parts,
                 ..
             } => {
                 self.capture(&run_id).await;
@@ -1053,6 +1056,7 @@ impl RemoteMcp {
                 if let Some(gate) = &ticket_gate {
                     gate.validate()?;
                 }
+                let parts = crate::state::StatusParts::cleaned(parts)?;
                 self.store.lock().unwrap().edit(|d| {
                     event(
                         d,
@@ -1062,6 +1066,7 @@ impl RemoteMcp {
                             completed,
                             completion_outcome,
                             ticket_gate,
+                            parts,
                         },
                     );
                     Ok(())
@@ -2120,6 +2125,7 @@ mod tests {
             .token
             .clone();
         let status = |id: &str| Request::ReportStatus {
+            parts: None,
             completion_outcome: None,
             ticket_gate: None,
             run_id: id.into(),
@@ -2195,6 +2201,7 @@ mod tests {
                         d,
                         &run.id,
                         RemotePayload::Status {
+                            parts: None,
                             completion_outcome: None,
                             ticket_gate: None,
                             message: "raced report".into(),
@@ -2464,6 +2471,7 @@ mod tests {
         mcp.agent(
             &token,
             Request::ReportStatus {
+                parts: None,
                 completion_outcome: Some(crate::state::CompletionOutcome::Succeeded),
                 ticket_gate: None,
                 run_id: run.id.clone(),
@@ -2488,6 +2496,7 @@ mod tests {
         mcp.agent(
             &token,
             Request::ReportStatus {
+                parts: None,
                 completion_outcome: None,
                 ticket_gate: None,
                 run_id: run.id.clone(),
@@ -3107,6 +3116,7 @@ mod tests {
                         d,
                         &run.id,
                         RemotePayload::Status {
+                            parts: None,
                             completion_outcome: None,
                             ticket_gate: None,
                             completed: false,
@@ -3237,6 +3247,7 @@ mod tests {
             .token
             .clone();
         let status = |message: &str| Request::ReportStatus {
+            parts: None,
             completion_outcome: None,
             ticket_gate: None,
             completed: false,
@@ -3364,6 +3375,7 @@ mod tests {
             ),
             (
                 Request::ReportStatus {
+                    parts: None,
                     run_id: run.id.clone(),
                     message: a(status),
                     completed: false,
@@ -3371,6 +3383,7 @@ mod tests {
                     ticket_gate: None,
                 },
                 Request::ReportStatus {
+                    parts: None,
                     run_id: run.id.clone(),
                     message: a(status + 1),
                     completed: false,
@@ -3422,6 +3435,7 @@ mod tests {
             .agent(
                 &ta,
                 Request::ReportStatus {
+                    parts: None,
                     completion_outcome: None,
                     ticket_gate: None,
                     completed: false,
@@ -3566,6 +3580,7 @@ mod tests {
             .agent(
                 &token,
                 Request::ReportStatus {
+                    parts: None,
                     completion_outcome: None,
                     ticket_gate: None,
                     completed: false,
@@ -3580,6 +3595,7 @@ mod tests {
         mcp.agent(
             &token,
             Request::ReportStatus {
+                parts: None,
                 completion_outcome: None,
                 ticket_gate: None,
                 completed: false,

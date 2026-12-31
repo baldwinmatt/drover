@@ -175,7 +175,7 @@ function needPanel(n) {
   if(n.kind==='github_watch') return `<h2>GitHub watch</h2><div class="card warn"><strong>${n.repositories.length === 1 ? '1 repository' : `${n.repositories.length} repositories`}</strong><p data-health-code="${esc(n.watch.health_code)}">${esc(watchText(n.watch))}</p>${watchLacksToken(n.watch)?`<p><a href="https://github.com/baldwinmatt/drover/blob/main/docs/artifacts.md#read-only-github-access" target="_blank" rel="noopener noreferrer">Set up a GitHub token</a></p>`:''}<ul>${n.watches.map(w=>`<li><strong>${esc(w.repository)}</strong> · ${lnk('proj:'+w.project_id,proj(w.project_id)?.name ?? w.project_id)} · failing for ${esc(ago(failingSince(w)))}</li>`).join('')}</ul><p class="muted">Open a project's GitHub observation to fix the setup or stop watching.</p></div>`;
   if(n.kind==='artifact') return `<h2>PR attention</h2><p>${esc(n.attention.kind.replaceAll('_',' '))}</p>${artifactCard(n.artifact,null,{preferredScopes:[n.attention.workstream_id,n.attention.project_id]})}<button class="b primary" data-ack-artifact="${esc(n.attention.id)}">Acknowledge</button>`;
   const r = n.run;
-  if (['finished','reported','control','trust','native','uncertain'].includes(n.kind)) return runPanel(r);
+  if (['finished','blocked','reported','control','trust','native','uncertain'].includes(n.kind)) return runPanel(r);
   return `${r ? runCrumb(r) : ''}<div id="questions">${qcard(n.q, true)}</div>${r ? `<h3>Run</h3><p>${lnk('run:' + r.id, runName(r))} · ${esc(STATUS(r))} · ${esc(r.detail)}</p>` : ''}`;
 }
 function hostPanel(x) {

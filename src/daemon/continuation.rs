@@ -152,7 +152,7 @@ impl Hub {
             current == run,
             "Resume changed during absence reconciliation"
         );
-        store.update_run(&run.id,|r|{r.status=RunStatus::Running;r.pane_id=original.pane_id.clone();r.terminal_id=original.terminal_id.clone();r.exited_ms=original.exited_ms;r.native_session=original.native_session.clone();r.completed_ms=attempt.previous_completed_ms;r.completion_outcome=None;r.completion_identity=None;r.reported_status=attempt.previous_reported_status.clone();r.reported_ms=attempt.previous_reported_ms;r.awaiting_owner=None;r.continuations.last_mut().unwrap().observed_closed_ms=Some(crate::state::now_ms());r.detail="Resume delivery remains unconfirmed; its provisional pane is gone and the original stopped record is retained. Nothing was repeated".into();})?;
+        store.update_run(&run.id,|r|{r.status=RunStatus::Running;r.pane_id=original.pane_id.clone();r.terminal_id=original.terminal_id.clone();r.exited_ms=original.exited_ms;r.native_session=original.native_session.clone();r.completed_ms=attempt.previous_completed_ms;r.completion_outcome=None;r.completion_identity=None;r.reported_status=attempt.previous_reported_status.clone();r.reported_ms=attempt.previous_reported_ms;r.status_parts=attempt.previous_status_parts.clone();r.awaiting_owner=None;r.continuations.last_mut().unwrap().observed_closed_ms=Some(crate::state::now_ms());r.detail="Resume delivery remains unconfirmed; its provisional pane is gone and the original stopped record is retained. Nothing was repeated".into();})?;
         Ok(true)
     }
     pub(super) async fn continuation_status(&self, request: &str) -> Result<Option<Run>> {
@@ -293,6 +293,7 @@ impl Hub {
                                 r.completion_identity = a.previous_completion_identity.clone();
                                 r.reported_status = a.previous_reported_status.clone();
                                 r.reported_ms = a.previous_reported_ms;
+                                r.status_parts = a.previous_status_parts.clone();
                                 r.status = RunStatus::Running;
                             }
                         }

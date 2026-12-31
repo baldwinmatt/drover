@@ -190,6 +190,7 @@ async fn pending_resume_keeps_batch_retry_retrieval_and_delivery_private() {
             r.terminal_id = Some("provisional-terminal".into());
             r.agent_session = Some("wrong-conversation".into());
             r.continuations.push(crate::continuation::Attempt {
+                previous_status_parts: None,
                 request_id: "resume".into(),
                 result_run_id: run.id.clone(),
                 at_ms: 1,

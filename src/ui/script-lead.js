@@ -11,6 +11,12 @@ function agentReportParts(line) {
  const structured = Object.keys(parts).length > 0;
  return { doing: parts.doing ?? (structured ? null : String(line ?? '').trim() || null), next: said('next'), blocked: said('blocked') };
 }
+// The structured parts of a report win over the same parts written in its message.
+function runReport(r) {
+ const line = agentReportParts(r.reported_status);
+ const parts = r.status_parts ?? {};
+ return { doing: parts.doing ?? line.doing, next: parts.next ?? line.next, blocked: parts.blocked ?? line.blocked };
+}
 function leadWorld(r) {
  const host = hostOf(r.host || 'local');
  return {
@@ -45,7 +51,7 @@ function leadPrimary(r, lastKnown) {
  return { kind: 'focus', label: liveTrustRequest(r) || liveNativeRequest(r) ? 'Open pane' : 'Focus pane' };
 }
 function runLead(r, world = leadWorld(r)) {
- const said = agentReportParts(r.reported_status);
+ const said = runReport(r);
  const lead = { state: 'doing', unverified: false, lastKnown: world.hostDown || world.hubStale, report: said.doing, reportAge: r.reported_ms ? ago(r.reported_ms) + ' ago' : null, blocked: null, agentSaid: null, mismatch: null };
  const outcome = r.completion_outcome;
  const paneStillRunning = !r.archived_ms && r.status === 'running' && !r.exited_ms;
@@ -70,6 +76,11 @@ function runLead(r, world = leadWorld(r)) {
   lead.blocked = blocked.text;
   lead.next = blocked.next;
   if (closedByOutcome && paneStillRunning) lead.mismatch = `Pane status reads "${STATUS(r)}" but the completion outcome is ${outcome}; the strip follows the completion outcome.`;
+ } else if (openBlocker(r)) {
+  lead.state = 'blocked';
+  lead.blocked = `The agent is blocked: ${openBlocker(r)}`;
+  lead.agentSaid = null;
+  lead.next = { who: 'you', text: 'Read the report and unblock the agent.' };
  } else {
   lead.next = said.next ? { who: 'agent', text: said.next } : { who: 'none', text: 'The agent has not said what is next.' };
  }

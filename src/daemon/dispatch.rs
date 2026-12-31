@@ -1489,6 +1489,7 @@ impl Hub {
                             .filter(|r| {
                                 pending.contains(r.id.as_str())
                                     || r.completion_needs_attention()
+                                    || r.open_blocker().is_some()
                                     || r.attention_since_ms.is_some()
                                     || r.awaiting_owner.is_some()
                                     || r.pending_native_approval()
@@ -1689,6 +1690,7 @@ impl Hub {
                 completed,
                 completion_outcome,
                 ticket_gate,
+                parts,
             } => {
                 self.capture_reporting_session(&run_id).await;
                 match self.store.lock().unwrap().report_status_with_gate(
@@ -1697,6 +1699,7 @@ impl Hub {
                     completed,
                     completion_outcome,
                     ticket_gate,
+                    parts,
                 ) {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),

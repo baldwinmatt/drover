@@ -228,6 +228,20 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
     assert!(!err);
     assert_eq!(run_view(&h, &cookie, &run_id)["reported_status"], line);
 
+    // Structured parts sit beside the message; the next report replaces them.
+    let (err, _) = mcp.tool(
+        "drover_report_status",
+        serde_json::json!({"message":line,"doing":"wrote the test","blocked":"needs a token"}),
+    );
+    assert!(!err);
+    assert_eq!(
+        run_view(&h, &cookie, &run_id)["status_parts"],
+        serde_json::json!({"doing":"wrote the test","blocked":"needs a token"})
+    );
+    let (err, _) = mcp.tool("drover_report_status", serde_json::json!({"message":line}));
+    assert!(!err);
+    assert!(run_view(&h, &cookie, &run_id)["status_parts"].is_null());
+
     // A live wait: the question appears, the owner answers, the call returns.
     let id = mcp.tool_send(
         "drover_ask_question",

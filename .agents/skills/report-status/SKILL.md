@@ -31,6 +31,10 @@ Example: `doing: wrote the failing test for tab rename | next: implement rename_
 
 The tool limit is 4000 characters; keep the line to one or two sentences, well under it.
 
+## The structured fields
+
+When the tool accepts them, also send the same parts as `doing`, `next` and `blocked`, so the owner sees them reliably. Leave out `next` when finished and `blocked` unless you are blocked. Each report replaces all three, so report again without `blocked` once you can go on: a mid-run `blocked` puts the run in the owner's Needs you.
+
 ## Done, and `completed`
 
 - While working, send `message` only. Do not set `completed`.
@@ -48,7 +52,7 @@ Never include question or answer text (they have their own tools), auth tokens o
 
 ## Supported CLIs
 
-This skill only uses the MCP tools Drover already gives each launched run. It does not change the `drover_report_status` schema.
+This skill only uses the MCP tools Drover already gives each launched run.
 
 - **Claude Code**: the skill is found in `.claude/skills/report-status`, a link to this directory.
 - **Codex** and **OpenCode**: the MCP tools are provided by Drover at launch (see `docs/cli-compatibility.md`). Whether either CLI loads this skill file from `.agents/skills` on its own is not verified; if it does not, the same convention applies from the Drover prompt.

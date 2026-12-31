@@ -62,6 +62,8 @@ pub struct RunSummary {
     pub agent_session: Option<String>,
     pub reported_status: Option<String>,
     pub reported_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_parts: Option<Box<StatusParts>>,
     #[serde(default)]
     pub ticket_gate: Option<TicketGate>,
     pub awaiting_owner: Option<String>,
@@ -150,6 +152,7 @@ impl From<crate::daemon::RunView> for RunSummary {
             agent_session: r.agent_session,
             reported_status: r.reported_status,
             reported_ms: r.reported_ms,
+            status_parts: r.status_parts,
             ticket_gate: r.ticket_gate,
             awaiting_owner: r.awaiting_owner,
             trust_decision: r.trust_decision,
