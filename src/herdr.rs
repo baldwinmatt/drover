@@ -783,23 +783,24 @@ fn shows_claude_composer(screen: &str) -> bool {
 /// any fixed tail of the screen. In shell mode `!` stands in for `❯`, and
 /// anything typed there runs as a command, so it counts as holding text.
 pub fn claude_input_holds_text(screen: &str) -> Option<bool> {
-    let (shown, typed): (Vec<_>, Vec<_>) = screen.lines().map(split_dim).unzip();
-    let rows: Vec<_> = (0..shown.len())
-        .filter(|&row| !shown[row].trim().is_empty())
+    let lines: Vec<_> = screen
+        .lines()
+        .map(split_dim)
+        .filter(|(shown, _)| !shown.trim().is_empty())
         .collect();
-    let mut rules = (0..rows.len())
+    let mut rules = (0..lines.len())
         .rev()
-        .filter(|&i| is_claude_rule(&shown[rows[i]]));
+        .filter(|&i| is_claude_rule(&lines[i].0));
     let below = rules.next()?;
     let above = rules.next()?;
-    let (&first, rest) = rows[above + 1..below].split_first()?;
-    if shown[first].starts_with("!\u{a0}") {
+    let ((shown, typed), rest) = lines[above + 1..below].split_first()?;
+    if shown.starts_with("!\u{a0}") {
         return Some(true);
     }
-    after_claude_prompt_mark(&shown[first])?;
+    after_claude_prompt_mark(shown)?;
     Some(
-        after_claude_prompt_mark(&typed[first]).is_some_and(|text| !text.trim().is_empty())
-            || rest.iter().any(|&row| !typed[row].trim().is_empty()),
+        after_claude_prompt_mark(typed).is_some_and(|text| !text.trim().is_empty())
+            || rest.iter().any(|(_, typed)| !typed.trim().is_empty()),
     )
 }
 

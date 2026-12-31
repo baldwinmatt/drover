@@ -642,7 +642,7 @@ pub struct Capability {
     pub reason: String,
 }
 impl Capability {
-    fn disabled(reason: impl Into<String>) -> Self {
+    pub(crate) fn disabled(reason: impl Into<String>) -> Self {
         Self {
             enabled: false,
             method: None,
