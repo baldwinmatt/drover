@@ -542,6 +542,13 @@ fn a_tab_rename_that_fails_never_fails_the_run_rename_or_moves_the_recorded_labe
         before,
         "the recorded label follows only a rename that happened"
     );
+    assert_eq!(count(&log, "tab rename"), 1, "the retry has not fallen due");
+
+    // The owner asking again does not wait for that retry.
+    rename_run(&h, &cookie, &run, "Security audit");
+    wait_until("the rename to be asked again", || {
+        count(&log, "tab rename") == 2
+    });
 }
 
 #[test]

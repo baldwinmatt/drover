@@ -1460,7 +1460,7 @@ impl Hub {
                     Ok(run) => {
                         // Cosmetic, so the reply never waits for Herdr or a spoke.
                         let hub = Arc::clone(self);
-                        tokio::spawn(async move { hub.rename_live_tab(&run_id).await });
+                        tokio::spawn(async move { hub.rename_tab_for_owner(&run_id).await });
                         Response::Run { ok: true, run }
                     }
                     Err(e) => err(e),
