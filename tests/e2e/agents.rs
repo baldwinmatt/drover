@@ -234,9 +234,12 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
         serde_json::json!({"message":line,"doing":"wrote the test","blocked":"needs a token"}),
     );
     assert!(!err);
+    let view = run_view(&h, &cookie, &run_id);
+    assert_eq!(view["status_parts"]["doing"], "wrote the test");
+    assert_eq!(view["status_parts"]["blocked"], "needs a token");
     assert_eq!(
-        run_view(&h, &cookie, &run_id)["status_parts"],
-        serde_json::json!({"doing":"wrote the test","blocked":"needs a token"})
+        view["status_parts"]["blocked_since_ms"],
+        view["reported_ms"]
     );
     let (err, _) = mcp.tool("drover_report_status", serde_json::json!({"message":line}));
     assert!(!err);

@@ -42,7 +42,7 @@ function rememberRunDetail(run) {
 function requestRunDetail(id,force=false) {
   if(runDetailRequests.has(id)||(!force&&(runDetails.has(id)||runDetailErrors.has(id))))return;
   if(force)runDetailErrors.delete(id);
-  const task=api('/runs/'+encodeURIComponent(id)+'/detail/v1').then(value=>{rememberRunDetail(value.run);if(sel==='run:'+id||sel==='t:'+id){expandFor(sel);updateRunDetails(id);updateRunObservation(id);updateConnection();}}).catch(error=>{runDetailErrors.set(id,error.message);if(sel==='run:'+id||sel==='t:'+id)updateRunDetails(id);}).finally(()=>runDetailRequests.delete(id));
+  const task=api('/runs/'+encodeURIComponent(id)+'/detail/v1').then(value=>{rememberRunDetail(value.run);if(sel==='run:'+id||sel==='t:'+id||sel==='blocked:'+id){expandFor(sel);updateRunDetails(id);updateRunObservation(id);updateConnection();}}).catch(error=>{runDetailErrors.set(id,error.message);if(sel==='run:'+id||sel==='t:'+id||sel==='blocked:'+id)updateRunDetails(id);}).finally(()=>runDetailRequests.delete(id));
   runDetailRequests.set(id,task);
 }
 function loadingRun(id) {
@@ -78,7 +78,7 @@ function snapshotPart(reply) {
 }
 async function readGlobalState() {
   const scope=runListScope(), search=(drafts.filter||'').trim();
-  const [kind,...parts]=sel.split(':'),selected=kind==='run'||kind==='t'||kind==='control'?parts.join(':'):null;
+  const [kind,...parts]=sel.split(':'),selected=['run','t','control','blocked'].includes(kind)?parts.join(':'):null;
   const linked=new Set([...document.querySelectorAll('[data-run-reference]')].map(e=>e.dataset.runReference));
   if(selected)linked.add(selected);
   const query=new URLSearchParams(scope);
@@ -372,10 +372,9 @@ function allNeeds() {
     const waiting=q.batch_id ? D.questions.some(x=>x.batch_id===q.batch_id && x.status==='waiting') : q.status==='waiting';
     items.push({ id: 'q:' + q.id, kind: waiting ? 'question' : 'saved', blocking: waiting, q, run: runOf(q.run_id), ms: q.asked_ms });
   }
-  const asking = new Set(D.questions.filter(q => q.status === 'waiting').map(q => q.run_id));
   for (const r of D.runs) {
-    // A waiting question already puts its run in the queue.
-    if(openBlocker(r) && !asking.has(r.id)) items.push({id:'blocked:'+r.id,kind:'blocked',blocking:true,run:r,ms:r.reported_ms??r.created_ms});
+    // A question asked since the blocker was reported already puts it in the queue.
+    if(openBlocker(r) && !D.questions.some(q => q.run_id === r.id && q.status === 'waiting' && q.asked_ms >= r.status_parts.blocked_since_ms)) items.push({id:'blocked:'+r.id,kind:'blocked',blocking:true,run:r,ms:r.status_parts.blocked_since_ms});
     if(r.control_unsettled || r.exit_claim_attention || r.exited_approval_pending || (r.native_request_pending&&!r.native_blocked))items.push({id:'control:'+r.id,kind:'control',blocking:r.native_request_pending && !r.native_blocked && !r.exited_approval_pending,run:r,ms:r.last_control?.at_ms??r.exited_ms??r.created_ms});
     const uncertain = unacknowledgedInputs(r).length>0||promptUnknown(r), reported=!!r.completion_problem;
     if(r.completed_ms && r.completion_outcome==='succeeded' && !r.closed_by_exit && !reported && !r.archived_ms && !r.waits?.length && !uncertain)items.push({id:'fin:'+r.id,kind:'finished',run:r,ms:r.completed_ms});

@@ -26,9 +26,9 @@ async function refresh(force) {
     updateConnection();applyConnectionControls();
     if(recovering)void reconcileConnection();
     const [controlKind,...controlParts]=sel.split(':');const controlId=controlParts.join(':');
-    if(recovering&&['run','t','control'].includes(controlKind)&&runOf(controlId))requestRunDetail(controlId,true);
-    if(['run','t','control'].includes(controlKind)&&runOf(controlId)&&(!controlViews.has(controlId)||Date.now()-controlViews.get(controlId).read_ms>5000))void loadControls(controlId);
-    if(['run','t'].includes(controlKind)&&runOf(controlId)&&(!promptViews.has(controlId)||Date.now()-promptViews.get(controlId).read_ms>3000))void loadPrompts(controlId);
+    if(recovering&&['run','t','control','blocked'].includes(controlKind)&&runOf(controlId))requestRunDetail(controlId,true);
+    if(['run','t','control','blocked'].includes(controlKind)&&runOf(controlId)&&(!controlViews.has(controlId)||Date.now()-controlViews.get(controlId).read_ms>5000))void loadControls(controlId);
+    if(['run','t','blocked'].includes(controlKind)&&runOf(controlId)&&(!promptViews.has(controlId)||Date.now()-promptViews.get(controlId).read_ms>3000))void loadPrompts(controlId);
     void refreshHistory();
   } catch (err) { if (generation===refreshGeneration && epoch===connectionEpoch && err.message !== 'not authenticated') { if (/restart pagination/.test(err.message)) {
       runPageCount=1; searchPageCount=1;
