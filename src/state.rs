@@ -853,6 +853,9 @@ pub struct Question {
     /// None means no wake has been attempted. Sending/unknown are not retried.
     #[serde(default)]
     pub wake_outcome: Option<InputOutcome>,
+    /// Why the hub last held this answer's wake back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_wait: Option<String>,
 }
 
 /// Immutable agent input; a recommendation is never an accepted owner answer.
@@ -967,6 +970,7 @@ pub(crate) fn new_question_batch(
             asked_ms: now_ms(),
             answered_ms: None,
             wake_outcome: None,
+            wake_wait: None,
         })
         .collect();
     let batch = QuestionBatch {
@@ -2849,6 +2853,7 @@ impl Store {
             asked_ms: now_ms(),
             answered_ms: None,
             wake_outcome: None,
+            wake_wait: None,
         };
         self.data.questions.push(q.clone());
         if let Err(e) = self.save() {
@@ -3070,6 +3075,21 @@ impl Store {
         Ok(self.data.runs[index].clone())
     }
 
+    /// Say on a saved answer why its wake is held. A failed save keeps the note
+    /// in memory for the next one.
+    pub fn note_wake_wait(&mut self, id: &str, reason: &str) {
+        let Some(question) = self.data.questions.iter_mut().find(|q| q.id == id) else {
+            return;
+        };
+        if question.wake_wait.as_deref() == Some(reason) {
+            return;
+        }
+        question.wake_wait = Some(reason.into());
+        if let Err(error) = self.save() {
+            eprintln!("could not save why a wake is waiting: {error:#}");
+        }
+    }
+
     pub fn set_wake_outcome(&mut self, id: &str, outcome: InputOutcome) -> Result<()> {
         self.set_wake_outcome_at(id, outcome, now_ms())
     }
@@ -3096,6 +3116,7 @@ impl Store {
             .context("unknown question")?;
         let previous = self.data.questions[index].wake_outcome;
         self.data.questions[index].wake_outcome = Some(outcome);
+        self.data.questions[index].wake_wait = None;
         let saved = self.save();
         if saved.is_err() && outcome == InputOutcome::Sending {
             self.data.questions[index].wake_outcome = previous;

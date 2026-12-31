@@ -3,8 +3,8 @@
 
 use crate::herdr::NewTab;
 use crate::herdr::{
-    input_line_check, input_would_stall, is_repository_trust_dialog, is_trust_dialog,
-    reconnecting_check, trust_keys, HerdrClient, HerdrError, HerdrTarget, Pane,
+    input_box_hold, input_line_check, input_would_stall, is_repository_trust_dialog,
+    is_trust_dialog, reconnecting_check, trust_keys, HerdrClient, HerdrError, HerdrTarget, Pane,
 };
 use crate::host::{Herdr, HostState, Link};
 use crate::spoke::{tab_from, Outcome};

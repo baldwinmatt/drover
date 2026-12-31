@@ -285,11 +285,22 @@ impl Hub {
                 _ => capability,
             }
         };
+        let mut exit = gated(Action::Exit, exit_hold);
+        // `/exit` is typed, so a draft in the box would be submitted with it.
+        if exit.enabled {
+            if let Some(reason) = self.claude_draft_hold(&run.cli, &identity).await {
+                exit = crate::run_controls::Capability {
+                    enabled: false,
+                    method: None,
+                    reason: reason.into(),
+                };
+            }
+        }
         let exit_unconfirmed = run.exit_unconfirmed(crate::state::now_ms());
         Ok(View {
             identity,
             interrupt: gated(Action::Interrupt, interrupt_hold),
-            exit: gated(Action::Exit, exit_hold),
+            exit,
             attempts: run.control_actions,
             exited_ms: run.exited_ms,
             claimed_work,
@@ -441,6 +452,11 @@ impl Hub {
                 self.control_proof(&current).as_ref().map(|p| p.identity()) == Some(&expected),
                 "Running native process/version proof changed before input"
             );
+            if action == Action::Exit {
+                if let Some(reason) = self.claude_draft_hold(&current.cli, &expected).await {
+                    anyhow::bail!(reason);
+                }
+            }
             let auto_config = auto_guard.map(|_| self.settings.lock().unwrap().effective());
             let mut store = self.store.lock().unwrap();
             self.validate_recorded_endpoint(&store.data, &current)?;
@@ -574,6 +590,15 @@ impl Hub {
             .settle_control(id, request_id, outcome, detail)?;
         delivery.armed = false;
         self.run_controls_locked(id).await
+    }
+
+    async fn claude_draft_hold(
+        &self,
+        cli: &str,
+        identity: &crate::run_controls::Identity,
+    ) -> Option<&'static str> {
+        let pane = identity.pane_id.as_deref()?;
+        crate::herdr::input_box_hold(cli, self.herdr.read_screen(pane)).await
     }
 
     /// Whether the input box of a local Claude Code pane holds text, when it can be told.

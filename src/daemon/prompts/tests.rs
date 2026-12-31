@@ -1327,3 +1327,44 @@ async fn prompt_records_follow_run_deletion() {
     store.save().unwrap();
     assert!(store.data.deliveries.is_empty());
 }
+
+#[tokio::test]
+async fn an_owner_prompt_waits_while_claude_s_input_box_holds_a_draft() {
+    let rig = PromptRig::new("idle");
+    rig.claude_box("❯\u{a0}draft words");
+    let held = rig.send("req-1", "next").await.unwrap();
+    assert_eq!(held[0].state, DeliveryState::Queued);
+    assert_eq!(held[0].detail, crate::herdr::DRAFT_WAIT);
+    assert!(rig.sends().is_empty());
+
+    rig.claude_box("❯\u{a0}");
+    rig.hub.deliver_owner_prompts().await;
+    assert_eq!(rig.states()[0].1, DeliveryState::Submitted);
+    assert_eq!(rig.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn a_saved_answer_wake_waits_while_claude_s_input_box_holds_a_draft() {
+    let rig = PromptRig::new("idle");
+    rig.claude_box("❯\u{a0}draft words");
+    {
+        let mut store = rig.hub.store.lock().unwrap();
+        let q = store.ask_question(&rig.run, "Which?", &[]).unwrap();
+        store.answer_question(&q.id, "A").unwrap();
+        store.data.questions[0].answered_ms = Some(1);
+    }
+    let question = || rig.hub.store.lock().unwrap().data.questions[0].clone();
+
+    rig.hub.wake_saved_answers().await;
+    assert!(rig.sends().is_empty());
+    assert_eq!(question().wake_outcome, None);
+    assert_eq!(
+        question().wake_wait.as_deref(),
+        Some(crate::herdr::DRAFT_WAIT)
+    );
+
+    rig.claude_box("❯\u{a0}");
+    rig.hub.wake_saved_answers().await;
+    assert_eq!(rig.sends().len(), 1);
+    assert_eq!(question().wake_wait, None);
+}

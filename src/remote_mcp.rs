@@ -1100,6 +1100,7 @@ impl RemoteMcp {
                     asked_ms: crate::state::now_ms(),
                     answered_ms: None,
                     wake_outcome: None,
+                    wake_wait: None,
                 };
                 self.store.lock().unwrap().edit(|d| {
                     d.questions.push(q.clone());
@@ -1430,6 +1431,14 @@ impl RemoteMcp {
                 woken.insert(q.run_id.clone());
                 continue;
             }
+            let screen = self.herdr.read_screen(&live.pane_id);
+            if crate::herdr::input_box_hold(&run.cli, screen)
+                .await
+                .is_some()
+            {
+                woken.insert(q.run_id.clone());
+                continue;
+            }
             // The claim is the at-most-once guard for typing into the pane. Only
             // type when the claim is confirmed durable: a landed-but-unsynced
             // rename may be lost in a crash, and the same answer would then be
@@ -1556,7 +1565,7 @@ mod tests {
         run.status = RunStatus::Running;
         let script = dir.join("herdr");
         let snapshot = json!({"panes":[{"pane_id":"pane","terminal_id":"terminal","agent_status":"idle"}],"agents":[{"pane_id":"pane","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"conversation"}}]});
-        std::fs::write(&script,format!("#!/bin/sh\ncase \"$3 $4\" in\n'api snapshot') {}printf '%s\\n' '{}' ;;\n'agent prompt') echo prompt >> '{}'; echo '{{}}' ;;\nesac\n", if gate { format!("if [ -e '{}' ]; then touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; fi; ", dir.join("hold").display(), dir.join("entered").display(),dir.join("release").display()) } else {String::new()}, snapshot, dir.join("prompts").display())).unwrap();
+        std::fs::write(&script,format!("#!/bin/sh\ncase \"$3 $4\" in\n'api snapshot') {}printf '%s\\n' '{}' ;;\n'agent prompt') echo prompt >> '{}'; echo '{{}}' ;;\n'pane read') cat '{}' 2>/dev/null || true ;;\nesac\n", if gate { format!("if [ -e '{}' ]; then touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; fi; ", dir.join("hold").display(), dir.join("entered").display(),dir.join("release").display()) } else {String::new()}, snapshot, dir.join("prompts").display(), dir.join("screen").display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mcp = Arc::new(
             RemoteMcp::open(
@@ -1652,6 +1661,28 @@ mod tests {
             HerdrClient::new(dir.join("herdr").to_str().unwrap(), "demo"),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wake_waits_while_claude_s_input_box_holds_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, _, _, _) = wake_fixture(dir.path(), false).await;
+        let rule = "─".repeat(20);
+        let box_holding = |input: &str| {
+            std::fs::write(
+                dir.path().join("screen"),
+                format!("{rule}\n❯\u{a0}{input}\n{rule}\n"),
+            )
+            .unwrap();
+        };
+        box_holding("draft words");
+        mcp.wake().await;
+        assert_eq!(typed_prompts(dir.path()), 0);
+        assert_eq!(wake_outcomes(&mcp), [None, None]);
+
+        box_holding("");
+        mcp.wake().await;
+        assert_eq!(typed_prompts(dir.path()), 1);
     }
 
     #[tokio::test]
