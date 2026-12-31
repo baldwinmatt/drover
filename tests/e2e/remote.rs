@@ -957,6 +957,12 @@ fn assert_remote_mcp_offline_replay(cli: &str) {
         .map(|e| e["id"].clone())
         .collect();
     drop(mcp);
+    let screen = r._dir.path().join("screen");
+    let rule = "─".repeat(20);
+    let box_holding = |input: &str| {
+        std::fs::write(&screen, format!("{rule}\n❯\u{a0}{input}\n{rule}\n")).unwrap();
+    };
+    box_holding("draft words");
     r.spoke.child.kill().unwrap();
     r.spoke.child.wait().unwrap();
     r.spoke = start_spoke(
@@ -964,6 +970,7 @@ fn assert_remote_mcp_offline_replay(cli: &str) {
         &[
             ("FAKE_HERDR_PANES", r.panes.to_str().unwrap()),
             ("FAKE_HERDR_LOG", r.spoke_log.to_str().unwrap()),
+            ("FAKE_HERDR_SCREEN", screen.to_str().unwrap()),
         ],
     );
     let recovered =
@@ -1013,6 +1020,16 @@ fn assert_remote_mcp_offline_replay(cli: &str) {
         .0,
         200
     );
+    // Only Claude Code's box is checked.
+    if cli == "claude" {
+        wait_until("the draft hold to show", || {
+            questions(&r.hub, &r.cookie)[0]["wake_wait"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("already holds text"))
+        });
+        assert_eq!(count(&r.spoke_log, "agent prompt"), 0);
+        box_holding("");
+    }
     wait_until("verified remote wake", || {
         count(&r.spoke_log, "agent prompt") == 1
     });
