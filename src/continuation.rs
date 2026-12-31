@@ -1248,6 +1248,24 @@ mod presence_tests {
         serde_json::from_value(serde_json::json!({"pane_id":"p","terminal_id":"t","focused":false,"agent_session":run.agent_session,"agent_status":"idle"})).unwrap()
     }
     #[test]
+    fn restoring_the_report_of_a_resume_that_did_not_take_records_nothing() {
+        let mut run = resumed();
+        run.continuations[0].previous_reported_ms = Some(7);
+        let reports = |reported_ms: u64| {
+            let mut old = crate::state::StateData::default();
+            old.runs.push(run.clone());
+            let mut new = old.clone();
+            new.runs[0].reported_status = Some("blocked".into());
+            new.runs[0].reported_ms = Some(reported_ms);
+            crate::ledger::changes(&old, &new)
+                .into_iter()
+                .filter(|e| e.kind == "status_reported")
+                .count()
+        };
+        assert_eq!(reports(7), 0);
+        assert_eq!(reports(8), 1);
+    }
+    #[test]
     fn active_process_presence_never_invents_idle_or_clears_native_requests() {
         let mut run = resumed();
         let pane = frame(&run);

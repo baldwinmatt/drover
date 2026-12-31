@@ -710,8 +710,14 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             }
         }
         // A report can change only its parts. A new process drops the blocker
-        // without reporting, which leaves `reported_ms` as it was.
+        // without reporting, which leaves `reported_ms` as it was. A Resume
+        // that did not take puts the earlier report back, which is not news.
+        let restored = old.is_some_and(|o| o.reported_status.is_none())
+            && r.continuations
+                .last()
+                .is_some_and(|a| a.previous_reported_ms == r.reported_ms);
         if r.reported_status.is_some()
+            && !restored
             && (old.and_then(|o| o.reported_status.as_ref()) != r.reported_status.as_ref()
                 || old.is_some_and(|o| {
                     o.status_parts != r.status_parts && o.reported_ms != r.reported_ms
