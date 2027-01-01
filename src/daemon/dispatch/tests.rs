@@ -385,7 +385,7 @@ async fn saved_answer_scan_shares_busy_snapshots_and_does_not_hold_owner_actions
             .answered_ms = Some(0);
     }
     panes[0]["agent_status"] = serde_json::json!("idle");
-    std::fs::write(&bin,format!("#!/bin/sh\necho \"$3 $4\" >> '{}'\nif [ \"$3 $4\" = 'api snapshot' ]; then printf '%s\\n' '{}'; else echo '{{}}'; fi\n",calls.display(),serde_json::json!({"panes":panes}))).unwrap();
+    std::fs::write(&bin,format!("#!/bin/sh\necho \"$3 $4\" >> '{}'\nif [ \"$3 $4\" = 'api snapshot' ]; then printf '%s\\n' '{}'; elif [ \"$3 $4\" = 'pane read' ]; then printf '%s\\n' '{rule}' '❯' '{rule}'; else echo '{{}}'; fi\n",calls.display(),serde_json::json!({"panes":panes}), rule = "─".repeat(20))).unwrap();
     hub.wake_saved_answers().await;
     assert_eq!(
         hub.store

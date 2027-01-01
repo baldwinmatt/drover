@@ -1344,6 +1344,20 @@ async fn an_owner_prompt_waits_while_claude_s_input_box_holds_a_draft() {
 }
 
 #[tokio::test]
+async fn an_owner_prompt_waits_while_claude_shows_a_history_search() {
+    let rig = PromptRig::new("idle");
+    rig.claude_screen("──────────\n  Search prompts · everywhere\n  ⌕ Filter history…\n");
+    let held = rig.send("req-1", "next").await.unwrap();
+    assert_eq!(held[0].state, DeliveryState::Queued);
+    assert_eq!(held[0].detail, crate::herdr::NO_BOX_WAIT);
+    assert!(rig.sends().is_empty());
+
+    rig.claude_box("❯\u{a0}");
+    rig.hub.deliver_owner_prompts().await;
+    assert_eq!(rig.sends().len(), 1);
+}
+
+#[tokio::test]
 async fn a_saved_answer_wake_waits_while_claude_s_input_box_holds_a_draft() {
     let rig = PromptRig::new("idle");
     rig.claude_box("❯\u{a0}draft words");
