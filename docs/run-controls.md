@@ -81,12 +81,12 @@ An **owner prompt** is a follow-up instruction the owner sends to an existing ru
 
 <a id="claude-drafts"></a>**Claude Code drafts.** Typed input is appended to whatever Claude Code's input box already holds and submitted with it (measured on `2.1.358`). While the box of an idle run holds text, including a shell-mode `!` line, owner prompts, agent messages, wait notices and saved-answer wakes wait, Exit is disabled and auto-close waits. Drover never clears the box for them: send or clear the draft in the pane or the pane view, including one you have abandoned. A held prompt, Exit and the saved answer show the reason. A screen that cannot be read holds them too.
 
-They also wait, and Exit is disabled, while the text would not reach the box (measured on `2.1.358`; [#168](https://github.com/baldwinmatt/drover/issues/168)):
+They also wait, Exit is disabled and auto-close waits while the text would not reach the box (measured on `2.1.358`; [#168](https://github.com/baldwinmatt/drover/issues/168)):
 
 - **No input box on screen.** A menu, dialog, transcript view, rewind list or history search is there instead, or a draft is taller than the pane. Two ordinary idle panes look the same and wait too: one scrolled up in Herdr, and one shorter than 9 rows.
 - **A box that does not have the keyboard.** The classic renderer's `Ctrl+R` history search names itself in the footer, and a focused `/btw` panel offers `esc to go back`. Both are matched by their text, so a Claude Code that words them differently is not detected.
 
- A spoke too old for the pane view cannot be checked and is sent to as before. A launch's task prompt is not checked, and text typed between the check and the send is not caught.
+A spoke too old for the pane view cannot be checked and is sent to as before. A launch's task prompt is not checked, and text typed between the check and the send is not caught.
 
 **Send control.** The send control is disabled, with its reason, when the run is archived, exited, not pinned and running, has an unverified or mismatched target, is on a host in outage or, for a remote run, a host that is offline, has a native approval pending, or has uncertain input outstanding (an `unknown` prompt, an unsettled control, or an unacknowledged uncertain input). A busy run is not a reason: it queues. The browser keeps the draft per run (and across reloads); it is cleared only when a send is accepted, and survives refusals.
 

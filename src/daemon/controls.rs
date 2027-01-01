@@ -298,7 +298,8 @@ impl Hub {
             }
         };
         let mut exit = gated(Action::Exit, exit_hold);
-        // `/exit` is typed, so a draft in the box would be submitted with it.
+        // `/exit` is typed, so it needs a free input box: a draft would be
+        // submitted with it, and a menu would swallow it.
         if exit.enabled {
             if let Some(reason) = self.claude_input_hold(&run.cli, &identity).await {
                 exit = crate::run_controls::Capability::disabled(reason);
