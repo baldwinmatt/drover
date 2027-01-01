@@ -178,6 +178,24 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Enter') { const a = document.querySelector('#detail [data-answer-form] input, #detail [data-focus], #detail .primary:not(:disabled)'); if (a) { e.preventDefault(); a.focus(); } }
 });
 
+phoneLayout.addEventListener('change',()=>{if(authenticated)render();});
+// iOS lays the keyboard over the page and shrinks only the visual viewport: scroll the field being typed in,
+// and the button that sends it, above the keyboard. When both cannot fit, the field wins.
+function revealTypedField() {
+  const page=document.documentElement,covered=phoneLayout.matches?Math.max(0,page.clientHeight-visualViewport.height*visualViewport.scale):0;
+  // The page must be able to scroll its last field above the keyboard.
+  document.body.style.paddingBottom=covered?covered+'px':'';
+  const field=document.activeElement;
+  if(!covered||!field?.matches('input:not([type=checkbox],[type=radio]),textarea'))return;
+  const send=[...field.form?.querySelectorAll('button:not([type=button])')??[]].find(b=>field.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
+  const above=field.getBoundingClientRect().top-visualViewport.offsetTop-8;
+  const below=(send??field).getBoundingClientRect().bottom-visualViewport.offsetTop-visualViewport.height+8;
+  const distance=below>0?Math.min(below,above):Math.min(above,0);
+  if(distance)scrollBy(0,distance);
+}
+visualViewport.addEventListener('resize',revealTypedField);
+document.addEventListener('focusin',revealTypedField);
+
 function showLogin() {
   if(authenticated)$('session-ended').hidden=false;
   // An open modal would leave the login form inert.
