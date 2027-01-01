@@ -3,6 +3,14 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+/// Builds a request's future off the caller's stack frame. A debug build gives
+/// every match arm's future its own slot in `dispatch` and `handle`, which
+/// overflows a test thread, so their `Hub` calls go through here.
+/// `Box::pin(self.method())` would still build the future in the caller first.
+fn on_heap<F: std::future::Future>(call: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(call())
+}
+
 impl Hub {
     /// Authentication admission precedes every mutation launch family. Durable
     /// receipts are resolved by dispatch before any new probe or confirmation.
@@ -33,7 +41,7 @@ impl Hub {
                     Err(e) => return error(e),
                     Ok(None) => {}
                 }
-                let expected = match self.wayfinder_preview(&map, ticket).await {
+                let expected = match on_heap(|| self.wayfinder_preview(&map, ticket)).await {
                     Ok(preview) => preview,
                     Err(e) => return error(e),
                 };
@@ -83,14 +91,15 @@ impl Hub {
             let settings = match self.authentication_launch(&original) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
-                    let result = Box::pin(self.dispatch(original, Some(pending.2))).await;
+                    let result = on_heap(|| self.dispatch(original, Some(pending.2))).await;
                     return self.finish_authentication(&confirmation_id, result);
                 }
                 Err(e) => return self.finish_authentication(&confirmation_id, error(e)),
             };
-            let observed = match self
-                .authentication_observation(&settings, Some(&original), false)
-                .await
+            let observed = match on_heap(|| {
+                self.authentication_observation(&settings, Some(&original), false)
+            })
+            .await
             {
                 Ok(v) => v,
                 Err(e) => return self.finish_authentication(&confirmation_id, error(e)),
@@ -105,7 +114,7 @@ impl Hub {
             {
                 return self.finish_authentication(&confirmation_id,error(anyhow::anyhow!("Authentication or execution context changed; preview and check again. Nothing launched")));
             }
-            let result = self.dispatch_admitted(original, settings, observed).await;
+            let result = on_heap(|| self.dispatch_admitted(original, settings, observed)).await;
             return self.finish_authentication(&confirmation_id, result);
         }
         if let Request::AuthenticationConfirmationStatus { confirmation_id } = req {
@@ -118,13 +127,13 @@ impl Hub {
         };
         if let Some(settings) = settings {
             let configuration_revision = self.settings.lock().unwrap().document.revision;
-            let observation = match self
-                .authentication_observation(&settings, Some(&req), false)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => return error(e),
-            };
+            let observation =
+                match on_heap(|| self.authentication_observation(&settings, Some(&req), false))
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => return error(e),
+                };
             if let Some(refusal) = observation.launch_incompatibility() {
                 return error(anyhow::anyhow!(refusal));
             }
@@ -148,7 +157,7 @@ impl Hub {
                 && !observation.alternative
                 && observation.fresh(crate::state::now_ms())
             {
-                return self.dispatch_admitted(req, settings, observation).await;
+                return on_heap(|| self.dispatch_admitted(req, settings, observation)).await;
             }
             let id = crate::random_hex(16);
             let mut confirmations = self.authentication_confirmations.lock().unwrap();
@@ -172,9 +181,7 @@ impl Hub {
             );
             return Response::AuthenticationRequired{ok:false,error:format!("{}. The native pane execution environment is not verified against this CLI-owned probe. Review this exact launch and explicitly choose Launch anyway",observation.reason),authentication:observation,preview:settings,operation:Self::authentication_operation(&req).into(),confirmation_id:Some(id)};
         }
-        // The composed dispatch state machine is large in debug builds.
-        // Keep it out of the enclosing request future's inline storage.
-        Box::pin(self.dispatch(req, None)).await
+        on_heap(|| self.dispatch(req, None)).await
     }
 
     /// Grants this launch's one-use admission and dispatches it, for a launch the
@@ -203,7 +210,7 @@ impl Hub {
             token,
         };
         ADMISSION_TOKEN
-            .scope(token, Box::pin(self.dispatch(req, Some(settings))))
+            .scope(token, on_heap(|| self.dispatch(req, Some(settings))))
             .await
     }
 
@@ -240,7 +247,7 @@ impl Hub {
             ok: false,
             error: e.to_string(),
         };
-        let reporting_run = self.follow_replacement(&mut req).await;
+        let reporting_run = on_heap(|| self.follow_replacement(&mut req)).await;
         if let Some(id) = &reporting_run {
             if self.recorded_run(id).is_ok_and(|r| {
                 r.continuations
@@ -258,7 +265,7 @@ impl Hub {
                 "Authentication confirmation cannot be nested"
             )),
             Request::AuthenticationStatus { host_id, force } => {
-                match self.authentication_status(&host_id, force).await {
+                match on_heap(|| self.authentication_status(&host_id, force)).await {
                     Ok(authentication) => Response::AuthenticationStatus {
                         ok: true,
                         authentication,
@@ -302,45 +309,47 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
-            Request::Diagnostics { host_id } => match self
-                .diagnostics_with_timeout(&host_id, Duration::from_secs(30))
-                .await
-            {
-                Ok(diagnostics) => Response::Diagnostics {
-                    ok: true,
-                    diagnostics,
-                },
-                Err(error) => err(error),
-            },
-            Request::Continuations { run_id } => match self.observe_run(&run_id).await {
-                Ok((run, _)) => {
-                    let absence = self
-                        .verify_archive_absence(&run)
-                        .await
-                        .err()
-                        .map(|e| format!("{e:#}"));
-                    let store = self.store.lock().unwrap();
-                    let mut continuation = crate::continuation::view(&store.data, &run);
-                    if let Some(error) = absence {
-                        for (label, capability) in [
-                            ("Resume", &mut continuation.resume),
-                            ("Launch again", &mut continuation.launch_again),
-                        ] {
-                            if capability.enabled {
-                                capability.enabled = false;
-                                capability.reason = format!("{label} unavailable: {error}");
+            Request::Diagnostics { host_id } => {
+                match on_heap(|| self.diagnostics_with_timeout(&host_id, Duration::from_secs(30)))
+                    .await
+                {
+                    Ok(diagnostics) => Response::Diagnostics {
+                        ok: true,
+                        diagnostics,
+                    },
+                    Err(error) => err(error),
+                }
+            }
+            Request::Continuations { run_id } => {
+                match on_heap(|| self.observe_run(&run_id)).await {
+                    Ok((run, _)) => {
+                        let absence = on_heap(|| self.verify_archive_absence(&run))
+                            .await
+                            .err()
+                            .map(|e| format!("{e:#}"));
+                        let store = self.store.lock().unwrap();
+                        let mut continuation = crate::continuation::view(&store.data, &run);
+                        if let Some(error) = absence {
+                            for (label, capability) in [
+                                ("Resume", &mut continuation.resume),
+                                ("Launch again", &mut continuation.launch_again),
+                            ] {
+                                if capability.enabled {
+                                    capability.enabled = false;
+                                    capability.reason = format!("{label} unavailable: {error}");
+                                }
                             }
                         }
+                        Response::Continuations {
+                            ok: true,
+                            continuation,
+                        }
                     }
-                    Response::Continuations {
-                        ok: true,
-                        continuation,
-                    }
+                    Err(e) => err(e),
                 }
-                Err(e) => err(e),
-            },
+            }
             Request::PreviewContinuation { run_id, action } => {
-                match self.continuation_preview(&run_id, action).await {
+                match on_heap(|| self.continuation_preview(&run_id, action)).await {
                     Ok(continuation_preview) => Response::ContinuationPreview {
                         ok: true,
                         continuation_preview,
@@ -351,12 +360,12 @@ impl Hub {
             Request::ContinueRun {
                 request_id,
                 expected,
-            } => match self.continue_run(&request_id, &expected).await {
+            } => match on_heap(|| self.continue_run(&request_id, &expected)).await {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
             Request::ContinuationStatus { request_id } => {
-                match self.continuation_status(&request_id).await {
+                match on_heap(|| self.continuation_status(&request_id)).await {
                     Ok(run) => Response::WorkflowLaunchStatus { ok: true, run },
                     Err(e) => err(e),
                 }
@@ -387,9 +396,10 @@ impl Hub {
                 host,
                 path,
                 workstream_id,
-            } => match self
-                .register_map(map_id, &project_id, &host, &path, workstream_id.as_deref())
-                .await
+            } => match on_heap(|| {
+                self.register_map(map_id, &project_id, &host, &path, workstream_id.as_deref())
+            })
+            .await
             {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
@@ -405,7 +415,7 @@ impl Hub {
                     registration_revision,
                 );
                 match result {
-                    Ok(released) => match self.refresh_map(&map_id).await {
+                    Ok(released) => match on_heap(|| self.refresh_map(&map_id)).await {
                         Ok(map) => Response::Map { ok: true, map },
                         // The number is already free and saved. A refused or
                         // failed refresh must not report the release as failed
@@ -429,7 +439,7 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
-            Request::RefreshMap { map_id } => match self.refresh_map(&map_id).await {
+            Request::RefreshMap { map_id } => match on_heap(|| self.refresh_map(&map_id)).await {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
             },
@@ -452,8 +462,7 @@ impl Hub {
                 map_id,
                 action,
                 registration_revision,
-            } => match self
-                .apply_map_lifecycle(&map_id, action, registration_revision)
+            } => match on_heap(|| self.apply_map_lifecycle(&map_id, action, registration_revision))
                 .await
             {
                 Ok(Some(map)) => Response::Map { ok: true, map },
@@ -468,8 +477,8 @@ impl Hub {
                 request_id,
                 answer,
             } => {
-                match self
-                    .prepare_map_decision(
+                match on_heap(|| {
+                    self.prepare_map_decision(
                         &map_id,
                         ticket,
                         authority,
@@ -477,7 +486,8 @@ impl Hub {
                         &request_id,
                         &answer,
                     )
-                    .await
+                })
+                .await
                 {
                     Ok(decision) => Response::DecisionStatus { ok: true, decision },
                     Err(error) => err(error),
@@ -487,7 +497,7 @@ impl Hub {
                 map_id,
                 ticket,
                 request_id,
-            } => match self.map_decision_status(&map_id, ticket, &request_id).await {
+            } => match on_heap(|| self.map_decision_status(&map_id, ticket, &request_id)).await {
                 Ok(decision) => Response::DecisionStatus { ok: true, decision },
                 Err(error) => err(error),
             },
@@ -498,9 +508,10 @@ impl Hub {
                 revision,
                 request_id,
                 answer,
-            } => match self
-                .resolve_map_decision(&map_id, ticket, authority, revision, request_id, answer)
-                .await
+            } => match on_heap(|| {
+                self.resolve_map_decision(&map_id, ticket, authority, revision, request_id, answer)
+            })
+            .await
             {
                 Ok(map) => Response::MapDecision {
                     ok: true,
@@ -525,7 +536,7 @@ impl Hub {
                 "Wayfinder must pass the shared source authentication admission"
             )),
             Request::PreviewSource { request, options } => {
-                match self.source_preview(&request, &options).await {
+                match on_heap(|| self.source_preview(&request, &options)).await {
                     Ok(source_preview) => Response::SourcePreview {
                         ok: true,
                         source_preview,
@@ -537,7 +548,7 @@ impl Hub {
                 map_id,
                 tickets,
                 options,
-            } => match self.source_batch_preview(&map_id, tickets, options).await {
+            } => match on_heap(|| self.source_batch_preview(&map_id, tickets, options)).await {
                 Ok(batch_preview) => Response::SourceBatchPreview {
                     ok: true,
                     batch_preview,
@@ -547,7 +558,7 @@ impl Hub {
             Request::RederiveBatchRow {
                 expected,
                 ticket_digest,
-            } => match self.rederive_batch_row(&expected, &ticket_digest).await {
+            } => match on_heap(|| self.rederive_batch_row(&expected, &ticket_digest)).await {
                 Ok(source_preview) => Response::SourcePreview {
                     ok: true,
                     source_preview,
@@ -557,7 +568,7 @@ impl Hub {
             Request::LaunchSource {
                 request_id,
                 expected,
-            } => match self.launch_source(&request_id, &expected).await {
+            } => match on_heap(|| self.launch_source(&request_id, &expected)).await {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
@@ -579,10 +590,12 @@ impl Hub {
                 title,
             } => {
                 let prepared = match reference {
-                    Some(reference) => match self.prepare_artifact(reference, group).await {
-                        Ok(prepared) => Some(prepared),
-                        Err(e) => return err(e),
-                    },
+                    Some(reference) => {
+                        match on_heap(|| self.prepare_artifact(reference, group)).await {
+                            Ok(prepared) => Some(prepared),
+                            Err(e) => return err(e),
+                        }
+                    }
                     None => None,
                 };
                 match self.store.lock().unwrap().attach_prepared_artifact(
@@ -598,7 +611,7 @@ impl Hub {
             Request::PreviewArtifactMap {
                 artifact_id,
                 project_id,
-            } => match self.artifact_map_location(&artifact_id, &project_id).await {
+            } => match on_heap(|| self.artifact_map_location(&artifact_id, &project_id)).await {
                 Ok((host, checkout, path)) => Response::ArtifactMapPreview {
                     ok: true,
                     project_id,
@@ -625,9 +638,10 @@ impl Hub {
                 project_id,
                 checkout,
                 path,
-            } => match self
-                .register_artifact_map(&artifact_id, &project_id, &checkout, &path)
-                .await
+            } => match on_heap(|| {
+                self.register_artifact_map(&artifact_id, &project_id, &checkout, &path)
+            })
+            .await
             {
                 Ok(map) => Response::Map { ok: true, map },
                 Err(e) => err(e),
@@ -635,7 +649,7 @@ impl Hub {
             Request::OpenMarkview {
                 artifact_id,
                 review,
-            } => match self.open_markview(&artifact_id, review).await {
+            } => match on_heap(|| self.open_markview(&artifact_id, review)).await {
                 Ok((session, reused)) => Response::MarkviewSession {
                     ok: true,
                     url: session.url(),
@@ -644,10 +658,12 @@ impl Hub {
                 },
                 Err(e) => err(anyhow::anyhow!("{e:#}")),
             },
-            Request::StopMarkview { session_id } => match self.stop_markview(&session_id).await {
-                Ok(()) => Response::Done { ok: true },
-                Err(e) => err(anyhow::anyhow!("{e:#}")),
-            },
+            Request::StopMarkview { session_id } => {
+                match on_heap(|| self.stop_markview(&session_id)).await {
+                    Ok(()) => Response::Done { ok: true },
+                    Err(e) => err(anyhow::anyhow!("{e:#}")),
+                }
+            }
             Request::DetachArtifact {
                 attachment_id,
                 expected_revision,
@@ -686,10 +702,7 @@ impl Hub {
                 to_run,
                 request_id,
                 text,
-            } => match self
-                .send_message(&run_id, &to_run, &request_id, &text)
-                .await
-            {
+            } => match on_heap(|| self.send_message(&run_id, &to_run, &request_id, &text)).await {
                 Ok(message) => Response::Message { ok: true, message },
                 Err(e) => err(e),
             },
@@ -697,13 +710,13 @@ impl Hub {
                 run_id,
                 target,
                 deadline_seconds,
-            } => match self
-                .register_wait(&run_id, target, deadline_seconds, None)
-                .await
-            {
-                Ok(wait) => Response::Wait { ok: true, wait },
-                Err(e) => err(e),
-            },
+            } => {
+                match on_heap(|| self.register_wait(&run_id, target, deadline_seconds, None)).await
+                {
+                    Ok(wait) => Response::Wait { ok: true, wait },
+                    Err(e) => err(e),
+                }
+            }
             Request::CancelWait { run_id, wait_id } => {
                 let cancelled = self.store.lock().unwrap().cancel_wait(&run_id, &wait_id);
                 match cancelled {
@@ -717,15 +730,16 @@ impl Hub {
                 branch,
                 pull_request,
                 intent,
-            } => match self
-                .work(
+            } => match on_heap(|| {
+                self.work(
                     &run_id,
                     &repository,
                     branch.as_deref(),
                     pull_request,
                     intent,
                 )
-                .await
+            })
+            .await
             {
                 Ok(work) => Response::Work { ok: true, work },
                 Err(e) => err(e),
@@ -754,16 +768,17 @@ impl Hub {
                     }
                     crate::artifacts::ArtifactReference::File { host, path } => {
                         let result = match self.source_binding(host, String::new(), path.clone()) {
-                            Ok(source) => self
-                                .source_call(
+                            Ok(source) => on_heap(|| {
+                                self.source_call(
                                     &source,
                                     crate::planning::SourceOperation::InspectArtifact {
                                         path: path.clone(),
                                     },
                                 )
-                                .await
-                                .ok()
-                                .and_then(|r| r.artifact_detection),
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.artifact_detection),
                             Err(_) => None,
                         };
                         result.map(|mut d| {d.host=host.clone(); if d.path!=*path {d.verified=false;d.reason="Source identity differs from the reported path; verification unavailable".into();} d})
@@ -771,7 +786,7 @@ impl Hub {
                     crate::artifacts::ArtifactReference::ExecutionFile { .. } => None,
                     _ => None,
                 };
-                let prepared = match self.prepare_artifact(reference, group).await {
+                let prepared = match on_heap(|| self.prepare_artifact(reference, group)).await {
                     Ok(prepared) => prepared,
                     Err(e) => return err(e),
                 };
@@ -833,7 +848,7 @@ impl Hub {
                 if !self.github_press_allowed() {
                     return self.artifact_response();
                 }
-                match self.refresh_github().await {
+                match on_heap(|| self.refresh_github()).await {
                     Ok(()) => self.artifact_response(),
                     Err(e) => err(e),
                 }
@@ -895,8 +910,10 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Outcomes { since_ms, until_ms } => {
-                let summary = self.summarize_ledger(move |events, skipped, exists| {
-                    crate::outcomes::summarize(events, skipped, exists, since_ms, until_ms)
+                let summary = on_heap(|| {
+                    self.summarize_ledger(move |events, skipped, exists| {
+                        crate::outcomes::summarize(events, skipped, exists, since_ms, until_ms)
+                    })
                 });
                 match summary.await {
                     Ok(outcomes) => Response::Outcomes { ok: true, outcomes },
@@ -904,8 +921,10 @@ impl Hub {
                 }
             }
             Request::MapGates { map_id } => {
-                let summary = self.summarize_ledger(move |events, skipped, exists| {
-                    crate::ticket_gates::summarize(events, skipped, exists, &map_id)
+                let summary = on_heap(|| {
+                    self.summarize_ledger(move |events, skipped, exists| {
+                        crate::ticket_gates::summarize(events, skipped, exists, &map_id)
+                    })
                 });
                 match summary.await {
                     Ok(gates) => Response::MapGates { ok: true, gates },
@@ -982,7 +1001,7 @@ impl Hub {
                     crate::workflow::resolve_settings(&store.data, &workstream_id, &options)
                 };
                 match preview {
-                    Ok(preview) => match self.verify_workflow_host(&preview).await {
+                    Ok(preview) => match on_heap(|| self.verify_workflow_host(&preview)).await {
                         Ok(()) => Response::Preview { ok: true, preview },
                         Err(e) => err(e),
                     },
@@ -1029,15 +1048,15 @@ impl Hub {
                 );
                 match settings {
                     Ok(settings) if settings == *expected => {
-                        if let Err(e) = self.verify_workflow_host(&settings).await {
+                        if let Err(e) = on_heap(|| self.verify_workflow_host(&settings)).await {
                             return err(e);
                         }
                         let cwd = settings.cwd.clone();
                         let cli = settings.cli.clone();
                         let host = settings.host.clone();
                         let agent_kind = settings.agent_kind;
-                        match self
-                            .launch_configured(
+                        match on_heap(|| {
+                            self.launch_configured(
                                 &workstream_id,
                                 LaunchSelection {
                                     cwd: &cwd,
@@ -1048,7 +1067,8 @@ impl Hub {
                                 Some(settings),
                                 Some((&request_id, &options)),
                             )
-                            .await
+                        })
+                        .await
                         {
                             Ok(run) => Response::Run { ok: true, run },
                             Err(e) => err(e),
@@ -1207,7 +1227,7 @@ impl Hub {
                 run_id,
                 request_id,
                 allow,
-            } => match self.decide_trust(&run_id, &request_id, allow).await {
+            } => match on_heap(|| self.decide_trust(&run_id, &request_id, allow)).await {
                 Ok(run) => Response::RunView { ok: true, run },
                 Err(e) => err(e),
             },
@@ -1238,12 +1258,12 @@ impl Hub {
                 let cwd = launch.cwd.clone();
                 let agent_kind = launch.agent_kind;
                 if host != LOCAL_HOST {
-                    if let Err(error) = self.preflight_remote_direct(host, &cwd).await {
+                    if let Err(error) = on_heap(|| self.preflight_remote_direct(host, &cwd)).await {
                         return err(error);
                     }
                 }
-                match self
-                    .launch_configured(
+                match on_heap(|| {
+                    self.launch_configured(
                         &workstream_id,
                         LaunchSelection {
                             cwd: &cwd,
@@ -1254,7 +1274,8 @@ impl Hub {
                         Some(launch),
                         None,
                     )
-                    .await
+                })
+                .await
                 {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),
@@ -1265,7 +1286,7 @@ impl Hub {
                 settings: self.settings_view(),
             },
             Request::SaveSettings { revision, config } => {
-                match self.save_settings(revision, config).await {
+                match on_heap(|| self.save_settings(revision, config)).await {
                     Ok(settings) => Response::Settings { ok: true, settings },
                     Err(error) => err(error),
                 }
@@ -1292,7 +1313,7 @@ impl Hub {
             Request::RebindHost { host_id, spoke_id } => {
                 let link = self.remotes.lock().unwrap().get(&host_id).cloned();
                 match link {
-                    Some(l) => match l.rebind(&spoke_id).await {
+                    Some(l) => match on_heap(|| l.rebind(&spoke_id)).await {
                         Ok(()) => Response::Hosts {
                             ok: true,
                             hosts: self.host_views(),
@@ -1302,17 +1323,19 @@ impl Hub {
                     None => err(anyhow::anyhow!("unknown host {host_id}")),
                 }
             }
-            Request::PreviewDeletion { target } => match self.preview_deletion(&target).await {
-                Ok(deletion_preview) => Response::DeletionPreview {
-                    ok: true,
-                    deletion_preview,
-                },
-                Err(e) => self.deletion_error(e, &target),
-            },
+            Request::PreviewDeletion { target } => {
+                match on_heap(|| self.preview_deletion(&target)).await {
+                    Ok(deletion_preview) => Response::DeletionPreview {
+                        ok: true,
+                        deletion_preview,
+                    },
+                    Err(e) => self.deletion_error(e, &target),
+                }
+            }
             Request::DeleteRecords {
                 expected,
                 confirmation,
-            } => match self.delete_records(&expected, &confirmation).await {
+            } => match on_heap(|| self.delete_records(&expected, &confirmation)).await {
                 Ok(()) => Response::Done { ok: true },
                 Err(e) => self.deletion_error(e, &expected.target),
             },
@@ -1320,8 +1343,7 @@ impl Hub {
                 scope,
                 archived,
                 acknowledged,
-            } => match self
-                .set_scope_archived_with(&scope, archived, &acknowledged)
+            } => match on_heap(|| self.set_scope_archived_with(&scope, archived, &acknowledged))
                 .await
             {
                 Ok(archive::ScopeOutcome::Done) => Response::Done { ok: true },
@@ -1351,31 +1373,27 @@ impl Hub {
                 run_id,
                 request_id,
                 expected,
-            } => match self
-                .confirm_control_running(&run_id, &request_id, expected)
+            } => match on_heap(|| self.confirm_control_running(&run_id, &request_id, expected))
                 .await
             {
                 Ok(controls) => Response::RunControls { ok: true, controls },
                 Err(e) => err(e),
             },
-            Request::RunControls { run_id } => match self.run_controls(&run_id).await {
+            Request::RunControls { run_id } => match on_heap(|| self.run_controls(&run_id)).await {
                 Ok(controls) => Response::RunControls { ok: true, controls },
                 Err(e) => err(e),
             },
             Request::KeepAutoCloseOpen {
                 run_id,
                 expected_started_ms,
-            } => match self
-                .keep_auto_close_open(&run_id, expected_started_ms)
-                .await
-            {
+            } => match on_heap(|| self.keep_auto_close_open(&run_id, expected_started_ms)).await {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
             Request::CloseAutoCloseNow {
                 run_id,
                 expected_started_ms,
-            } => match self.auto_close_execute(&run_id, expected_started_ms).await {
+            } => match on_heap(|| self.auto_close_execute(&run_id, expected_started_ms)).await {
                 Ok(run) => Response::Run { ok: true, run },
                 Err(e) => err(e),
             },
@@ -1384,17 +1402,14 @@ impl Hub {
                 request_id,
                 action,
                 expected,
-            } => match self
-                .control_run(&run_id, &request_id, action, expected)
-                .await
-            {
+            } => match on_heap(|| self.control_run(&run_id, &request_id, action, expected)).await {
                 Ok(controls) => Response::RunControls { ok: true, controls },
                 Err(e) => err(e),
             },
             Request::ArchiveRun {
                 run_id,
                 acknowledged,
-            } => match self.archive_run(&run_id, &acknowledged).await {
+            } => match on_heap(|| self.archive_run(&run_id, &acknowledged)).await {
                 Ok(archive::ArchiveOutcome::Archived(run)) => Response::Run {
                     ok: true,
                     run: *run,
@@ -1428,12 +1443,12 @@ impl Hub {
                 }
             }
             Request::PreviewArchiveRuns { run_ids } => {
-                match self.preview_archive_runs(&run_ids).await {
+                match on_heap(|| self.preview_archive_runs(&run_ids)).await {
                     Ok(runs) => Response::ArchivePreview { ok: true, runs },
                     Err(e) => err(e),
                 }
             }
-            Request::ArchiveRuns { runs } => match self.archive_runs(&runs).await {
+            Request::ArchiveRuns { runs } => match on_heap(|| self.archive_runs(&runs)).await {
                 Ok(results) => Response::ArchiveResults { ok: true, results },
                 Err(e) => err(e),
             },
@@ -1562,9 +1577,11 @@ impl Hub {
                         for run in runs {
                             let host = run.host.clone();
                             if !snapshots.contains_key(&host) {
-                                snapshots.insert(host.clone(), self.host_panes(&host).await);
+                                snapshots
+                                    .insert(host.clone(), on_heap(|| self.host_panes(&host)).await);
                             }
-                            summaries.push(self.view(run, &snapshots[&host]).await.into());
+                            summaries
+                                .push(on_heap(|| self.view(run, &snapshots[&host])).await.into());
                         }
                         Response::RunSummariesV1 {
                             ok: true,
@@ -1578,23 +1595,23 @@ impl Hub {
             }
             Request::RunSummaryV1 { run_id } => match self.recorded_run(&run_id) {
                 Ok(run) => {
-                    let panes = self.host_panes(&run.host).await;
+                    let panes = on_heap(|| self.host_panes(&run.host)).await;
                     Response::RunSummaryV1 {
                         ok: true,
                         version: 1,
-                        run: self.view(run, &panes).await.into(),
+                        run: on_heap(|| self.view(run, &panes)).await.into(),
                     }
                 }
                 Err(e) => err(e),
             },
             Request::RunDetailV1 { run_id } => match self.recorded_run(&run_id) {
                 Ok(mut run) => {
-                    let mut panes = self.host_panes(&run.host).await;
+                    let mut panes = on_heap(|| self.host_panes(&run.host)).await;
                     // Reread here so the send control below can judge the panes the view does.
-                    if let Some(reread) = self.reread_if_rebound(&mut run).await {
+                    if let Some(reread) = on_heap(|| self.reread_if_rebound(&mut run)).await {
                         panes = reread;
                     }
-                    let mut view = self.view(run, &panes).await;
+                    let mut view = on_heap(|| self.view(run, &panes)).await;
                     view.owner_prompts = self.store.lock().unwrap().deliveries_for(&run_id);
                     view.send_control = Some(Box::new(self.prompt_gate(&view.run, &panes)));
                     Response::RunView {
@@ -1604,7 +1621,8 @@ impl Hub {
                 }
                 Err(e) => err(e),
             },
-            Request::OwnerPrompts { run_id } => match self.owner_prompts(&run_id).await {
+            Request::OwnerPrompts { run_id } => match on_heap(|| self.owner_prompts(&run_id)).await
+            {
                 Ok(response) => response,
                 Err(e) => err(e),
             },
@@ -1612,10 +1630,7 @@ impl Hub {
                 run_id,
                 request_id,
                 content,
-            } => match self
-                .queue_owner_prompt(&run_id, &request_id, &content)
-                .await
-            {
+            } => match on_heap(|| self.queue_owner_prompt(&run_id, &request_id, &content)).await {
                 Ok(response) => response,
                 Err(e) => err(e),
             },
@@ -1630,7 +1645,7 @@ impl Hub {
                         .unwrap()
                         .edit_delivery(&run_id, &request_id, &content);
                 match edited {
-                    Ok(_) => match self.owner_prompts(&run_id).await {
+                    Ok(_) => match on_heap(|| self.owner_prompts(&run_id)).await {
                         Ok(response) => response,
                         Err(e) => err(e),
                     },
@@ -1644,7 +1659,7 @@ impl Hub {
                     .unwrap()
                     .drop_delivery(&run_id, &request_id);
                 match dropped {
-                    Ok(_) => match self.owner_prompts(&run_id).await {
+                    Ok(_) => match on_heap(|| self.owner_prompts(&run_id)).await {
                         Ok(response) => response,
                         Err(e) => err(e),
                     },
@@ -1658,16 +1673,16 @@ impl Hub {
             } => {
                 let kind = agent_kind
                     .unwrap_or_else(|| self.store.lock().unwrap().data.launch_defaults.agent_kind);
-                match self.adopt(&workstream_id, &pane_id, kind).await {
+                match on_heap(|| self.adopt(&workstream_id, &pane_id, kind)).await {
                     Ok(run) => Response::Run { ok: true, run },
                     Err(e) => err(e),
                 }
             }
-            Request::FocusRun { run_id } => match self.focus(&run_id).await {
+            Request::FocusRun { run_id } => match on_heap(|| self.focus(&run_id)).await {
                 Ok(v) => Response::RunView { ok: true, run: v },
                 Err(e) => err(e),
             },
-            Request::ReadScreen { run_id } => match self.read_screen(&run_id).await {
+            Request::ReadScreen { run_id } => match on_heap(|| self.read_screen(&run_id)).await {
                 Ok((screen, identity)) => Response::Screen {
                     ok: true,
                     screen,
@@ -1680,7 +1695,7 @@ impl Hub {
                 identity,
                 text,
                 keys,
-            } => match self.send_pane_input(&run_id, &identity, &text, &keys).await {
+            } => match on_heap(|| self.send_pane_input(&run_id, &identity, &text, &keys)).await {
                 Ok(()) => Response::Done { ok: true },
                 Err(e) => err(e),
             },
@@ -1692,7 +1707,7 @@ impl Hub {
                 ticket_gate,
                 parts,
             } => {
-                self.capture_reporting_session(&run_id).await;
+                on_heap(|| self.capture_reporting_session(&run_id)).await;
                 match self.store.lock().unwrap().report_status_with_gate(
                     &run_id,
                     &message,
@@ -1710,7 +1725,7 @@ impl Hub {
                 text,
                 choices,
             } => {
-                self.capture_reporting_session(&run_id).await;
+                on_heap(|| self.capture_reporting_session(&run_id)).await;
                 match self
                     .store
                     .lock()
@@ -1726,7 +1741,7 @@ impl Hub {
                 request_id,
                 questions,
             } => {
-                self.capture_reporting_session(&run_id).await;
+                on_heap(|| self.capture_reporting_session(&run_id)).await;
                 match self
                     .store
                     .lock()
@@ -1769,9 +1784,10 @@ impl Hub {
                 run_id,
                 question_id,
                 wait_ms,
-            } => match self
-                .wait_answer(&run_id, &question_id, Duration::from_millis(wait_ms))
-                .await
+            } => match on_heap(|| {
+                self.wait_answer(&run_id, &question_id, Duration::from_millis(wait_ms))
+            })
+            .await
             {
                 Ok(question) => Response::Question { ok: true, question },
                 Err(e) => err(e),
@@ -1814,13 +1830,13 @@ impl Hub {
                 }
             }
             Request::DismissQuestion { question_id } => {
-                match self.dismiss_question(&question_id).await {
+                match on_heap(|| self.dismiss_question(&question_id)).await {
                     Ok(question) => Response::Question { ok: true, question },
                     Err(e) => err(e),
                 }
             }
             Request::DismissQuestionBatch { batch_id } => {
-                match self.dismiss_question_batch(&batch_id).await {
+                match on_heap(|| self.dismiss_question_batch(&batch_id)).await {
                     Ok(view) => Response::QuestionBatch { ok: true, view },
                     Err(e) => err(e),
                 }
@@ -1838,7 +1854,7 @@ impl Hub {
                 Err(e) => err(e),
             },
             Request::Panes => {
-                let snapshot = match self.observe_local_host().await {
+                let snapshot = match on_heap(|| self.observe_local_host()).await {
                     Ok(snapshot) => snapshot,
                     Err(e) => return err(e),
                 };

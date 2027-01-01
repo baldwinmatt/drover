@@ -160,6 +160,29 @@ async fn a_launched_bridge_follows_every_clear_of_its_own_run_before_the_poll_se
     assert_eq!(third.replaces, Some(second.id));
 }
 
+/// A debug build's request frames are large. Overflowing here aborts the test
+/// binary, while the default 2 MiB thread still has room to spare.
+#[test]
+fn a_status_report_leaves_a_quarter_of_a_test_threads_stack_free() {
+    std::thread::Builder::new()
+        .name("stack budget".into())
+        .stack_size(1536 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let rig = Rig::new();
+                    rig.clear("second");
+                    rig.report(&rig.run).await;
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_question_asked_before_the_clear_stays_on_its_own_run() {
     let rig = Rig::new();
