@@ -256,7 +256,7 @@
   dialog::backdrop { background: #0008; }
   @media (max-width: 1150px) { .workspace-grid { grid-template-columns: minmax(0,1fr); } .workspace-secondary { border-left: 0; padding-left: 0; } .body { grid-template-columns: 250px minmax(0,1fr); } }
   @media (max-width: 760px) { .workspace-heading .actions { margin: 0; } .workspace-toolbar { flex-wrap: wrap; } #detail { padding: 14px; } .compact-run { display: flex; flex-wrap: wrap; } .compact-run .run-report { flex-basis: 100%; } .map-tree { margin-left: 12px; } }
-  [data-source-pending] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  [data-source-pending] pre, [data-source-confirmation] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   @media (max-width: 760px) {
     /* The document scrolls, so iOS can bring a field and its button out from behind the keyboard. */
     html, body { height: auto; } body { min-height: 100%; }
