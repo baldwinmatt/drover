@@ -526,14 +526,6 @@ impl GitHub {
         path: &str,
     ) -> Result<(reqwest::Response, Option<Value>)> {
         let scope = self.credential_scope(repository);
-        let now = now_ms() / 1000;
-        {
-            let mut session = self.session.lock().unwrap();
-            session.limited.retain(|_, until| *until > now);
-            if let Some(until) = session.limited.get(&scope) {
-                return Err(rate_limit_error(*until));
-            }
-        }
         let mut request = self
             .client
             .get(format!("{}{}", self.base, path))
@@ -553,6 +545,29 @@ impl GitHub {
         }
         if let Some(token) = self.tokens.get(repository.split('/').next().unwrap_or("")) {
             request = request.bearer_auth(token);
+        }
+        let response = self.send(&scope, request).await?;
+        if response.status().is_redirection()
+            && response.status() != reqwest::StatusCode::NOT_MODIFIED
+        {
+            return Err(anyhow::Error::new(HealthCode::Moved));
+        }
+        Ok((response, cached.map(|(_, value)| value)))
+    }
+    /// Sends unless `scope` is suspended for a rate limit, and suspends it when
+    /// the reply reports one.
+    async fn send(
+        &self,
+        scope: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let now = now_ms() / 1000;
+        {
+            let mut session = self.session.lock().unwrap();
+            session.limited.retain(|_, until| *until > now);
+            if let Some(until) = session.limited.get(scope) {
+                return Err(rate_limit_error(*until));
+            }
         }
         let mut response = request.send().await.map_err(|e| {
             anyhow::Error::new(if e.is_timeout() {
@@ -623,7 +638,7 @@ impl GitHub {
                 })))
                 .max(now + 1);
             let mut session = self.session.lock().unwrap();
-            let limited_until = session.limited.entry(scope).or_default();
+            let limited_until = session.limited.entry(scope.to_owned()).or_default();
             *limited_until = until.max(*limited_until);
             // A conditional 304 still has its cached body to serve.
             if !response.status().is_success()
@@ -632,12 +647,7 @@ impl GitHub {
                 return Err(rate_limit_error(until));
             }
         }
-        if response.status().is_redirection()
-            && response.status() != reqwest::StatusCode::NOT_MODIFIED
-        {
-            return Err(anyhow::Error::new(HealthCode::Moved));
-        }
-        Ok((response, cached.map(|(_, value)| value)))
+        Ok(response)
     }
     async fn json(&self, repository: &str, path: &str) -> Result<Option<Value>> {
         let key = (self.credential_scope(repository), path.to_owned());
@@ -749,17 +759,6 @@ impl GitHub {
         let mut threads = vec![];
         let mut after = Value::Null;
         for _ in 0..20 {
-            let now = now_ms() / 1000;
-            if self
-                .session
-                .lock()
-                .unwrap()
-                .limited
-                .get(&scope)
-                .is_some_and(|until| *until > now)
-            {
-                return Err(rate_limit_error(0));
-            }
             let mut request = self
                 .client
                 .post(format!("{}/graphql", self.base))
@@ -771,35 +770,9 @@ impl GitHub {
             if let Some(token) = self.tokens.get(owner) {
                 request = request.bearer_auth(token);
             }
-            let response = request.send().await.context(HealthCode::Transport)?;
-            let status = response.status();
-            let header = |name: &str| {
-                response
-                    .headers()
-                    .get(name)
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-            };
-            let retry = header("retry-after");
-            let reset =
-                header("x-ratelimit-reset").filter(|_| header("x-ratelimit-remaining") == Some(0));
-            let text = response.text().await.context(HealthCode::Transport)?;
-            // A 403 may also be a permissions refusal, which must not suspend
-            // the owner's other repositories.
-            let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || reset.is_some()
-                || (status == reqwest::StatusCode::FORBIDDEN
-                    && (retry.is_some() || text.to_ascii_lowercase().contains("rate limit")));
-            if limited {
-                let until = reset.unwrap_or(0).max(now + retry.unwrap_or(60));
-                self.session
-                    .lock()
-                    .unwrap()
-                    .limited
-                    .insert(scope.clone(), until);
-            }
-            anyhow::ensure!(status.is_success(), HealthCode::Unexpected);
-            let body: Value = serde_json::from_str(&text).context(HealthCode::Unexpected)?;
+            let response = self.send(&scope, request).await?;
+            anyhow::ensure!(response.status().is_success(), HealthCode::Unexpected);
+            let body: Value = response.json().await.context(HealthCode::Unexpected)?;
             let page = &body["data"]["repository"]["pullRequest"]["reviewThreads"];
             let nodes = page["nodes"].as_array().context(HealthCode::Unexpected)?;
             threads.extend(
@@ -1006,23 +979,26 @@ impl GitHub {
         let mut cut_short = false;
         for watch in &data.artifact_data.watches {
             let path = format!("/repos/{}/pulls?state=open", watch.repository);
-            let listing =
-                tokio::time::timeout_at(deadline, self.pages(&watch.repository, &path)).await;
+            let wants_commented =
+                watch.counts_for_needs_you && self.reads_threads(&watch.repository);
+            let (listing, commented) = tokio::join!(
+                tokio::time::timeout_at(deadline, self.pages(&watch.repository, &path)),
+                async {
+                    if !wants_commented {
+                        return BTreeSet::new();
+                    }
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.commented_pulls(&watch.repository, &watch.owner_login),
+                    )
+                    .await
+                    .unwrap_or_default()
+                }
+            );
             cut_short |= listing.is_err();
             match listing.unwrap_or_else(|_| Err(anyhow::Error::new(HealthCode::Timeout))) {
                 Ok(pulls) => {
                     let mut seen = BTreeSet::new();
-                    let commented =
-                        if watch.counts_for_needs_you && self.reads_threads(&watch.repository) {
-                            tokio::time::timeout_at(
-                                deadline,
-                                self.commented_pulls(&watch.repository, &watch.owner_login),
-                            )
-                            .await
-                            .unwrap_or_default()
-                        } else {
-                            BTreeSet::new()
-                        };
                     for pull in pulls {
                         let Some(number) = pull["number"].as_u64() else {
                             continue;
@@ -1384,6 +1360,17 @@ fn target_is_current(data: &StateData, repository: &str, target: &ProjectTarget)
     }
 }
 impl Store {
+    /// How often this kind has been raised, to key the next occurrence.
+    fn occurrences(&self, artifact_id: &str, project_id: &str, kind: &str) -> usize {
+        self.data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| {
+                a.artifact_id == artifact_id && a.project_id == project_id && a.kind == kind
+            })
+            .count()
+    }
     pub fn watch_repository(
         &mut self,
         project_id: &str,
@@ -1496,26 +1483,17 @@ failing_since_ms: None,
         let cut_short = sync.cut_short;
         self.artifact_transaction(|s| {
             for (identity, check) in sync.watches {
-                let unavailable = sync.pulls.iter().any(|update| {
-                    update
-                        .observation
-                        .as_ref()
-                        .is_ok_and(|o| !o.checks_readable())
-                        && update
-                            .projects
-                            .iter()
-                            .any(|t| t.watch_id.as_deref() == Some(identity.id.as_str()))
-                });
-                let threads_unavailable = sync.pulls.iter().any(|update| {
-                    update
-                        .observation
-                        .as_ref()
-                        .is_ok_and(|o| o.threads_unavailable)
-                        && update
-                            .projects
-                            .iter()
-                            .any(|t| t.watch_id.as_deref() == Some(identity.id.as_str()))
-                });
+                let any_pull = |matches: fn(&PullObservation) -> bool| {
+                    sync.pulls.iter().any(|update| {
+                        update.observation.as_ref().is_ok_and(matches)
+                            && update
+                                .projects
+                                .iter()
+                                .any(|t| t.watch_id.as_deref() == Some(identity.id.as_str()))
+                    })
+                };
+                let unavailable = any_pull(|o| !o.checks_readable());
+                let threads_unavailable = any_pull(|o| o.threads_unavailable);
                 if let Some(w) = s
                     .data
                     .artifact_data
@@ -1665,17 +1643,7 @@ failing_since_ms: None,
                                     && a.provider_watch_id == watch_id
                             }))
                     {
-                        let occurrence = s
-                            .data
-                            .artifact_data
-                            .attention
-                            .iter()
-                            .filter(|a| {
-                                a.artifact_id == id
-                                    && a.kind == "review_requested"
-                                    && a.project_id == project
-                            })
-                            .count();
+                        let occurrence = s.occurrences(&id, &project, "review_requested");
                         s.attend(
                             &id,
                             &project,
@@ -1722,17 +1690,7 @@ failing_since_ms: None,
                         }
                     }
                     if waiting && !listed {
-                        let occurrence = s
-                            .data
-                            .artifact_data
-                            .attention
-                            .iter()
-                            .filter(|a| {
-                                a.artifact_id == id
-                                    && a.kind == "reply_awaited"
-                                    && a.project_id == project
-                            })
-                            .count();
+                        let occurrence = s.occurrences(&id, &project, "reply_awaited");
                         s.attend(
                             &id,
                             &project,
@@ -1788,17 +1746,7 @@ failing_since_ms: None,
                     };
                     if current.state == "open" && current.author.eq_ignore_ascii_case(&owner) {
                         for check in failures {
-                            let occurrence = s
-                                .data
-                                .artifact_data
-                                .attention
-                                .iter()
-                                .filter(|a| {
-                                    a.artifact_id == id
-                                        && a.kind == "required_check"
-                                        && a.project_id == project
-                                })
-                                .count();
+                            let occurrence = s.occurrences(&id, &project, "required_check");
                             s.attend(
                                 &id,
                                 &project,
