@@ -162,6 +162,7 @@ mod tests {
                     observable_required_checks: BTreeSet::new(),
                     check_baseline: crate::github::CheckBaseline::default(),
                     open_threads: None,
+                    threads_unavailable: false,
                 }),
                 projects: vec![ProjectTarget {
                     project_id: project.into(),

@@ -47,6 +47,9 @@ pub struct RepositoryWatch {
     /// Whether review requests and awaiting threads here reach Needs you.
     #[serde(default = "counts_by_default")]
     pub counts_for_needs_you: bool,
+    /// Review threads could not be read for at least one observed pull request.
+    #[serde(default)]
+    pub threads_unavailable: bool,
 }
 fn counts_by_default() -> bool {
     true
@@ -316,6 +319,9 @@ pub struct PullObservation {
     /// Unresolved review threads; `None` when they have never been read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_threads: Option<Vec<ReviewThread>>,
+    /// The last attempt to read the threads failed.
+    #[serde(default)]
+    pub threads_unavailable: bool,
 }
 /// An unresolved review thread, reduced to who has spoken in it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,7 +378,7 @@ pub const SYNC_BUDGET: Duration = Duration::from_secs(20);
 /// request that misses counts against the rate limit.
 const CACHED_BODIES: usize = 512;
 const OFFICIAL_API: &str = "https://api.github.com";
-const THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved comments(first:100){nodes{author{login}}}latest:comments(last:1){nodes{id author{login}}}}}}}}";
+const THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved comments(last:100){nodes{id state author{login}}}}}}}}";
 
 pub struct SyncResult {
     /// The deadline left some watches or pull requests unread.
@@ -766,29 +772,34 @@ impl GitHub {
                 request = request.bearer_auth(token);
             }
             let response = request.send().await.context(HealthCode::Transport)?;
-            let exhausted = response
-                .headers()
-                .get("x-ratelimit-remaining")
-                .is_some_and(|v| v == "0");
             let status = response.status();
-            if status == reqwest::StatusCode::FORBIDDEN
-                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || exhausted
-            {
-                let reset = response
+            let header = |name: &str| {
+                response
                     .headers()
-                    .get("x-ratelimit-reset")
+                    .get(name)
                     .and_then(|h| h.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+            };
+            let retry = header("retry-after");
+            let reset =
+                header("x-ratelimit-reset").filter(|_| header("x-ratelimit-remaining") == Some(0));
+            let text = response.text().await.context(HealthCode::Transport)?;
+            // A 403 may also be a permissions refusal, which must not suspend
+            // the owner's other repositories.
+            let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || reset.is_some()
+                || (status == reqwest::StatusCode::FORBIDDEN
+                    && (retry.is_some() || text.to_ascii_lowercase().contains("rate limit")));
+            if limited {
+                let until = reset.unwrap_or(0).max(now + retry.unwrap_or(60));
                 self.session
                     .lock()
                     .unwrap()
                     .limited
-                    .insert(scope.clone(), reset.max(now + 60));
+                    .insert(scope.clone(), until);
             }
             anyhow::ensure!(status.is_success(), HealthCode::Unexpected);
-            let body: Value = response.json().await.context(HealthCode::Unexpected)?;
+            let body: Value = serde_json::from_str(&text).context(HealthCode::Unexpected)?;
             let page = &body["data"]["repository"]["pullRequest"]["reviewThreads"];
             let nodes = page["nodes"].as_array().context(HealthCode::Unexpected)?;
             threads.extend(
@@ -949,11 +960,15 @@ impl GitHub {
         }
         .to_string();
         let closed_ms = pr["closed_at"].as_str().and_then(utc_ms);
-        let open_threads = if wants_threads && state == "open" && self.reads_threads(repository) {
-            self.open_threads(repository, number).await.ok()
-        } else {
-            None
-        };
+        let (open_threads, threads_unavailable) =
+            if wants_threads && state == "open" && self.reads_threads(repository) {
+                match self.open_threads(repository, number).await {
+                    Ok(threads) => (Some(threads), false),
+                    Err(_) => (None, true),
+                }
+            } else {
+                (None, false)
+            };
         Ok((
             provider_title(pr["title"].as_str().unwrap_or("Pull request")),
             PullObservation {
@@ -976,6 +991,7 @@ impl GitHub {
                 },
                 check_baseline: CheckBaseline::default(),
                 open_threads,
+                threads_unavailable,
             },
         ))
     }
@@ -1143,12 +1159,9 @@ impl GitHub {
             let free = CONCURRENT_PULLS - fetches.len();
             for ((repository, number), projects) in queue.by_ref().take(free) {
                 let client = self.clone();
-                let wants_threads = projects.iter().any(|t| {
-                    data.artifact_data
-                        .watches
-                        .iter()
-                        .any(|w| t.watch_id.as_ref() == Some(&w.id) && w.counts_for_needs_you)
-                });
+                let wants_threads = projects
+                    .iter()
+                    .any(|t| t.watch_id.is_some() && counts(data, t.watch_id.as_ref()));
                 fetches.spawn(async move {
                     let (title, observation) =
                         match client.pull(&repository, number, wants_threads).await {
@@ -1186,20 +1199,22 @@ impl GitHub {
     }
 }
 fn review_thread(node: &Value) -> Option<ReviewThread> {
+    // The viewer's own unsubmitted draft comments are listed too; nobody else sees them.
+    let comments: Vec<_> = node["comments"]["nodes"]
+        .as_array()?
+        .iter()
+        .filter(|c| c["state"] != "PENDING")
+        .collect();
     let login = |comment: &Value| {
         comment["author"]["login"]
             .as_str()
             .map(str::to_ascii_lowercase)
     };
-    let latest = node["latest"]["nodes"].get(0)?;
+    let latest = comments.last()?;
     Some(ReviewThread {
         latest_comment: latest["id"].as_str()?.to_owned(),
         latest_author: login(latest).unwrap_or_default(),
-        participants: node["comments"]["nodes"]
-            .as_array()?
-            .iter()
-            .filter_map(login)
-            .collect(),
+        participants: comments.iter().copied().filter_map(login).collect(),
     })
 }
 fn required_checks(
@@ -1347,6 +1362,15 @@ fn evaluate_available_checks(
     }
     result
 }
+/// Whether the watch behind a target lets its rows into Needs you. A target with no
+/// watch has no switch to turn off.
+fn counts(data: &StateData, watch_id: Option<&String>) -> bool {
+    !data
+        .artifact_data
+        .watches
+        .iter()
+        .any(|w| watch_id == Some(&w.id) && !w.counts_for_needs_you)
+}
 fn target_is_current(data: &StateData, repository: &str, target: &ProjectTarget) -> bool {
     let watch = data
         .artifact_data
@@ -1387,6 +1411,14 @@ impl Store {
             for item in &mut s.data.artifact_data.attention {
                 if item.project_id==project_id && affected.contains(&item.artifact_id) && matches!(item.kind.as_str(),"review_requested"|"reply_awaited"|"changes_requested"|"required_check") {item.active=false;}
             }
+            // Changing the login must not turn an owner's off switch back on.
+            let counted = s
+                .data
+                .artifact_data
+                .watches
+                .iter()
+                .find(|w| w.project_id == project_id && w.repository == repo)
+                .is_none_or(|w| w.counts_for_needs_you);
             s.data
                 .artifact_data
                 .watches
@@ -1408,7 +1440,8 @@ impl Store {
 failing_since_ms: None,
                     credential_configured: false,
                     checks_unavailable: false,
-                    counts_for_needs_you: true,
+                    counts_for_needs_you: counted,
+                    threads_unavailable: false,
                 });
             }
             Ok(())
@@ -1473,6 +1506,16 @@ failing_since_ms: None,
                             .iter()
                             .any(|t| t.watch_id.as_deref() == Some(identity.id.as_str()))
                 });
+                let threads_unavailable = sync.pulls.iter().any(|update| {
+                    update
+                        .observation
+                        .as_ref()
+                        .is_ok_and(|o| o.threads_unavailable)
+                        && update
+                            .projects
+                            .iter()
+                            .any(|t| t.watch_id.as_deref() == Some(identity.id.as_str()))
+                });
                 if let Some(w) = s
                     .data
                     .artifact_data
@@ -1485,6 +1528,8 @@ failing_since_ms: None,
                         w.last_success_ms = Some(now_ms());
                         // A partial sync cannot show that checks became readable.
                         w.checks_unavailable = unavailable || (cut_short && w.checks_unavailable);
+                        w.threads_unavailable =
+                            threads_unavailable || (cut_short && w.threads_unavailable);
                     }
                     w.apply_check(&check);
                 }
@@ -1604,12 +1649,7 @@ failing_since_ms: None,
                         s.attach_record(&id, AttachmentScope::Project(project.clone()), "github")?;
                     }
                     let scope = None;
-                    let counted = !s
-                        .data
-                        .artifact_data
-                        .watches
-                        .iter()
-                        .any(|w| watch_id.as_ref() == Some(&w.id) && !w.counts_for_needs_you);
+                    let counted = counts(&s.data, watch_id.as_ref());
                     let review_was = old
                         .as_ref()
                         .is_some_and(|o| o.requested_reviewers.contains(&owner));
@@ -1656,7 +1696,7 @@ failing_since_ms: None,
                         }
                     }
                     let awaiting = current.awaiting_reply(&owner);
-                    let replied = old
+                    let has_new_reply = old
                         .as_ref()
                         .is_none_or(|o| !awaiting.is_subset(&o.awaiting_reply(&owner)));
                     let waiting = counted
@@ -1671,8 +1711,13 @@ failing_since_ms: None,
                             && item.provider_watch_id == watch_id
                             && item.active
                         {
-                            // An acknowledged row comes back for a newer reply.
-                            item.active = waiting && !(replied && item.acknowledged_ms.is_some());
+                            // A row acknowledged from the panel or the queue comes
+                            // back for a newer reply.
+                            let acked = item.acknowledged_ms.is_some()
+                                || s.data
+                                    .queue_acks
+                                    .contains_key(&format!("artifact-attention:{}", item.id));
+                            item.active = waiting && !(has_new_reply && acked);
                             listed = item.active;
                         }
                     }
@@ -2016,6 +2061,7 @@ mod tests {
                 .collect(),
             check_baseline: CheckBaseline::default(),
             open_threads: None,
+            threads_unavailable: false,
         }
     }
     fn apply(s: &mut Store, project: &str, observation: Result<PullObservation, String>) {
@@ -2079,6 +2125,14 @@ mod tests {
         };
         assert_ne!(again.id, first);
         assert!(again.acknowledged_ms.is_none());
+        let queued = format!("artifact-attention:{}", again.id);
+        s.data.queue_acks.insert(queued.clone(), again.created_ms);
+        apply(&mut s, &p, Ok(threads(&[("c5", "reviewer")])));
+        assert_ne!(
+            format!("artifact-attention:{}", active_replies(&s)[0].id),
+            queued,
+            "a newer reply returns after an Ack in the queue"
+        );
         apply(&mut s, &p, Ok(threads(&[("c4", "owner")])));
         assert!(active_replies(&s).is_empty());
     }
@@ -2101,8 +2155,9 @@ mod tests {
     async fn a_reviewed_pull_request_is_found_by_the_owners_comment_and_its_threads_read() {
         use axum::{http::Uri, Json, Router};
         async fn fixture(uri: Uri) -> Json<Value> {
-            let comment =
-                |id: &str, login: &str| serde_json::json!({"id":id,"author":{"login":login}});
+            let draft =
+                || serde_json::json!({"id":"z","state":"PENDING","author":{"login":"owner"}});
+            let comment = |id: &str, login: &str| serde_json::json!({"id":id,"state":"SUBMITTED","author":{"login":login}});
             Json(match uri.path() {
                 "/repos/example/repo/pulls" => serde_json::json!([{"number":1}]),
                 "/repos/example/repo/pulls/comments" => serde_json::json!([{
@@ -2116,9 +2171,9 @@ mod tests {
                     serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
                         "pageInfo":{"hasNextPage":false},
                         "nodes":[
-                            {"isResolved":false,"comments":{"nodes":[comment("a","Owner"),comment("b","Author")]},"latest":{"nodes":[comment("b","Author")]}},
-                            {"isResolved":true,"comments":{"nodes":[comment("c","owner")]},"latest":{"nodes":[comment("d","author")]}},
-                            {"isResolved":false,"comments":{"nodes":[comment("e","someone")]},"latest":{"nodes":[comment("e","someone")]}},
+                            {"isResolved":false,"comments":{"nodes":[comment("a","Owner"),comment("b","Author"),draft()]}},
+                            {"isResolved":true,"comments":{"nodes":[comment("c","owner"),comment("d","author")]}},
+                            {"isResolved":false,"comments":{"nodes":[comment("e","someone")]}},
                         ]
                     }}}}})
                 }
@@ -3084,6 +3139,7 @@ mod tests {
             credential_configured: false,
             checks_unavailable: false,
             counts_for_needs_you: true,
+            threads_unavailable: false,
         }
     }
 

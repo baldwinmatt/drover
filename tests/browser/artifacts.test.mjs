@@ -23,7 +23,7 @@ const fixture=http.createServer((req,res)=>{
  requests.push(`${req.method} ${req.url}`);res.setHeader('Content-Type','application/json');
  if(unavailable){res.writeHead(503);res.end('{}');return;}
  const path=new URL(req.url,'http://fixture').pathname;let value;
- if(path==='/graphql'){const comment=(id,login)=>({id,author:{login}});res.end(JSON.stringify({data:{repository:{pullRequest:{reviewThreads:{pageInfo:{hasNextPage:false},nodes:threadAuthor?[{isResolved:false,comments:{nodes:[comment('c1',threadAuthor)]},latest:{nodes:[comment('c1',threadAuthor)]}}]:[]}}}}}));return;}
+ if(path==='/graphql'){const comment=(id,login)=>({id,state:'SUBMITTED',author:{login}});res.end(JSON.stringify({data:{repository:{pullRequest:{reviewThreads:{pageInfo:{hasNextPage:false},nodes:threadAuthor?[{isResolved:false,comments:{nodes:[comment('c1',threadAuthor)]}}]:[]}}}}}));return;}
  if(path==='/repos/example/repo/pulls') value=[pull(1),pull(2),pull(3)];
  else if(/^\/repos\/example\/repo\/pulls\/\d+$/.test(path)) value=pull(Number(path.split('/').at(-1)));
  else if(path.endsWith('/reviews')) value=[...(stage?[{id:11,state:'CHANGES_REQUESTED',submitted_at:'2026-12-01T00:00:00Z'}]:[]),...(stage===4?[{id:12,state:'APPROVED',submitted_at:'2026-12-01T01:00:00Z'}]:[])];
