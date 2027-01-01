@@ -522,3 +522,119 @@ async fn cancelled_pane_observer_leaves_waiters_a_fresh_snapshot() {
     ));
     earlier.await.unwrap();
 }
+
+#[tokio::test]
+async fn every_report_in_one_spoke_sync_page_gets_its_own_ledger_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = hub(dir.path());
+    let run = {
+        let mut store = hub.store.lock().unwrap();
+        store.upsert_host("linux", "linux").unwrap();
+        let project = store.create_project("P").unwrap();
+        let workstream = store.create_workstream(&project.id, "W").unwrap();
+        let run = store
+            .create_run_on("linux", &workstream.id, "claude", "/tmp", "demo")
+            .unwrap();
+        let target = Some(crate::herdr::HerdrTarget::tui("demo"));
+        store
+            .update_run(&run.id, |r| {
+                r.spoke_id = Some("spoke".into());
+                r.herdr_target = target.clone();
+            })
+            .unwrap();
+        store.data.hosts[0].herdr_target = target;
+        store.save().unwrap();
+        run.id
+    };
+    let reports = [
+        ("doing A", None),
+        ("waiting", Some("needs a token")),
+        ("doing C", None),
+    ];
+    let now = crate::state::now_ms();
+    let events: Vec<_> = reports
+        .iter()
+        .zip(1..)
+        .map(|((message, blocked), sequence)| {
+            serde_json::json!({
+                "sequence": sequence,
+                "id": format!("event-{sequence}"),
+                "run_id": run,
+                "emitted_ms": now + sequence,
+                "payload": {
+                    "kind": "status",
+                    "message": message,
+                    "completed": false,
+                    "parts": {"doing": message, "blocked": blocked},
+                },
+            })
+        })
+        .collect();
+    let script = dir.path().join("ssh");
+    crate::write_script(
+        &script,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json,sys
+for line in sys.stdin:
+ request=json.loads(line)
+ if request['op']=='hello': data={{'protocol':{protocol},'spoke_id':'spoke','herdr_session':'demo','herdr_target':{{'backend':'tui','session':'demo','socket':None,'machine':None}}}}
+ else: data={{'events':json.loads('''{events}'''),'answer_receipts':[],'next':None}}
+ print(json.dumps({{'ok':True,'data':data}}),flush=True)
+"#,
+            protocol = crate::spoke::PROTOCOL,
+            events = serde_json::to_string(&events).unwrap(),
+        ),
+    );
+    let link = Link::new(
+        crate::host::RemoteConfig {
+            id: "linux".into(),
+            target: "linux".into(),
+            ssh_bin: script.to_str().unwrap().into(),
+            remote_drover: "unused".into(),
+            spoke_socket: None,
+        },
+        Some("spoke".into()),
+        None,
+        Box::new(|_| Ok(())),
+        Box::new(|_| Ok(())),
+    );
+    Arc::get_mut(&mut hub)
+        .unwrap()
+        .remotes
+        .get_mut()
+        .unwrap()
+        .insert("linux".into(), link);
+
+    let worker = tokio::spawn(monitor(hub.clone()));
+    let synced = tokio::time::timeout(Duration::from_secs(30), async {
+        while hub.store.lock().unwrap().data.runs[0]
+            .reported_status
+            .as_deref()
+            != Some("doing C")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    worker.abort();
+    let _ = worker.await;
+    synced.expect("the spoke's page was not applied");
+
+    let recorded: Vec<_> = hub
+        .store
+        .lock()
+        .unwrap()
+        .ledger_events()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "status_reported")
+        .map(|e| {
+            let parts = e.status_parts.expect("every report carried parts");
+            (parts.doing, parts.blocked)
+        })
+        .collect();
+    let sent =
+        reports.map(|(message, blocked)| (Some(message.to_string()), blocked.map(str::to_string)));
+    assert_eq!(recorded, sent);
+}
