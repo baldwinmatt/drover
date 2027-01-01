@@ -2116,6 +2116,21 @@ mod tests {
         );
     }
 
+    /// The owner confirms a build commander on the page's copy of the skill's limits.
+    #[test]
+    fn ui_states_what_a_build_commander_invocation_authorizes() {
+        let skill = include_str!("../.agents/skills/build-commander/SKILL.md");
+        let section = skill
+            .split_once("## What the invocation authorizes")
+            .and_then(|(_, rest)| rest.split_once("\n## "))
+            .expect("the skill lists what it authorizes")
+            .0;
+        for line in section.lines().filter(|line| !line.is_empty()) {
+            let text = line.trim_start_matches("- ").replace('`', "");
+            assert!(index_template().contains(&text), "the page omits: {text}");
+        }
+    }
+
     /// The served page is made of every file under `src/ui/` and nothing else: a
     /// file left out of `INDEX_PARTS`, or text added to the page, changes the sum.
     #[test]

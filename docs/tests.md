@@ -26,6 +26,7 @@ After building Drover and preparing the browser-test dependencies, run:
 
 ```sh
 node tests/browser/map-frontier.test.mjs
+node tests/browser/build-commander.test.mjs
 node tests/browser/planning.test.mjs
 node tests/browser/artifact-map-context.test.mjs
 node tests/browser/map-lifecycle.test.mjs

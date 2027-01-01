@@ -307,5 +307,7 @@
     .tap-area { display: flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; margin: 0; }
     dialog { padding: 16px; }
   }
+  [data-source-confirmation] > p { overflow-wrap: anywhere; }
+  [data-source-confirmation] > details { margin-bottom: 8px; }
   .ticket-launch { border: 0; margin: 4px 0; } .ticket-launch > summary { display: inline-block; padding: 6px 10px; background: var(--accent); color: var(--accent-ink); border-radius: 4px; font-size: 11px; } .artifact-entry > summary .b { font-size: 10px; padding: 4px 6px; flex: none; }
 </style>
