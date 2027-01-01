@@ -4,6 +4,10 @@ use crate::state::test_clock::SteppedClock;
 pub(super) fn hub(dir: &Path) -> Arc<Hub> {
     let mut store = Store::open(dir.join("state.json")).unwrap();
     store.data.local_herdr_target = Some(crate::herdr::HerdrTarget::tui("none"));
+    store.data.hub_cli = Some(crate::build_commander::HubCli {
+        exe: "drover".into(),
+        socket: dir.join("hub.sock"),
+    });
     store.save().unwrap();
     Arc::new(Hub {
         authentication: Default::default(),

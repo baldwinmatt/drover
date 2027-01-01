@@ -51,6 +51,9 @@ enum Cmd {
         ticket: u32,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        /// The hub's socket, when it is not the one in the state directory.
+        #[arg(long)]
+        socket: Option<PathBuf>,
         /// Reconcile an earlier invocation using its printed ID; never starts twice.
         #[arg(long)]
         request_id: Option<String>,
@@ -284,6 +287,7 @@ async fn run() -> Result<()> {
             map,
             ticket,
             state_dir,
+            socket,
             request_id,
         } => {
             let request_id =
@@ -291,10 +295,9 @@ async fn run() -> Result<()> {
             drover::planning::valid_id(&request_id)?;
             // Print before I/O so an uncertain response can be reconciled exactly.
             eprintln!("Wayfinder request ID: {request_id}");
-            let dir =
-                drover::paths::Layout::resolve(state_dir, drover::paths::state_dir_env()).state;
+            let socket = drover::cli_launch::socket(state_dir, socket);
             let reply = daemon::call(
-                &state::socket_path(&dir),
+                &socket,
                 &daemon::Request::Wayfinder {
                     map,
                     ticket,
@@ -303,7 +306,7 @@ async fn run() -> Result<()> {
             )
             .await
             .context("dispatch response unavailable; reconcile with the same --request-id")?;
-            drover::cli_launch::present_response(&state::socket_path(&dir), &reply)
+            drover::cli_launch::present_response(&socket, &reply)
         }
         Cmd::Doctor(options) => {
             let checks = drover::doctor::run(

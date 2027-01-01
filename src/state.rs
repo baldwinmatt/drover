@@ -1012,6 +1012,9 @@ pub struct StateData {
     /// Effective launch defaults loaded from config.json; not duplicated in state.
     #[serde(skip)]
     pub launch_defaults: crate::settings::LaunchDefaults,
+    /// Set by the running hub, for the build commander's launch prompt.
+    #[serde(skip)]
+    pub hub_cli: Option<crate::build_commander::HubCli>,
     #[serde(skip)]
     pub remote_config_epochs: std::collections::BTreeMap<String, String>,
     #[serde(default)]

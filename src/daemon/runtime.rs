@@ -153,6 +153,10 @@ pub async fn run_configured(
     let mut store = store;
     let config = settings.effective();
     store.data.launch_defaults = config.defaults.clone();
+    store.data.hub_cli = Some(crate::build_commander::HubCli {
+        exe: mcp.exe.clone(),
+        socket: mcp.socket.clone(),
+    });
     // Config is authoritative once the owner has selected Local, including an
     // explicit Automatic choice. Untouched legacy Core identity is preserved.
     // Neither path rewrites a historical run's recorded target.
