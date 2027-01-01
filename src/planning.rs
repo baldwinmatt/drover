@@ -2981,6 +2981,50 @@ mod tests {
             assert!(commander_preview(&store, &request).is_err());
         }
     }
+    /// The launch preview reads the limits out of the task, up to the next heading.
+    #[test]
+    fn a_build_commanders_task_states_its_limits_before_the_owner_task() {
+        let d = fixture();
+        let (store, request) = commander_fixture(d.path());
+        let options = SourceOptions {
+            prompt: Some("Owner task once".into()),
+            ..Default::default()
+        };
+        let task = preview(&store.data, &request, &options, "demo")
+            .unwrap()
+            .settings
+            .prompt;
+        let heading = "## What the invocation authorizes\n";
+        let (_, from_limits) = task.split_once(heading).expect("the limits heading");
+        let (limits, rest) = from_limits.split_once("\n## ").expect("a next heading");
+        let skill = include_str!("../.agents/skills/build-commander/SKILL.md");
+        assert!(skill.contains(&format!("{heading}{limits}\n## ")));
+        assert!(rest.ends_with("Owner task once"));
+    }
+    #[test]
+    fn a_cleared_commander_conversation_stays_the_maps_commander() {
+        let d = fixture();
+        let (mut store, request) = commander_fixture(d.path());
+        let expected = commander_preview(&store, &request).unwrap();
+        let (run, _) = store
+            .create_source_run("commander-1", &expected, "demo")
+            .unwrap();
+        let pane: crate::herdr::Pane = serde_json::from_value(serde_json::json!({
+            "pane_id": "p", "terminal_id": "t", "focused": false,
+            "agent": "claude", "agent_session": "second"
+        }))
+        .unwrap();
+        let before = store.data.clone();
+        let successor = store.replace_conversation(&run.id, &pane).unwrap().new;
+        assert_eq!(successor.source_preview, Some(expected));
+        let refused = commander_preview(&store, &request).unwrap_err().to_string();
+        assert!(refused.contains(&successor.id), "{refused}");
+        assert!(WorkerContext::for_run(&successor).is_none());
+        assert!(!successor.is_map_ticket_run() && !successor.holds_ticket_claim());
+        assert!(held_run_tokens(&store.data.runs, "decision-map").is_empty());
+        let events = crate::ledger::changes(&before, &store.data);
+        assert!(!events.iter().any(|e| e.kind == "commander_launch"));
+    }
     #[test]
     fn a_build_commander_is_refused_where_it_cannot_run() {
         let d = fixture();

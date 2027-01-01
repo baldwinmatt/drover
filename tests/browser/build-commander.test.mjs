@@ -78,6 +78,7 @@ try{
  assert.match(await page.$eval(`${confirmation} [data-commander-added]`,e=>e.textContent),/Your task for this run[\s\S]*Owner commander draft/);
  assert.match(await page.$eval(`${confirmation} details pre`,e=>e.textContent),/build commander for the Drover map[\s\S]*Owner commander draft/);
  assert.equal(await page.$eval(`${confirmation} [data-confirm-source]`,e=>e.textContent),'Confirm launch');
+ assert.equal(await page.evaluate(selector=>{const saved=sourcePreview;sourcePreview=structuredClone(saved);sourcePreview.expected.settings.prompt='No limits';try{render();const card=document.querySelector(selector);return !!card.querySelector('[data-commander-unstated]')&&!card.querySelector('[data-confirm-source]');}finally{sourcePreview=saved;render();}},confirmation),true,'no confirm without stated limits');
  await page.evaluate(async()=>{await refresh(true);render();});assert(await page.$(confirmation),'a poll keeps a current preview');checks.push('preview states the authorization and survives a poll');
  await shot('preview');
  assert.equal((await api('/run-summaries/v1')).runs.length,0,'preview starts nothing');
@@ -95,8 +96,8 @@ try{
  await shot('live');
  await page.click('[data-commander-blocked] a');await page.waitForFunction(id=>sel==='run:'+id,{},run.id);checks.push('a live commander disables the button and links to its run');
  // The run list is paged: with the live run unloaded, the hub's refusal is shown.
- await open(map);await page.evaluate(()=>{D={...D,runs:[]};render();});
- await page.$eval(group,e=>e.open=true);await page.$eval(form,f=>f.requestSubmit());
+ // One task, so no poll can reload the runs before the preview is asked for.
+ await open(map);await page.evaluate((group,form)=>{D={...D,runs:[]};render();document.querySelector(group).open=true;document.querySelector(form).requestSubmit();},group,form);
  await page.waitForFunction(()=>document.getElementById('banner').textContent.includes('already has a live build commander'));checks.push('hub refusal is shown');
  await open(unowned);
  assert(await page.$eval('[data-commander-blocked] button',e=>e.disabled));

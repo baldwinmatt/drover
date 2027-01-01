@@ -2736,9 +2736,14 @@ impl Store {
             run.terminal_id = pane.terminal_id.clone().or_else(|| old.terminal_id.clone());
             run.agent_session = pane.agent_session.clone();
             run.replaces = Some(old.id.clone());
-            // Keeps it a map-ticket run. The claim is keyed on `source_request_id`,
-            // which stays on the archived run.
-            if old.is_map_ticket_run() {
+            // Keeps it a map-ticket run or the map's build commander. A ticket claim
+            // is keyed on `source_request_id`, which stays on the archived run.
+            if old.is_map_ticket_run()
+                || matches!(
+                    old.source_preview.as_ref().map(|p| &p.source),
+                    Some(crate::planning::RunSource::Commander { .. })
+                )
+            {
                 run.source_preview = old.source_preview.clone();
             }
             run.kind_number = this.allocate_kind_number(&run.workstream_id, run.agent_kind)?;
