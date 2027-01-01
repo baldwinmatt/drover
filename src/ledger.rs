@@ -649,10 +649,10 @@ pub fn changes(old: &StateData, new: &StateData) -> Vec<LedgerEvent> {
             if old.is_none() && r.replaces.is_none() {
                 out.push(event(
                     new,
-                    if artifact.is_some() {
-                        "document_launch"
-                    } else {
-                        "map_dispatch"
+                    match preview.source {
+                        crate::planning::RunSource::Map { .. } => "map_dispatch",
+                        crate::planning::RunSource::Document { .. } => "document_launch",
+                        crate::planning::RunSource::Commander { .. } => "commander_launch",
                     },
                     "owner",
                     EventContext {

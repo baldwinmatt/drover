@@ -19,7 +19,9 @@ impl Hub {
         request: &crate::planning::SourceRequest,
         options: &crate::planning::SourceOptions,
     ) -> Result<crate::planning::SourcePreview> {
-        if let crate::planning::SourceRequest::Map { map_id, .. } = request {
+        if let crate::planning::SourceRequest::Map { map_id, .. }
+        | crate::planning::SourceRequest::Commander { map_id } = request
+        {
             self.refresh_map(map_id).await?;
         }
         let preview = crate::planning::preview_settings(

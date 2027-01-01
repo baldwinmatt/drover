@@ -200,6 +200,7 @@ function kindSelect(key, value='none', inherit=false) {
 function runCrumb(r) { const w = wsOf(r.workstream_id); if (!w) return ''; return `<div class="crumb">${lnk('proj:' + w.project_id, proj(w.project_id)?.name ?? '')} / ${lnk('ws:' + w.id, w.name)}</div>`; }
 function sourceCrumb(r) {
   const source=r.source ?? r.source_preview?.source;if(!source) return '';
+  if(source.kind==='commander') {const map=mapOf(source.map_id);return `<p>Build commander for ${map?lnk('map:'+map.id,map.snapshot?.title??map.source.path):'detached map: '+esc(D.planning.detached?.[source.map_id]?.title??source.map_id)}</p>`;}
   const claim=r.source_request_id?` · claim request <span class="mono">${esc(r.source_request_id)}</span>`:'';
   const detached=source.kind==='map'&&!mapOf(source.map_id)&&D.planning.detached?.[source.map_id];
   if(detached)return `<p data-detached-map>From detached map: ${esc(detached.title)} · ticket ${esc(source.ticket)}${claim}</p>`;

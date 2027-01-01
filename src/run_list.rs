@@ -87,6 +87,9 @@ pub enum RunSourceSummary {
         artifact_id: String,
         attachment_id: String,
     },
+    Commander {
+        map_id: String,
+    },
 }
 impl From<crate::planning::RunSource> for RunSourceSummary {
     fn from(source: crate::planning::RunSource) -> Self {
@@ -100,6 +103,7 @@ impl From<crate::planning::RunSource> for RunSourceSummary {
                 artifact_id,
                 attachment_id,
             },
+            crate::planning::RunSource::Commander { map_id, .. } => Self::Commander { map_id },
         }
     }
 }
@@ -321,7 +325,7 @@ impl RunFilter {
         && self.workstream_id.as_ref().is_none_or(|id| &run.workstream_id==id)
         && (!self.unarchived || run.archived_ms.is_none())
         && self.host.as_ref().is_none_or(|id| &run.host==id)
-        && self.map_id.as_ref().is_none_or(|id| run.source_preview.as_ref().is_some_and(|p| matches!(&p.source,crate::planning::RunSource::Map {map_id,..} if map_id==id)))
+        && self.map_id.as_ref().is_none_or(|id| run.source_preview.as_ref().is_some_and(|p| matches!(&p.source,crate::planning::RunSource::Map {map_id,..} | crate::planning::RunSource::Commander {map_id,..} if map_id==id)))
     }
 }
 #[derive(Serialize, Deserialize)]

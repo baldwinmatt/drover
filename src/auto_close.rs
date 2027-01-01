@@ -570,6 +570,23 @@ mod tests {
             .unwrap();
         (dir, store, run)
     }
+    #[test]
+    fn a_build_commander_is_never_auto_closed() {
+        let (_dir, mut store, run) = fixture();
+        let preview = source_preview(
+            &run,
+            crate::planning::RunSource::Commander {
+                map_id: ticket().map_id,
+                revision: "map-revision".into(),
+                source: ticket().authority.registration,
+            },
+        );
+        let run = store
+            .update_run(&run.id, |r| r.source_preview = Some(preview.clone()))
+            .unwrap();
+        let verdict = policy(&store.data, &run, true, Ok(None));
+        assert!(!verdict.eligible());
+    }
     fn capability() -> Capability {
         Capability {
             enabled: true,
@@ -633,6 +650,11 @@ mod tests {
             crate::planning::RunSource::Document { attachment_id, .. } => {
                 crate::planning::SourceRequest::Document {
                     attachment_id: attachment_id.clone(),
+                }
+            }
+            crate::planning::RunSource::Commander { map_id, .. } => {
+                crate::planning::SourceRequest::Commander {
+                    map_id: map_id.clone(),
                 }
             }
         };

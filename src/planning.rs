@@ -385,8 +385,17 @@ impl MapTicket {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceRequest {
-    Map { map_id: String, ticket: u32 },
-    Document { attachment_id: String },
+    Map {
+        map_id: String,
+        ticket: u32,
+    },
+    Document {
+        attachment_id: String,
+    },
+    /// The map's build commander. It claims no ticket.
+    Commander {
+        map_id: String,
+    },
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceOptions {
@@ -511,6 +520,12 @@ pub enum RunSource {
         attachment_id: String,
         attachment_revision: u64,
         reference: DocumentReference,
+    },
+    /// Drives the whole map: linked to it, but never a ticket worker.
+    Commander {
+        map_id: String,
+        revision: String,
+        source: MapSource,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1916,12 +1931,21 @@ pub fn same_source_host(a: &MapSource, b: &MapSource) -> bool {
         _ => false,
     }
 }
-/// The map a run was dispatched from, if any.
+/// The map a run was launched for, as a ticket worker or its build commander.
 fn run_map_id(run: &crate::state::Run) -> Option<&str> {
     match run.source_preview.as_ref().map(|p| &p.source) {
-        Some(RunSource::Map { map_id, .. }) => Some(map_id),
+        Some(RunSource::Map { map_id, .. } | RunSource::Commander { map_id, .. }) => Some(map_id),
         _ => None,
     }
+}
+fn live_commander<'a>(data: &'a StateData, map_id: &str) -> Option<&'a crate::state::Run> {
+    data.runs.iter().find(|r| {
+        r.unfinished()
+            && matches!(
+                r.source_preview.as_ref().map(|p| &p.source),
+                Some(RunSource::Commander { map_id: id, .. }) if id == map_id
+            )
+    })
 }
 /// Claim tokens of this map's linked runs that are not confirmed released. A run
 /// whose claim was abandoned still counts: the claim line is Drover's own.
@@ -1929,6 +1953,7 @@ pub fn held_run_tokens(runs: &[crate::state::Run], map_id: &str) -> BTreeSet<Str
     runs.iter()
         .filter(|r| {
             r.source_stage != Some(SourceStage::Released)
+                && r.is_map_ticket_run()
                 && run_map_id(r).is_some_and(|m| m == map_id)
         })
         .filter_map(|r| r.source_request_id.clone())
@@ -1936,10 +1961,7 @@ pub fn held_run_tokens(runs: &[crate::state::Run], map_id: &str) -> BTreeSet<Str
 }
 /// Whether Drover still believes this run holds a ticket claim.
 fn map_claim_held(run: &crate::state::Run) -> bool {
-    run.source_request_id.is_some()
-        && run.source_stage.is_some()
-        && run.source_stage != Some(SourceStage::Released)
-        && !run.claim_abandoned
+    run.holds_ticket_claim() && run.source_stage.is_some()
 }
 impl StateData {
     pub fn map_title(map: &TrackedMap) -> String {
@@ -2559,6 +2581,16 @@ fn map_dispatch_prompt(path: &str, ticket: u32, ticket_path: &str, owner_decisio
         prompt
     }
 }
+/// The registration with its checkout and path as the last read resolved them.
+fn canonical_source(map: &TrackedMap, snapshot: &MapSnapshot) -> Result<MapSource> {
+    let mut source = map.source.clone();
+    source.checkout = snapshot.checkout.clone();
+    source.path = Path::new(&snapshot.location)
+        .strip_prefix(&snapshot.checkout)?
+        .to_string_lossy()
+        .into_owned();
+    Ok(source)
+}
 pub(crate) fn preview_settings(
     data: &StateData,
     request: &SourceRequest,
@@ -2599,14 +2631,8 @@ pub(crate) fn preview_settings(
                 .clone()
                 .or_else(|| m.default_workstream_id.clone())
                 .context("choose a destination workstream before dispatching")?;
-            let path = snapshot.location.clone();
-            let mut canonical_source = m.source.clone();
-            canonical_source.checkout = snapshot.checkout.clone();
-            canonical_source.path = Path::new(&snapshot.location)
-                .strip_prefix(&snapshot.checkout)?
-                .to_string_lossy()
-                .into_owned();
-            let prompt = map_dispatch_prompt(&path, *ticket, &t.path, t.owner_decision);
+            let prompt =
+                map_dispatch_prompt(&snapshot.location, *ticket, &t.path, t.owner_decision);
             (
                 m.project_id.clone(),
                 ws,
@@ -2616,11 +2642,61 @@ pub(crate) fn preview_settings(
                     ticket: *ticket,
                     ticket_path: t.path.clone(),
                     revision: snapshot.revision.clone(),
-                    source: canonical_source,
+                    source: canonical_source(m, snapshot)?,
                     registration: Box::new(m.source.clone()),
                 },
                 prompt,
                 "Map dispatch",
+            )
+        }
+        SourceRequest::Commander { map_id } => {
+            let m = data.planning.map(map_id)?;
+            ensure!(
+                m.archive.is_none(),
+                "map is archived; Restore it before starting a build commander"
+            );
+            ensure!(
+                m.unavailable.is_none(),
+                "map source cannot be verified; refresh before starting a build commander"
+            );
+            ensure!(
+                m.source.host == "local",
+                "a build commander runs on the hub's own machine, and this map's checkout is on host {}",
+                m.source.host
+            );
+            let snapshot = m
+                .snapshot
+                .as_ref()
+                .context("map source has not been read")?;
+            // The commander dispatches with `wayfinder`, which takes no workstream.
+            let default_ws = m.default_workstream_id.as_ref().context(
+                "choose a default workstream for this map before starting a build commander",
+            )?;
+            if let Some(run) = live_commander(data, map_id) {
+                bail!(
+                    "this map already has a live build commander: {} ({})",
+                    run.display_name(),
+                    run.id
+                );
+            }
+            let hub = data
+                .hub_cli
+                .as_ref()
+                .context("the hub's own command is unknown")?;
+            (
+                m.project_id.clone(),
+                options
+                    .workstream_id
+                    .clone()
+                    .unwrap_or_else(|| default_ws.clone()),
+                Some(m.source.host.clone()),
+                RunSource::Commander {
+                    map_id: map_id.clone(),
+                    revision: snapshot.revision.clone(),
+                    source: canonical_source(m, snapshot)?,
+                },
+                crate::build_commander::prompt(hub, map_id, &snapshot.location),
+                "Build commander",
             )
         }
         SourceRequest::Document { attachment_id } => {
@@ -2708,7 +2784,7 @@ pub(crate) fn preview_settings(
         prompt
     };
     let mut settings = seed_settings(data, &project, &ws, options, host.as_deref(), prompt, label)?;
-    if let RunSource::Map { source, .. } = &source {
+    if let RunSource::Map { source, .. } | RunSource::Commander { source, .. } = &source {
         settings.cwd = source.checkout.clone();
     }
     let binding = data.hosts.iter().find(|h| h.id == settings.host);
@@ -2819,6 +2895,99 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn commander_fixture(d: &Path) -> (Store, SourceRequest) {
+        let (mut store, _, _) = decision_fixture(d);
+        let project = store.data.planning.maps[0].project_id.clone();
+        let workstream = store.create_workstream(&project, "Build").unwrap();
+        store
+            .configure_project(
+                &project,
+                Some("local".into()),
+                [("local".into(), d.to_str().unwrap().into())].into(),
+            )
+            .unwrap();
+        store.data.planning.maps[0].default_workstream_id = Some(workstream.id);
+        store.data.hub_cli = Some(crate::build_commander::HubCli {
+            exe: "/bin/drover".into(),
+            socket: d.join("hub.sock"),
+        });
+        let map_id = "decision-map".into();
+        (store, SourceRequest::Commander { map_id })
+    }
+    fn commander_preview(store: &Store, request: &SourceRequest) -> Result<SourcePreview> {
+        preview(&store.data, request, &SourceOptions::default(), "demo")
+    }
+    #[test]
+    fn a_build_commander_launches_in_the_checkout_and_is_no_ticket_worker() {
+        let d = fixture();
+        let (mut store, request) = commander_fixture(d.path());
+        let expected = commander_preview(&store, &request).unwrap();
+        assert_eq!(expected.settings.host, "local");
+        assert_eq!(expected.settings.workflow_name, "Build commander");
+        assert!(expected
+            .settings
+            .final_prompt
+            .contains("ID decision-map (source "));
+        let (run, _) = store
+            .create_source_run("commander-1", &expected, "demo")
+            .unwrap();
+        assert!(WorkerContext::for_run(&run).is_none());
+        assert!(!run.is_map_ticket_run() && !run.holds_ticket_claim());
+        assert!(held_run_tokens(&store.data.runs, "decision-map").is_empty());
+        let archive = store
+            .data
+            .map_lifecycle_preview("decision-map", MapAction::Archive)
+            .unwrap();
+        assert_eq!((archive.runs, archive.claims), (1, 0));
+        assert_eq!(archive.blockers[0].run_id, run.id);
+    }
+    #[test]
+    fn only_one_live_build_commander_per_map_even_for_racing_confirmations() {
+        let d = fixture();
+        let (mut store, request) = commander_fixture(d.path());
+        let first = commander_preview(&store, &request).unwrap();
+        let second = first.clone();
+        let (run, _) = store
+            .create_source_run("commander-1", &first, "demo")
+            .unwrap();
+        let refused = store
+            .create_preflighted_source_run("commander-2", &second, "demo")
+            .unwrap_err();
+        assert!(refused.to_string().contains(&run.id), "{refused:#}");
+        // The accepted request itself replays.
+        let (replayed, created) = store
+            .create_source_run("commander-1", &first, "demo")
+            .unwrap();
+        assert_eq!((replayed.id, created), (run.id.clone(), false));
+        let ends: [fn(&mut crate::state::Run); 3] = [
+            |r| r.status = crate::state::RunStatus::Failed,
+            |r| r.exited_ms = Some(1),
+            |r| r.archived_ms = Some(1),
+        ];
+        for end in ends {
+            let before = store.data.runs[0].clone();
+            end(&mut store.data.runs[0]);
+            commander_preview(&store, &request).unwrap();
+            store.data.runs[0] = before;
+            assert!(commander_preview(&store, &request).is_err());
+        }
+    }
+    #[test]
+    fn a_build_commander_is_refused_where_it_cannot_run() {
+        let d = fixture();
+        let (mut store, request) = commander_fixture(d.path());
+        let map = store.data.planning.maps[0].clone();
+        let mut refusal = |change: fn(&mut TrackedMap)| {
+            change(&mut store.data.planning.maps[0]);
+            let error = commander_preview(&store, &request).unwrap_err().to_string();
+            store.data.planning.maps[0] = map.clone();
+            error
+        };
+        assert!(refusal(|m| m.source.host = "remote".into()).contains("on host remote"));
+        assert!(refusal(|m| m.archive = Some(MapArchive { at_ms: 1 })).contains("archived"));
+        assert!(refusal(|m| m.unavailable = Some("gone".into())).contains("cannot be verified"));
+        assert!(refusal(|m| m.default_workstream_id = None).contains("default workstream"));
+    }
     #[test]
     fn batch_is_bounded_ascending_and_distinct() {
         let t = |n| BatchTicket {

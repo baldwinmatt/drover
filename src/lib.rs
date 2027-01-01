@@ -4,6 +4,7 @@
 pub mod artifacts;
 pub mod auto_close;
 pub mod browser_login;
+pub mod build_commander;
 pub mod checkout_dir;
 pub mod continuation;
 pub mod daemon;

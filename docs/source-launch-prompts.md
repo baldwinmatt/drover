@@ -14,6 +14,10 @@ A ticket marked `Owner decision: yes` is dispatchable with the normal single con
 
 Starting a run leaves the ticket's single "needs your decision" Needs-you item and its age (`decision_since_ms`) unchanged; its card lists the linked run, and the run's own attention items surface independently. Only a recorded decision, or an archived or detached map, removes the item.
 
+## Build commander launch
+
+`POST /api/source-launches/preview` with `{"request": {"kind": "commander", "map_id": …}, "options": …}` previews the map's [build commander](maps-and-documents.md#build-commander); `POST /api/source-launches` launches that preview like any other source launch. The task is the embedded skill and its two references, named for this map, plus the optional owner task, all within the task size limit. The preview is bound to the map revision, so a change to the map or its tickets needs a new one.
+
 ## Batch preview
 
 `POST /api/source-launches/batch-preview` previews up to 8 frontier tickets of one map (a fixed constant; no select-all) for one destination workstream, returned in ascending ticket number. Each row is an ordinary single-ticket preview with its own ticket digest, or the reason that ticket is not dispatchable; previewing claims nothing. The only per-row override is a prompt appended to the generated task; the CLI, model and workstream are shared by the batch. Live-run counts per host are information only: runs waiting on the owner are shown separately and nothing is capped by them.
