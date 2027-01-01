@@ -6,7 +6,7 @@ function attentionRow(n,presentation) {
 // The desktop strip has room for two items; the phone home screen is the queue. Same breakpoint as styles.css.
 const phoneLayout = matchMedia('(max-width: 760px)');
 function workspaceAttention() {
- const N=queue(), shown=phoneLayout.matches?N:N.slice(0,2);
+ const N=queue(), shown=phoneLayout.matches&&m==='list'?N:N.slice(0,2);
  document.title=`Drover (${N.length})`;
  $('workspace-attention').innerHTML=`<div class="attention-heading"><strong data-tone="${worstTone(N)}">◉ Needs you · ${N.length}</strong><small>Blocked first, finished last; then priority, then oldest</small><button class="b" data-sel="attention:">Open attention queue</button><button class="b" data-sel="runs:">All agent runs</button></div>${N.length?shown.map(n=>attentionRow(n,'workspace-attention')).join(''):'<div class="attention-empty">Nothing needs your attention.</div>'}${N.length>shown.length?`<div class="attention-more" data-sel="attention:">(${plural(N.length-shown.length,'more item')}, open queue to see full list)</div>`:''}`;
 }
