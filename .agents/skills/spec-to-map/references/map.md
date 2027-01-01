@@ -8,6 +8,6 @@ Spec: <spec link>
 
 ## Notes
 
-This map is for execution, not planning only: a run dispatched for a `build`, `task`, `research` or `prototype` ticket carries it out. `grilling` and `Owner decision: yes` tickets are the owner's to decide.
+This map is for execution, not planning only: a run dispatched for a `build`, `task` or `research` ticket carries it out. `grilling`, `prototype` and `Owner decision: yes` tickets are worked with the owner.
 
 ## Decisions so far
