@@ -322,10 +322,17 @@ pub(crate) fn search_matches<'a>(
 impl RunFilter {
     pub(crate) fn matches(&self, run: &Run) -> bool {
         (self.ids.is_empty() || self.ids.contains(&run.id))
-        && self.workstream_id.as_ref().is_none_or(|id| &run.workstream_id==id)
-        && (!self.unarchived || run.archived_ms.is_none())
-        && self.host.as_ref().is_none_or(|id| &run.host==id)
-        && self.map_id.as_ref().is_none_or(|id| run.source_preview.as_ref().is_some_and(|p| matches!(&p.source,crate::planning::RunSource::Map {map_id,..} | crate::planning::RunSource::Commander {map_id,..} if map_id==id)))
+            && self
+                .workstream_id
+                .as_ref()
+                .is_none_or(|id| &run.workstream_id == id)
+            && (!self.unarchived || run.archived_ms.is_none())
+            && self.host.as_ref().is_none_or(|id| &run.host == id)
+            && self.map_id.as_ref().is_none_or(|id| {
+                run.source_preview
+                    .as_ref()
+                    .is_some_and(|p| p.source.linked_map() == Some(id.as_str()))
+            })
     }
 }
 #[derive(Serialize, Deserialize)]

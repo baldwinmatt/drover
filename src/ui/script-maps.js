@@ -120,14 +120,26 @@ function mapGraph(map,tickets) {
  }
  return h+'</div></div></section>';
 }
+// Why the map itself cannot take a build commander, or null.
+function commanderRefusal(map) {
+ if(map.archive)return 'This map is archived.';
+ if(map.unavailable)return 'The map source is unavailable.';
+ if(!map.snapshot)return 'The map source has not been read yet.';
+ if(map.source.host!=='local')return `A build commander runs on the hub's own machine, and this map's checkout is on host ${map.source.host}.`;
+ const ws=wsOf(map.default_workstream_id);
+ if(!ws)return 'This map has no default workstream.';
+ if(ws.archive)return "This map's default workstream is archived.";
+ return null;
+}
 // A map has one live commander. The hub also refuses when that run is on an unloaded page of the run list.
 function commanderLaunch(map) {
- const request={kind:'commander',map_id:map.id},ws=map.default_workstream_id,form=()=>sourceForm(request,map.project_id,ws,map.source.host);
+ const request={kind:'commander',map_id:map.id},form=()=>sourceForm(request,map.project_id,map.default_workstream_id,map.source.host);
  if(sourcePendings().some(p=>p.origin===JSON.stringify(request)))return form();
- const live=D.runs.find(r=>{const s=r.source??r.source_preview?.source;return s?.kind==='commander'&&s.map_id===map.id&&!r.archived_ms&&!r.exited_ms&&r.status!=='failed';});
- const reason=map.archive?'This map is archived.':map.unavailable?'The map source is unavailable.':!map.snapshot?'The map source has not been read yet.':map.source.host!=='local'?`A build commander runs on the hub's own machine, and this map's checkout is on host ${map.source.host}.`:!wsOf(ws)?'This map has no default workstream.':live?'This map already has a live build commander: ':null;
- if(!reason)return panelGroup('commander-launch:'+map.id,'Start build commander',null,form(),false,'ticket-launch');
- return `<div class="actions" data-commander-blocked><button class="b" disabled>Start build commander</button><span class="muted">${esc(reason)}${live?lnk('run:'+live.id,runName(live),'commander-run:'+map.id):''}</span></div>`;
+ const refusal=commanderRefusal(map);
+ const live=refusal?null:D.runs.find(r=>{const s=r.source??r.source_preview?.source;return s?.kind==='commander'&&s.map_id===map.id&&!r.archived_ms&&!r.exited_ms&&r.status!=='failed';});
+ if(!refusal&&!live)return panelGroup('commander-launch:'+map.id,'Start build commander',null,form(),false,'ticket-launch');
+ const why=live?'This map already has a live build commander: '+lnk('run:'+live.id,runName(live),'commander-run:'+map.id):esc(refusal);
+ return `<div class="actions" data-commander-blocked><button class="b" disabled>Start build commander</button><span class="muted">${why}</span></div>`;
 }
 function mapPanel(map,selectedTicket) {
  const snapshot=map.snapshot,progress=mapProgress(map),ws=map.default_workstream_id,tickets=progress?.tickets??[],frontier=progress?.frontier??[];

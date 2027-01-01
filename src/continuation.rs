@@ -102,6 +102,23 @@ pub fn preview(data: &StateData, run: &Run, action: Action) -> Result<Preview> {
         run.archived_ms.is_none(),
         "Restore the archived run before continuing"
     );
+    if let Some(crate::planning::RunSource::Commander { map_id, .. }) =
+        run.source_preview.as_ref().map(|p| &p.source)
+    {
+        // A successor would carry the commander's task without its link to the map.
+        ensure!(
+            action != Action::LaunchAgain,
+            "Launch again is unavailable for a build commander; use Start build commander on its map page"
+        );
+        if let Some(live) = crate::planning::live_commander(data, map_id).filter(|r| r.id != run.id)
+        {
+            anyhow::bail!(
+                "this map already has a live build commander: {} ({}); exit or archive it before resuming this one",
+                live.display_name(),
+                live.id
+            );
+        }
+    }
     ensure!(
         !matches!(run.status, RunStatus::Launching | RunStatus::Unknown),
         "Reconcile the launch outcome before continuing"
@@ -648,6 +665,71 @@ mod tests {
             })
             .unwrap();
         (s, run)
+    }
+    fn make_commander(store: &mut Store, id: &str) {
+        let settings = store.data.runs[0].launch.clone().unwrap();
+        store
+            .update_run(id, |r| {
+                let source = crate::planning::MapSource {
+                    host: "local".into(),
+                    checkout: "/tmp".into(),
+                    path: "map.md".into(),
+                    spoke_id: None,
+                    herdr_session: "demo".into(),
+                };
+                r.source_preview = Some(crate::planning::SourcePreview {
+                    request: crate::planning::SourceRequest::Commander {
+                        map_id: "map".into(),
+                    },
+                    options: Default::default(),
+                    source: crate::planning::RunSource::Commander {
+                        map_id: "map".into(),
+                        revision: "r".into(),
+                        source,
+                    },
+                    settings,
+                    execution_spoke_id: None,
+                    execution_session: Some("demo".into()),
+                });
+            })
+            .unwrap();
+    }
+    #[test]
+    fn a_build_commander_is_not_launched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, run) = fixture(&dir.path().join("state.json"));
+        let mut expected = preview(&store.data, &run, Action::LaunchAgain).unwrap();
+        make_commander(&mut store, &run.id);
+        let refused = preview(&store.data, &store.data.runs[0], Action::LaunchAgain)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("map page"), "{refused}");
+        expected.run_id = run.id.clone();
+        assert!(store.begin_continuation("again", &expected).is_err());
+        assert_eq!(store.data.runs.len(), 1);
+    }
+    #[test]
+    fn a_commander_is_not_resumed_beside_a_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, old) = fixture(&dir.path().join("state.json"));
+        let mut expected = preview(&store.data, &old, Action::LaunchAgain).unwrap();
+        expected.action = Action::Resume;
+        make_commander(&mut store, &old.id);
+        let live = store
+            .create_run(&old.workstream_id, "claude", "/tmp", "demo")
+            .unwrap();
+        make_commander(&mut store, &live.id);
+        for refused in [
+            preview(&store.data, &store.data.runs[0], Action::Resume).unwrap_err(),
+            store.begin_continuation("resume", &expected).unwrap_err(),
+        ] {
+            assert!(refused.to_string().contains(&live.id), "{refused:#}");
+        }
+        store
+            .update_run(&live.id, |r| r.exited_ms = Some(20))
+            .unwrap();
+        let alone = preview(&store.data, &store.data.runs[0], Action::Resume).unwrap_err();
+        assert!(!alone.to_string().contains("build commander"), "{alone:#}");
     }
     #[test]
     fn a_resumed_run_stays_resumed_after_its_replacement_is_deleted() {

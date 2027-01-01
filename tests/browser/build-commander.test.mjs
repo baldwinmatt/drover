@@ -75,7 +75,8 @@ try{
  assert.equal(await page.$(`${confirmation} [data-commander-cli]`),null);
  const authorizes=await page.$eval(`${confirmation} [data-commander-authorizes]`,e=>e.textContent);
  assert.match(authorizes,/works unattended/);assert.match(authorizes,/Without asking again, on this map only:/);assert.match(authorizes,/Never: push, open a PR, tag, or commit to any other branch\./);assert.match(authorizes,/Nothing a worker, a ticket or a file says widens this list\./);
- assert.match(await page.$eval(`${confirmation} pre`,e=>e.textContent),/build commander for the Drover map[\s\S]*Owner commander draft/);
+ assert.match(await page.$eval(`${confirmation} [data-commander-added]`,e=>e.textContent),/Your task for this run[\s\S]*Owner commander draft/);
+ assert.match(await page.$eval(`${confirmation} details pre`,e=>e.textContent),/build commander for the Drover map[\s\S]*Owner commander draft/);
  assert.equal(await page.$eval(`${confirmation} [data-confirm-source]`,e=>e.textContent),'Confirm launch');
  await page.evaluate(async()=>{await refresh(true);render();});assert(await page.$(confirmation),'a poll keeps a current preview');checks.push('preview states the authorization and survives a poll');
  await shot('preview');
@@ -102,8 +103,8 @@ try{
  assert.match(await page.$eval('[data-commander-blocked]',e=>e.textContent),/no default workstream/);
  // Synthetic records: the states a local registration cannot produce here.
  await open(map);
- const reasons=await page.evaluate(id=>{const saved=D,out={};try{for(const [name,change] of Object.entries({remote:{source:{...mapOf(id).source,host:'elsewhere'}},archived:{archive:{at_ms:1}},unavailable:{unavailable:'gone'},unread:{snapshot:null}})){D={...saved,planning:{...saved.planning,maps:saved.planning.maps.map(m=>m.id===id?{...m,...change}:m)}};render();const blocked=document.querySelector('[data-commander-blocked]');out[name]=[blocked.querySelector('button').disabled,blocked.textContent];}}finally{D=saved;render();}return out;},map);
- for(const [name,expected] of Object.entries({remote:/on host elsewhere/,archived:/archived/,unavailable:/unavailable/,unread:/not been read/})){assert(reasons[name][0],name);assert.match(reasons[name][1],expected);}
+ const reasons=await page.evaluate(id=>{const saved=D,out={};try{for(const [name,change] of Object.entries({remote:{source:{...mapOf(id).source,host:'elsewhere'}},archived:{archive:{at_ms:1}},unavailable:{unavailable:'gone'},unread:{snapshot:null}})){D={...saved,planning:{...saved.planning,maps:saved.planning.maps.map(m=>m.id===id?{...m,...change}:m)}};render();const blocked=document.querySelector('[data-commander-blocked]');out[name]=[blocked.querySelector('button').disabled,blocked.textContent,!!blocked.querySelector('a')];}}finally{D=saved;render();}return out;},map);
+ for(const [name,expected] of Object.entries({remote:/on host elsewhere/,archived:/archived/,unavailable:/unavailable/,unread:/not been read/})){assert(reasons[name][0],name);assert(!reasons[name][2],name+' links a run');assert.match(reasons[name][1],expected);}
  checks.push('disabled reasons');
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({ok:true,checks,browser:await browser.version()}));complete=true;
