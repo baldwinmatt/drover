@@ -23,7 +23,6 @@ Stop and say which is missing:
 
 - You are a Drover run with `drover_report_status`, `drover_send_message` and `drover_wait`.
 - `drover wayfinder` is on `PATH` and reaches the hub: you are on the hub's machine.
-- The hub is at least as new as this skill, so dispatched runs are told to follow the map's Notes.
 - The map is registered with a default workstream, and its checkout is a Git repository on this machine.
 
 ## Start
@@ -45,7 +44,7 @@ Keep no progress file. The map holds ticket status and claims, Git holds the bra
 
 Keep at most 3 ticket runs in work. Take frontier tickets lowest number first. Do not run two in parallel whose files you expect to overlap.
 
-**Dispatch.** `drover wayfinder MAP N`. Keep the run ID and request ID. A run returned with status `failed` is a refusal, even when the command succeeds. If the response is lost, repeat only with the printed `--request-id`. A refusal is reported, not worked around.
+**Dispatch.** `drover wayfinder MAP N`. Keep the run ID and request ID. A run returned with status `failed` is a refusal, even when the command succeeds. The run's `final_prompt` must mention the map's Notes; if not, the hub predates this skill and workers will not see the rules: stop and say so. If the response is lost, repeat only with the printed `--request-id`. A refusal is reported, not worked around.
 
 Then send the run one `drover_send_message`: "I am the build commander for this ticket. Reply to this run with your branch and commit when it is ready for review, as the map's Notes say." A send is refused until the run is running; wait a minute with a `drover_wait` deadline and send again. Register `drover_wait` for `run_finished` on it, and end your turn. Do not poll.
 
@@ -53,14 +52,13 @@ Then send the run one `drover_send_message`: "I am the build commander for this 
 
 - A reply: review it.
 - `run_finished` before a verdict: check `drover runs`. A run still live but without a reply gets one message asking for it. A run that exited or was archived is covered below.
-- `run_finished` after a passing or blocked verdict: expected.
 - A wait that timed out on a live run: register it again.
 
 **Review.** On a reply, check the commit in the ticket's worktree:
 
-1. Run the gates on that commit yourself.
+1. Run the gates on that commit yourself. A red gate is a `fix` without further review.
 2. Give a fresh sub-agent the [reviewer brief](references/reviewer.md). Without sub-agents, follow it yourself.
-3. Apply the verdict rule and message the run the verdict.
+3. Apply the verdict rule and message the run the verdict. With a `pass`, `pass_with_minors` or `blocked` verdict, `drover_cancel_wait` the wait on that run.
 
 **Verdict rule.** A finding is *important* if it is a red gate, an unmet acceptance criterion, a bug or regression, data loss, a security fault, or a change outside the ticket. Anything else is *minor*.
 
@@ -75,7 +73,7 @@ The message is the verdict word, the round, `issues_found`, and for `fix` each i
 
 **Land** (`pass`, `pass_with_minors`). Before sending the verdict:
 
-1. Rebase the ticket branch onto `commander/<effort>` in its worktree and rerun the gates. A conflict, or a red gate, is a `fix`.
+1. Rebase the ticket branch onto `commander/<effort>` in its worktree. If that changed the commit, rerun the gates. A conflict, or a red gate, is a `fix`.
 2. Fast-forward `commander/<effort>`. No merge commits.
 3. Set `Status: resolved`, completing `## Answer` with the commit, gates and minors, and add the Decisions-so-far link.
 
