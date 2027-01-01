@@ -75,6 +75,12 @@ drover tracker release --checkout /absolute/checkout --map .scratch/feature/map.
 
 Claim writers must use this operation so maps sharing the same canonical issues directory serialize their writes. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released. Release also writes a durable per-token cancellation under the same lock, so a late timed-out claim worker cannot reacquire it. Locks and cancellation files live in Git-ignored `.drover-planning` directories. Older cancellation sidecars beside the map remain recognized; preserve both forms while a worker could remain in flight.
 
+## Build commander
+
+The `build-commander` skill drives a map's tickets to completion: one dispatched run per frontier `build`, `task` or `research` ticket, at most 3 at once, a review of each against the repository's gates with at most 3 rounds, and passing work fast-forwarded onto a local `commander/<effort>` branch that you merge. What it may do unattended is listed at the top of [the skill](../.agents/skills/build-commander/SKILL.md). Each ticket run records its own review state with [`ticket_gate`](run-api.md), so parallel tickets show their counts on the map page.
+
+The skill is `.agents/skills/build-commander` in this repository and `skills/build-commander` in a release archive. Copy that directory into `~/.claude/skills/` to use it on any map, then in a Claude Code run on the hub's machine enter `/build-commander <map>`. Loading it in Codex or OpenCode is not verified. The commander needs about two [messages](coordination.md#messages) per clean ticket and one more per fix round, so the limit of 30 a day caps a day's tickets at about 15.
+
 ## Documents
 
 ### For owners
