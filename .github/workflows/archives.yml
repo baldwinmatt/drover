@@ -22,7 +22,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
           # Oldest ubuntu runners GitHub still offers; the glibc floor is
           # checked below and stated in docs/recovery-and-release.md.
           - target: x86_64-unknown-linux-gnu
