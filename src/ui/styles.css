@@ -266,20 +266,20 @@
     #notices { display: block; position: sticky; top: 0; z-index: 6; max-height: 40vh; overflow: auto; background: var(--panel); }
     header strong { margin-right: auto; } header .pill { order: 1; }
     /* Needs you leads the home screen and gives way to an open item. */
-    #workspace-attention { display: block; height: auto; overflow: visible; padding: 8px 10px; }
+    #workspace-attention { height: auto; overflow: visible; padding: 8px 10px; }
     #workspace-attention:has(+ [data-m="detail"]) { display: none; }
     .attention-heading { flex-wrap: wrap; } .attention-heading strong { font-size: 15px; margin-right: auto; } .attention-heading small, .attention-heading [data-sel="runs:"] { display: none; }
-    #workspace-attention .qrow { margin: 6px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 15px; }
+    #workspace-attention .qrow { margin: 6px 0; padding: 10px 12px; border: 1px solid var(--line); font-size: 15px; }
     #workspace-attention .qrow .l2 { font-size: 12px; }
     .qrow .l1 { flex-wrap: wrap; } .qrow .l1 .tx, .qrow .l2 { white-space: normal; overflow-wrap: anywhere; }
     /* Apple's minimum tap target is 44px, and iOS zooms the page into a field with text under 16px. */
     button.b, a.b, input, select, textarea, summary, .row, .qrow, .item.click, .all-runs-table .sort-header { min-height: 44px; }
     button.b { min-width: 44px; } a.b { display: inline-flex; align-items: center; }
-    input, select, textarea, #authentication-confirmation input { font-size: 16px; }
+    input, select, textarea { font-size: 16px; }
     a.lnk:not(p a, li a, dd a, small a), .artifact-entry a:not(p a, small a) { display: inline-flex; align-items: center; min-height: 44px; }
     summary, .run-menu > summary, .panel-group > summary, [data-map-group] > summary, #authentication-confirmation summary { padding-top: 12px; padding-bottom: 12px; }
-    .ticket-launch > summary, [data-map-ticket] > details:not([open]) > summary { min-width: 44px; }
-    .run-menu > summary { min-width: 44px; text-align: center; }
+    .ticket-launch > summary, [data-map-ticket] > details:not([open]) > summary, .run-menu > summary { min-width: 44px; }
+    .run-menu > summary { text-align: center; }
     input[type="checkbox"], input[type="radio"], .all-runs-table input[type="checkbox"] { min-height: 0; width: 22px; height: 22px; }
     label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { min-height: 44px; }
     .actions input, .newproj input { min-width: 0; flex-basis: 12rem; }
@@ -296,7 +296,7 @@
     .all-runs-table thead tr { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; }
     .all-runs-table thead th { display: flex; align-items: center; min-width: 44px; min-height: 44px; border: 0; }
     .all-runs-table tbody tr { display: grid; grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr); column-gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
-    .all-runs-table tbody :is(th, td) { grid-column: span 1; border: 0; padding: 2px 0; }
+    .all-runs-table tbody :is(th, td) { border: 0; padding: 2px 0; }
     .all-runs-table tbody td:first-child { grid-column: 1; grid-row: 1 / span 4; }
     .all-runs-table tbody th, .all-runs-table tbody td:nth-child(6) { grid-column: 2 / -1; }
     .all-runs-table tbody td:nth-child(7) { grid-column: 3; grid-row: 3; }

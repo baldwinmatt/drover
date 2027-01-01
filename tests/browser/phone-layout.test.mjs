@@ -6,11 +6,12 @@ import {loginWhenReady} from './login.mjs';
 import {startSyntheticHub} from './synthetic-hub.mjs';
 import puppeteer from 'puppeteer-core';
 import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,writeFileSync,readFileSync,realpathSync,rmSync} from 'node:fs';
+import {existsSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {authTokenPath,stateFile} from './tiers.mjs';
 import {freePort,tempDir} from './fixture.mjs';
+import {focus} from './actions.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=tempDir('drover-phone-'),state=join(dir,'state'),checkout=join(dir,'a-checkout-with-a-rather-long-unbroken-directory-name');
@@ -81,7 +82,7 @@ const keyboard=height=>page.evaluate(height=>{
  visualViewport.dispatchEvent(new Event('resize'));
 },height);
 const aboveKeyboard=async(field,send)=>{
- await page.$eval(field,e=>e.scrollIntoView({block:'end'}));await page.focus(field);await keyboard(420);
+ await page.$eval(field,e=>e.scrollIntoView({block:'end'}));await focus(page,field);await keyboard(420);
  await page.waitForFunction((field,send)=>{const top=document.querySelector(field).getBoundingClientRect().top,bottom=document.querySelector(send).getBoundingClientRect().bottom;return top>=0&&bottom<=420;},{timeout:5000},field,send)
   .catch(()=>assert.fail(`the keyboard hides ${field} or ${send}`));
  await page.evaluate(()=>document.activeElement.blur());await keyboard(0);
@@ -119,7 +120,7 @@ try {
  await aboveKeyboard('[data-owner-prompt-form] textarea','[data-send-prompt]');
 
  // A redraw while the keyboard is up leaves the page where the owner scrolled it.
- await open('fin:run-done');await page.focus('[data-owner-prompt-form] textarea');await keyboard(420);
+ await open('fin:run-done');await focus(page,'[data-owner-prompt-form] textarea');await keyboard(420);
  const scrolled=await page.evaluate(()=>{scrollTo(0,0);render();return scrollY;});
  assert.equal(scrolled,0,'a redraw scrolled back to the focused field');
  await page.evaluate(()=>document.activeElement.blur());await keyboard(0);

@@ -122,10 +122,10 @@ function render() {
   const restoreScreen=samePane?keepScreen():null;
   // The map graph scrolls on its own and holds focus on a node: keep both across a redraw.
   const graphScroll=samePane&&document.querySelector('.map-graph-scroll'),graphReading=graphScroll?{left:graphScroll.scrollLeft,top:graphScroll.scrollTop,node:document.activeElement?.closest?.('[data-graph-node]')?.dataset.graphNode??null,region:document.activeElement===graphScroll}:null;
-  // The phone home screen is one scroller holding Needs you and the rail, so it has one reading position.
-  const phoneHome=phoneLayout.matches&&m==='list';
-  const attentionReading=captureReadingPosition(phoneHome ? document.body : $('workspace-attention'));
-  const railReading=phoneHome ? null : captureReadingPosition($('rail')), detailReading=samePane ? captureReadingPosition($('detail')) : null;
+  // Panes that share a scroller, as on a phone, have one reading position between them.
+  const onePage=readingScroller($('workspace-attention'))===readingScroller($('rail'));
+  const attentionReading=captureReadingPosition(onePage ? document.body : $('workspace-attention'));
+  const railReading=onePage ? null : captureReadingPosition($('rail')), detailReading=samePane ? captureReadingPosition($('detail')) : null;
   $('shell').dataset.m = m;
   workspaceAttention();rail(); detail();updateConnection();applyConnectionControls();
   for(const id of disclosures) {const e=document.querySelector(`details[data-disclosure="${CSS.escape(id)}"]`);if(e)e.open=true;}
