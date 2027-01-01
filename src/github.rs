@@ -979,8 +979,9 @@ impl GitHub {
         let mut cut_short = false;
         for watch in &data.artifact_data.watches {
             let path = format!("/repos/{}/pulls?state=open", watch.repository);
+            // Worth a request only where the threads it leads to can be read.
             let wants_commented =
-                watch.counts_for_needs_you && self.reads_threads(&watch.repository);
+                watch.counts_for_needs_you && self.credential_configured(&watch.repository);
             let (listing, commented) = tokio::join!(
                 tokio::time::timeout_at(deadline, self.pages(&watch.repository, &path)),
                 async {
@@ -2143,7 +2144,7 @@ mod tests {
         let github = GitHub {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base,
-            tokens: BTreeMap::new(),
+            tokens: BTreeMap::from([("example".into(), "synthetic".into())]),
             session: Default::default(),
         };
         let sync = github.collect(&s.data, far_deadline()).await;
