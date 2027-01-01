@@ -1931,14 +1931,22 @@ pub fn same_source_host(a: &MapSource, b: &MapSource) -> bool {
         _ => false,
     }
 }
-/// The map a run was launched for, as a ticket worker or its build commander.
-fn run_map_id(run: &crate::state::Run) -> Option<&str> {
-    match run.source_preview.as_ref().map(|p| &p.source) {
-        Some(RunSource::Map { map_id, .. } | RunSource::Commander { map_id, .. }) => Some(map_id),
-        _ => None,
+impl RunSource {
+    /// The map a run was launched for, as a ticket worker or its build commander.
+    pub(crate) fn linked_map(&self) -> Option<&str> {
+        match self {
+            Self::Map { map_id, .. } | Self::Commander { map_id, .. } => Some(map_id),
+            Self::Document { .. } => None,
+        }
     }
 }
-fn live_commander<'a>(data: &'a StateData, map_id: &str) -> Option<&'a crate::state::Run> {
+fn run_map_id(run: &crate::state::Run) -> Option<&str> {
+    run.source_preview.as_ref()?.source.linked_map()
+}
+pub(crate) fn live_commander<'a>(
+    data: &'a StateData,
+    map_id: &str,
+) -> Option<&'a crate::state::Run> {
     data.runs.iter().find(|r| {
         r.unfinished()
             && matches!(
@@ -2672,6 +2680,7 @@ pub(crate) fn preview_settings(
             let default_ws = m.default_workstream_id.as_ref().context(
                 "choose a default workstream for this map before starting a build commander",
             )?;
+            check_workstream(data, &m.project_id, default_ws)?;
             if let Some(run) = live_commander(data, map_id) {
                 bail!(
                     "this map already has a live build commander: {} ({})",
@@ -2987,6 +2996,28 @@ mod tests {
         assert!(refusal(|m| m.archive = Some(MapArchive { at_ms: 1 })).contains("archived"));
         assert!(refusal(|m| m.unavailable = Some("gone".into())).contains("cannot be verified"));
         assert!(refusal(|m| m.default_workstream_id = None).contains("default workstream"));
+
+        // `wayfinder` dispatches into the default, so an override cannot replace it.
+        let project = map.project_id.clone();
+        let spare = store.create_workstream(&project, "Spare").unwrap().id;
+        let default_ws = map.default_workstream_id.clone().unwrap();
+        store
+            .data
+            .workstreams
+            .iter_mut()
+            .find(|w| w.id == default_ws)
+            .unwrap()
+            .archive = Some(crate::lifecycle::Archive {
+            at_ms: 1,
+            action_id: "test".into(),
+            cascade: None,
+        });
+        let options = SourceOptions {
+            workstream_id: Some(spare),
+            ..Default::default()
+        };
+        let refused = preview(&store.data, &request, &options, "demo").unwrap_err();
+        assert!(refused.to_string().contains("archived"), "{refused:#}");
     }
     #[test]
     fn batch_is_bounded_ascending_and_distinct() {

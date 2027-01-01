@@ -2125,10 +2125,26 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once("\n## "))
             .expect("the skill lists what it authorizes")
             .0;
+        let (mut may, mut other) = (String::new(), Vec::new());
         for line in section.lines().filter(|line| !line.is_empty()) {
-            let text = line.trim_start_matches("- ").replace('`', "");
-            assert!(index_template().contains(&text), "the page omits: {text}");
+            let text = line.replace('`', "");
+            match text.strip_prefix("- ") {
+                Some(item) => may += &format!(" {},\n", serde_json::to_string(item).unwrap()),
+                None => other.push(text),
+            }
         }
+        let [scope, never] = other.as_slice() else {
+            panic!("the page shows one scope line and one Never paragraph: {other:?}");
+        };
+        let page = index_template();
+        assert!(page.contains(&format!("<p>{scope}</p>")), "{scope}");
+        let never = serde_json::to_string(never).unwrap();
+        assert!(
+            page.contains(&format!(
+                "const COMMANDER_MAY=[\n{may}];\nconst COMMANDER_NEVER={never};"
+            )),
+            "the page's authorization differs from the skill's"
+        );
     }
 
     /// The served page is made of every file under `src/ui/` and nothing else: a
