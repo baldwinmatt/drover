@@ -770,6 +770,7 @@ fn build_queue(sources: QueueSources) -> Queue {
         candidate.workstream_id = attention.workstream_id.as_deref();
         candidate.project_id = Some(&attention.project_id);
         candidate.item.subject = Some(format!("{} · {title}", attention.kind.replace('_', " ")));
+        candidate.item.stale = attention.stale;
         candidates.push(candidate);
     }
 

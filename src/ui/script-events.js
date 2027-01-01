@@ -70,6 +70,7 @@ document.addEventListener('click', (e) => {
   if((t=c('[data-ack-need]'))) {e.stopPropagation();return act(()=>post('/attention/ack',{item_id:t.dataset.ackNeed,version:Number(t.dataset.ackVersion)}),'Acknowledgment refused');}
   if((t=c('[data-ack-artifact]'))) return act(()=>post('/artifact-attention/'+encodeURIComponent(t.dataset.ackArtifact)+'/ack',{}),'Acknowledgment refused');
   if(c('[data-refresh-github]')) return act(()=>post('/github/refresh',{}),'GitHub refresh refused');
+  if((t=c('[data-count-watch]'))) return act(()=>post('/projects/'+encodeURIComponent(t.dataset.project)+'/github/watches/needs-you',{repository:t.dataset.countWatch,counted:t.checked}),'Watch change refused');
   if((t=c('[data-unwatch]'))) return act(()=>post('/projects/'+encodeURIComponent(t.dataset.project)+'/github/watches',{repository:t.dataset.unwatch,owner_login:t.dataset.owner,enabled:false}),'Watch change refused');
   if((t=c('[data-retry-confirmation]'))) return confirmWorkflow(pendingConfirmation(t.dataset.retryConfirmation),true);
   if((t=c('[data-reconcile-launch]'))) return reconcileWorkflow(t.dataset.reconcileLaunch);
@@ -112,6 +113,7 @@ document.addEventListener('click', (e) => {
   if ((t = c('[data-focus]'))) {e.stopPropagation();return act(() => post(`/runs/${encodeURIComponent(t.dataset.focus)}/focus`), 'Focus refused');}
   if ((t = c('[data-pane]'))) { const w = sel.startsWith('ws:') ? sel.slice(3) : null; if (!w) return;
     return act(() => post(`/workstreams/${encodeURIComponent(w)}/adopt`, { pane_id: t.dataset.pane, agent_kind:drafts['adopt-kind:'+w] || null }), 'Adopt refused'); }
+  if (c('a[target="_blank"]')) return;
   if ((t = c('[data-sel]'))) {e.preventDefault();go(t.dataset.sel);}
 });
 document.addEventListener('submit', (e) => {

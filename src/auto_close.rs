@@ -847,6 +847,7 @@ mod tests {
                 created_ms: 1,
                 active: true,
                 acknowledged_ms: None,
+                stale: false,
             });
         assert!(policy(&store.data, &run, true, Ok(Some(ticket())))
             .reason()

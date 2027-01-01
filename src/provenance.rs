@@ -161,6 +161,7 @@ mod tests {
                     check_access_error: false,
                     observable_required_checks: BTreeSet::new(),
                     check_baseline: crate::github::CheckBaseline::default(),
+                    open_threads: None,
                 }),
                 projects: vec![ProjectTarget {
                     project_id: project.into(),

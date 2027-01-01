@@ -844,6 +844,20 @@ impl Hub {
                     Err(e) => err(e),
                 }
             }
+            Request::CountWatchForNeedsYou {
+                project_id,
+                repository,
+                counted,
+            } => {
+                match self.store.lock().unwrap().count_watch_for_needs_you(
+                    &project_id,
+                    &repository,
+                    counted,
+                ) {
+                    Ok(()) => Response::Done { ok: true },
+                    Err(e) => err(e),
+                }
+            }
             Request::RefreshGitHub => {
                 if !self.github_press_allowed() {
                     return self.artifact_response();

@@ -211,6 +211,11 @@ pub enum Request {
         owner_login: String,
         enabled: bool,
     },
+    CountWatchForNeedsYou {
+        project_id: String,
+        repository: String,
+        counted: bool,
+    },
     RefreshGitHub,
     Ledger {
         workstream_id: Option<String>,

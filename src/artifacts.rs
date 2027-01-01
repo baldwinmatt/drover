@@ -291,6 +291,9 @@ pub struct ArtifactAttention {
     pub created_ms: u64,
     pub active: bool,
     pub acknowledged_ms: Option<u64>,
+    /// The latest GitHub read could not confirm this item.
+    #[serde(default)]
+    pub stale: bool,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactData {
@@ -1357,6 +1360,7 @@ impl Store {
             created_ms: now_ms(),
             active: true,
             acknowledged_ms: None,
+            stale: false,
         });
     }
     pub fn acknowledge_artifact(&mut self, id: &str) -> Result<()> {

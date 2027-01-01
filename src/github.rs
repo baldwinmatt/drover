@@ -44,6 +44,12 @@ pub struct RepositoryWatch {
     /// Required checks could not be read for at least one observed pull request.
     #[serde(default)]
     pub checks_unavailable: bool,
+    /// Whether review requests and awaiting threads here reach Needs you.
+    #[serde(default = "counts_by_default")]
+    pub counts_for_needs_you: bool,
+}
+fn counts_by_default() -> bool {
+    true
 }
 /// Fixed failure codes for a watch. Their messages are the only failure text
 /// that reaches state, the ledger, logs and the UI.
@@ -307,8 +313,31 @@ pub struct PullObservation {
     pub observable_required_checks: BTreeSet<RequiredCheckIdentity>,
     #[serde(default)]
     pub check_baseline: CheckBaseline,
+    /// Unresolved review threads; `None` when they have never been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_threads: Option<Vec<ReviewThread>>,
+}
+/// An unresolved review thread, reduced to who has spoken in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub latest_comment: String,
+    pub latest_author: String,
+    pub participants: BTreeSet<String>,
 }
 impl PullObservation {
+    /// The latest comment of each thread waiting on `login`: one they wrote in, or
+    /// any thread on their own pull request, where someone else spoke last.
+    fn awaiting_reply(&self, login: &str) -> BTreeSet<&str> {
+        self.open_threads
+            .iter()
+            .flatten()
+            .filter(|t| {
+                !t.latest_author.eq_ignore_ascii_case(login)
+                    && (self.author.eq_ignore_ascii_case(login) || t.participants.contains(login))
+            })
+            .map(|t| t.latest_comment.as_str())
+            .collect()
+    }
     /// Whether this observation says anything about the required checks.
     pub(crate) fn checks_readable(&self) -> bool {
         self.required_checks_known && !self.check_access_error
@@ -342,6 +371,8 @@ pub const SYNC_BUDGET: Duration = Duration::from_secs(20);
 /// Responses kept for conditional requests. A pull request needs several, and a
 /// request that misses counts against the rate limit.
 const CACHED_BODIES: usize = 512;
+const OFFICIAL_API: &str = "https://api.github.com";
+const THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved comments(first:100){nodes{author{login}}}latest:comments(last:1){nodes{id author{login}}}}}}}}";
 
 pub struct SyncResult {
     /// The deadline left some watches or pull requests unread.
@@ -422,8 +453,7 @@ impl GitHub {
     /// A client with the owner's tokens, read afresh: from the file
     /// `DROVER_GITHUB_TOKENS_FILE` names, else [`TOKENS_FILE`] in `config_dir`.
     pub fn configured(config_dir: &Path) -> Result<Self> {
-        let base = std::env::var("DROVER_GITHUB_API_BASE")
-            .unwrap_or_else(|_| "https://api.github.com".into());
+        let base = std::env::var("DROVER_GITHUB_API_BASE").unwrap_or_else(|_| OFFICIAL_API.into());
         let url = url::Url::parse(&base)?;
         anyhow::ensure!(
             url.username().is_empty()
@@ -701,7 +731,112 @@ impl GitHub {
     async fn member_pages(&self, repository: &str, path: &str, field: &str) -> Result<Vec<Value>> {
         self.paged(repository, path, Some(field)).await
     }
-    async fn pull(&self, repository: &str, number: u64) -> Result<(String, PullObservation)> {
+    /// Whether review threads can be asked for: GraphQL refuses anonymous requests.
+    fn reads_threads(&self, repository: &str) -> bool {
+        self.credential_configured(repository) || self.base != OFFICIAL_API
+    }
+    /// Unresolved review threads, which only the GraphQL API reports. Its rate
+    /// limit is separate from REST's, so it is suspended separately.
+    async fn open_threads(&self, repository: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        let scope = format!("graphql:{}", self.credential_scope(repository));
+        let (owner, name) = repository.split_once('/').context("invalid repository")?;
+        let mut threads = vec![];
+        let mut after = Value::Null;
+        for _ in 0..20 {
+            let now = now_ms() / 1000;
+            if self
+                .session
+                .lock()
+                .unwrap()
+                .limited
+                .get(&scope)
+                .is_some_and(|until| *until > now)
+            {
+                return Err(rate_limit_error(0));
+            }
+            let mut request = self
+                .client
+                .post(format!("{}/graphql", self.base))
+                .header("User-Agent", "drover")
+                .json(&serde_json::json!({
+                    "query": THREADS_QUERY,
+                    "variables": {"owner": owner, "name": name, "number": number, "after": after},
+                }));
+            if let Some(token) = self.tokens.get(owner) {
+                request = request.bearer_auth(token);
+            }
+            let response = request.send().await.context(HealthCode::Transport)?;
+            let exhausted = response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v == "0");
+            let status = response.status();
+            if status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || exhausted
+            {
+                let reset = response
+                    .headers()
+                    .get("x-ratelimit-reset")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                self.session
+                    .lock()
+                    .unwrap()
+                    .limited
+                    .insert(scope.clone(), reset.max(now + 60));
+            }
+            anyhow::ensure!(status.is_success(), HealthCode::Unexpected);
+            let body: Value = response.json().await.context(HealthCode::Unexpected)?;
+            let page = &body["data"]["repository"]["pullRequest"]["reviewThreads"];
+            let nodes = page["nodes"].as_array().context(HealthCode::Unexpected)?;
+            threads.extend(
+                nodes
+                    .iter()
+                    .filter(|t| t["isResolved"] == false)
+                    .filter_map(review_thread),
+            );
+            if page["pageInfo"]["hasNextPage"] != true {
+                return Ok(threads);
+            }
+            after = page["pageInfo"]["endCursor"].clone();
+        }
+        bail!("GitHub result exceeds the observation page limit")
+    }
+    /// Pull requests `login` recently commented on in review, where a reply may
+    /// be waiting although nobody requests their review any more.
+    async fn commented_pulls(&self, repository: &str, login: &str) -> BTreeSet<u64> {
+        let path =
+            format!("/repos/{repository}/pulls/comments?sort=updated&direction=desc&per_page=100");
+        let Ok(comments) = self.get(repository, &path).await else {
+            return BTreeSet::new();
+        };
+        comments
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                c["user"]["login"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(login))
+            })
+            .filter_map(|c| {
+                c["pull_request_url"]
+                    .as_str()?
+                    .rsplit('/')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    }
+    async fn pull(
+        &self,
+        repository: &str,
+        number: u64,
+        wants_threads: bool,
+    ) -> Result<(String, PullObservation)> {
         let path = format!("/repos/{repository}/pulls/{number}");
         let pr = self.get(repository, &path).await?;
         let author = pr["user"]["login"]
@@ -814,6 +949,11 @@ impl GitHub {
         }
         .to_string();
         let closed_ms = pr["closed_at"].as_str().and_then(utc_ms);
+        let open_threads = if wants_threads && state == "open" && self.reads_threads(repository) {
+            self.open_threads(repository, number).await.ok()
+        } else {
+            None
+        };
         Ok((
             provider_title(pr["title"].as_str().unwrap_or("Pull request")),
             PullObservation {
@@ -835,6 +975,7 @@ impl GitHub {
                     BTreeSet::new()
                 },
                 check_baseline: CheckBaseline::default(),
+                open_threads,
             },
         ))
     }
@@ -855,6 +996,17 @@ impl GitHub {
             match listing.unwrap_or_else(|_| Err(anyhow::Error::new(HealthCode::Timeout))) {
                 Ok(pulls) => {
                     let mut seen = BTreeSet::new();
+                    let commented =
+                        if watch.counts_for_needs_you && self.reads_threads(&watch.repository) {
+                            tokio::time::timeout_at(
+                                deadline,
+                                self.commented_pulls(&watch.repository, &watch.owner_login),
+                            )
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            BTreeSet::new()
+                        };
                     for pull in pulls {
                         let Some(number) = pull["number"].as_u64() else {
                             continue;
@@ -875,7 +1027,7 @@ impl GitHub {
                                     .is_some_and(|s| s.eq_ignore_ascii_case(&watch.owner_login))
                             });
                         let reported = data.artifact_data.artifacts.iter().any(|a| matches!(&a.identity,ArtifactIdentity::PullRequest{repository,number:n} if repository==&watch.repository && *n==number) && !a.source_runs.is_empty() && data.artifact_data.attachments.iter().any(|x| x.artifact_id==a.id && x.scope.attribution(data).is_ok_and(|(p,_)|p==watch.project_id)));
-                        if authored || requested || reported {
+                        if authored || requested || reported || commented.contains(&number) {
                             targets
                                 .entry((watch.repository.clone(), number))
                                 .or_default()
@@ -991,11 +1143,18 @@ impl GitHub {
             let free = CONCURRENT_PULLS - fetches.len();
             for ((repository, number), projects) in queue.by_ref().take(free) {
                 let client = self.clone();
+                let wants_threads = projects.iter().any(|t| {
+                    data.artifact_data
+                        .watches
+                        .iter()
+                        .any(|w| t.watch_id.as_ref() == Some(&w.id) && w.counts_for_needs_you)
+                });
                 fetches.spawn(async move {
-                    let (title, observation) = match client.pull(&repository, number).await {
-                        Ok((t, o)) => (t, Ok(o)),
-                        Err(e) => (String::new(), Err(e.to_string())),
-                    };
+                    let (title, observation) =
+                        match client.pull(&repository, number, wants_threads).await {
+                            Ok((t, o)) => (t, Ok(o)),
+                            Err(e) => (String::new(), Err(e.to_string())),
+                        };
                     PullUpdate {
                         repository,
                         number,
@@ -1025,6 +1184,23 @@ impl GitHub {
             watches,
         }
     }
+}
+fn review_thread(node: &Value) -> Option<ReviewThread> {
+    let login = |comment: &Value| {
+        comment["author"]["login"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+    };
+    let latest = node["latest"]["nodes"].get(0)?;
+    Some(ReviewThread {
+        latest_comment: latest["id"].as_str()?.to_owned(),
+        latest_author: login(latest).unwrap_or_default(),
+        participants: node["comments"]["nodes"]
+            .as_array()?
+            .iter()
+            .filter_map(login)
+            .collect(),
+    })
 }
 fn required_checks(
     protection: Result<Option<Value>>,
@@ -1209,7 +1385,7 @@ impl Store {
             if enabled && s.data.artifact_data.watches.iter().any(|w|w.project_id==project_id && w.repository==repo && w.owner_login==owner_login) {return Ok(());}
             let affected:BTreeSet<_>=s.data.artifact_data.artifacts.iter().filter(|a|matches!(&a.identity,ArtifactIdentity::PullRequest {repository,..} if repository==&repo)).map(|a|a.id.clone()).collect();
             for item in &mut s.data.artifact_data.attention {
-                if item.project_id==project_id && affected.contains(&item.artifact_id) && matches!(item.kind.as_str(),"review_requested"|"changes_requested"|"required_check") {item.active=false;}
+                if item.project_id==project_id && affected.contains(&item.artifact_id) && matches!(item.kind.as_str(),"review_requested"|"reply_awaited"|"changes_requested"|"required_check") {item.active=false;}
             }
             s.data
                 .artifact_data
@@ -1232,7 +1408,38 @@ impl Store {
 failing_since_ms: None,
                     credential_configured: false,
                     checks_unavailable: false,
+                    counts_for_needs_you: true,
                 });
+            }
+            Ok(())
+        })
+    }
+    /// Keeps observing the watch either way; turning it off clears its rows at once,
+    /// and the next refresh brings them back once it is on again.
+    pub fn count_watch_for_needs_you(
+        &mut self,
+        project_id: &str,
+        raw: &str,
+        counted: bool,
+    ) -> Result<()> {
+        let repo = repository(raw)?;
+        self.artifact_transaction(|s| {
+            let watch = s
+                .data
+                .artifact_data
+                .watches
+                .iter_mut()
+                .find(|w| w.project_id == project_id && w.repository == repo)
+                .context("unknown repository watch")?;
+            watch.counts_for_needs_you = counted;
+            let watch_id = watch.id.clone();
+            for item in &mut s.data.artifact_data.attention {
+                if !counted
+                    && item.provider_watch_id.as_ref() == Some(&watch_id)
+                    && matches!(item.kind.as_str(), "review_requested" | "reply_awaited")
+                {
+                    item.active = false;
+                }
             }
             Ok(())
         })
@@ -1281,6 +1488,13 @@ failing_since_ms: None,
                     }
                     w.apply_check(&check);
                 }
+                if check.code.is_some() {
+                    for item in &mut s.data.artifact_data.attention {
+                        if item.provider_watch_id.as_deref() == Some(identity.id.as_str()) {
+                            item.stale = true;
+                        }
+                    }
+                }
             }
             for mut update in sync.pulls {
                 update.title = provider_title(&update.title);
@@ -1325,11 +1539,20 @@ failing_since_ms: None,
                             } else {
                                 "GitHub unverified or inaccessible".into()
                             };
+                        for item in &mut s.data.artifact_data.attention {
+                            if item.artifact_id == id && item.kind != "handoff" {
+                                item.stale = true;
+                            }
+                        }
                         continue;
                     }
                 };
                 // GitHub drops the head with its repository; the branch stays
                 // tied to the pull request so that it detaches with it.
+                let threads_read = current.open_threads.is_some();
+                if !threads_read {
+                    current.open_threads = old.as_ref().and_then(|o| o.open_threads.clone());
+                }
                 if current.head.is_none() {
                     current.head = old.as_ref().and_then(|o| o.head.clone());
                 }
@@ -1381,10 +1604,17 @@ failing_since_ms: None,
                         s.attach_record(&id, AttachmentScope::Project(project.clone()), "github")?;
                     }
                     let scope = None;
+                    let counted = !s
+                        .data
+                        .artifact_data
+                        .watches
+                        .iter()
+                        .any(|w| watch_id.as_ref() == Some(&w.id) && !w.counts_for_needs_you);
                     let review_was = old
                         .as_ref()
                         .is_some_and(|o| o.requested_reviewers.contains(&owner));
-                    if current.state == "open"
+                    if counted
+                        && current.state == "open"
                         && current.requested_reviewers.contains(&owner)
                         && (!review_was
                             || !s.data.artifact_data.attention.iter().any(|a| {
@@ -1424,6 +1654,48 @@ failing_since_ms: None,
                         {
                             item.active = false;
                         }
+                    }
+                    let awaiting = current.awaiting_reply(&owner);
+                    let replied = old
+                        .as_ref()
+                        .is_none_or(|o| !awaiting.is_subset(&o.awaiting_reply(&owner)));
+                    let waiting = counted
+                        && current.state == "open"
+                        && !owner.is_empty()
+                        && !awaiting.is_empty();
+                    let mut listed = false;
+                    for item in &mut s.data.artifact_data.attention {
+                        if item.artifact_id == id
+                            && item.project_id == project
+                            && item.kind == "reply_awaited"
+                            && item.provider_watch_id == watch_id
+                            && item.active
+                        {
+                            // An acknowledged row comes back for a newer reply.
+                            item.active = waiting && !(replied && item.acknowledged_ms.is_some());
+                            listed = item.active;
+                        }
+                    }
+                    if waiting && !listed {
+                        let occurrence = s
+                            .data
+                            .artifact_data
+                            .attention
+                            .iter()
+                            .filter(|a| {
+                                a.artifact_id == id
+                                    && a.kind == "reply_awaited"
+                                    && a.project_id == project
+                            })
+                            .count();
+                        s.attend(
+                            &id,
+                            &project,
+                            scope.clone(),
+                            None,
+                            "reply_awaited",
+                            &format!("threads:{occurrence}"),
+                        );
                     }
                     let initial_observation = watch_id.as_ref().is_some_and(|watch_id| {
                         s.data
@@ -1530,6 +1802,9 @@ failing_since_ms: None,
                         {
                             item.active = false;
                         }
+                        if item.artifact_id == id && item.project_id == project {
+                            item.stale = item.kind == "reply_awaited" && !threads_read;
+                        }
                     }
                 }
                 s.observe_push_evidence(&update.repository, &current.head_sha, &id);
@@ -1559,7 +1834,10 @@ mod tests {
                     .collect();
                 return Json(serde_json::json!(pulls));
             }
-            if path.contains("/pulls/") && !path.ends_with("/reviews") {
+            if path.contains("/pulls/")
+                && !path.ends_with("/reviews")
+                && !path.ends_with("/comments")
+            {
                 tokio::time::sleep(Duration::from_millis(1000)).await;
                 return Json(serde_json::json!({
                     "state":"open","title":"PR","requested_reviewers":[],
@@ -1626,7 +1904,10 @@ mod tests {
             if path.ends_with("/pulls/1") {
                 std::future::pending::<()>().await;
             }
-            if path.contains("/pulls/") && !path.ends_with("/reviews") {
+            if path.contains("/pulls/")
+                && !path.ends_with("/reviews")
+                && !path.ends_with("/comments")
+            {
                 // One at a time, these alone would outlast the deadline.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 return Json(serde_json::json!({
@@ -1734,6 +2015,7 @@ mod tests {
                 })
                 .collect(),
             check_baseline: CheckBaseline::default(),
+            open_threads: None,
         }
     }
     fn apply(s: &mut Store, project: &str, observation: Result<PullObservation, String>) {
@@ -1755,6 +2037,120 @@ mod tests {
         })
         .unwrap();
     }
+    fn threads(latest: &[(&str, &str)]) -> PullObservation {
+        let mut seen = snapshot(false, &[], &[]);
+        seen.open_threads = Some(
+            latest
+                .iter()
+                .map(|(comment, author)| ReviewThread {
+                    latest_comment: comment.to_string(),
+                    latest_author: author.to_string(),
+                    participants: BTreeSet::from(["owner".into(), author.to_string()]),
+                })
+                .collect(),
+        );
+        seen
+    }
+    fn active_replies(s: &Store) -> Vec<&crate::artifacts::ArtifactAttention> {
+        s.data
+            .artifact_data
+            .attention
+            .iter()
+            .filter(|a| a.kind == "reply_awaited" && a.active)
+            .collect()
+    }
+    #[test]
+    fn a_waiting_thread_is_one_row_that_clears_once_answered_and_returns_after_an_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap().id;
+        apply(
+            &mut s,
+            &p,
+            Ok(threads(&[("c1", "reviewer"), ("c2", "bot")])),
+        );
+        let first = active_replies(&s)[0].id.clone();
+        s.acknowledge_artifact(&first).unwrap();
+        apply(&mut s, &p, Ok(threads(&[("c1", "reviewer")])));
+        assert_eq!(active_replies(&s)[0].id, first, "nothing new was said");
+        apply(&mut s, &p, Ok(threads(&[("c3", "reviewer")])));
+        let [again] = active_replies(&s)[..] else {
+            panic!("one row per pull request")
+        };
+        assert_ne!(again.id, first);
+        assert!(again.acknowledged_ms.is_none());
+        apply(&mut s, &p, Ok(threads(&[("c4", "owner")])));
+        assert!(active_replies(&s).is_empty());
+    }
+    #[test]
+    fn a_failed_read_keeps_the_row_and_marks_it_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap().id;
+        apply(&mut s, &p, Ok(threads(&[("c1", "reviewer")])));
+        apply(&mut s, &p, Err("Could not reach GitHub".into()));
+        assert!(active_replies(&s)[0].stale);
+        apply(&mut s, &p, Ok(snapshot(false, &[], &[])));
+        assert!(active_replies(&s)[0].stale, "threads were not read");
+        apply(&mut s, &p, Ok(threads(&[("c1", "reviewer")])));
+        assert!(!active_replies(&s)[0].stale);
+        assert_eq!(s.data.artifact_data.attention.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reviewed_pull_request_is_found_by_the_owners_comment_and_its_threads_read() {
+        use axum::{http::Uri, Json, Router};
+        async fn fixture(uri: Uri) -> Json<Value> {
+            let comment =
+                |id: &str, login: &str| serde_json::json!({"id":id,"author":{"login":login}});
+            Json(match uri.path() {
+                "/repos/example/repo/pulls" => serde_json::json!([{"number":1}]),
+                "/repos/example/repo/pulls/comments" => serde_json::json!([{
+                    "user":{"login":"Owner"},
+                    "pull_request_url":"https://api.github.com/repos/example/repo/pulls/1"
+                }]),
+                "/repos/example/repo/pulls/1" => {
+                    serde_json::json!({"title":"PR","user":{"login":"author"},"head":{"sha":"abcd"},"base":{"ref":"main"},"requested_reviewers":[],"state":"open"})
+                }
+                "/graphql" => {
+                    serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+                        "pageInfo":{"hasNextPage":false},
+                        "nodes":[
+                            {"isResolved":false,"comments":{"nodes":[comment("a","Owner"),comment("b","Author")]},"latest":{"nodes":[comment("b","Author")]}},
+                            {"isResolved":true,"comments":{"nodes":[comment("c","owner")]},"latest":{"nodes":[comment("d","author")]}},
+                            {"isResolved":false,"comments":{"nodes":[comment("e","someone")]},"latest":{"nodes":[comment("e","someone")]}},
+                        ]
+                    }}}}})
+                }
+                _ => serde_json::json!([]),
+            })
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(fixture))
+                .await
+                .unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("state.json")).unwrap();
+        let p = s.create_project("P").unwrap();
+        s.watch_repository(&p.id, "example/repo", "owner", true)
+            .unwrap();
+        let github = GitHub {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+            tokens: BTreeMap::new(),
+            session: Default::default(),
+        };
+        let sync = github.collect(&s.data, far_deadline()).await;
+        server.abort();
+        s.apply_github(sync).unwrap();
+        let seen = s.data.artifact_data.artifacts[0].github.as_ref().unwrap();
+        assert_eq!(seen.awaiting_reply("owner"), BTreeSet::from(["b"]));
+        assert_eq!(active_replies(&s).len(), 1);
+    }
+
     #[test]
     fn a_deleted_fork_does_not_lose_the_pull_request_its_head_branch() {
         let dir = tempfile::tempdir().unwrap();
@@ -2687,6 +3083,7 @@ mod tests {
             failing_since_ms: None,
             credential_configured: false,
             checks_unavailable: false,
+            counts_for_needs_you: true,
         }
     }
 
@@ -3181,7 +3578,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path().join("state.json")).unwrap();
         let p = s.create_project("P").unwrap();
-        let initial = client.pull("example/repo", 1).await.unwrap().1;
+        let initial = client.pull("example/repo", 1, false).await.unwrap().1;
         assert!(initial.required_checks_known);
         assert!(initial.failing_required_checks.is_empty());
         apply(&mut s, &p.id, Ok(initial));
@@ -3189,7 +3586,7 @@ mod tests {
         apply(
             &mut s,
             &p.id,
-            Ok(client.pull("example/repo", 1).await.unwrap().1),
+            Ok(client.pull("example/repo", 1, false).await.unwrap().1),
         );
         assert_eq!(
             s.data
@@ -3202,7 +3599,7 @@ mod tests {
         );
         for unavailable in [1, 2, 4, 5, 10] {
             case.store(unavailable, Ordering::SeqCst);
-            let observed = client.pull("example/repo", 1).await.unwrap().1;
+            let observed = client.pull("example/repo", 1, false).await.unwrap().1;
             assert_eq!(
                 observed.required_checks_known,
                 unavailable == 5 || unavailable == 10,
@@ -3222,14 +3619,14 @@ mod tests {
         }
         for recovery in [3, 6, 8] {
             case.store(recovery, Ordering::SeqCst);
-            let observed = client.pull("example/repo", 1).await.unwrap().1;
+            let observed = client.pull("example/repo", 1, false).await.unwrap().1;
             assert!(observed.required_checks_known);
             assert!(observed.failing_required_checks.is_empty());
             apply(&mut s, &p.id, Ok(observed));
             assert!(s.data.artifact_data.attention.iter().all(|a| !a.active));
         }
         case.store(9, Ordering::SeqCst);
-        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        let observed = client.pull("example/repo", 1, false).await.unwrap().1;
         assert!(observed
             .failing_required_checks
             .contains(&RequiredCheckIdentity {
@@ -3237,14 +3634,14 @@ mod tests {
                 app_id: Some(8)
             }));
         case.store(13, Ordering::SeqCst);
-        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        let observed = client.pull("example/repo", 1, false).await.unwrap().1;
         assert!(
             observed.required_checks_known,
             "ruleset-only protected branches expose their required checks"
         );
         assert_eq!(observed.failing_required_checks.len(), 1);
         case.store(11, Ordering::SeqCst);
-        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        let observed = client.pull("example/repo", 1, false).await.unwrap().1;
         assert!(observed.required_checks_known);
         assert_eq!(
             observed.failing_required_checks.len(),
@@ -3252,7 +3649,7 @@ mod tests {
             "required rule on page two must be observed"
         );
         case.store(12, Ordering::SeqCst);
-        let observed = client.pull("example/repo", 1).await.unwrap().1;
+        let observed = client.pull("example/repo", 1, false).await.unwrap().1;
         assert!(
             !observed.required_checks_known,
             "a failing later rules page must not claim verified policy"
