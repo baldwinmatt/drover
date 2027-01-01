@@ -67,7 +67,7 @@ Every watched repository puts two kinds of row in **Needs you**, whether or not 
 
 A thread waits for you while it is unresolved, someone else spoke last, and you wrote in it or authored the pull request. A pull request has one row however many threads wait. It clears when you reply or the threads are resolved; **Acknowledge** hides it until someone replies again. Threads are read only with a token. Conversation-tab comments and team review requests do not count. Drover finds a thread on someone else's pull request through your login among the repository's 100 most recently updated review comments, or because it already tracks that pull request.
 
-A row whose latest GitHub read failed stays, marked stale.
+A row whose latest GitHub read failed stays, marked stale. The watch card says when threads could not be read.
 
 Public repositories work without a token, subject to GitHub rate limits. For private access, save `github-tokens.json` in the config directory (`~/.config/drover/` by default, `<dir>/config/` under `--state-dir <dir>`), or set `DROVER_GITHUB_TOKENS_FILE` to another path before starting the hub. Either is a private (0600) JSON file mapping lowercase resource-owner logins to fine-grained read-only tokens:
 
