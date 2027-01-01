@@ -75,6 +75,10 @@ drover tracker release --checkout /absolute/checkout --map .scratch/feature/map.
 
 Claim writers must use this operation so maps sharing the same canonical issues directory serialize their writes. Normal external edits are detected on refresh and rechecked before claim. Source reads are bounded to regular UTF-8 Markdown files within the checkout; symlink escapes and non-regular files are refused. Only a token's matching claim can be released. Release also writes a durable per-token cancellation under the same lock, so a late timed-out claim worker cannot reacquire it. Locks and cancellation files live in Git-ignored `.drover-planning` directories. Older cancellation sidecars beside the map remain recognized; preserve both forms while a worker could remain in flight.
 
+## Spec to map
+
+The `spec-to-map` skill slices a spec (a file, a GitHub issue or the current conversation) into thin end-to-end tickets with blockers, and writes the map and tickets under `.scratch/` once you approve the breakdown. It publishes and dispatches nothing; you register the map. It is `.agents/skills/spec-to-map` in this repository and `skills/spec-to-map` in a release archive. Copy that directory into `~/.claude/skills/` to use it in any project, then enter `/spec-to-map <spec>`. Loading it in Codex or OpenCode is not verified.
+
 ## Build commander
 
 The `build-commander` skill drives a map's tickets to completion: it dispatches a run per frontier ticket, reviews each against the repository's gates, and fast-forwards passing work onto a local `commander/<effort>` branch that you merge. Its `SKILL.md` lists its limits and what it may do unattended. Each ticket run records its own review state with [`ticket_gate`](run-api.md), so parallel tickets show their counts on the map page.
