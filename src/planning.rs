@@ -2923,6 +2923,80 @@ mod tests {
         let map_id = "decision-map".into();
         (store, SourceRequest::Commander { map_id })
     }
+    #[test]
+    fn the_spec_to_map_templates_read_as_a_map() {
+        let map = include_str!("../.agents/skills/spec-to-map/references/map.md");
+        let ticket = include_str!("../.agents/skills/spec-to-map/references/ticket.md");
+        let fill = |template: &str, values: &[(&str, &str)]| {
+            let filled = values
+                .iter()
+                .fold(template.to_owned(), |text, (name, value)| {
+                    text.replace(&format!("<{name}>"), value)
+                });
+            assert!(!filled.contains('<'), "unfilled placeholder in {filled}");
+            filled
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("issues")).unwrap();
+        let map = fill(
+            map,
+            &[
+                ("effort title", "Synthetic effort"),
+                ("what is true when every ticket is resolved", "It works."),
+                ("spec link", "[spec](spec.md)"),
+            ],
+        );
+        // Recording a decision appends its link under this heading.
+        assert!(map.contains("\n## Decisions so far\n"));
+        std::fs::write(dir.path().join("map.md"), map).unwrap();
+        // The skill deletes the `Blocked by:` line of a ticket with no blockers.
+        let unblocked = ticket.replace("Blocked by: <blockers>\n", "");
+        for (file, template, kind, blockers, owner) in [
+            ("01-choose.md", unblocked.as_str(), "grilling", "", "yes"),
+            ("02-slice.md", unblocked.as_str(), "build", "", "no"),
+            ("03-next.md", ticket, "task", "01, 02", "no"),
+        ] {
+            let text = fill(
+                template,
+                &[
+                    ("title", file),
+                    ("type", kind),
+                    ("blockers", blockers),
+                    ("yes or no", owner),
+                    (
+                        "the end-to-end behaviour that works when this is done, or the question to answer",
+                        "Behaviour.",
+                    ),
+                    ("a result that can be seen", "Seen."),
+                ],
+            );
+            std::fs::write(dir.path().join("issues").join(file), text).unwrap();
+        }
+        let snapshot = snapshot_at(dir.path().to_str().unwrap(), "map.md").unwrap();
+        assert_eq!(snapshot.title, "Synthetic effort");
+        let read: Vec<_> = snapshot
+            .tickets
+            .iter()
+            .map(|t| {
+                (
+                    t.number,
+                    t.kind.as_str(),
+                    t.status.as_str(),
+                    t.blockers.clone(),
+                    t.owner_decision,
+                    t.frontier(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (1, "grilling", "open", vec![], true, true),
+                (2, "build", "open", vec![], false, true),
+                (3, "task", "open", vec![1, 2], false, false),
+            ]
+        );
+    }
     fn commander_preview(store: &Store, request: &SourceRequest) -> Result<SourcePreview> {
         preview(&store.data, request, &SourceOptions::default(), "demo")
     }

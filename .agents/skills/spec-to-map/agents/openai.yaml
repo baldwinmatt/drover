@@ -1,0 +1,5 @@
+interface:
+  display_name: "Spec to map"
+  short_description: "Slice a spec into a map and its tickets"
+policy:
+  allow_implicit_invocation: false

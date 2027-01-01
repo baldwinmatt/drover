@@ -260,6 +260,7 @@ def main():
             shutil.copyfile(source / name, stage / name)
         shutil.copytree(source / 'docs', stage / 'docs')
         shutil.copytree(source / '.agents/skills/build-commander', stage / 'skills/build-commander')
+        shutil.copytree(source / '.agents/skills/spec-to-map', stage / 'skills/spec-to-map')
         count = licenses(source, stage / 'licenses', target)
         manifest = {'revision': revision, 'target': target, 'build_label': build_label, 'rustc': toolchain,
                     'build': 'rustup run ' + pin + ' cargo build --release --locked --offline --target ' + target + ' --target-dir <temporary>/target',
