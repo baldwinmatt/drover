@@ -1,0 +1,5 @@
+interface:
+  display_name: "Build commander"
+  short_description: "Drive a map's tickets with review and merge gates"
+policy:
+  allow_implicit_invocation: false

@@ -11,7 +11,7 @@ Drive the tickets of the map named in the invocation (registered map ID, exact t
 Without asking again, on this map only:
 
 - Dispatch every frontier ticket of type `build`, `task` or `research`, including ones that unblock later.
-- Add the worker rules to the map's Notes, resolve tickets that pass, and link them under Decisions so far.
+- Add the worker rules to the map's Notes and remove them at the end, resolve tickets that pass, and link them under Decisions so far.
 - Create the integration branch `commander/<effort>` and land passing ticket branches on it.
 - After landing a ticket, delete that ticket's own worktree and branch.
 
@@ -23,14 +23,19 @@ Stop and say which is missing:
 
 - You are a Drover run with `drover_report_status`, `drover_send_message` and `drover_wait`.
 - `drover wayfinder` is on `PATH` and reaches the hub: you are on the hub's machine.
+- The hub is at least as new as this skill, so dispatched runs are told to follow the map's Notes.
 - The map is registered with a default workstream, and its checkout is a Git repository on this machine.
 
 ## Start
 
+`<effort>` is the name of the map's directory.
+
 1. Read the map, its tickets, and the repository's agent instructions and issue-tracker notes.
 2. Find the gates: the commands the repository's instructions and CI run.
-3. Create `commander/<effort>` from the default branch, in a worktree under `.worktrees/` (add `.worktrees/` to `.git/info/exclude`). Run the gates there. If they fail, report and stop.
-4. Copy [worker rules](references/worker-rules.md) into the map's Notes, filling in its blanks.
+3. Create `commander/<effort>` from the default branch, or reuse it from an earlier invocation, in a worktree under `.worktrees/` (add `.worktrees/` to `git rev-parse --git-path info/exclude`). Run the gates there. If they fail, report and stop.
+4. Copy [worker rules](references/worker-rules.md) into the map's Notes, filling in its blanks and replacing any earlier copy. Workers read them during their first turn, so this comes before the first dispatch.
+
+A ticket already claimed before this invocation is not yours: leave it and report it.
 
 ## State
 
@@ -40,9 +45,16 @@ Keep no progress file. The map holds ticket status and claims, Git holds the bra
 
 Keep at most 3 ticket runs in work. Take frontier tickets lowest number first. Do not run two in parallel whose files you expect to overlap.
 
-**Dispatch.** `drover wayfinder MAP N`. Keep the run ID and request ID. If the response is lost, repeat only with the printed `--request-id`. A refusal is reported, not worked around.
+**Dispatch.** `drover wayfinder MAP N`. Keep the run ID and request ID. A run returned with status `failed` is a refusal, even when the command succeeds. If the response is lost, repeat only with the printed `--request-id`. A refusal is reported, not worked around.
 
-Then send the run one `drover_send_message`: "I am the build commander for this ticket. Reply to this run with your branch and commit when it is ready for review, as the map's Notes say." Register `drover_wait` for `run_finished` on it, and end your turn. The reply wakes you. Do not poll.
+Then send the run one `drover_send_message`: "I am the build commander for this ticket. Reply to this run with your branch and commit when it is ready for review, as the map's Notes say." A send is refused until the run is running; wait a minute with a `drover_wait` deadline and send again. Register `drover_wait` for `run_finished` on it, and end your turn. Do not poll.
+
+**Wakes.**
+
+- A reply: review it.
+- `run_finished` before a verdict: check `drover runs`. A run still live but without a reply gets one message asking for it. A run that exited or was archived is covered below.
+- `run_finished` after a passing or blocked verdict: expected.
+- A wait that timed out on a live run: register it again.
 
 **Review.** On a reply, check the commit in the ticket's worktree:
 
@@ -56,8 +68,8 @@ Then send the run one `drover_send_message`: "I am the build commander for this 
 | --- | --- | --- |
 | `pass` | Gates green, every criterion seen met, no findings | 0 |
 | `pass_with_minors` | The same, with only minor findings | minors |
-| `fix` | Any important finding, and fewer than 3 reviews so far | all findings of this round |
-| `blocked` | Important findings after the 3rd review, or only the owner can decide | all findings of this round |
+| `fix` | Any important finding in round 1 or 2 | all findings of this round |
+| `blocked` | Any important finding in round 3, or only the owner can decide | all findings of this round |
 
 The message is the verdict word, the round, `issues_found`, and for `fix` each important finding with its file and what would satisfy it. Keep it under 8 KB. Never soften `fix` into a pass to finish.
 
@@ -67,7 +79,7 @@ The message is the verdict word, the round, `issues_found`, and for `fix` each i
 2. Fast-forward `commander/<effort>`. No merge commits.
 3. Set `Status: resolved`, completing `## Answer` with the commit, gates and minors, and add the Decisions-so-far link.
 
-Then send the verdict, remove the ticket's worktree and branch, and dispatch what unblocked. A `research` ticket with no code has nothing to land: review its `## Answer`.
+Then send the verdict, remove the ticket's worktree and branch, and dispatch what unblocked. A `research` ticket with no code has nothing to land: review its `## Answer`, then resolve and link it the same way.
 
 **Blocked.** Send the verdict, leave the ticket `claimed` and its branch in place, and carry on with tickets that do not depend on it.
 

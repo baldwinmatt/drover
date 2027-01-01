@@ -2547,7 +2547,7 @@ pub fn preview(
     Ok(preview)
 }
 fn map_dispatch_prompt(path: &str, ticket: u32, ticket_path: &str, owner_decision: bool) -> String {
-    let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, and leave unrelated or externally claimed work intact. Use the Drover skill (the report-status skill, if available) through the run-scoped MCP tools: report progress with drover_report_status as one line, doing: ... | next: ... | blocked: ..., report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it.", ticket_path);
+    let prompt = format!("Invoke the Wayfinder skill for the authoritative map {path} and exact ticket {ticket:02} ({}). Identify the ticket by number if its filename or title has changed. This Drover dispatch has already claimed that ticket; do not choose another ticket or acquire another claim. If no separately installed Wayfinder skill is available, follow this built-in Wayfinder procedure rather than stopping: read the exact ticket and linked source decisions, carry out only its demo outcome and scope, verify the result, and report back through Drover. Read that exact ticket and the map's linked decisions, work within its scope, follow whatever the map's Notes say about how to work its tickets, and leave unrelated or externally claimed work intact. Use the Drover skill (the report-status skill, if available) through the run-scoped MCP tools: report progress with drover_report_status as one line, doing: ... | next: ... | blocked: ..., report artifacts with stable report IDs, and ask structured owner questions with drover_ask_question. Never treat an unknown launch or delivery as permission to repeat it.", ticket_path);
     let prompt = if owner_decision {
         prompt
     } else {
@@ -4930,6 +4930,7 @@ mod tests {
         assert!(owner.contains("drover_ask_question"));
         for prompt in [&plain, &owner] {
             assert!(prompt.contains("the report-status skill, if available"));
+            assert!(prompt.contains("the map's Notes"));
             assert!(prompt.contains("doing: ... | next: ... | blocked: ..."));
         }
     }

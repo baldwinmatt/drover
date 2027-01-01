@@ -42,7 +42,9 @@ class BuildCommanderSkillTest(unittest.TestCase):
             self.assertIn(f'"{gate}"', gates)
             self.assertIn(f'`{gate}`', self.worker + self.skill)
 
-    def test_the_message_limits_it_relies_on_are_the_hubs(self):
+    def test_the_message_limits_it_states_are_the_hubs(self):
+        size = re.search(r'DELIVERY_MAX_BYTES: usize = (\d+) \* 1024;', text(ROOT / 'src/state.rs')).group(1)
+        self.assertIn(f'under {size} KB', self.skill)
         daily = re.search(r'SENDER_DAILY_CAP: usize = (\d+);', text(ROOT / 'src/messages.rs')).group(1)
         self.assertIn(f'limit of {daily} a day', text(ROOT / 'docs/maps-and-documents.md'))
 
