@@ -19,3 +19,13 @@ Use the five default triage labels. See `docs/agents/triage-labels.md`.
 ### Domain docs
 
 Drover uses a single domain context. See `docs/agents/domain.md`.
+
+## Findings
+
+Settle each finding from your work, a review or a failed test in this order:
+
+1. **Fix it in this PR** if your change caused or exposed it, or it is in code you touched and takes about 60 lines or less.
+2. **Drop it**, with a line in the PR body: style calls, refactors, and races or edge cases nobody has reproduced.
+3. **File an issue** only if a user or CI has hit it, or the code shows it loses data or acts without being asked, and it does not fit this PR or needs the owner's decision. Search first. Flakes under load go as a comment on #141.
+
+Filing nothing is normal. File at most one issue per PR; ask before filing a second.
