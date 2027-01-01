@@ -188,13 +188,14 @@ function revealTypedField() {
   const field=document.activeElement;
   if(!covered||!field?.matches('input:not([type=checkbox],[type=radio]),textarea'))return;
   const send=[...field.form?.querySelectorAll('button:not([type=button])')??[]].find(b=>field.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
-  const above=field.getBoundingClientRect().top-visualViewport.offsetTop-8;
+  const above=field.getBoundingClientRect().top-visualViewport.offsetTop-$('notices').offsetHeight-8;
   const below=(send??field).getBoundingClientRect().bottom-visualViewport.offsetTop-visualViewport.height+8;
   const distance=below>0?Math.min(below,above):Math.min(above,0);
   if(distance)scrollBy(0,distance);
 }
 visualViewport.addEventListener('resize',revealTypedField);
-document.addEventListener('focusin',revealTypedField);
+// A redraw putting focus back is not the owner choosing a field: they may have scrolled away to read.
+document.addEventListener('focusin',()=>{if(!restoringFocus)revealTypedField();});
 
 function showLogin() {
   if(authenticated)$('session-ended').hidden=false;

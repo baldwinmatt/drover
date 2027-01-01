@@ -103,7 +103,7 @@ function restoreReadingPosition(reading) {
 }
 // The one button of a workstream's launch form (render keeps focus on it; the authentication dialog restores it).
 const launchButton = id => [...document.querySelectorAll('form[data-launch]')].find(f=>f.dataset.launch===id)?.querySelector('button');
-let renderedSelection=null, renderedMode=null;
+let renderedSelection=null, renderedMode=null, restoringFocus=false;
 function render() {
   if(pointerRenderHeld) { deferredRender = true; return; }
   deferredRender = false;
@@ -122,8 +122,10 @@ function render() {
   const restoreScreen=samePane?keepScreen():null;
   // The map graph scrolls on its own and holds focus on a node: keep both across a redraw.
   const graphScroll=samePane&&document.querySelector('.map-graph-scroll'),graphReading=graphScroll?{left:graphScroll.scrollLeft,top:graphScroll.scrollTop,node:document.activeElement?.closest?.('[data-graph-node]')?.dataset.graphNode??null,region:document.activeElement===graphScroll}:null;
-  const attentionReading=captureReadingPosition($('workspace-attention'));
-  const railReading=captureReadingPosition($('rail')), detailReading=samePane ? captureReadingPosition($('detail')) : null;
+  // The phone home screen is one scroller holding Needs you and the rail, so it has one reading position.
+  const phoneHome=phoneLayout.matches&&m==='list';
+  const attentionReading=captureReadingPosition(phoneHome ? document.body : $('workspace-attention'));
+  const railReading=phoneHome ? null : captureReadingPosition($('rail')), detailReading=samePane ? captureReadingPosition($('detail')) : null;
   $('shell').dataset.m = m;
   workspaceAttention();rail(); detail();updateConnection();applyConnectionControls();
   for(const id of disclosures) {const e=document.querySelector(`details[data-disclosure="${CSS.escape(id)}"]`);if(e)e.open=true;}
@@ -140,7 +142,7 @@ function render() {
   if(launchFocus)launchButton(launchFocus)?.focus({preventScroll:true});
   else if(historyFocus) { const section = document.querySelector(`[data-workstream-history="${CSS.escape(historyScope)}"]`);(section?.querySelector(historyFocus) || section?.querySelector('[data-history-title]'))?.focus({preventScroll:true}); }
   else if (fsel) { let i = document.querySelector(fin + fsel); if (i?.disabled && i.hasAttribute('data-priority-step')) i = document.querySelector('#detail [data-priority-step]:not(:disabled)'); if (i) i.focus({preventScroll:true}); }
-  if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { i.focus({preventScroll:true}); try { i.setSelectionRange(...caret); } catch {} } }
+  if (key) { const i = document.querySelector(`[data-key="${CSS.escape(key)}"]`); if (i) { restoringFocus=true; i.focus({preventScroll:true}); restoringFocus=false; try { i.setSelectionRange(...caret); } catch {} } }
 }
 // Expand the tree so the selected row is visible.
 function expandFor(s) {

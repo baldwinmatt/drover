@@ -71,6 +71,9 @@ const layoutProblems=()=>page.evaluate(()=>{
 const check=async label=>{
  if(evidence)await page.screenshot({path:join(evidence,label+'.png'),fullPage:true});
  assert.deepEqual(await layoutProblems(),[],label);
+ // Forms behind a disclosure have to fit too.
+ await page.evaluate(()=>{for(const e of document.querySelectorAll('#detail details:not(.run-menu)'))e.open=true;});
+ assert.deepEqual(await layoutProblems(),[],label+' with every section open');
 };
 // iOS lays the keyboard over the page and shrinks only the visual viewport; headless Chrome has no keyboard to raise.
 const keyboard=height=>page.evaluate(height=>{
@@ -114,6 +117,28 @@ try {
  await aboveKeyboard('[data-answer-form="q-single"] input','[data-answer-form="q-single"] button');
  await open('fin:run-done');await page.waitForSelector('[data-owner-prompt-form] textarea');
  await aboveKeyboard('[data-owner-prompt-form] textarea','[data-send-prompt]');
+
+ // A redraw while the keyboard is up leaves the page where the owner scrolled it.
+ await open('fin:run-done');await page.focus('[data-owner-prompt-form] textarea');await keyboard(420);
+ const scrolled=await page.evaluate(()=>{scrollTo(0,0);render();return scrollY;});
+ assert.equal(scrolled,0,'a redraw scrolled back to the focused field');
+ await page.evaluate(()=>document.activeElement.blur());await keyboard(0);
+
+ // A refusal is readable from the bottom of a long page.
+ await open('run:run-a');
+ const noticeTop=await page.evaluate(()=>{scrollTo(0,document.documentElement.scrollHeight);banner('Launch refused: synthetic');return $('banner').getBoundingClientRect().top;});
+ assert(noticeTop>=0&&noticeTop<400,`the notice is off screen at ${noticeTop}px`);
+ await page.evaluate(()=>banner(''));
+
+ // An item arriving in Needs you leaves the row being read where it was.
+ await page.evaluate(()=>{sel='';m='list';render();});
+ const moved=await page.evaluate(()=>{
+  const row=()=>document.querySelector('#workspace-attention [data-sel="q:q-single"]');
+  scrollTo(0,0);row().scrollIntoView({block:'start'});const before=row().getBoundingClientRect().top;
+  D.runs.push({...D.runs.find(r=>r.id==='run-done'),id:'run-late',completed_ms:6,attention_since_ms:Date.now(),reported_ms:Date.now()});render();
+  const after=row().getBoundingClientRect().top;D.runs.pop();render();return after-before;
+ });
+ assert(Math.abs(moved)<2,`the row being read moved ${moved}px`);
 
  // From the home screen: open an item, answer it, acknowledge another, then launch an agent.
  await page.evaluate(()=>{sel='';m='list';render();});

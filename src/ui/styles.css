@@ -213,6 +213,7 @@
   .all-runs-table thead th { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
   .all-runs-table input[type="checkbox"] { width: auto; min-width: 0; flex: none; margin: 0; }
   .tap-area { display: contents; }
+  #notices { display: contents; }
   .all-runs-table .sort-header { font: inherit; color: inherit; text-transform: inherit; letter-spacing: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
   .all-runs-table th[aria-sort] .sort-header { color: var(--ink); }
   .all-runs-table th[aria-sort="ascending"] .sort-header::after { content: " ↑"; }
@@ -254,13 +255,15 @@
   dialog { color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 7px; max-width: min(760px,95vw); padding: 24px; }
   dialog::backdrop { background: #0008; }
   @media (max-width: 1150px) { .workspace-grid { grid-template-columns: minmax(0,1fr); } .workspace-secondary { border-left: 0; padding-left: 0; } .body { grid-template-columns: 250px minmax(0,1fr); } }
-  @media (max-width: 760px) { #workspace-attention { display: none; } .body { grid-template-columns: 1fr; } .workspace-heading .actions { margin: 0; } .workspace-toolbar { flex-wrap: wrap; } #detail { padding: 14px; } .compact-run { display: flex; flex-wrap: wrap; } .compact-run .run-report { flex-basis: 100%; } .map-tree { margin-left: 12px; } }
+  @media (max-width: 760px) { .workspace-heading .actions { margin: 0; } .workspace-toolbar { flex-wrap: wrap; } #detail { padding: 14px; } .compact-run { display: flex; flex-wrap: wrap; } .compact-run .run-report { flex-basis: 100%; } .map-tree { margin-left: 12px; } }
   [data-source-pending] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   @media (max-width: 760px) {
     /* The document scrolls, so iOS can bring a field and its button out from behind the keyboard. */
     html, body { height: auto; } body { min-height: 100%; }
     .body { display: block; } #rail, #detail { overflow: visible; } #rail { border-right: 0; }
     header { gap: 6px; min-height: 0; padding: 6px 12px; }
+    /* The page scrolls now, so notices stick to it; some tints are translucent and need a ground. */
+    #notices { display: block; position: sticky; top: 0; z-index: 6; max-height: 40vh; overflow: auto; background: var(--panel); }
     header strong { margin-right: auto; } header .pill { order: 1; }
     /* Needs you leads the home screen and gives way to an open item. */
     #workspace-attention { display: block; height: auto; overflow: visible; padding: 8px 10px; }
@@ -282,7 +285,7 @@
     .actions input, .newproj input { min-width: 0; flex-basis: 12rem; }
     .newproj { flex-wrap: wrap; } .addp button.b { font-size: 14px; }
     #detail .wrap { overflow-wrap: break-word; } #detail .wrap :is(p, li, dd, code, small) { overflow-wrap: anywhere; } pre:not(.screen) { white-space: pre-wrap; overflow-wrap: anywhere; }
-    .card, form, fieldset, label { min-width: 0; max-width: 100%; }
+    .card, form, fieldset, label, details { min-width: 0; max-width: 100%; }
     select, textarea { max-width: 100%; }
     .workspace-toolbar .crumb, .map-toolbar .crumb { flex-basis: 100%; } .map-toolbar { flex-wrap: wrap; }
     .compact-run .run-name, .compact-run .run-report, .map-ticket-heading h3 { white-space: normal; overflow-wrap: anywhere; }
