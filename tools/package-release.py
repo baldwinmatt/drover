@@ -259,6 +259,7 @@ def main():
         for name in ['LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md']:
             shutil.copyfile(source / name, stage / name)
         shutil.copytree(source / 'docs', stage / 'docs')
+        shutil.copytree(source / '.agents/skills/build-commander', stage / 'skills/build-commander')
         count = licenses(source, stage / 'licenses', target)
         manifest = {'revision': revision, 'target': target, 'build_label': build_label, 'rustc': toolchain,
                     'build': 'rustup run ' + pin + ' cargo build --release --locked --offline --target ' + target + ' --target-dir <temporary>/target',
