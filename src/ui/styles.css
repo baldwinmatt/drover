@@ -281,7 +281,7 @@
     label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { min-height: 44px; }
     .actions input, .newproj input { min-width: 0; flex-basis: 12rem; }
     .newproj { flex-wrap: wrap; } .addp button.b { font-size: 14px; }
-    #detail .wrap { overflow-wrap: break-word; } #detail .wrap :is(p, li, dd, code, small) { overflow-wrap: anywhere; } pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #detail .wrap { overflow-wrap: break-word; } #detail .wrap :is(p, li, dd, code, small) { overflow-wrap: anywhere; } pre:not(.screen) { white-space: pre-wrap; overflow-wrap: anywhere; }
     .card, form, fieldset, label { min-width: 0; max-width: 100%; }
     select, textarea { max-width: 100%; }
     .workspace-toolbar .crumb, .map-toolbar .crumb { flex-basis: 100%; } .map-toolbar { flex-wrap: wrap; }
