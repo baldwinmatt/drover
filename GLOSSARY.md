@@ -55,6 +55,9 @@ An agent run's request to be woken once, when another run finishes, a pull reque
 **Work claim**  
 A live run's advisory statement that it is working on a branch or pull request. It blocks nothing and ends when the run releases it, exits or is archived.
 
+**Build commander**  
+An agent run that drives one map: it dispatches a run per ticket, reviews what each produces and lands what passes on a local branch.
+
 **Native approval**  
 A CLI-issued request for a decision on a pending agent action.
 
