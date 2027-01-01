@@ -286,7 +286,8 @@
     .newproj { flex-wrap: wrap; } .addp button.b { font-size: 14px; }
     #detail .wrap { overflow-wrap: break-word; } #detail .wrap :is(p, li, dd, code, small) { overflow-wrap: anywhere; } pre:not(.screen) { white-space: pre-wrap; overflow-wrap: anywhere; }
     .card, form, fieldset, label, details { min-width: 0; max-width: 100%; }
-    select, textarea { max-width: 100%; }
+    /* A select's longest option must not widen its label's grid column. */
+    label { grid-template-columns: minmax(0, 1fr); } select, textarea { max-width: 100%; }
     .workspace-toolbar .crumb, .map-toolbar .crumb { flex-basis: 100%; } .map-toolbar { flex-wrap: wrap; }
     .compact-run .run-name, .compact-run .run-report, .map-ticket-heading h3 { white-space: normal; overflow-wrap: anywhere; }
     /* One card per run: the table's columns do not fit a phone. */
