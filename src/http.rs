@@ -164,6 +164,10 @@ fn build_router(
         .route("/artifact-attention/:id/ack", post(acknowledge_artifact))
         .route("/attention/ack", post(ack_attention))
         .route("/projects/:id/github/watches", post(watch_repository))
+        .route(
+            "/projects/:id/github/watches/needs-you",
+            post(count_watch_for_needs_you),
+        )
         .route("/github/refresh", post(refresh_github))
         .route("/ledger", get(ledger))
         .route("/outcomes", get(outcomes))
@@ -1653,6 +1657,26 @@ async fn watch_repository(
             repository: b.repository,
             owner_login: b.owner_login,
             enabled: b.enabled,
+        },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct CountWatchBody {
+    repository: String,
+    counted: bool,
+}
+async fn count_watch_for_needs_you(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<CountWatchBody>,
+) -> Response {
+    forward(
+        &app,
+        Request::CountWatchForNeedsYou {
+            project_id: id,
+            repository: b.repository,
+            counted: b.counted,
         },
     )
     .await

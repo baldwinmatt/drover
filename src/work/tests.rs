@@ -88,6 +88,7 @@ fn report_pull(store: &mut Store, run: &str, number: u64, head: &str, state: &st
         check_access_error: false,
         observable_required_checks: Default::default(),
         check_baseline: Default::default(),
+        open_threads: None,
     });
 }
 
