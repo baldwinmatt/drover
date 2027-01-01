@@ -786,14 +786,13 @@ fn shows_claude_composer(screen: &str) -> bool {
 
 /// Why text typed at `screen` would not be submitted by itself, if so.
 fn claude_send_hold(screen: &str) -> Option<&'static str> {
-    let holds_text = claude_input_holds_text(screen);
-    if holds_text.is_none() {
-        Some(NO_BOX_WAIT)
-    } else if claude_keyboard_is_elsewhere(screen) {
-        Some(KEYBOARD_ELSEWHERE_WAIT)
-    } else {
-        (holds_text == Some(true)).then_some(DRAFT_WAIT)
+    let Some(holds_text) = claude_input_holds_text(screen) else {
+        return Some(NO_BOX_WAIT);
+    };
+    if claude_keyboard_is_elsewhere(screen) {
+        return Some(KEYBOARD_ELSEWHERE_WAIT);
     }
+    holds_text.then_some(DRAFT_WAIT)
 }
 
 /// True for the two screens that keep the input box while keys go elsewhere: the
@@ -801,24 +800,28 @@ fn claude_send_hold(screen: &str) -> Option<&'static str> {
 /// focused `/btw` panel, whose own footer offers the way back.
 fn claude_keyboard_is_elsewhere(screen: &str) -> bool {
     let lines: Vec<_> = screen.lines().map(|line| split_dim(line).0).collect();
-    // Cut short with `…` in a narrow panel.
     let side_question_focused = lines.iter().any(|line| {
-        line.split('│')
-            .skip(1)
-            .any(|panel| panel.trim_start().starts_with("esc to go bac"))
+        line.split('│').skip(1).any(|panel| {
+            let panel = panel.trim();
+            // A narrow panel cuts the footer short with `…`.
+            panel.starts_with("esc to go back · ctrl")
+                || (panel.starts_with("esc to go bac") && panel.ends_with('…'))
+        })
     });
+    let below_box = lines
+        .iter()
+        .rposition(|line| is_claude_rule(line))
+        .map_or(0, |rule| rule + 1);
     // A narrow footer wraps in columns, so the label is rejoined from the first
     // column of each line.
-    let footer = lines
+    let footer: String = lines[below_box..]
         .iter()
-        .rev()
-        .take_while(|line| !is_claude_rule(line))
         .filter_map(|line| line.trim().split("  ").next())
-        .collect::<Vec<_>>();
-    let footer = footer.into_iter().rev().collect::<Vec<_>>().join(" ");
+        .flat_map(str::split_whitespace)
+        .collect();
     side_question_focused
-        || footer.contains("search prompts")
-        || footer.contains("no matching prompt")
+        || footer.contains("searchprompts:")
+        || footer.contains("nomatchingprompt:")
 }
 
 /// Whether Claude Code's input box holds text, or `None` when `screen` shows
@@ -898,8 +901,10 @@ fn dim_after(mut dim: bool, params: &str) -> bool {
     dim
 }
 
+/// A rule runs to the edge of the pane, its label included, which tells it from
+/// a status line that only starts like one.
 fn is_claude_rule(line: &str) -> bool {
-    line.starts_with("──")
+    line.starts_with("──") && line.trim_end().ends_with('─')
 }
 
 /// What follows `❯` on Claude Code's input line. Menus and earlier messages
@@ -1733,6 +1738,14 @@ exit 1
             )),
             None
         );
+        // Text that only resembles those screens, in a reply or a status line.
+        for ready in [
+            boxed("│ Esc │ esc to go back │", "  ? for shortcuts"),
+            boxed("⏺ ok", "  branch: fix-search prompts"),
+            boxed("⏺ ok", "──── context 40%"),
+        ] {
+            assert_eq!(claude_send_hold(&ready), None, "{ready}");
+        }
         for no_box in [
             String::new(),
             format!(
