@@ -511,7 +511,7 @@ impl Hub {
     }
     /// The input box hold on a remote run that could otherwise be woken. A
     /// spoke too old for the pane view reports none.
-    async fn remote_draft_wait(&self, run: &Run) -> Option<&'static str> {
+    async fn remote_input_wait(&self, run: &Run) -> Option<&'static str> {
         if run.cli != "claude" {
             return None;
         }
@@ -552,7 +552,7 @@ impl Hub {
             };
             if run.host != LOCAL_HOST {
                 // The spoke wakes its own runs; the hub only says why one is held.
-                let reason = self.remote_draft_wait(&run).await;
+                let reason = self.remote_input_wait(&run).await;
                 self.note_wake_wait(&run.id, reason);
                 woken.insert(run.id);
                 continue;

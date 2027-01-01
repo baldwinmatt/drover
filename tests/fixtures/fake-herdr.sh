@@ -268,7 +268,10 @@ PYLIMIT
   printf '{"result":{"process_info":{"foreground_processes":[{"argv0":"%s","name":"%s"}]}}}\n' "$cli" "$cli"
 ;;
 "pane read")
-  cat "${FAKE_HERDR_SCREEN:-/dev/null}"
+  # Without a screen of its own, a pane shows Claude Code's empty input box.
+  if [ -n "$FAKE_HERDR_SCREEN" ]; then cat "$FAKE_HERDR_SCREEN"
+  else printf '%s\n' '────────────────────' '❯' '────────────────────'
+  fi
 ;;
 "agent focus") echo '{"id":"cli:agent:focus","result":{"type":"agent_info"}}' ;;
 *) echo '{"error":{"code":"invalid_params","message":"unexpected args"}}' >&2; exit 2;;

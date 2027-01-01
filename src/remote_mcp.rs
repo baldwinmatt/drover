@@ -1556,6 +1556,16 @@ mod tests {
         }
     }
 
+    /// Show Claude Code's input box holding `input` in `wake_fixture`'s pane.
+    fn box_holding(dir: &Path, input: &str) {
+        let rule = "─".repeat(20);
+        std::fs::write(
+            dir.join("screen"),
+            format!("{rule}\n❯\u{a0}{input}\n{rule}\n"),
+        )
+        .unwrap();
+    }
+
     async fn wake_fixture(dir: &Path, gate: bool) -> (Arc<RemoteMcp>, Run, String, Vec<String>) {
         use std::os::unix::fs::PermissionsExt;
         let (mut run, _) = runs(dir);
@@ -1566,6 +1576,7 @@ mod tests {
         let script = dir.join("herdr");
         let snapshot = json!({"panes":[{"pane_id":"pane","terminal_id":"terminal","agent_status":"idle"}],"agents":[{"pane_id":"pane","agent":"claude","name":"run_fixture","agent_session":{"kind":"id","value":"conversation"}}]});
         std::fs::write(&script,format!("#!/bin/sh\ncase \"$3 $4\" in\n'api snapshot') {}printf '%s\\n' '{}' ;;\n'agent prompt') echo prompt >> '{}'; echo '{{}}' ;;\n'pane read') cat '{}' 2>/dev/null || true ;;\nesac\n", if gate { format!("if [ -e '{}' ]; then touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; fi; ", dir.join("hold").display(), dir.join("entered").display(),dir.join("release").display()) } else {String::new()}, snapshot, dir.join("prompts").display(), dir.join("screen").display())).unwrap();
+        box_holding(dir, "");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mcp = Arc::new(
             RemoteMcp::open(
@@ -1667,20 +1678,12 @@ mod tests {
     async fn a_wake_waits_while_claude_s_input_box_holds_a_draft() {
         let dir = tempfile::tempdir().unwrap();
         let (mcp, _, _, _) = wake_fixture(dir.path(), false).await;
-        let rule = "─".repeat(20);
-        let box_holding = |input: &str| {
-            std::fs::write(
-                dir.path().join("screen"),
-                format!("{rule}\n❯\u{a0}{input}\n{rule}\n"),
-            )
-            .unwrap();
-        };
-        box_holding("draft words");
+        box_holding(dir.path(), "draft words");
         mcp.wake().await;
         assert_eq!(typed_prompts(dir.path()), 0);
         assert_eq!(wake_outcomes(&mcp), [None, None]);
 
-        box_holding("");
+        box_holding(dir.path(), "");
         mcp.wake().await;
         assert_eq!(typed_prompts(dir.path()), 1);
     }

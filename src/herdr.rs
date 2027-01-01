@@ -729,12 +729,20 @@ fn shows_codex_reconnecting(screen: &str) -> bool {
 /// appended to.
 pub const DRAFT_WAIT: &str =
     "Claude Code's input box already holds text; send or clear it in the pane";
+/// The wait shown while Claude Code shows no input box: typed input would go to
+/// whatever is there instead. A pane scrolled up or too small to show the box
+/// looks the same, so it waits too.
+pub const NO_BOX_WAIT: &str =
+    "Claude Code shows no input box; close the menu or dialog, scroll down or enlarge the pane";
+/// The wait shown while the input box is on screen but keys go elsewhere.
+pub const KEYBOARD_ELSEWHERE_WAIT: &str =
+    "Claude Code's history search or /btw panel has the keyboard; close it in the pane";
 const UNREAD_BOX_WAIT: &str = "Waiting to read Claude Code's input box";
 
 /// Why typing into `cli` must wait for its input box, if it must. `read` reads
 /// the pane with its escape sequences and runs only for Claude Code. A screen
-/// that cannot be read does not rule a draft out, except on a spoke too old to
-/// read one at all.
+/// that cannot be read does not show the box is free, except on a spoke too old
+/// to read one at all.
 pub async fn input_box_hold(
     cli: &str,
     read: impl std::future::Future<Output = Result<String, HerdrError>>,
@@ -743,7 +751,7 @@ pub async fn input_box_hold(
         return None;
     }
     match read.await {
-        Ok(screen) => (claude_input_holds_text(&screen) == Some(true)).then_some(DRAFT_WAIT),
+        Ok(screen) => claude_send_hold(&screen),
         Err(e) => (e.kind != "spoke_unsupported").then_some(UNREAD_BOX_WAIT),
     }
 }
@@ -774,6 +782,43 @@ fn shows_claude_composer(screen: &str) -> bool {
             && after_claude_prompt_mark(pair[1]).is_some()
             && tail[above + 2..].iter().any(|line| is_claude_rule(line))
     })
+}
+
+/// Why text typed at `screen` would not be submitted by itself, if so.
+fn claude_send_hold(screen: &str) -> Option<&'static str> {
+    let holds_text = claude_input_holds_text(screen);
+    if holds_text.is_none() {
+        Some(NO_BOX_WAIT)
+    } else if claude_keyboard_is_elsewhere(screen) {
+        Some(KEYBOARD_ELSEWHERE_WAIT)
+    } else {
+        (holds_text == Some(true)).then_some(DRAFT_WAIT)
+    }
+}
+
+/// True for the two screens that keep the input box while keys go elsewhere: the
+/// classic renderer's history search, named in the footer below the box, and a
+/// focused `/btw` panel, whose own footer offers the way back.
+fn claude_keyboard_is_elsewhere(screen: &str) -> bool {
+    let lines: Vec<_> = screen.lines().map(|line| split_dim(line).0).collect();
+    // Cut short with `…` in a narrow panel.
+    let side_question_focused = lines.iter().any(|line| {
+        line.split('│')
+            .skip(1)
+            .any(|panel| panel.trim_start().starts_with("esc to go bac"))
+    });
+    // A narrow footer wraps in columns, so the label is rejoined from the first
+    // column of each line.
+    let footer = lines
+        .iter()
+        .rev()
+        .take_while(|line| !is_claude_rule(line))
+        .filter_map(|line| line.trim().split("  ").next())
+        .collect::<Vec<_>>();
+    let footer = footer.into_iter().rev().collect::<Vec<_>>().join(" ");
+    side_question_focused
+        || footer.contains("search prompts")
+        || footer.contains("no matching prompt")
 }
 
 /// Whether Claude Code's input box holds text, or `None` when `screen` shows
@@ -1672,6 +1717,61 @@ exit 1
             claude_input_holds_text("Trust this folder?\n❯ No, exit\n"),
             None
         );
+    }
+
+    /// Screens as measured on 2.1.358.
+    #[test]
+    fn typed_input_waits_unless_claude_s_input_box_has_the_keyboard() {
+        let rule = "─".repeat(20);
+        let boxed =
+            |above: &str, footer: &str| format!("{above}\n{rule}\n❯\u{a0}\n{rule}\n{footer}\n");
+        assert_eq!(claude_send_hold(&boxed("⏺ ok", "  ? for shortcuts")), None);
+        assert_eq!(
+            claude_send_hold(&boxed(
+                "⏺ ok",
+                "  ⏵⏵ auto mode on · 1 shell · enter to view tasks"
+            )),
+            None
+        );
+        for no_box in [
+            String::new(),
+            format!(
+                "{rule}\n  Search prompts · everywhere\n  ⌕ Filter history…\n  esc to cancel\n"
+            ),
+            format!("{rule}\n  Select model\n  ❯ 1. Default\n  esc to cancel\n"),
+        ] {
+            assert_eq!(claude_send_hold(&no_box), Some(NO_BOX_WAIT), "{no_box}");
+        }
+        let side_question = |footer: &str| {
+            boxed(
+                &format!("│ ❯ Ask a side question      │\n│   {footer} │"),
+                "  ⏵⏵ auto mode on",
+            )
+        };
+        assert_eq!(
+            claude_send_hold(&side_question("ctrl+x tab to type here · /btw to hide")),
+            None
+        );
+        for focused in [
+            side_question("esc to go back · ctrl+x x to close"),
+            side_question("esc to go bac…"),
+            boxed(
+                "  ⏺ ok          │   esc to go back · ctrl+x x to close",
+                "  ⏵⏵ auto mode on",
+            ),
+            boxed("⏺ ok", "  search prompts:   ⏵⏵ auto mode on"),
+            boxed(
+                "⏺ ok",
+                "  my status line\n  no matching prompt: zz  ⏵⏵ auto mode on",
+            ),
+            boxed("⏺ ok", "  search    ⏵⏵ auto\n  prompts\n  :"),
+        ] {
+            assert_eq!(
+                claude_send_hold(&focused),
+                Some(KEYBOARD_ELSEWHERE_WAIT),
+                "{focused}"
+            );
+        }
     }
 
     #[test]

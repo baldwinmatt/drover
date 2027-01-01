@@ -300,7 +300,7 @@ impl Hub {
         let mut exit = gated(Action::Exit, exit_hold);
         // `/exit` is typed, so a draft in the box would be submitted with it.
         if exit.enabled {
-            if let Some(reason) = self.claude_draft_hold(&run.cli, &identity).await {
+            if let Some(reason) = self.claude_input_hold(&run.cli, &identity).await {
                 exit = crate::run_controls::Capability::disabled(reason);
             }
         }
@@ -461,7 +461,7 @@ impl Hub {
                 "Running native process/version proof changed before input"
             );
             if action == Action::Exit {
-                if let Some(reason) = self.claude_draft_hold(&current.cli, &expected).await {
+                if let Some(reason) = self.claude_input_hold(&current.cli, &expected).await {
                     anyhow::bail!(reason);
                 }
             }
@@ -600,7 +600,7 @@ impl Hub {
         self.run_controls_locked(id).await
     }
 
-    async fn claude_draft_hold(
+    async fn claude_input_hold(
         &self,
         cli: &str,
         identity: &crate::run_controls::Identity,

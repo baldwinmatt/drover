@@ -147,16 +147,16 @@ impl PromptRig {
             _clock: clock,
         };
         rig.status(status);
+        rig.claude_box("❯\u{a0}");
         rig
     }
     /// Show Claude Code's input box holding `input`, its prompt mark included.
     pub(super) fn claude_box(&self, input: &str) {
         let rule = "─".repeat(20);
-        std::fs::write(
-            self.dir.path().join("screen"),
-            format!("{rule}\n{input}\n{rule}\n"),
-        )
-        .unwrap();
+        self.claude_screen(&format!("{rule}\n{input}\n{rule}\n"));
+    }
+    pub(super) fn claude_screen(&self, screen: &str) {
+        std::fs::write(self.dir.path().join("screen"), screen).unwrap();
     }
 
     pub(super) fn status(&self, status: &str) {
