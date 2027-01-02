@@ -837,6 +837,11 @@ impl QuestionStatus {
         matches!(self, Self::Waiting | Self::AnswerSaved)
     }
 
+    /// Closed by the owner or the asking run rather than by an answer.
+    pub(crate) fn is_abandoned(self) -> bool {
+        matches!(self, Self::Dismissed | Self::Withdrawn)
+    }
+
     /// Whether the question still holds up archiving its records or closing its run.
     pub(crate) fn awaits_follow_up(self) -> bool {
         !matches!(self, Self::Delivered | Self::Withdrawn)
@@ -3226,10 +3231,7 @@ impl Store {
             .position(|q| q.id == id)
             .context("unknown question")?;
         let previous = self.data.questions[index].clone();
-        if matches!(
-            previous.status,
-            QuestionStatus::Dismissed | QuestionStatus::Withdrawn
-        ) {
+        if previous.status.is_abandoned() {
             return Ok(previous);
         }
         anyhow::ensure!(previous.status.is_open(), "question was already delivered");
@@ -3261,10 +3263,7 @@ impl Store {
         if open.is_empty() {
             anyhow::ensure!(
                 ids.iter()
-                    .any(|id| self.question(id).is_some_and(|q| matches!(
-                        q.status,
-                        QuestionStatus::Dismissed | QuestionStatus::Withdrawn
-                    ))),
+                    .any(|id| self.question(id).is_some_and(|q| q.status.is_abandoned())),
                 "batch has no open question"
             );
             return self.question_batch(&run_id, batch_id);
