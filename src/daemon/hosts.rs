@@ -340,9 +340,10 @@ impl Hub {
             }
         }
         let binding = format!("{spoke}:{session}");
-        let (answers, after) = {
+        let (mut answers, own_words, after) = {
             let store = self.store.lock().unwrap();
             let mut answers = Vec::new();
+            let mut own_words = std::collections::BTreeMap::new();
             for q in &store.data.questions {
                 if store
                     .data
@@ -368,6 +369,9 @@ impl Hub {
                         && r.herdr_target.as_ref() == Some(&target)
                 });
                 let Some(run) = run else { continue };
+                if q.answered_in_own_words() {
+                    own_words.insert(q.id.clone(), run.id.clone());
+                }
                 answers.push(crate::remote_mcp::RemoteAnswer {
                     run_id: run.id.clone(),
                     question_id: q.id.clone(),
@@ -386,6 +390,7 @@ impl Hub {
             }
             (
                 answers,
+                own_words,
                 store
                     .data
                     .remote_sync_cursors
@@ -394,6 +399,19 @@ impl Hub {
                     .unwrap_or(0),
             )
         };
+        if !own_words.is_empty() {
+            let takes_them = link.spoke_offers(crate::spoke::OWN_WORDS_ANSWERS).await;
+            if !takes_them {
+                answers.retain(|answer| !own_words.contains_key(&answer.question_id));
+            }
+            let held = (!takes_them).then_some(
+                "The spoke on this host is too old for an answer outside the choices; upgrade and restart it",
+            );
+            let mut store = self.store.lock().unwrap();
+            for run_id in own_words.values() {
+                store.note_wake_wait(run_id, held);
+            }
+        }
         let page = match link
             .sync_agents(&identity, Vec::new(), answers, Vec::new(), after)
             .await

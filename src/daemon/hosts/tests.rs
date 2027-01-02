@@ -638,3 +638,84 @@ for line in sys.stdin:
         reports.map(|(message, blocked)| (Some(message.to_string()), blocked.map(str::to_string)));
     assert_eq!(recorded, sent);
 }
+
+#[tokio::test]
+async fn a_typed_answer_is_held_from_a_spoke_that_would_drop_it() {
+    for (capabilities, sent) in [("", false), ("'own-words-answers'", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ssh");
+        let log = dir.path().join("answers");
+        crate::write_script(
+            &script,
+            &format!(
+                r#"#!/usr/bin/env python3
+import json,sys
+for line in sys.stdin:
+ request=json.loads(line)
+ if request['op']=='hello': data={{'protocol':{protocol},'spoke_id':'spoke','herdr_session':'demo','herdr_target':{{'backend':'tui','session':'demo','socket':None,'machine':None}},'capabilities':[{capabilities}]}}
+ else:
+  with open({log:?},'a') as out: out.write(line)
+  data={{'events':[],'answer_receipts':[],'next':None}}
+ print(json.dumps({{'ok':True,'data':data}}),flush=True)
+"#,
+                protocol = crate::spoke::PROTOCOL,
+                log = log,
+            ),
+        );
+        let hub = hub(dir.path());
+        let link = Link::new(
+            crate::host::RemoteConfig {
+                id: "linux".into(),
+                target: "linux".into(),
+                ssh_bin: script.to_str().unwrap().into(),
+                remote_drover: "unused".into(),
+                spoke_socket: None,
+            },
+            Some("spoke".into()),
+            None,
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(())),
+        );
+        hub.remotes
+            .lock()
+            .unwrap()
+            .insert("linux".into(), link.clone());
+        let target = crate::herdr::HerdrTarget::tui("demo");
+        {
+            let mut store = hub.store.lock().unwrap();
+            store.upsert_host("linux", "linux").unwrap();
+            store.data.hosts[0].herdr_target = Some(target.clone());
+        }
+        assert!(link.ping().await);
+        let question = {
+            let mut store = hub.store.lock().unwrap();
+            let p = store.create_project("P").unwrap();
+            let w = store.create_workstream(&p.id, "W").unwrap();
+            let run = store.create_run(&w.id, "claude", "/tmp", "demo").unwrap();
+            store
+                .update_run(&run.id, |r| {
+                    r.host = "linux".into();
+                    r.spoke_id = Some("spoke".into());
+                    r.herdr_target = Some(target);
+                })
+                .unwrap();
+            let question = store
+                .ask_question(&run.id, "Ship it?", &["yes".into()])
+                .unwrap();
+            store
+                .answer_question(&question.id, "after the release")
+                .unwrap()
+        };
+        hub.sync_remote_host("linux", &link).await;
+        let requests = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(requests.contains("after the release"), sent, "{requests}");
+        let held = hub
+            .store
+            .lock()
+            .unwrap()
+            .question(&question.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(held.wake_wait.is_none(), sent);
+    }
+}

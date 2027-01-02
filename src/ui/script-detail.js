@@ -31,7 +31,7 @@ function pruneBatchDrafts() {
   let changed=false;
   for(const id of Object.keys(batchDrafts)) if(!D.batches.some(b=>b.id===id)) {
     const draft=batchDrafts[id];if(draft.pending)settleMutation(draft.pending.request_id,true);
-    for(const qid of new Set([...Object.keys(draft.answers??{}),...Object.keys(draft.notes??{})])) {delete drafts['batch-answer:'+qid];delete drafts['batch-note:'+qid];}
+    for(const qid of new Set([...Object.keys(draft.answers??{}),...Object.keys(draft.notes??{})])) {delete drafts['batch-answer:'+qid];delete drafts['batch-own:'+qid];delete drafts['batch-note:'+qid];}
     delete drafts['batch-shared:'+id];delete batchDrafts[id];changed=true;
   }
   if(changed)persistBatchDrafts();
@@ -50,7 +50,7 @@ function batchSubmissionValue(value) {
 function finishBatchSubmission(id,draft,payload) {
   settleMutation(payload.request_id,true);
   if(draft.pending?.request_id!==payload.request_id)return;
-  for(const a of payload.answers){delete draft.answers[a.question_id];delete draft.notes[a.question_id];delete drafts['batch-answer:'+a.question_id];delete drafts['batch-note:'+a.question_id];}
+  for(const a of payload.answers){delete draft.answers[a.question_id];delete draft.notes[a.question_id];delete drafts['batch-answer:'+a.question_id];delete drafts['batch-own:'+a.question_id];delete drafts['batch-note:'+a.question_id];}
   draft.shared='';delete drafts['batch-shared:'+id];delete draft.pending;delete draft.checked_missing;draft.version=payload.version+1;persistBatchDrafts();
 }
 function reconcileBatchSubmissions() {
@@ -67,6 +67,14 @@ function reconcileBatchSubmissions() {
   }
   if(changed)persistBatchDrafts();
 }
+// A question with choices has a select and a free-text input sharing one draft
+// answer; each shows it only when it is its kind of answer.
+function batchAnswerFields(batchId,q,answer) {
+  const attrs=(key,value)=>`data-batch-input="${esc(batchId)}" data-question-id="${esc(q.id)}" data-field="answers" data-key="${key}:${esc(q.id)}" data-default="${esc(value)}"`;
+  if(!q.choices.length) return `<label>Answer <input maxlength="4000" ${attrs('batch-answer',answer)} placeholder="Unanswered"></label>`;
+  const picked=q.choices.includes(answer);
+  return `<label>Answer <select ${attrs('batch-answer',picked?answer:'')}><option value="">Unanswered</option>${q.choices.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></label><label>Or type an answer <input maxlength="4000" ${attrs('batch-own',picked?'':answer)}></label>`;
+}
 function batchcard(id, withRun) {
   const batch=D.batches.find(b=>b.id===id);if(!batch)return '<p>Batch unavailable. Refresh to reconcile.</p>';
   const qs=batch.question_ids.map(id=>D.questions.find(q=>q.id===id)).filter(Boolean),draft=batchDraft(id),waiting=qs.filter(q=>q.status==='waiting'),stale=draft.version!==batch.version,pending=!!draft.pending,retryable=pending&&draft.checked_missing&&draft.pending.version===batch.version&&!batchBusy.has(id);
@@ -75,7 +83,7 @@ function batchcard(id, withRun) {
     <button class="b" data-batch-recommended="${esc(id)}" ${pending||stale?'disabled':''}>Take recommended</button>`:''}
     <form data-batch-form="${esc(id)}" data-version="${batch.version}"><fieldset ${pending?'disabled':''} style="border:0;padding:0;margin:0">
     ${qs.map(q=>`<div class="card" data-question="${esc(q.id)}" data-status="${q.status}"><span class="chip">${QLABEL[q.status]}</span><p>${esc(q.text)}</p>${q.recommendation!==null && q.recommendation!==undefined?`<p class="muted">Recommended: ${esc(q.recommendation)}</p>`:''}
-    ${q.status==='waiting'?`<label>Answer ${q.choices.length?`<select data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="answers" data-key="batch-answer:${esc(q.id)}" data-default="${esc(draft.answers[q.id]??'')}"><option value="">Unanswered</option>${q.choices.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>`:`<input maxlength="4000" data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="answers" data-key="batch-answer:${esc(q.id)}" data-default="${esc(draft.answers[q.id]??'')}" placeholder="Unanswered">`}</label><label>Individual note (optional)<textarea maxlength="4000" data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="notes" data-key="batch-note:${esc(q.id)}" data-default="${esc(draft.notes[q.id]??'')}"></textarea></label>`:`<p>Answer: ${esc(q.answer)}</p>${q.note?`<p>Individual note: ${esc(q.note)}</p>`:''}${q.shared_note?`<p>Shared note for this answer: ${esc(q.shared_note)}</p>`:''}<p class="muted">${q.status==='delivered'?'Delivered to this run.':q.wake_outcome==='submitted'?'Saved. A wake-up was submitted; retrieval is not yet confirmed.':q.wake_outcome?'Saved. Wake-up delivery is unknown; inspect the pane before acting.':q.wake_wait?`Saved. ${wakeHeld(q)}`:'Saved. Waiting for this run to retrieve it.'}</p>`}</div>`).join('')}
+    ${q.status==='waiting'?`${batchAnswerFields(id,q,draft.answers[q.id]??'')}<label>Individual note (optional)<textarea maxlength="4000" data-batch-input="${esc(id)}" data-question-id="${esc(q.id)}" data-field="notes" data-key="batch-note:${esc(q.id)}" data-default="${esc(draft.notes[q.id]??'')}"></textarea></label>`:`<p>Answer: ${esc(q.answer)}</p>${q.note?`<p>Individual note: ${esc(q.note)}</p>`:''}${q.shared_note?`<p>Shared note for this answer: ${esc(q.shared_note)}</p>`:''}<p class="muted">${q.status==='delivered'?'Delivered to this run.':q.wake_outcome==='submitted'?'Saved. A wake-up was submitted; retrieval is not yet confirmed.':q.wake_outcome?'Saved. Wake-up delivery is unknown; inspect the pane before acting.':q.wake_wait?`Saved. ${wakeHeld(q)}`:'Saved. Waiting for this run to retrieve it.'}</p>`}</div>`).join('')}
     ${waiting.length?`<label>Shared note for the answers submitted together (optional)<textarea maxlength="4000" data-batch-input="${esc(id)}" data-field="shared" data-key="batch-shared:${esc(id)}" data-default="${esc(draft.shared)}"></textarea></label><p class="muted">Questions without an answer stay pending. Take recommended only fills explicit recommendations for your review.</p><button class="b primary" data-batch-save="${esc(id)}" ${stale?'disabled':''}>Save answered questions together</button>`:''}
     </fieldset></form>${pending?`<p role="status">${draft.checked_missing?'No accepted submission is recorded.':'Submission outcome unknown. Check the existing outcome; nothing is resent.'}</p><button class="b" data-check-batch="${esc(id)}">Check submission outcome</button>${retryable?`<button class="b primary" data-batch-retry="${esc(id)}">Retry not-sent submission ${esc(draft.pending.request_id)}</button>`:''}`:''}
     ${(stale||pending)&&(!pending||draft.checked_missing)?`<button class="b" data-batch-review="${esc(id)}">Review and edit remaining answers</button>`:''}${batchDismissal(id,batch,qs)}</section>`;

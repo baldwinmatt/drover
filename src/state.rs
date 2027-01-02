@@ -858,6 +858,17 @@ pub struct Question {
     pub wake_wait: Option<String>,
 }
 
+impl Question {
+    /// The owner typed an answer instead of picking an offered choice.
+    pub(crate) fn answered_in_own_words(&self) -> bool {
+        !self.choices.is_empty()
+            && self
+                .answer
+                .as_ref()
+                .is_some_and(|answer| !self.choices.contains(answer))
+    }
+}
+
 /// Immutable agent input; a recommendation is never an accepted owner answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BatchQuestionInput {
@@ -2997,10 +3008,6 @@ impl Store {
                 cleaned == answer.answer,
                 "answer must not have surrounding whitespace"
             );
-            anyhow::ensure!(
-                q.choices.is_empty() || q.choices.contains(&answer.answer),
-                "answer must be an offered choice"
-            );
             if let Some(note) = &answer.note {
                 batch_text(note, "note", MAX_TEXT)?;
             }
@@ -3171,9 +3178,6 @@ impl Store {
             return Ok(q.clone());
         }
         let answer = clean_text(answer, "answer", MAX_TEXT)?;
-        if !q.choices.is_empty() && !q.choices.contains(&answer) {
-            bail!("the answer must be one of the offered choices");
-        }
         let previous = q.clone();
         let q = self.data.questions.iter_mut().find(|q| q.id == id).unwrap();
         q.status = QuestionStatus::AnswerSaved;
@@ -5379,6 +5383,15 @@ mod tests {
             .unwrap();
     }
     #[test]
+    fn batch_answers_need_not_be_offered_choices() {
+        let (_dir, mut s, _, view) = batch_fixture();
+        let mut submission = batch_submission(&view);
+        submission.answers[0].answer = "teal".into();
+        let saved = s.answer_question_batch(&view.batch.id, submission).unwrap();
+        assert_eq!(saved.questions[0].answer.as_deref(), Some("teal"));
+    }
+
+    #[test]
     fn batch_recommendations_bounds_scope_and_legacy_state() {
         let (_, mut s, run, view) = batch_fixture();
         assert!(s.question_batch("other-run", &view.batch.id).is_err());
@@ -6177,7 +6190,6 @@ mod tests {
             .ask_question(&r.id, "Which?", &["a".into(), "b".into()])
             .unwrap();
         assert_eq!(q.status, QuestionStatus::Waiting);
-        assert!(s.answer_question(&q.id, "c").is_err());
         assert!(s.answer_question("q_nope", "a").is_err());
         let saved = s.answer_question(&q.id, "a").unwrap();
         assert_eq!(saved.status, QuestionStatus::AnswerSaved);

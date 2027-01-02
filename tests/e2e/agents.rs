@@ -256,7 +256,7 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
     let qid = q["id"].as_str().unwrap().to_string();
     let host = format!("127.0.0.1:{}", h.port);
     let path = format!("/api/questions/{qid}/answer");
-    // An answer outside the choices is refused and the question stays open.
+    // Choices are suggestions: the owner's own text is accepted.
     let (st, _, _) = req(
         h.port,
         "POST",
@@ -265,21 +265,11 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
         Some(&cookie),
         Some(r#"{"answer":"mongo"}"#),
     );
-    assert_eq!(st, 400);
-    assert_eq!(questions(&h, &cookie)[0]["status"], "waiting");
-    let (st, _, _) = req(
-        h.port,
-        "POST",
-        &path,
-        &host,
-        Some(&cookie),
-        Some(r#"{"answer":"postgres"}"#),
-    );
     assert_eq!(st, 200);
     let r = mcp.recv();
     assert_eq!(r["id"], id);
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("postgres") && text.contains(&qid), "{text}");
+    assert!(text.contains("mongo") && text.contains(&qid), "{text}");
     // Delivery is confirmed once the result went out.
     poll_until_eq(
         "the first question to be delivered",
@@ -296,7 +286,7 @@ fn launch_gives_the_agent_a_run_scoped_mcp_server_and_a_question_is_answered() {
         Some(r#"{"answer":"sqlite"}"#),
     );
     assert_eq!(st, 200);
-    assert_eq!(json(&b)["question"]["answer"], "postgres");
+    assert_eq!(json(&b)["question"]["answer"], "mongo");
     assert_eq!(json(&b)["question"]["status"], "delivered");
 }
 

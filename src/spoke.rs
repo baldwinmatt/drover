@@ -30,6 +30,9 @@ const MAX_WORKSPACE_LABEL: usize = 512;
 /// Source identity recorded by the build script; Cargo stays at its version.
 pub const BUILD_LABEL: &str = env!("DROVER_BUILD_LABEL");
 pub(crate) const MANAGED_MULTI_CLI: &str = "managed-codex-opencode";
+/// A spoke without it drops, but still receipts, an answer outside the
+/// offered choices, so the hub holds such answers back from it.
+pub(crate) const OWN_WORDS_ANSWERS: &str = "own-words-answers";
 /// Additive features this spoke offers. Peers ignore names they do not know.
 pub const CAPABILITIES: &[&str] = &[
     "hello-build",
@@ -40,6 +43,7 @@ pub const CAPABILITIES: &[&str] = &[
     "create-directory",
     "pane-view",
     MANAGED_MULTI_CLI,
+    OWN_WORDS_ANSWERS,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1255,7 +1259,8 @@ mod tests {
                 "herdr-tab-rename",
                 "create-directory",
                 "pane-view",
-                "managed-codex-opencode"
+                "managed-codex-opencode",
+                "own-words-answers"
             ])
         );
         assert_eq!(data["data"]["protocol"], PROTOCOL);
